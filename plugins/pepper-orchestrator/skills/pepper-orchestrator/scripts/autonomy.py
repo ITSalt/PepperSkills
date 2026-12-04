@@ -17,6 +17,7 @@ import time
 import uuid
 
 import claude_adapter
+import claude_worker
 import codex_adapter
 import codex_transport
 import research
@@ -30,6 +31,7 @@ class AutonomyError(streams.StreamError):
     pass
 
 
+SELF_CHECK_SECONDS = 30 * 60
 OWNER_REPEAT = 6  # Owner-only waits are re-raised every sixth interval (one hour by default).
 
 
@@ -50,6 +52,7 @@ def registry(ws):
     data.setdefault('instances', {})
     data.setdefault('assignments', {})
     data.setdefault('launches', {})
+    data.setdefault('reviews', {})
     data.setdefault('revision', 0)
     data.setdefault('generation', 0)
     data.setdefault('autonomy', {'enabled': False, 'session_reuse': 'auto',
@@ -310,9 +313,20 @@ def observations(ws, data):
         except claude_adapter.ClaudeError as error:
             rows = error
     for key, instance in sorted(data['instances'].items()):
-        if instance['client'] != client or instance.get('state') == 'stopped':
+        if instance.get('state') == 'stopped' or (instance['client'] != client and not instance.get('local_worker')):
             continue
         try:
+            if instance.get('local_worker'):
+                run = data['launches'].get(instance['wp'], {})
+                fact = claude_worker.receipt(ws.root, instance['thread_id'])
+                observation = process_observation(run.get('process')) if not fact else None
+                if observation and observation.get('state') != 'live':
+                    raise AutonomyError('Claude worker outcome is unknown; inspect its session before replacement')
+                thread = {'status': {'type': 'idle' if fact else 'active'}, 'turns': []}
+                if fact:
+                    thread['turns'].append({'id': instance['thread_id'], **fact})
+                result['sessions'][key] = {'thread': thread, 'git': git_snapshot(Path(instance['worktree']))}
+                continue
             if isinstance(rows, Exception):
                 raise rows
             extra = {'rows': rows} if rows is not None else {}
@@ -472,11 +486,14 @@ def next_actions(ws, observed=None, now=None):
                 actions.append({'kind': 'owner', 'wp': wp, 'reason': 'launch outcome requires reconciliation',
                                 'launch': launch})
             else:
-                fact = observed['sessions'].get('codex:' + launch['thread_id'], {})
+                fact = observed['sessions'].get(launch.get('client', 'codex') + ':' + launch['thread_id'], {})
                 turns = fact.get('thread', {}).get('turns', [])
                 completed = next((t for t in turns if t.get('id') == launch.get('turn_id')), {})
                 if completed.get('status') in ('completed', 'failed', 'interrupted'):
-                    actions.append({'kind': 'review_research' if is_research else 'review_result', 'wp': wp,
+                    kind = 'review_research' if is_research else 'review_result'
+                    if status == 'REVISE' and not is_research and local_roles(ws):
+                        kind = 'revise'
+                    actions.append({'kind': kind, 'wp': wp, 'client': launch.get('client', 'codex'),
                                     'thread_id': launch['thread_id'], 'turn_id': launch['turn_id']})
             continue
         if is_research:
@@ -507,6 +524,9 @@ def next_actions(ws, observed=None, now=None):
             if ws.closed or not settings['enabled']:
                 problems.append('autonomy is paused/disabled or program is closed')
             available, rejected = candidates(ws, module, meta, data, observed)
+            if local_roles(ws) and ws.config.get('continuation') == 'auto':
+                # Explicit provider/model routing applies on each new assignment.
+                available = []
             available = [k for k in available if k not in used]
             for key in rejected:
                 fact = observed['sessions'].get(key, {})
@@ -528,6 +548,20 @@ def next_actions(ws, observed=None, now=None):
         elif status in ('REVIEW', 'ACCEPTED', 'MERGED', 'DEPLOYED_TEST', 'VERIFYING', 'VERIFIED_TEST', 'REVISE'):
             kind = {'REVIEW': 'review', 'REVISE': 'reconcile', 'ACCEPTED': 'deliver',
                     'MERGED': 'verify', 'DEPLOYED_TEST': 'verify', 'VERIFYING': 'verify', 'VERIFIED_TEST': 'release'}[status]
+            if status == 'REVIEW' and local_roles(ws) and settings['enabled'] and not ws.closed:
+                review = data['reviews'].get(wp)
+                if review and review.get('state') == 'started':
+                    try:
+                        result = local_result(ws, review)
+                        if not result:
+                            waiting.append({'wp': wp, 'reasons': ['independent reviewer is running']})
+                            continue
+                        kind = 'review_completed'
+                    except (OSError, ValueError, codex_transport.TransportError, AutonomyError) as error:
+                        waiting.append({'wp': wp, 'kind': 'observation_error', 'reasons': [str(error)]})
+                        continue
+                elif review:
+                    kind = 'reconcile_review'
             actions.append({'kind': kind, 'wp': wp, 'required': 'existing lifecycle gates and delivery delegation',
                             'pr': observed['prs'].get(wp)})
     for key, fact in observed['sessions'].items():
@@ -941,6 +975,10 @@ def watch_tick(ws, state, clock=None):
     if current.get('released') or not current.get('thread_id'):
         raise AutonomyError('no active coordinator; resume after ownership recovery')
     owner(data, current['thread_id'], current['generation'])
+    self_check = not is_claude(ws) and not codex_transport.private_mode()
+    if self_check and not state.get('self_check_due'):
+        state = {**state, 'self_check_due': now + SELF_CHECK_SECONDS}
+    due = self_check and now >= state['self_check_due']
     plan = next_actions(ws, now=now)
     signal = state.get('pending')
     if signal:
@@ -953,7 +991,7 @@ def watch_tick(ws, state, clock=None):
     # action is raised again after the recheck interval. Own commits do not change the
     # fingerprint. Items waiting only on the owner are repeated less often.
     repeat = plan['next_check_seconds'] * (OWNER_REPEAT if all(a['kind'] == 'owner' for a in plan['actions']) else 1)
-    if not actionable or (state.get('fingerprint') == plan['fingerprint'] and now < state.get('next_due', 0)):
+    if not due and (not actionable or (state.get('fingerprint') == plan['fingerprint'] and now < state.get('next_due', 0))):
         return state, None
     live = observe_thread(ws, current['thread_id'])
     if live.get('status', {}).get('type') == 'notLoaded':
@@ -968,15 +1006,24 @@ def watch_tick(ws, state, clock=None):
         *codex_adapter.python_command(), str(Path(__file__).with_name('orch.py')),
         '--workspace', str(ws.root), 'autonomy', 'consume', '--signal', sid,
         '--coordinator', current['thread_id'], '--generation', str(current['generation'])], ws.config.get('shell'))
-    return {**state, 'fingerprint': plan['fingerprint'], 'next_due': now + repeat,
-            'pending': {'id': sid, 'state': 'sending', 'generation': current['generation'],
-                        'thread': current['thread_id']}}, (
+    pending = {'id': sid, 'state': 'sending', 'generation': current['generation'], 'thread': current['thread_id']}
+    instruction = ''
+    if due:
+        report_id = state.get('self_check_report') or sid
+        state.update(self_check_due=now + SELF_CHECK_SECONDS, self_check_report=report_id)
+        pending['self_check'] = report_id
+        instruction = (f'\n30-minute self-check {report_id}. After consuming, inspect live facts and act on any eligible work. '
+                       'Write a brief status in the owner chat: current package and stage, verified progress, '
+                       'stalls, exactly what you are waiting for, and what you launched or can launch. '
+                       f'Save the same summary with autonomy self-check --signal {report_id} --report-file FILE '
+                       'using this coordinator and generation. Report even when the scheduler is idle.')
+    return {**state, 'fingerprint': plan['fingerprint'], 'next_due': now + repeat, 'pending': pending}, (
                 f'[{ws.tag}] AUTONOMY signal_id={sid}. Inspect current state, not this stale notification. '
                 f'Run: {consume}\n'
                 'Control tick: check each active package against its criteria and round budget, handle stalled work, '
                 'then decide: accept, accept partially, scoped revise, or launch compatible READY packages yourself. '
                 'A tick never opens a research wave beyond the recorded budget. '
-                'Reconcile unknown assignments first. Preserve all delivery gates and owner decisions.')
+                'Reconcile unknown assignments first. Preserve all delivery gates and owner decisions.' + instruction)
 
 
 def emit(line):
@@ -1049,7 +1096,7 @@ def run_watcher(ws, token, stdout=False):
                         write_watch(ws, latest)
             elif message:
                 pending = updated['pending']
-                result = codex_transport.send(pending['thread'], message, remote=endpoint(ws))
+                result = codex_transport.send(pending['thread'], message, remote=endpoint(ws), wake=True)
                 with state_io.transaction(path.parent):
                     latest = read_watch(ws)
                     if (latest.get('pending') or {}).get('id') == pending['id']:
@@ -1140,7 +1187,9 @@ def cmd_dispatch(args):
     plan = next_actions(ws)
     chosen = next((a for a in plan['actions'] if a.get('wp') == args.wp and a['kind'] in ('dispatch', 'owner', 'launch')), None)
     if chosen and chosen['kind'] == 'launch' and not args.dry_run:
-        result = launch_local(ws, args.wp, args.coordinator, args.generation)
+        result = launch_local(ws, args.wp, args.coordinator, args.generation,
+                              getattr(args, 'cli', None), getattr(args, 'model', None),
+                              getattr(args, 'effort', None), getattr(args, 'reason', None))
     elif args.dry_run:
         result = {'result': 'reuse_candidate' if chosen and chosen['kind'] == 'dispatch' else 'needs_new_session' if chosen else 'blocked',
                   'wp': args.wp, 'candidate': chosen, 'plan': public_plan(plan)}
@@ -1171,61 +1220,185 @@ def consume(ws, signal, coordinator, generation, evidence=None):
                 state['signal_reconciliation'] = evidence
             write_watch(ws, state)
     fresh = runtime.api().Workspace(ws.root)
-    return public_plan(next_actions(fresh)) if data['autonomy']['enabled'] and not fresh.closed else {'enabled': False, 'actions': []}
+    if not data['autonomy']['enabled'] or fresh.closed:
+        return {'enabled': False, 'actions': []}
+    result = public_plan(next_actions(fresh))
+    if state.get('self_check_report'):
+        result['self_check'] = state['self_check_report']
+    return result
 
 
-def reconcile_launch(ws, wp, coordinator, generation, evidence):
+def reset_self_check(ws):
+    with state_io.transaction(watch_path(ws).parent):
+        state = read_watch(ws)
+        if 'self_check_due' in state:
+            state.pop('self_check_due')
+            state.pop('self_check_report', None)
+            write_watch(ws, state)
+
+
+def record_self_check(ws, args):
+    if not args.report_file:
+        raise AutonomyError('self-check requires --report-file containing the owner-facing summary')
+    report = ' '.join(Path(args.report_file).read_text(encoding='utf-8').split())
+    if not report or len(report) > 2000:
+        raise AutonomyError('self-check summary must contain 1 to 2000 characters')
+    with state_io.transaction(ws.root):
+        fresh = runtime.api().Workspace(ws.root)
+        _, data = registry(fresh); owner(data, args.coordinator, args.generation); require_enabled(fresh, data)
+        with state_io.transaction(watch_path(ws).parent):
+            state = read_watch(ws)
+            if not args.signal or state.get('self_check_report') != args.signal:
+                raise AutonomyError('no outstanding self-check with this ID')
+            evidence = 'autonomy self-check ' + args.signal
+            if evidence not in fresh.status.read_text(encoding='utf-8'):
+                fresh.journal(report, evidence=evidence)
+            state.pop('self_check_report')
+            write_watch(ws, state)
+    return {'result': 'recorded', 'self_check': args.signal}
+
+
+
+def reconcile_launch(ws, wp, coordinator, generation, evidence, role="implement"):
     _, data = registry(ws)
     owner(data, coordinator, generation)
-    launch = data['launches'].get(wp)
+    collection = 'reviews' if role == 'review' else 'launches'
+    launch = data[collection].get(wp)
     if not launch or not evidence:
         raise AutonomyError('reconcile-launch requires a recorded --wp and --evidence')
     tid = launch.get('thread_id')
     if not tid:
         return {'result': 'owner_required', 'launch': launch,
                 'next': 'Inspect the owning runtime thread list and the launch process. Keep this reservation until the creation outcome is established.'}
-    live = observe_thread(ws, tid, history=True)
-    turns = live.get('turns', [])
-    matching = [t for t in turns if t.get('id') == launch.get('turn_id') or
-                launch['request_id'] in json.dumps(t, ensure_ascii=False)]
-    if len(matching) != 1:
-        return {'result': 'owner_required', 'launch': launch,
-                'next': 'Read this thread and identify the assignment turn. No replacement has been started.'}
+    if launch.get('client') == 'claude':
+        if not claude_worker.receipt(ws.root, launch['request_id']):
+            return {'result': 'owner_required', 'launch': launch,
+                    'next': 'No terminal Claude receipt. Inspect the original CLI process/session before recovery.'}
+        turn_id = tid
+    else:
+        live = observe_thread(ws, tid, history=True)
+        matching = [turn for turn in live.get('turns', []) if turn.get('id') == launch.get('turn_id') or
+                    launch['request_id'] in json.dumps(turn, ensure_ascii=False)]
+        if len(matching) != 1:
+            return {'result': 'owner_required', 'launch': launch,
+                    'next': 'Read this thread and identify the assignment turn. The reservation still holds.'}
+        turn_id = matching[0]['id']
     with state_io.transaction(ws.root):
         _, current = registry(ws); owner(current, coordinator, generation)
-        if current['launches'].get(wp) != launch:
+        if current[collection].get(wp) != launch:
             raise AutonomyError('launch changed during observation; inspect again')
-        current['launches'][wp].update(state='started', turn_id=matching[0]['id'],
+        current[collection][wp].update(state='started', turn_id=turn_id,
                                       generation=generation, coordinator=coordinator, recovery_evidence=evidence)
         persist(ws, current)
-    return {'result': 'reconciled', 'wp': wp, 'thread_id': tid, 'turn_id': matching[0]['id'],
+        if role == 'implement' and ws.wp_rows()[wp]['status'] == 'DISPATCHING':
+            runtime.api().cmd_set(argparse.Namespace(workspace=str(ws.root), wp=wp, column='status',
+                                  text='IN_PROGRESS', quiet=True, evidence=evidence))
+    return {'result': 'reconciled', 'wp': wp, 'thread_id': tid, 'turn_id': turn_id,
             'next': 'Run next --json and inspect the actual result before acceptance.'}
 
 
-def launch_local(ws, wp, coordinator, generation):
+def local_roles(ws):
+    return (not is_claude(ws) and not codex_transport.private_mode()
+            and (ws.config.get('codex') or {}).get('agent_cli'))
+
+
+def selection(ws, role, meta, cli=None, model=None, effort=None, reason=None):
+    config = ws.config.get('codex') or {}
+    allowed = local_roles(ws)
+    if not allowed:
+        return {'client': 'codex', 'role': role, 'model': meta.get('model'), 'effort': meta.get('effort'),
+                'reason': 'existing Codex assignment'}
+    cli = cli or config[role + '_cli']
+    if cli not in allowed:
+        raise AutonomyError(f'{cli} is outside the owner-approved worker CLI list')
+    if not model or not effort or not reason or not reason.strip():
+        raise AutonomyError('select --model, --effort and --reason for this assignment')
+    errors = (codex_adapter.model_errors('assignment', model, effort) if cli == 'codex'
+              else streams.model_errors('assignment', model, None, 'claude'))
+    if cli == 'claude':
+        if effort not in ('low', 'medium', 'high', 'xhigh', 'max'):
+            errors.append('unsupported Claude CLI effort')
+        claude_worker.preflight(ws)
+    if errors:
+        raise AutonomyError('; '.join(errors))
+    return {'client': cli, 'role': role, 'model': model, 'effort': effort, 'reason': reason.strip()}
+
+
+def local_result(ws, run):
+    if run['client'] == 'claude':
+        result = claude_worker.receipt(ws.root, run['request_id'])
+        if not result and process_observation(run.get('process')).get('state') != 'live':
+            raise AutonomyError('Claude worker has no terminal receipt; reconcile its original session')
+        return result
+    live = observe_thread(ws, run['thread_id'], history=True)
+    turn = next((item for item in live.get('turns', []) if item['id'] == run['turn_id']), {})
+    if turn.get('status') not in ('completed', 'failed', 'interrupted'):
+        return None
+    return {'status': turn['status'], 'text': '\n'.join(
+        item.get('text', '') for item in turn.get('items', []) if item['type'] == 'agentMessage')}
+
+
+def start_codex(ws, api, module, directory, run):
+    flags = codex_adapter.descriptor(ws, module.id, module)['argv']
+    config = ws.config['codex']
+    native_config = {flags[i + 1].split('=', 1)[0]: json.loads(flags[i + 1].split('=', 1)[1])
+                     for i, flag in enumerate(flags) if flag == '-c'}
+    sandbox = config['sandbox_mode']
+    if run['role'] == 'review' and not codex_adapter.yolo(config):
+        sandbox = 'read-only'
+    if run['effort']:
+        native_config['model_reasoning_effort'] = run['effort']
+    result = api.call('thread/start', {'cwd': str(directory), 'config': native_config, 'sandbox': sandbox,
+                      'approvalPolicy': config['approval_policy'],
+                      **({'model': run['model']} if run['model'] else {})})
+    expected = {'read-only': 'readOnly', 'workspace-write': 'workspaceWrite', 'danger-full-access': 'dangerFullAccess'}[sandbox]
+    if local_roles(ws) and ((result.get('sandbox') or {}).get('type') != expected
+                            or result.get('approvalPolicy') != config['approval_policy']):
+        raise AutonomyError('Codex App Server returned a different sandbox or approval policy; no task sent')
+    if run['model'] and result.get('model', run['model']) != run['model']:
+        raise AutonomyError('Codex App Server substituted a different model; no task sent')
+    if run['effort'] and result.get('reasoningEffort', run['effort']) != run['effort']:
+        raise AutonomyError('Codex App Server substituted a different reasoning effort; no task sent')
+    return result['thread']['id']
+
+
+def start_codex_turn(api, tid, prompt, effort):
+    return api.call('turn/start', {'threadId': tid, 'input': [{'type': 'text', 'text': prompt}],
+                    **({'effort': effort} if effort else {})})['turn']['id']
+
+
+def launch_local(ws, wp, coordinator, generation, cli=None, model=None, effort=None, reason=None, revision=None):
     """Reserve before external side effects. An uncertain launch is never retried."""
     if is_claude(ws) or codex_transport.private_mode() or ws.config.get('continuation') != 'auto':
         raise AutonomyError('automatic local launch requires Codex continuation: auto')
     plan = next_actions(ws)
-    action = next((a for a in plan['actions'] if a.get('wp') == wp and a['kind'] in ('launch', 'continue_research')), None)
+    kinds = ('revise',) if revision else ('launch', 'continue_research')
+    action = next((a for a in plan['actions'] if a.get('wp') == wp and a['kind'] in kinds), None)
     if not action:
         raise AutonomyError('launch blocked; inspect next --json and reconcile existing launches')
     row, module, meta = runtime.api().wp_context(ws, wp)
     research = meta.get('execution') == 'research'
+    run = selection(ws, 'implement', meta, cli, model, effort, reason)
+    codex_adapter.require_live_policy(ws, coordinator)
     config = ws.config.get('codex') or {}
     if not config.get('sandbox_mode') or not config.get('approval_policy'):
         raise AutonomyError('record effective coordinator sandbox_mode and approval_policy in orch.yaml, then run settings all')
     runtime.check_capabilities(ws)
     codex_adapter.descriptor(ws, module.id, module)  # Validate explicit permissions before reserving.
     request = str(uuid.uuid4())
+    _, snapshot = registry(ws)
+    reviewer = snapshot['reviews'].get(wp)
+    if revision and reviewer and (reviewer.get('state') != 'started' or not local_result(ws, reviewer)):
+        raise AutonomyError('confirm the preceding independent reviewer finished before assigning revisions')
     with state_io.transaction(ws.root):
         fresh = runtime.api().Workspace(ws.root)
         _, data = registry(fresh)
         require_enabled(fresh, data); owner(data, coordinator, generation)
-        if wp in data['launches'] or runtime.state_version(fresh) != plan['state_version'] or data['revision'] != plan['registry_revision']:
+        previous = data['launches'].get(wp)
+        if bool(previous) != bool(revision) or runtime.state_version(fresh) != plan['state_version'] or data['revision'] != plan['registry_revision']:
             raise AutonomyError('state changed or launch already exists; inspect next --json')
         if not research:
-            problems, wanted, _, _, _ = runtime.api().dispatch_problems(fresh, wp)
+            problems, wanted, _, _, _ = runtime.api().dispatch_problems(fresh, wp, revision=bool(revision))
             if problems:
                 raise AutonomyError('; '.join(problems))
             for lock in wanted:
@@ -1238,8 +1411,16 @@ def launch_local(ws, wp, coordinator, generation):
                       'decision': record['contract']['decision']} for criterion in record['open']]
             import research as research_cycle
             data['research'][wp] = research_cycle.update(fresh, record, 'start', {'id': request, 'tasks': tasks})
-        data['launches'][wp] = {'request_id': request, 'state': 'preparing', 'wp': wp,
+        if previous:
+            data.setdefault('retired_launches', []).append(previous)
+            key = previous.get('client', 'codex') + ':' + previous['thread_id']
+            data['instances'][key]['state'] = 'stopped'
+            if wp in data['reviews']:
+                data.setdefault('retired_reviews', []).append(data['reviews'].pop(wp))
+        data['launches'][wp] = {**run, 'request_id': request, 'state': 'preparing', 'wp': wp,
                                 'generation': generation, 'coordinator': coordinator}
+        fresh.journal(f"{wp}: implement via {run['client']} {run['model']} {run['effort']} ({run['reason']})",
+                      wp=wp, evidence=request)
         persist(fresh, data)
         runtime.api().cmd_set(argparse.Namespace(workspace=str(ws.root), wp=wp, column='status',
                                                 text='DISPATCHING', quiet=True, evidence='launch ' + request))
@@ -1253,44 +1434,156 @@ def launch_local(ws, wp, coordinator, generation):
     else:
         prompt += ('Implement this work package in the current worktree. Return READY with PR URL, exact head and test evidence. '
                    'The coordinator handles review and delivery.')
-    prompt += ' Do not edit the program workspace.'
+    if revision:
+        prompt += f' Address these findings from the previous review:\n{revision}\n'
+    prompt += (' Do not edit the program workspace. Follow the package paths and locks. '
+               'Never push to base, merge, deploy, write to databases or change permissions.')
     with state_io.transaction(ws.root):
         fresh = runtime.api().Workspace(ws.root)
         _, data = registry(fresh)
         require_enabled(fresh, data); owner(data, coordinator, generation)
-    with codex_transport.server(shared=True, remote=endpoint(ws)) as api:
-        flags = codex_adapter.descriptor(ws, module.id, module)['argv']
-        native_config = {flags[i + 1].split('=', 1)[0]: json.loads(flags[i + 1].split('=', 1)[1])
-                         for i, flag in enumerate(flags) if flag == '-c'}
-        result = api.call('thread/start', {'cwd': str(directory), 'config': native_config, 'sandbox': config['sandbox_mode'],
-                          'approvalPolicy': config['approval_policy'],
-                          **({'model': meta['model']} if meta.get('model') else {})})
-        tid = result['thread']['id']
-        key = 'codex:' + tid
+    return spawn_run(ws, wp, module, run, request, directory, prompt, coordinator, generation)
+
+
+def spawn_run(ws, wp, module, run, request, directory, prompt, coordinator, generation):
+    role = run['role']
+    collection = 'launches' if role == 'implement' else 'reviews'
+
+    def record_thread(tid):
         with state_io.transaction(ws.root):
             fresh = runtime.api().Workspace(ws.root)
-            _, data = registry(fresh); owner(data, coordinator, generation)
-            data['launches'][wp].update(state='sending', thread_id=tid, worktree=str(directory))
-            data['instances'][key] = {'key': key, 'client': 'codex', 'thread_id': tid, 'wp': wp,
-                                     'module': module.id, 'worktree': str(directory), 'branch': meta['branch'],
-                                     'state': 'running', 'history': [wp], 'assignment_id': None}
-            data['sessions'][wp] = {**data['instances'][key], 'program': ws.config['program']}
+            _, data = registry(fresh); owner(data, coordinator, generation); require_enabled(fresh, data)
+            record = data[collection][wp]
+            if record['request_id'] != request or record['state'] != 'preparing':
+                raise AutonomyError('launch reservation changed before delivery')
+            record.update(state='sending', thread_id=tid, worktree=str(directory))
+            if role == 'implement':
+                key = run['client'] + ':' + tid
+                _, _, meta = runtime.api().wp_context(ws, wp)
+                data['instances'][key] = {'key': key, 'client': run['client'], 'thread_id': tid, 'wp': wp,
+                                         'module': module.id, 'worktree': str(directory), 'branch': meta['branch'],
+                                         'local_worker': run['client'] == 'claude', 'state': 'running',
+                                         'history': [wp], 'assignment_id': None}
+                data['sessions'][wp] = {**data['instances'][key], 'program': ws.config['program']}
             persist(ws, data)
-            require_enabled(fresh, data)
-        turn = api.call('turn/start', {'threadId': tid, 'input': [{'type': 'text', 'text': prompt}],
-                        **({'effort': meta['effort']} if meta.get('effort') else {})})['turn']
-        with state_io.transaction(ws.root):
-            _, data = registry(ws); owner(data, coordinator, generation)
-            data['launches'][wp].update(state='started', turn_id=turn['id'])
-            persist(ws, data)
+            return record
+
+    process = None
+    if run['client'] == 'claude':
+        tid = turn_id = request
+        record = record_thread(tid)
+        worker = claude_worker.start(ws, module, record, prompt)
+        if worker.poll() is None:
+            try:
+                process = process_identity(worker.pid)
+            except AutonomyError:
+                if not claude_worker.receipt(ws.root, request):
+                    raise
+    else:
+        with codex_transport.server(shared=True, remote=endpoint(ws)) as api:
+            tid = start_codex(ws, api, module, directory, run)
+            record_thread(tid)
+            turn_id = start_codex_turn(api, tid, prompt, run['effort'])
+    with state_io.transaction(ws.root):
+        _, data = registry(ws); owner(data, coordinator, generation)
+        data[collection][wp].update(state='started', turn_id=turn_id, process=process)
+        persist(ws, data)
+        if role == 'implement':
             runtime.api().cmd_set(argparse.Namespace(workspace=str(ws.root), wp=wp, column='status',
-                                                    text='IN_PROGRESS', quiet=True, evidence='thread ' + tid + ' turn ' + turn['id']))
-    return {'result': 'started', 'wp': wp, 'thread_id': tid, 'turn_id': turn['id'], 'request_id': request}
+                                                    text='IN_PROGRESS', quiet=True, evidence='thread ' + tid + ' turn ' + turn_id))
+    return {'result': 'started', 'wp': wp, 'client': run['client'], 'thread_id': tid, 'turn_id': turn_id, 'request_id': request}
+
+
+def launch_review(ws, args):
+    if not local_roles(ws) or ws.config.get('continuation') != 'auto':
+        raise AutonomyError('independent CLI review requires ordinary local Codex continuation: auto')
+    codex_adapter.require_live_policy(ws, args.coordinator)
+    wp = args.wp
+    row, module, _ = runtime.api().wp_context(ws, wp)
+    if row['status'] != 'REVIEW' or not args.head or not re.fullmatch(r'[0-9a-f]{40}', args.head):
+        raise AutonomyError('review requires REVIEW and the full --head SHA from review-start')
+    url = pr_url(row)
+    if url and pr_observation(url).get('headRefOid') != args.head:
+        raise AutonomyError('review head differs from current PR head')
+    if args.since and not re.fullmatch(r'[0-9a-f]{40}', args.since):
+        raise AutonomyError('revision review requires a full --since SHA')
+    run = selection(ws, 'review', {}, args.cli, args.model, args.effort, args.reason)
+    request = str(uuid.uuid4())
+    with state_io.transaction(ws.root):
+        fresh = runtime.api().Workspace(ws.root)
+        _, data = registry(fresh); owner(data, args.coordinator, args.generation); require_enabled(fresh, data)
+        if wp in data['reviews'] or fresh.wp_rows()[wp] != row:
+            raise AutonomyError('review already reserved or WP changed; inspect the recorded review')
+        data['reviews'][wp] = {**run, 'request_id': request, 'state': 'preparing', 'wp': wp,
+                               'head': args.head, 'generation': args.generation, 'coordinator': args.coordinator}
+        persist(fresh, data)
+        fresh.journal(f"{wp}: review via {run['client']} {run['model']} {run['effort']} ({run['reason']})",
+                      wp=wp, evidence=request)
+    directory = state_io.runtime_dir() / 'review-clones' / request
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(['git', 'clone', '--no-local', '--no-checkout', str(module.repo.local), str(directory)], check=True)
+    base = streams.git(module.repo.local, 'rev-parse', streams.base_ref(module.repo)).stdout.strip()
+    if not re.fullmatch(r'[0-9a-f]{40}', base):
+        raise AutonomyError('review base cannot be resolved')
+    for revision in (args.head, base, args.since):
+        if revision and streams.git(directory, 'cat-file', '-e', revision + '^{commit}').returncode:
+            subprocess.run(['git', '-C', str(directory), 'fetch', '--no-tags', 'origin', revision], check=True)
+    subprocess.run(['git', '-C', str(directory), 'checkout', '--detach', args.head], check=True)
+    # The coordinator records and checks the verdict. No reviewer writes program state.
+    scope = f'Review the revision diff from {args.since} and all previous findings.' if args.since else f'Review against base {base}.'
+    prompt = (f'Assignment {request}. Independent review of {wp} at exact head {args.head}. {scope} '
+              f'Read {ws.wp_path(row["wp"])}, prior findings for {wp} under {ws.root / "reports"}, and both project instruction files. '
+              'This is a disposable clone. Return actionable findings and ACCEPTED or REVISE advice with evidence. '
+              'Report checks you could not run. Do not edit module code or program state. Do not push, merge or deploy.')
+    return spawn_run(ws, wp, module, run, request, directory, prompt, args.coordinator, args.generation)
+
+
+def configure_local(ws, args):
+    if is_claude(ws) or codex_transport.private_mode():
+        raise AutonomyError('this configuration applies to ordinary local Codex programs')
+    if not args.evidence:
+        raise AutonomyError('configure-local requires evidence of the owner-confirmed setup')
+    args.sessions = 'local'
+    args.confirm_setup = True
+    codex_adapter.validate_init(args)
+    proposal = runtime.api().parse_yaml(codex_adapter.init_config(args))
+    path = ws.root / 'orch.yaml'
+    with state_io.transaction(ws.root):
+        fresh = runtime.api().Workspace(ws.root)
+        fresh.require_open('configure-local')
+        _, data = registry(fresh)
+        if data['autonomy']['enabled']:
+            raise AutonomyError('pause existing autonomy before changing the owner-approved worker/access configuration')
+        old = path.read_text(encoding='utf-8')
+        # Preserve unknown settings and nested model/MCP configuration verbatim.
+        match = re.search(r'(?m)^codex:[^\n]*\n(?:^[ \t]+[^\n]*\n)*', old)
+        block = match.group(0) if match else 'codex:\n'
+        settings = proposal['codex']
+        for key in (*settings, 'claude_permission_mode') if 'claude_permission_mode' not in settings else settings:
+            line = f'  {key}: {json.dumps(settings[key], ensure_ascii=False)}\n' if key in settings else ''
+            pattern = rf'(?m)^  {key}:[^\n]*\n'
+            block, replaced = re.subn(pattern, lambda match: line, block)
+            if not replaced:
+                block += line
+        updated = old[:match.start()] + block + old[match.end():] if match else old.rstrip() + '\n' + block
+        setting = 'continuation: ' + args.continuation + '\n'
+        updated, changed = re.subn(r'(?m)^continuation:[^\n]*\n', lambda match: setting, updated)
+        if not changed:
+            updated = updated.rstrip() + '\n' + setting
+        if updated != old:
+            runtime.save(path, updated)
+        refreshed = runtime.api().Workspace(ws.root)
+        refreshed.journal('owner confirmed local CLI and permission settings', evidence=args.evidence)
+        settings = codex_adapter.write_settings(refreshed, 'all')
+    return {'result': 'configured', 'settings': settings, 'running': False}
 
 
 def cmd_autonomy(args):
     ws = runtime.workspace(args)
     action = args.action
+    if action == 'configure-local':
+        print(json.dumps(configure_local(ws, args), ensure_ascii=False, indent=2))
+        return 0
     if action == 'configure':
         if not args.continuation or not args.evidence:
             raise AutonomyError('configure requires --continuation auto|manual and --evidence of the owner choice')
@@ -1304,22 +1597,41 @@ def cmd_autonomy(args):
             if args.continuation == 'manual':
                 _, data = registry(ws)
                 data['autonomy']['enabled'] = False
+                reset_self_check(ws)
                 persist(ws, data)
             ws.journal('continuation: ' + args.continuation, evidence=args.evidence)
         print(json.dumps({'continuation': args.continuation, 'running': False,
                           'next': 'claim this coordinator, then enable and inspect next --json' if args.continuation == 'auto' else 'wait for the owner launch command'}))
         return 0
     if action == 'reconcile-launch':
-        print(json.dumps(reconcile_launch(ws, args.wp, args.coordinator, args.generation, args.evidence), ensure_ascii=False, indent=2))
+        print(json.dumps(reconcile_launch(ws, args.wp, args.coordinator, args.generation, args.evidence, args.role), ensure_ascii=False, indent=2))
         return 0
     if action == 'launch':
-        print(json.dumps(launch_local(ws, args.wp, args.coordinator, args.generation), ensure_ascii=False, indent=2))
+        revision = Path(args.revision_file).read_text(encoding='utf-8').strip() if args.revision_file else None
+        print(json.dumps(launch_local(ws, args.wp, args.coordinator, args.generation,
+                                     args.cli, args.model, args.effort, args.reason, revision), ensure_ascii=False, indent=2))
+        return 0
+    if action == 'review':
+        print(json.dumps(launch_review(ws, args), ensure_ascii=False, indent=2))
+        return 0
+    if action == 'result':
+        _, data = registry(ws)
+        run = data['reviews' if args.role == 'review' else 'launches'].get(args.wp)
+        if not run or run['state'] != 'started':
+            raise AutonomyError('no confirmed run; reconcile the original reservation')
+        print(json.dumps({'assignment': run, 'result': local_result(ws, {'client': 'codex', **run})},
+                         ensure_ascii=False, indent=2))
+        return 0
+    if action == 'self-check':
+        print(json.dumps(record_self_check(ws, args), ensure_ascii=False))
         return 0
     if action == 'watch':
         if not args.token:
             raise AutonomyError('watch is managed by autonomy enable/resume')
         return run_watcher(ws, args.token, stdout=getattr(args, 'stdout', False))
     if action in ('enable', 'resume'):
+        if not is_claude(ws):
+            codex_adapter.require_live_policy(ws, args.coordinator)
         if ws.config.get('continuation') == 'manual':
             raise AutonomyError('manual continuation selected; configure auto with the owner choice before enabling')
         if is_claude(ws):
@@ -1391,6 +1703,7 @@ def cmd_autonomy(args):
                 data['coordinator']['released'] = True
             elif action == 'pause':
                 data['autonomy']['enabled'] = False
+                reset_self_check(ws)
             elif action in ('enable', 'resume'):
                 ws.require_open('enable autonomy')
                 if ws.config.get('client', 'claude') not in ('codex', 'claude') or (ws.config.get('sessions') or 'local') != 'local':
@@ -1402,6 +1715,8 @@ def cmd_autonomy(args):
                         settings[name] = value
                 if settings['max_parallel_sessions'] < 1 or settings['interval_seconds'] < 10 or settings['stall_minutes'] < 5:
                     raise AutonomyError('positive parallel limit, interval >= 10 seconds and stall >= 5 minutes are required')
+                if not settings['enabled']:
+                    reset_self_check(ws)
                 settings['enabled'] = True
             result = data['autonomy']; persist(ws, data)
         if action in ('enable', 'resume'):
@@ -1631,7 +1946,7 @@ def add_parsers(sub, common):
     p = sub.add_parser('next', parents=[common], help='read-only deterministic lifecycle actions and compatible dispatch wave')
     p.add_argument('--json', action='store_true'); p.set_defaults(func=cmd_next)
     p = sub.add_parser('autonomy', parents=[common], help='opt-in Codex/Claude coordinator ownership and local observation')
-    p.add_argument('action', choices=('status', 'configure', 'launch', 'reconcile-launch', 'claim', 'recover', 'release', 'enable', 'pause', 'resume', 'watch', 'consume'))
+    p.add_argument('action', choices=('status', 'configure', 'configure-local', 'launch', 'review', 'result', 'self-check', 'reconcile-launch', 'claim', 'recover', 'release', 'enable', 'pause', 'resume', 'watch', 'consume'))
     p.add_argument('--coordinator'); p.add_argument('--generation', type=int); p.add_argument('--pid', type=int)
     p.add_argument('--continuation', choices=('auto', 'manual')); p.add_argument('--wp')
     p.add_argument('--evidence'); p.add_argument('--previous-stopped')
@@ -1639,5 +1954,15 @@ def add_parsers(sub, common):
     p.add_argument('--max-parallel-sessions', type=int); p.add_argument('--interval-seconds', type=int)
     p.add_argument('--stall-minutes', type=int, help='no executor activity for this long raises a stalled action (default 45)')
     p.add_argument('--signal'); p.add_argument('--token')
+    p.add_argument('--cli', choices=('codex', 'claude')); p.add_argument('--model'); p.add_argument('--effort')
+    p.add_argument('--reason'); p.add_argument('--role', choices=('implement', 'review'), default='implement')
+    p.add_argument('--head'); p.add_argument('--since'); p.add_argument('--revision-file'); p.add_argument('--report-file')
+    p.add_argument('--yolo', action='store_true')
+    p.add_argument('--approval-policy', choices=('on-request', 'never', 'untrusted', 'on-failure'))
+    p.add_argument('--sandbox-mode', choices=('read-only', 'workspace-write', 'danger-full-access'))
+    p.add_argument('--agent-cli', choices=('codex', 'claude'), action='append')
+    p.add_argument('--implement-cli', choices=('codex', 'claude'))
+    p.add_argument('--review-cli', choices=('codex', 'claude'))
+    p.add_argument('--claude-permission-mode', choices=('auto', 'acceptEdits', 'default', 'dontAsk'))
     p.add_argument('--stdout', action='store_true', help='Claude: print signals for the coordinator Monitor')
     p.set_defaults(func=cmd_autonomy)

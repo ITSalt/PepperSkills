@@ -598,7 +598,7 @@ def daemon_endpoint():
     path = info.get('socketPath')
     if info.get('status') == 'running' and isinstance(path, str) and Path(path).is_absolute():
         return 'unix://' + path
-    raise TransportError('Local Codex daemon is unavailable. In a terminal run: codex --yolo resume')
+    raise TransportError('Local Codex daemon is unavailable. In a terminal run: codex app-server daemon start')
 
 
 @contextmanager
@@ -679,7 +679,7 @@ def list_threads(cwd):
         return api.call('thread/list', {'cwd': cwd, 'limit': 100})
 
 
-def send(thread_id, message, remote=None):
+def send(thread_id, message, remote=None, wake=False):
     bound = _owner.get()
     if bound is not None:
         if remote:
@@ -694,9 +694,11 @@ def send(thread_id, message, remote=None):
     try:
         remote = remote or daemon_endpoint()
         r = subprocess.run([*command(), 'queue', '--thread', thread_id, '--message', message,
-                            *(['--remote', remote] if remote else [])],
+                            *(['--remote', remote] if remote else []), *(['--resume'] if wake else [])],
                            capture_output=True, text=True, encoding='utf-8', timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return {'delivered': False, 'outcome_unknown': True, 'fallback': None, 'reason': 'queue outcome unknown; read thread before retry'}
-    return {'delivered': r.returncode == 0, 'queued': r.returncode == 0, 'outcome_unknown': r.returncode != 0, 'fallback': None,
+    woke = not wake or 'failed to resume' not in r.stderr.lower()
+    return {'delivered': r.returncode == 0 and woke, 'queued': r.returncode == 0 and woke,
+            'outcome_unknown': r.returncode != 0 or not woke, 'fallback': None,
             'reason': None if r.returncode == 0 else 'codex queue failed; inspect the destination session'}

@@ -35,8 +35,11 @@ def main():
     fixture.setUp()
     try:
         repo, root = fixture.fixture('codex')
+        # This fixture exercises inherited full access in the backward-compatible scheduler profile.
         config = root / 'orch.yaml'
-        text = config.read_text().replace('sandbox_mode: workspace-write', 'sandbox_mode: danger-full-access')
+        lines = [line for line in config.read_text().splitlines()
+                 if not line.startswith(('  agent_cli:', '  implement_cli:', '  review_cli:', '  yolo:', 'continuation:'))]
+        text = '\n'.join(lines).replace('sandbox_mode: workspace-write', 'sandbox_mode: danger-full-access')
         text = text.replace('approval_policy: on-request', 'approval_policy: never')
         config.write_text(text + '\ncontinuation: auto\n')
         for slug in ('first', 'second'):

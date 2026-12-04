@@ -1,5 +1,11 @@
 # Changelog
 
+## Pepper Orchestrator 0.16.0 — public preview
+
+- Ask the owner to confirm the full applicable Codex initialization checklist and execution profile.
+- Launch independent Codex or Claude CLI implementation and review assignments with an explicit model and reasoning effort. Preserve confirmed full-access profiles across launches.
+- Wake the Codex coordinator every 30 minutes for a status report in chat and the program journal.
+
 ## 0.15.0 — 2026-11-03, public preview: bounded research, proactive control and local continuation
 
 - Research packages (`Execution: research`) for both clients and both executors: frozen contract with at most 8 criteria, two waves at most, a verdict on every criterion after each wave (`orch.py research`). Shared contract in `references/research.md`.

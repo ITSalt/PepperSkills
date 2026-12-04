@@ -472,9 +472,7 @@ def cmd_init(args):
         raise OrchError('program must match [a-z0-9][a-z0-9-]*')
     lang = args.lang
     if args.client == 'codex':
-        args.sessions = args.sessions or 'local'
-        if args.sessions != 'local':
-            raise OrchError('Codex v1 supports local sessions only')
+        codex_adapter.validate_init(args)
     if not args.sessions:
         raise OrchError('the owner chooses the session kind: ask "Should module sessions run locally on your machine '
                         '(recommended: claude -w in a worktree per stream) or as cloud sessions (claude.ai/code, one '
@@ -561,6 +559,10 @@ def cmd_init(args):
     module_rows = '\n'.join([row([m['id'], m['repo'], m['base'], m['session']]) for m in modules] +
                             [row([a['id'], a['repo'] + ' (' + a['kind'] + ')',
                                   ', '.join(a['paths']), a['session']]) for a in areas])
+    config_text = render_config(base, modules, repos, areas, in_repo, args.sessions, args.cloud_environment)
+    if args.client == 'codex':
+        config_text = codex_adapter.init_config(args) + re.sub(r'(?m)^permission_mode: .*\n', '', config_text)
+        config_text = config_text.replace('branch_prefix: ' + program + '/', 'branch_prefix: codex/')
     with state_io.transaction(root):
         if root.exists() and any(not p.is_dir() for p in root.rglob('*')):
             raise OrchError(f'{root} became nonempty during init; retry')
@@ -574,15 +576,6 @@ def cmd_init(args):
                         'module sessions with the saved automatic/manual continuation choice. '
                         'Run orch.py settings all and use its generated Codex start command.\n')
             safe_edit.create(root / rel, text)
-        config_text = render_config(base, modules, repos, areas, in_repo, args.sessions, args.cloud_environment)
-        if args.client == 'codex':
-            permissions = codex_adapter.current_permissions()
-            policy = args.approval_policy or permissions.get('approval_policy', 'on-request')
-            sandbox = args.sandbox_mode or permissions.get('sandbox_mode', 'workspace-write')
-            config_text = (f'client: codex\ncodex:\n  approval_policy: {policy}\n  sandbox_mode: {sandbox}\n'
-                           f"continuation: {args.continuation or 'undecided'}\n" + config_text)
-            config_text = re.sub(r'(?m)^permission_mode: .*\n', '', config_text)
-            config_text = config_text.replace('branch_prefix: ' + program + '/', 'branch_prefix: codex/')
         if args.sessions == 'local':
             scope = id_allocator.new_scope()
             id_allocator.register(scope, {})
@@ -602,7 +595,10 @@ def cmd_init(args):
         if args.client == 'claude':
             ws.journal(f'permission mode: {args.permission_mode}, confirmed by the owner', evidence='orch.py init')
         else:
-            ws.journal('client Codex; effective launch policy recorded in orch.yaml', evidence='orch.py init --client codex')
+            settings = ws.config['codex']
+            ws.journal(f"owner confirmed {settings['sandbox_mode']}/{settings['approval_policy']}; "
+                       f"continuation {args.continuation}; allowed CLI {', '.join(args.agent_cli)}; "
+                       f"implement {args.implement_cli}, review {args.review_cli}", evidence='orch.py init --client codex')
         print(f'workspace: {root}')
         for line in write_settings(ws, 'all'):
             print(line)
@@ -1019,8 +1015,9 @@ def review_round(ws, wp):
 
 def escalate_on_revise(ws, wp):
     """REVISE from round 3: a revision count is evidence, repeated identical findings are not inferred."""
+    import autonomy
     number, report = review_round(ws, wp)
-    if number < 3:
+    if number < 3 or (autonomy.local_roles(ws) and ws.config.get('continuation') == 'auto'):
         return
     try:
         _, module, _ = wp_context(ws, wp)
@@ -2085,11 +2082,11 @@ def cmd_lock(args):
     return 0
 
 
-def dispatch_problems(ws, wp):
+def dispatch_problems(ws, wp, revision=False):
     """Reasons that forbid dispatching wp now, and the locks it would take."""
     r, module, meta = wp_context(ws, wp)
     problems = []
-    if r['status'] != 'READY':
+    if r['status'] != ('REVISE' if revision else 'READY'):
         problems.append(f'{wp} is {r["status"]}, not READY')
     rows = ws.wp_rows()
     for dep in meta['depends']:
@@ -2502,8 +2499,9 @@ def cmd_review_start(args):
     name = f'{wp.lower()}-review-{date}' + (f'-r{args.round}' if args.round else '') + '.md'
     path = reports / name
     template = (TEMPLATES / ws.lang / 'review-report.md').read_text(encoding='utf-8')
+    import autonomy
     escalation = None
-    if (args.round or 1) >= 3:  # the resubmission is not read yet: the escalation is conditional
+    if (args.round or 1) >= 3 and not (autonomy.local_roles(ws) and ws.config.get('continuation') == 'auto'):
         target, how = escalation_restart(ws, module)
         escalation = (f'round {args.round}: if the same REVISE items are still open after this review, restart the '
                       f'module session on {target}: {how} (setting the package to REVISE opens the owner item)')
@@ -4693,6 +4691,12 @@ def build_parser():
                    help='required, the owner\'s explicit choice: module sessions run locally (recommended) or in the cloud')
     p.add_argument('--client', choices=('claude', 'codex'), default='claude')
     p.add_argument('--continuation', choices=('auto', 'manual'), help='owner choice after plan approval')
+    p.add_argument('--confirm-setup', action='store_true', help='owner confirmed the applicable setup questions')
+    p.add_argument('--yolo', action='store_true', help='explicit owner choice of full access for local Codex and allowed workers')
+    p.add_argument('--agent-cli', choices=('codex', 'claude'), action='append', help='allowed worker CLI, repeat for both')
+    p.add_argument('--implement-cli', choices=('codex', 'claude'))
+    p.add_argument('--review-cli', choices=('codex', 'claude'))
+    p.add_argument('--claude-permission-mode', choices=('auto', 'acceptEdits', 'default', 'dontAsk'))
     p.add_argument('--approval-policy', choices=('on-request', 'never', 'untrusted', 'on-failure'))
     p.add_argument('--sandbox-mode', choices=('read-only', 'workspace-write', 'danger-full-access'))
     p.add_argument('--cloud-environment', '--cloud-env', dest='cloud_environment', metavar='NAME',
@@ -4773,6 +4777,10 @@ def build_parser():
                    help='local module: start command without --settings (the pre-0.6.0 form)')
     p.add_argument('--json', action='store_true', help='structured Codex assignment/delivery result')
     p.add_argument('--owner-launch', action='store_true', help='reserve a slot and print a new owner-launched terminal command')
+    p.add_argument('--cli', choices=('codex', 'claude'), help='autonomous executor provider')
+    p.add_argument('--model', help='autonomous executor model on the selected provider')
+    p.add_argument('--effort', help='autonomous executor reasoning effort')
+    p.add_argument('--reason', help='why this provider/model/effort fits this assignment')
     p.add_argument('--coordinator'); p.add_argument('--generation', type=int)
     p.set_defaults(func=cmd_dispatch)
 

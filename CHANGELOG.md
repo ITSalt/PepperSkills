@@ -1,5 +1,11 @@
 # Changelog
 
+## Pepper Orchestrator 0.16.0 — public preview
+
+- Ask the owner to confirm the full applicable Codex initialization checklist and execution profile.
+- Launch independent Codex or Claude CLI implementation and review assignments with an explicit model and reasoning effort. Preserve confirmed full-access profiles across launches.
+- Wake the Codex coordinator every 30 minutes for a status report in chat and the program journal.
+
 ## pepper-orchestrator 0.15.0 — 2026-11-03, public preview
 
 - Research packages (`Execution: research`) with a frozen contract of at most 8 criteria, two collection waves and a verdict on every criterion. A `partial` verdict hands each unresolved criterion to its owning WP, so dependents continue instead of waiting on an endless collection.

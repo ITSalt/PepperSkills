@@ -2,7 +2,7 @@ Read [local continuation](local-continuation.md) first for ordinary local Codex.
 It governs init choices, permission inheritance, automatic executor creation,
 research lifecycle and actionable responses. Private owner is an explicit alternative.
 
-# Codex CLI adapter and common runtime (0.15.0 preview)
+# Codex CLI adapter and common runtime (0.16.0 preview)
 
 For explicit private-STDIO owner launch on Linux/macOS, follow
 [private owner setup and recovery](private-owner.md) ([Русский](private-owner.ru.md)).
@@ -36,17 +36,9 @@ the generated launch command. Do not ask the owner to invoke /dispatch.
 
 ## Modes
 
-- `init`: confirm the owner's language and program scope. Run `orch.py init NAME
-  --lang ru --client codex --sessions local --repo app=/absolute/repo@main
-  --area frontend=app:src/frontend/** --area backend=app:src/backend/** --dir
-  /absolute/coordinator/features/NAME`. The coordinator is in its own repository
-  or an explicit `orch/NAME` worktree. Generated launch descriptors override only
-  explicit Codex launch settings, keep the user's model by default and do not edit
-  user configuration. `codex` settings (`approval_policy`, `sandbox_mode`,
-  `required_mcp`, `models`) are separate from `permission_mode` and Claude `models`.
-  Owner choices can set Codex settings in orch.yaml. Do not translate Claude rules
-  into assertions of equivalent Codex protection. Native rules are additive;
-  repository branch protection is still required.
+- `init`: ask all applicable questions in the [Codex initialization checklist](codex-init.md).
+  Confirm the answers and access profile before running init. Codex launch descriptors
+  pass those choices without editing the owner's global settings.
 - `plan`: inspect repositories and both project instruction files; delegate scoped
   evidence gathering to `pepper_scout`. Record dependencies, completion criteria,
   module paths, tests, resources, rollback and evidence in WPs. Product forks
@@ -64,7 +56,8 @@ the generated launch command. Do not ask the owner to invoke /dispatch.
   reservation and require recipient/Git reconciliation. With autonomy enabled use
   structured dispatch and assignment IDs from the autonomy protocol.
 - `review`: verify PR/head SHA and tests, run `review-start WP --pr URL`, delegate
-  the exact contract/head/base to `pepper_reviewer`. Use a disposable review clone
+  the exact contract/head/base to the chosen independent reviewer. For automatic
+  routing use `autonomy review` as documented in [local continuation](local-continuation.md). Use a disposable review clone
   for tests that write; never the implementer's active worktree. Collect evidence
   in the report. Record ACCEPTED only after verification; REVISE gives concrete
   findings to the same module session through queue. Review only the revision diff
@@ -78,8 +71,7 @@ the generated launch command. Do not ask the owner to invoke /dispatch.
   [delivery safety](delivery-safety.md). Merge/stand/prod/prod_migrations default to owner
   and require explicit owner decisions. Only the coordinator invokes these commands;
   native roles and module sessions never deliver. A pending live scenario blocks the
-  next merge and PROD. Never use direct merge tools, bypass approvals, change the
-  user sandbox or enable production MCP. A permission refusal becomes an owner item.
+  next merge and PROD. Use the explicit launch profile and the delivery commands for every delegated action. A permission refusal becomes an owner item.
 - `resume`: read all state and decisions, lint, inspect registered sessions with
   `session list` (Git checked) and `session read --wp WP` (documented App Server).
   For enabled autonomy also run `autonomy resume` with the current coordinator
@@ -102,8 +94,8 @@ the generated launch command. Do not ask the owner to invoke /dispatch.
 `settings all` adds native `.codex/agents/pepper_{scout,reviewer,verifier}.toml`
 to the coordinator workspace. Existing customized role files are preserved and
 require explicit review. Roles have no hardcoded model; they inherit the user's
-model, MCP and skills unless explicitly configured. Each has read-only sandbox
-and behavioral limits; the parent's live permission policy still constrains them.
+model, MCP and skills unless explicitly configured. Generated roles use read-only sandboxing in standard profiles and full access
+when the owner confirms `--yolo`. The parent's live policy still constrains them.
 Role-specific MCP/skills can be configured in the native role files by the owner.
 Missing tools are a reported limitation, never synthetic evidence. Required MCP
 IDs in `codex.required_mcp` must be configured/enabled before dispatch; connection
@@ -119,8 +111,8 @@ One program has one active client. Stop old writers, use `session stopped --wp W
 must also be stopped: the owner statement covers them. `--target claude` restores
 Claude. Per-client WP model assignments are preserved separately; no automatic
 mapping of Sonnet/Opus to an OpenAI model. Existing WP text/branches/decisions/IDs
-remain. New launch commands are generated for the active adapter. V1 is local and
-sequential; mixed clients, multiple hosts and Claude cloud counter access are excluded.
+remain. New launch commands are generated for the active adapter. Coordinator switches are local and sequential. Independent workers can use either
+approved local CLI without switching the coordinator.
 
 ## Shared project instructions
 
