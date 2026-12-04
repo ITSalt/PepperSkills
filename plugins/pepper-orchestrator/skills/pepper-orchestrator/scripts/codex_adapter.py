@@ -38,9 +38,9 @@ def python_command():
     return [sys.executable] if os.name == 'nt' else ['python3']
 
 
-def current_permissions():
+def current_permissions(thread=None):
     """Read this coordinator's effective turn policy, including command-line YOLO."""
-    thread = os.environ.get('CODEX_THREAD_ID')
+    thread = thread or os.environ.get('CODEX_THREAD_ID')
     if not thread or not re.fullmatch(r'[a-f0-9-]{36}', thread):
         return {}
     home = Path(os.environ.get('CODEX_HOME', Path.home() / '.codex'))
@@ -57,10 +57,62 @@ def current_permissions():
             if item.get('type') == 'turn_context':
                 context = item.get('payload', {})
     sandbox = (context.get('sandbox_policy') or {}).get('type')
+    sandbox = {'dangerFullAccess': 'danger-full-access', 'workspaceWrite': 'workspace-write',
+               'readOnly': 'read-only'}.get(sandbox, sandbox)
     policy = context.get('approval_policy')
     if sandbox in ('read-only', 'workspace-write', 'danger-full-access') and policy in ('never', 'on-request', 'untrusted', 'on-failure'):
         return {'approval_policy': policy, 'sandbox_mode': sandbox}
     return {}
+
+
+def validate_init(args):
+    if args.sessions != 'local':
+        raise streams.StreamError('ask the owner to confirm local module sessions with --sessions local; '
+                                  'the Codex coordinator has no cloud transport')
+    if not args.confirm_setup:
+        raise streams.StreamError('ask and confirm all applicable setup questions before passing --confirm-setup')
+    if not args.continuation:
+        raise streams.StreamError('ask the owner for --continuation auto or manual')
+    if not args.agent_cli or any(
+            cli not in args.agent_cli for cli in (args.implement_cli, args.review_cli)):
+        raise streams.StreamError('ask for allowed --agent-cli and initial --implement-cli and --review-cli')
+    if len(set(args.agent_cli)) != len(args.agent_cli):
+        raise streams.StreamError('pass each allowed --agent-cli once')
+    if args.yolo:
+        if args.approval_policy or args.sandbox_mode or args.claude_permission_mode:
+            raise streams.StreamError('--yolo is a complete access profile; omit other permission flags')
+    elif not args.approval_policy or not args.sandbox_mode:
+        raise streams.StreamError('ask for explicit --approval-policy and --sandbox-mode, or --yolo')
+    elif args.sandbox_mode == 'danger-full-access' and args.approval_policy == 'never':
+        raise streams.StreamError('use --yolo for explicit confirmation of full access without approvals')
+    if not args.yolo and ('claude' in args.agent_cli) != bool(args.claude_permission_mode):
+        raise streams.StreamError('ask for --claude-permission-mode when Claude CLI is allowed')
+
+
+def init_config(args):
+    policy, sandbox = ('never', 'danger-full-access') if args.yolo else (args.approval_policy, args.sandbox_mode)
+    settings = {'approval_policy': policy, 'sandbox_mode': sandbox,
+                'yolo': args.yolo, 'agent_cli': args.agent_cli, 'implement_cli': args.implement_cli,
+                'review_cli': args.review_cli}
+    if args.claude_permission_mode:
+        settings['claude_permission_mode'] = args.claude_permission_mode
+    return ('client: codex\n' + f'continuation: {args.continuation}\n' + 'codex:\n' +
+            ''.join(f'  {key}: {value if isinstance(value, str) else json.dumps(value)}\n' for key, value in settings.items()))
+
+
+def yolo(config):
+    return config.get('yolo', False) is True
+
+
+def require_live_policy(ws, coordinator):
+    config = ws.config.get('codex', {})
+    if not yolo(config):
+        return
+    expected = {'approval_policy': 'never', 'sandbox_mode': 'danger-full-access'}
+    if current_permissions(coordinator) != expected:
+        command = shell_join(['codex', '--cd', str(ws.root), *descriptor(ws, 'orchestrator')['argv'],
+                              f'Resume Pepper Orchestrator at {ws.root}.'], ws.config.get('shell'))
+        raise streams.StreamError('coordinator effective policy is not verified as --yolo. Restart with:\n' + command)
 
 
 def descriptor(ws, name, module=None):
@@ -68,8 +120,10 @@ def descriptor(ws, name, module=None):
     policy, sandbox = config.get('approval_policy', 'on-request'), config.get('sandbox_mode', 'workspace-write')
     if policy not in ('on-request', 'never', 'untrusted', 'on-failure') or sandbox not in ('read-only', 'workspace-write', 'danger-full-access'):
         raise streams.StreamError('codex settings: unsupported approval policy or sandbox mode')
-    flags = ['--sandbox', sandbox, '--ask-for-approval', policy,
-             '--add-dir', str(state_io.runtime_dir()), '-c', 'features.multi_agent=true']
+    if yolo(config) and (policy, sandbox) != ('never', 'danger-full-access'):
+        raise streams.StreamError('codex.yolo requires danger-full-access and never')
+    flags = ['--yolo'] if yolo(config) else ['--sandbox', sandbox, '--ask-for-approval', policy]
+    flags += ['--add-dir', str(state_io.runtime_dir()), '-c', 'features.multi_agent=true']
     for server in sorted(session_settings._prod_servers(ws.config)):
         # Only explicit server IDs; never fabricate replacements for production tools.
         match = re.fullmatch(r'mcp__([A-Za-z0-9_-]+)__\*', server)
@@ -92,10 +146,15 @@ def write_settings(ws, target):
         source = Path(__file__).resolve().parent.parent / 'references/codex-agents'
         for role in ('scout', 'reviewer', 'verifier'):
             path = ws.root / '.codex/agents' / ('pepper_' + role + '.toml')
-            text = (source / (role + '.toml')).read_text(encoding='utf-8')
+            default = (source / (role + '.toml')).read_text(encoding='utf-8')
+            unrestricted = default.replace('sandbox_mode = "read-only"', 'sandbox_mode = "danger-full-access"')
+            text = unrestricted if yolo(ws.config.get('codex', {})) else default
             if path.exists():
-                if path.read_text(encoding='utf-8') != text:
-                    raise streams.StreamError(f'preserve customized role: {path}; review it explicitly')
+                existing = path.read_text(encoding='utf-8')
+                if existing != text:
+                    if existing not in (default, unrestricted):
+                        raise streams.StreamError(f'preserve customized role: {path}; review it explicitly')
+                    safe_edit.replace_once(path, existing, text)
             else:
                 safe_edit.create(path, text)
     lines = []
@@ -193,18 +252,31 @@ def launch(ws, module, wp, meta):
     # Legacy work packages are retained when switching clients; replace only the launch brief.
     if 'Report SESSION' not in prompt:
         prompt = f'Read {p}; implement {wp} in this worktree. Never merge or deploy production.' + prompt_suffix(ws.root, wp, ws.config.get('shell'))
-    argv = ['codex', '--cd', str(directory), *read_flags(ws, module.id)]
-    if meta.get('model'):
-        argv += ['--model', meta['model']]
-    if meta.get('effort'):
-        argv += ['-c', 'model_reasoning_effort=' + json.dumps(meta['effort'])]
-    argv += [prompt]
+    shell = ws.config.get('shell')
     prepare = [*python_command(), str(Path(__file__).parent / 'orch.py'), '--workspace', str(ws.root), 'prepare', wp]
-    if ws.config.get('shell') == 'powershell':
-        def quote(v):
-            return "'" + str(v).replace("'", "''") + "'"
-        return '& ' + ' '.join(map(quote, prepare)) + '; if ($LASTEXITCODE -eq 0) { & ' + ' '.join(map(quote, argv)) + ' }'
-    return shlex.join(prepare) + ' && ' + shlex.join(argv)
+    if (ws.config.get('codex') or {}).get('implement_cli') == 'claude':
+        import claude_worker
+        mode, settings = claude_worker.launch_options(ws, module, 'implement', directory)
+        brief = (f'Read {p} and both project instruction files. Implement {wp} within the package paths. '
+                 'Return READY with PR URL, exact head and test evidence to the owner. '
+                 'Do not edit program state, push to base, merge or deploy.')
+        argv = ['claude', '--settings', json.dumps(settings, ensure_ascii=False), *mode, brief]
+        cd = 'Set-Location -LiteralPath ' if shell == 'powershell' else 'cd -- '
+    else:
+        argv = ['codex', '--cd', str(directory), *read_flags(ws, module.id)]
+        if meta.get('model'):
+            argv += ['--model', meta['model']]
+        if meta.get('effort'):
+            argv += ['-c', 'model_reasoning_effort=' + json.dumps(meta['effort'])]
+        argv.append(prompt)
+        cd = ''
+    if shell == 'powershell':
+        quoted_directory = "'" + str(directory).replace("'", "''") + "'"
+        action = (cd + quoted_directory + '; if ($?) { ' + shell_join(argv, shell) + ' }'
+                  if cd else shell_join(argv, shell))
+        return shell_join(prepare, shell) + '; if ($LASTEXITCODE -eq 0) { ' + action + ' }'
+    action = cd + shlex.quote(str(directory)) + ' && ' + shlex.join(argv) if cd else shlex.join(argv)
+    return shlex.join(prepare) + ' && ' + action
 
 
 def native_rules():

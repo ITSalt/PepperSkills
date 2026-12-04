@@ -3,6 +3,9 @@
 Create the program workspace and `orch.yaml`. Argument: `<program>` (lowercase slug), optionally
 a title and modules.
 
+For Codex, apply the local [initialization checklist](../codex-init.md). It maps
+these shared questions to the Codex launch and approval options.
+
 ## Steps
 
 1. **Choose the place (P4).** The workspace lives in the orchestrator's home repository: a

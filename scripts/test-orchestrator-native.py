@@ -68,7 +68,9 @@ def main():
             run(['git', '-C', str(repo), 'commit', '-m', 'fixture'])
             ws = root / 'coordinator'
             script = str(skill / 'scripts/orch.py')
-            run([sys.executable, script, 'init', 'windows', '--client', 'codex', '--lang', 'ru',
+            run([sys.executable, script, 'init', 'windows', '--client', 'codex', '--confirm-setup', '--continuation', 'manual',
+                 '--agent-cli', 'codex', '--implement-cli', 'codex', '--review-cli', 'codex',
+                 '--approval-policy', 'on-request', '--sandbox-mode', 'workspace-write', '--lang', 'ru',
                  '--sessions', 'local', '--shell', 'powershell', '--repo', 'app=' + str(repo),
                  '--area', 'app=app:**', '--dir', str(ws)])
             run([sys.executable, script, '--workspace', str(ws), 'new-wp', 'app', 'smoke'])

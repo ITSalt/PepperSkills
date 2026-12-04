@@ -233,11 +233,124 @@ class AutonomyTests(unittest.TestCase):
         ws = orch.Workspace(self.root); before = runtime.state_version(ws)
         with patch.object(codex_transport, 'send') as send:
             state, message = a.watch_tick(ws, {}, clock=100)
-            self.assertEqual(state, {}); self.assertIsNone(message); send.assert_not_called()
+            self.assertEqual(state, {'self_check_due': 1900}); self.assertIsNone(message); send.assert_not_called()
         self.assertEqual(before, runtime.state_version(ws))
         with patch.object(a, 'observe_thread', side_effect=codex_transport.TransportError('offline')):
             plan = a.next_actions(ws)
             self.assertIn('observation_error', [x.get('kind') for x in plan['waiting']])
+
+    def test_periodic_self_check_waits_while_busy_and_records_once(self):
+        self.h.cli('--workspace', self.root, 'set', 'WP-A-02', 'status', 'DRAFT')
+        ws = orch.Workspace(self.root)
+        state, message = a.watch_tick(ws, {}, clock=100)
+        self.assertIsNone(message)
+        self.assertIsNone(a.watch_tick(ws, state, clock=1899)[1])
+        with patch.object(a, 'observe_thread', return_value={'status': {'type': 'active'}}):
+            busy, message = a.watch_tick(ws, state, clock=1900)
+        self.assertIsNone(message)
+        self.assertEqual(busy['self_check_due'], 1900)
+        # Simulate a restart after the timer elapsed.
+        a.write_watch(ws, busy)
+        state, message = a.watch_tick(ws, a.read_watch(ws), clock=1950)
+        self.assertIn('30-minute self-check', message)
+        self.assertIsNone(a.watch_tick(ws, state, clock=1951)[1])
+        a.write_watch(ws, state)
+        report_id = state['pending']['self_check']
+        self.assertEqual(a.consume(ws, state['pending']['id'], 'coord', 1)['self_check'], report_id)
+        report = self.h.root / 'status.txt'
+        report.write_text('All packages waiting for approval. No stalled or eligible work.')
+        args = argparse.Namespace(report_file=str(report), coordinator='coord', generation=1, signal=report_id)
+        self.assertEqual(a.record_self_check(ws, args)['result'], 'recorded')
+        with self.assertRaisesRegex(a.AutonomyError, 'no outstanding'):
+            a.record_self_check(ws, args)
+        self.assertEqual(ws.status.read_text().count(report_id), 1)
+        self.h.cli('--workspace', self.root, 'autonomy', 'pause')
+        self.assertNotIn('self_check_due', a.read_watch(ws))
+        updated, message = a.watch_tick(orch.Workspace(self.root), a.read_watch(ws), clock=3800)
+        self.assertTrue(updated['stopped'])
+        self.assertIsNone(message)
+
+    def test_cross_cli_review_then_revision_swaps_worker_roles(self):
+        config = self.root / 'orch.yaml'
+        config.write_text(config.read_text().replace('continuation: manual', 'continuation: auto')
+                          .replace('agent_cli: ["codex"]', 'agent_cli: ["codex", "claude"]')
+                          .replace('  review_cli: codex', '  review_cli: claude\n  claude_permission_mode: dontAsk'))
+        ws = orch.Workspace(self.root)
+        native_calls = []
+        native_turns = {}
+        receipts = {}
+
+        class AppServer:
+            def call(_, method, params):
+                native_calls.append((method, params))
+                if method == 'thread/start':
+                    expected = {'read-only': 'readOnly', 'workspace-write': 'workspaceWrite'}
+                    return {'thread': {'id': 'native-' + str(len(native_calls))},
+                            'model': params['model'], 'approvalPolicy': params['approvalPolicy'],
+                            'sandbox': {'type': expected[params['sandbox']]},
+                            'reasoningEffort': params['config']['model_reasoning_effort']}
+                turn = {'id': 'turn-' + str(len(native_calls)), 'status': 'completed',
+                        'items': [{'type': 'agentMessage', 'text': 'Native fixture result'}]}
+                native_turns[params['threadId']] = [turn]
+                return {'turn': turn}
+
+        @contextlib.contextmanager
+        def server(**_):
+            yield AppServer()
+
+        def observe(workspace, tid, history=False):
+            if tid in native_turns:
+                return {'turns': native_turns[tid], 'status': {'type': 'idle'}}
+            return self.live(workspace, tid, history)
+
+        def spawn(workspace, module, run, prompt):
+            self.assertIn(run['request_id'], prompt)
+            receipts[run['request_id']] = {'status': 'completed', 'text': 'Claude fixture result'}
+            return type('Exited', (), {'poll': lambda self: 0})()
+
+        def review(cli, model):
+            self.h.cli('--workspace', self.root, 'set', 'WP-A-02', 'status', 'REVIEW')
+            args = argparse.Namespace(wp='WP-A-02', head=self.sha, since=None, coordinator='coord', generation=1,
+                                      cli=cli, model=model, effort='high', reason='independent fixture review')
+            result = a.launch_review(orch.Workspace(self.root), args)
+            run = a.registry(ws)[1]['reviews']['WP-A-02']
+            self.assertEqual(self.h.git(Path(run['worktree']), 'rev-parse', 'HEAD'), self.sha)
+            self.assertEqual(a.local_result(ws, run)['status'], 'completed')
+            self.assertEqual(result['client'], cli)
+
+        with patch.object(a, 'observe_thread', side_effect=observe), \
+             patch.object(codex_transport, 'server', side_effect=server), \
+             patch.object(a.claude_worker, 'preflight'), patch.object(a.claude_worker, 'start', side_effect=spawn), \
+             patch.object(a.claude_worker, 'receipt', side_effect=lambda workspace, key: receipts.get(key)):
+            a.launch_local(ws, 'WP-A-02', 'coord', 1, 'codex', 'gpt-fixture', 'high', 'initial implementation')
+            review('claude', 'sonnet')
+            self.h.cli('--workspace', self.root, 'set', 'WP-A-02', 'status', 'REVISE')
+            a.launch_local(orch.Workspace(self.root), 'WP-A-02', 'coord', 1,
+                           'claude', 'opus', 'high', 'different provider for revision', 'Fix the failing fixture.')
+            a.reconcile_launch(ws, 'WP-A-02', 'coord', 1, 'verified durable Claude receipt')
+            review('codex', 'gpt-fixture')
+            with self.assertRaisesRegex(a.AutonomyError, 'already reserved'):
+                review('codex', 'gpt-fixture')
+        self.assertEqual([params['sandbox'] for method, params in native_calls if method == 'thread/start'],
+                         ['workspace-write', 'read-only'])
+        self.assertIn('different provider for revision', ws.status.read_text())
+
+    def test_claude_receipt_checks_native_permission_mode(self):
+        directory = self.h.root / 'worker'
+        directory.mkdir()
+        (directory / 'prompt.txt').write_text('fixture')
+        session = 'fixture-session'
+        command = ['claude', '--session-id', session, '--dangerously-skip-permissions']
+        result = {'session_id': session, 'type': 'result', 'subtype': 'success', 'result': 'fixture evidence'}
+        for mode, status in [('default', 'failed'), ('bypassPermissions', 'completed')]:
+            initial = {'session_id': session, 'type': 'system', 'subtype': 'init',
+                       'permissionMode': mode, 'model': 'fixture'}
+            output = '\n'.join(json.dumps(event) for event in [initial, result]).encode()
+            process = subprocess.CompletedProcess(command, 0, output, b'')
+            with patch.object(a.claude_worker.subprocess, 'run', return_value=process):
+                a.claude_worker.execute(directory, command)
+            receipt = json.loads((directory / 'result.json').read_text())
+            self.assertEqual((receipt['status'], receipt['permission_mode']), (status, mode))
 
     def test_transport_nonzero_and_timeout_are_unknown_without_fallback(self):
         with patch.object(codex_transport, 'capabilities', return_value={'queue': True}), \
