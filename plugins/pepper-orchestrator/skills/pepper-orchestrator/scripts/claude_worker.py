@@ -59,7 +59,7 @@ def start(ws, module, run, prompt):
     path = directory(ws.root, run['request_id'])
     path.mkdir(parents=True, mode=0o700, exist_ok=False)
     mode, settings = launch_options(ws, module, run['role'], run['worktree'])
-    command = [*claude_adapter.command(), '--print', '--output-format', 'json', '--permission-prompts', 'none',
+    command = [*claude_adapter.command(), '--print', '--verbose', '--output-format', 'stream-json', '--permission-prompts', 'none',
                '--session-id', run['thread_id'], '--model', run['model'], '--effort', run['effort'],
                '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--settings',
                str(path / 'settings.json'), *mode]
@@ -83,14 +83,30 @@ def execute(path, command):
             result['text'] = 'Claude CLI reported a bypass-permissions policy conflict'
         elif 'sandbox' in diagnostic and process.returncode:
             result['text'] = 'Claude CLI reported a sandbox policy or initialization error'
-        payload = json.loads(process.stdout) if process.stdout else {}
         result['returncode'] = process.returncode
-        if payload.get('type') == 'result' and payload.get('session_id') == session:
+        payload, initial = {}, {}
+        for line in process.stdout.splitlines():
+            event = json.loads(line)
+            if event.get('session_id') != session:
+                continue
+            if event.get('type') == 'result':
+                payload = event
+            if event.get('type') == 'system' and event.get('subtype') == 'init':
+                initial = event
+        if payload:
             text = payload.get('result') or '\n'.join(payload.get('errors') or [])
             if text:
                 result['text'] = text
+            result['permission_mode'] = initial.get('permissionMode')
+            result['model'] = initial.get('model')
             if process.returncode == 0 and not payload.get('is_error') and payload.get('subtype') == 'success':
-                result['status'] = 'completed'
+                expected = ('bypassPermissions' if '--dangerously-skip-permissions' in command
+                            else command[command.index('--permission-mode') + 1])
+                actual = result['permission_mode']
+                if actual == expected or (expected == 'manual' and actual == 'default'):
+                    result['status'] = 'completed'
+                else:
+                    result['text'] = f'Claude CLI effective permission mode {actual!r} differs from {expected!r}'
             result['permission_denials'] = len(payload.get('permission_denials') or [])
             result['models'] = sorted(payload.get('modelUsage') or {})
     except (OSError, ValueError, AttributeError, TypeError) as error:

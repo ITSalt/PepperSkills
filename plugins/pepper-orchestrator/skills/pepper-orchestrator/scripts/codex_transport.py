@@ -507,9 +507,10 @@ def capabilities():
         r = subprocess.run([*argv, *args], capture_output=True, text=True, encoding='utf-8', timeout=15)
         return r.returncode == 0, r.stdout
     _, version = run(['--version'])
-    sending, _ = run(['queue', '--help'])
+    sending, queue_help = run(['queue', '--help'])
     reading, _ = run(['app-server', '--help'])
-    return {'available': True, 'queue': sending, 'app_server': reading, 'version': version.strip()}
+    return {'available': True, 'queue': sending, 'queue_resume': sending and '--resume' in queue_help,
+            'app_server': reading, 'version': version.strip()}
 
 
 class Server:
@@ -691,14 +692,15 @@ def send(thread_id, message, remote=None, wake=False):
         caps = {'queue': False}
     if not caps['queue']:
         return {'delivered': False, 'fallback': message, 'reason': 'codex queue unavailable'}
+    resume = wake and caps.get('queue_resume', False)
     try:
         remote = remote or daemon_endpoint()
         r = subprocess.run([*command(), 'queue', '--thread', thread_id, '--message', message,
-                            *(['--remote', remote] if remote else []), *(['--resume'] if wake else [])],
+                            *(['--remote', remote] if remote else []), *(['--resume'] if resume else [])],
                            capture_output=True, text=True, encoding='utf-8', timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return {'delivered': False, 'outcome_unknown': True, 'fallback': None, 'reason': 'queue outcome unknown; read thread before retry'}
-    woke = not wake or 'failed to resume' not in r.stderr.lower()
+    woke = not resume or 'failed to resume' not in r.stderr.lower()
     return {'delivered': r.returncode == 0 and woke, 'queued': r.returncode == 0 and woke,
             'outcome_unknown': r.returncode != 0 or not woke, 'fallback': None,
             'reason': None if r.returncode == 0 else 'codex queue failed; inspect the destination session'}

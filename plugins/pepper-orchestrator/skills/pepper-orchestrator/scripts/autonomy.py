@@ -1509,11 +1509,21 @@ def launch_review(ws, args):
         raise AutonomyError('revision review requires a full --since SHA')
     run = selection(ws, 'review', {}, args.cli, args.model, args.effort, args.reason)
     request = str(uuid.uuid4())
+    prior = registry(ws)[1]['reviews'].get(wp)
+    if getattr(args, 'retry', False):
+        existing = (local_result(ws, prior) if prior and prior['state'] == 'started'
+                    and prior['head'] == args.head else None)
+        if not existing or existing['status'] not in ('failed', 'interrupted'):
+            raise AutonomyError('review retry requires a failed or interrupted run at the same head')
+    elif prior:
+        raise AutonomyError('review already reserved; inspect the recorded review')
     with state_io.transaction(ws.root):
         fresh = runtime.api().Workspace(ws.root)
         _, data = registry(fresh); owner(data, args.coordinator, args.generation); require_enabled(fresh, data)
-        if wp in data['reviews'] or fresh.wp_rows()[wp] != row:
-            raise AutonomyError('review already reserved or WP changed; inspect the recorded review')
+        if data['reviews'].get(wp) != prior or fresh.wp_rows()[wp] != row:
+            raise AutonomyError('review reservation or WP changed; inspect current state')
+        if prior:
+            data.setdefault('retired_reviews', []).append(prior)
         data['reviews'][wp] = {**run, 'request_id': request, 'state': 'preparing', 'wp': wp,
                                'head': args.head, 'generation': args.generation, 'coordinator': args.coordinator}
         persist(fresh, data)
@@ -1957,6 +1967,7 @@ def add_parsers(sub, common):
     p.add_argument('--cli', choices=('codex', 'claude')); p.add_argument('--model'); p.add_argument('--effort')
     p.add_argument('--reason'); p.add_argument('--role', choices=('implement', 'review'), default='implement')
     p.add_argument('--head'); p.add_argument('--since'); p.add_argument('--revision-file'); p.add_argument('--report-file')
+    p.add_argument('--retry', action='store_true', help='repeat a failed independent review at the same head')
     p.add_argument('--yolo', action='store_true')
     p.add_argument('--approval-policy', choices=('on-request', 'never', 'untrusted', 'on-failure'))
     p.add_argument('--sandbox-mode', choices=('read-only', 'workspace-write', 'danger-full-access'))

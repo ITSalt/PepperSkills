@@ -29,7 +29,7 @@ class ContinuationTests(unittest.TestCase):
         p = self.root / 'orch.yaml'
         s = p.read_text().replace('sandbox_mode: workspace-write', 'sandbox_mode: danger-full-access')
         s = s.replace('approval_policy: on-request', 'approval_policy: never')
-        p.write_text(s + '\ncontinuation: auto\n')
+        p.write_text(s.replace('continuation: manual', 'continuation: auto'))
         self.ws = orch.Workspace(self.root)
 
     def research(self, wp='WP-A-02'):
@@ -88,10 +88,12 @@ class ContinuationTests(unittest.TestCase):
     def test_launch_records_turn_and_never_duplicates_unknown_start(self):
         self.research()
         api = MagicMock()
-        api.call.side_effect = [{'thread': {'id': 'research-thread'}}, {'turn': {'id': 'research-turn'}}]
+        api.call.side_effect = [{'thread': {'id': 'research-thread'}, 'approvalPolicy': 'never',
+                                 'sandbox': {'type': 'dangerFullAccess'}, 'model': 'gpt-fixture',
+                                 'reasoningEffort': 'high'}, {'turn': {'id': 'research-turn'}}]
         with patch.object(transport, 'server') as server:
             server.return_value.__enter__.return_value = api
-            result = a.launch_local(self.ws, 'WP-A-02', 'coord', 1)
+            result = a.launch_local(self.ws, 'WP-A-02', 'coord', 1, 'codex', 'gpt-fixture', 'high', 'research fixture')
         self.assertEqual(result['result'], 'started')
         self.assertEqual(api.call.call_args_list[0].args[1]['sandbox'], 'danger-full-access')
         self.assertEqual(api.call.call_args_list[0].args[1]['approvalPolicy'], 'never')
@@ -106,7 +108,7 @@ class ContinuationTests(unittest.TestCase):
         with patch.object(transport, 'server') as server:
             server.return_value.__enter__.return_value.call.side_effect = transport.TransportError('lost connection')
             with self.assertRaises(transport.TransportError):
-                a.launch_local(self.ws, 'WP-A-02', 'coord', 1)
+                a.launch_local(self.ws, 'WP-A-02', 'coord', 1, 'codex', 'gpt-fixture', 'high', 'research fixture')
         self.assertEqual(a.registry(self.ws)[1]['launches']['WP-A-02']['state'], 'preparing')
         with self.assertRaises(a.AutonomyError):
             a.launch_local(orch.Workspace(self.root), 'WP-A-02', 'coord', 1)

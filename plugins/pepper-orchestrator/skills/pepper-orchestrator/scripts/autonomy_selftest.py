@@ -335,6 +335,23 @@ class AutonomyTests(unittest.TestCase):
                          ['workspace-write', 'read-only'])
         self.assertIn('different provider for revision', ws.status.read_text())
 
+    def test_claude_receipt_checks_native_permission_mode(self):
+        directory = self.h.root / 'worker'
+        directory.mkdir()
+        (directory / 'prompt.txt').write_text('fixture')
+        session = 'fixture-session'
+        command = ['claude', '--session-id', session, '--dangerously-skip-permissions']
+        result = {'session_id': session, 'type': 'result', 'subtype': 'success', 'result': 'fixture evidence'}
+        for mode, status in [('default', 'failed'), ('bypassPermissions', 'completed')]:
+            initial = {'session_id': session, 'type': 'system', 'subtype': 'init',
+                       'permissionMode': mode, 'model': 'fixture'}
+            output = '\n'.join(json.dumps(event) for event in [initial, result]).encode()
+            process = subprocess.CompletedProcess(command, 0, output, b'')
+            with patch.object(a.claude_worker.subprocess, 'run', return_value=process):
+                a.claude_worker.execute(directory, command)
+            receipt = json.loads((directory / 'result.json').read_text())
+            self.assertEqual((receipt['status'], receipt['permission_mode']), (status, mode))
+
     def test_transport_nonzero_and_timeout_are_unknown_without_fallback(self):
         with patch.object(codex_transport, 'capabilities', return_value={'queue': True}), \
              patch.object(codex_transport, 'command', return_value=['codex']):

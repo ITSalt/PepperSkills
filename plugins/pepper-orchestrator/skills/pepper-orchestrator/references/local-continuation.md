@@ -62,7 +62,9 @@ After `review-start WP --pr URL --json`, call `autonomy review --wp WP --head
 FULL_SHA --coordinator THREAD --generation N` with the worker/model choices.
 Use `--since OLD_FULL_SHA` on revision rounds. The reviewer gets a detached
 clone at that SHA. Inspect `autonomy result --wp WP --role review`; verify the
-report and PR head yourself before accepting or asking for revisions. For an
+report and PR head yourself before accepting or asking for revisions. If a
+review failed or was interrupted and its terminal result is recorded, resolve
+the cause and repeat the review with `--retry` at the same head. For an
 automatic `revise` action, save the scoped findings in a file and call
 `autonomy launch` with `--revision-file FILE` and the next provider/model
 choices. The launcher first checks that the previous writer and reviewer ended.
