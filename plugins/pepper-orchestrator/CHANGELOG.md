@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Honor whole-repository branch prefixes and full work-package IDs, accept informational gh hints, and report the allocator restore paths for host moves.
+- Schedule optional resources independently, support on-demand shared paths, and advance sequential delivery without a stand after confirmed merge.
+- Confirm workspace push at init, support module research terminals, and allow authorized local Claude launch in an existing tmux session.
+
 ## Pepper Orchestrator 0.17.0 — 2026-12-06, public preview
 
 - Select any of the 13 orchestration modes directly from the Codex CLI `$pep` picker. The main skill still accepts a mode or a natural-language request.

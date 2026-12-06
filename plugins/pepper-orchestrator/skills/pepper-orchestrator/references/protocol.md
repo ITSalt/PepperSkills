@@ -76,3 +76,12 @@ row and writes the journal line in one step.
   row names the package to rebase after; the owner merges one at a time and waits for the green
   stand deploy and health check before the next.
 - A 0.1.0 workspace gets both tables with `orch.py upgrade`; nothing else changes.
+
+A repository can declare an on-demand shared path with a YAML list entry
+containing `path: docs/**` and `mode: on-demand`. String entries still take
+their locks at dispatch. Declare every affected shared path in the WP and
+send LOCK before editing. Keep an on-demand path lock through `review-start`,
+which checks changes, records the reviewed SHA and releases the lock. A
+different head needs fresh lock evidence. Resource LOCK/UNLOCK stays available
+during execution. Broad declarations that overlap a dispatch-time path take
+a lock at dispatch.

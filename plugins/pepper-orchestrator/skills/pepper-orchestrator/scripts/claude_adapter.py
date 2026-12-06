@@ -3,7 +3,7 @@
 Observation is model-free: `claude agents --json` lists live local sessions with
 their PID, session ID, cwd and busy/idle/waiting status. Delivery is not a CLI
 operation: the coordinator model sends TASK with its SendMessage tool and records
-the tool result. Nothing here sends messages, compacts or launches sessions.
+the tool result. New local terminals can use an explicitly authorized tmux session.
 """
 import json
 import os
@@ -147,6 +147,70 @@ def settings_current(ws, module):
 def launch(ws, module, wp, meta):
     import runtime_commands
     return runtime_commands.api().claude_start_command(ws, module, wp, warn=False)
+
+
+def tmux(*argv):
+    try:
+        return subprocess.run(['tmux', *argv], capture_output=True, text=True,
+                              encoding='utf-8', timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def tmux_server(target):
+    if not isinstance(target, str) or not target:
+        return None
+    result = tmux('list-sessions', '-F', '#{session_id} #{pid} #{start_time} #{session_name}')
+    matches = []
+    if result and result.returncode == 0:
+        for line in result.stdout.splitlines():
+            fields = line.split(' ', 3)
+            if len(fields) != 4:
+                continue
+            session, pid, started, name = fields
+            if target in (name, session) and re.fullmatch(r'\$\d+ \d+ \d+', f'{session} {pid} {started}'):
+                matches.append({'session': session, 'pid': pid, 'server_started': started})
+    return matches[0] if len(matches) == 1 else None
+
+
+def tmux_target(ws, decisions):
+    config = ws.config.get('claude_tmux')
+    if config is None:
+        return None
+    decision = config.get('decision') if isinstance(config, dict) else None
+    if not isinstance(decision, str) or decision not in decisions or not config.get('session'):
+        raise ClaudeError('claude_tmux needs an existing session and a recorded owner decision D-n')
+    if ws.config.get('continuation') != 'auto' or ws.config.get('shell') == 'powershell':
+        return None
+    return tmux_server(config['session'])
+
+
+def tmux_start(target, wp, command):
+    if tmux_server(target['session']) != target:
+        return None
+    env = ['-e', 'ORCH_RUNTIME_DIR=' + str(state_io.runtime_dir())]
+    result = tmux('new-window', '-d', '-P', '-F', '#{window_id}', '-t', target['session'] + ':',
+                  '-n', wp, *env, 'bash', '-c', command)
+    if result and result.returncode == 0 and re.fullmatch(r'@\d+', result.stdout.strip()):
+        return result.stdout.strip()
+    return None
+
+
+def tmux_window(record):
+    window = record.get('window')
+    if not window:
+        return {'state': 'reconcile', 'detail': 'verify the terminal for this WP before another launch'}
+    target = {k: record[k] for k in ('session', 'pid', 'server_started')}
+    if tmux_server(target['session']) != target:
+        return {'state': 'unobservable'}
+    result = tmux('list-windows', '-t', target['session'], '-F', '#{window_id} #{window_activity}')
+    if not result or result.returncode:
+        return {'state': 'unobservable'}
+    for line in result.stdout.splitlines():
+        identifier, _, activity = line.partition(' ')
+        if identifier == window:
+            return {'state': 'open', 'last_activity': activity}
+    return {'state': 'closed'}
 
 
 def prepare_reuse(ws, wp, directory):

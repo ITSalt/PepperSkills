@@ -222,7 +222,7 @@ def main():
         remote = a.github_owner + '/pepper-private-autonomy-' + datetime.now(timezone.utc).strftime('%Y%m%d') + '-' + uuid.uuid4().hex[:6]
         run(['gh', 'repo', 'create', remote, '--private', '--source', repo, '--remote', 'acceptance']); created = True
         result['github_repository'] = remote; git(repo, 'push', 'acceptance', 'main')
-        run([sys.executable, skill / 'scripts/orch.py', 'init', 'test', '--client', 'codex', '--confirm-setup', '--continuation', 'auto',
+        run([sys.executable, skill / 'scripts/orch.py', 'init', 'test', '--client', 'codex', '--confirm-setup', '--workspace-push', 'owner', '--continuation', 'auto',
                  '--agent-cli', 'codex', '--implement-cli', 'codex', '--review-cli', 'codex',
                  '--approval-policy', 'on-request', '--sandbox-mode', 'workspace-write', '--sessions', 'local',
             '--lang', 'en', '--shell', 'bash', '--dir', program, '--repo', 'app=' + str(repo), '--area', 'a=app:a/**', '--area', 'b=app:b/**'])

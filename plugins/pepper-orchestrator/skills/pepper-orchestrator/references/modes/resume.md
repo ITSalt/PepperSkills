@@ -92,3 +92,11 @@ owner commands if any. Unverified items are named first.
 
 
 For Codex observation loss, follow [the autonomy recovery boundary](../autonomy.md). Retain unknown assignments; access denial or a hidden PID is not proof of exit. Do not relax sandbox/approvals or install an unverified host bridge.
+
+Inspect `tmux_windows` in `orch.py next --json` when Claude terminal launch is
+delegated. A recorded window reports open, closed or unobservable along with
+last activity when available. If a launch receipt was interrupted, confirm the
+window contains the expected module writer, then run
+`orch.py autonomy reconcile-tmux --wp WP --window @ID --coordinator ID --generation N --evidence "owner checked the window"`.
+For a completed package, share the close command
+only after confirming the current window matches the recorded one.

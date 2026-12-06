@@ -99,7 +99,7 @@ def main():
         run(['gh', 'repo', 'create', remote_repo, '--private', '--source', repo, '--remote', 'acceptance'])
         created = True; result['github_repository'] = remote_repo
         git(repo, 'push', 'acceptance', 'main')
-        run([sys.executable, script, 'init', 'test', '--client', 'codex', '--confirm-setup', '--continuation', 'auto',
+        run([sys.executable, script, 'init', 'test', '--client', 'codex', '--confirm-setup', '--workspace-push', 'owner', '--continuation', 'auto',
                  '--agent-cli', 'codex', '--implement-cli', 'codex', '--review-cli', 'codex',
                  '--approval-policy', 'on-request', '--sandbox-mode', 'workspace-write', '--sessions', 'local', '--lang', 'en',
              '--shell', 'bash', '--dir', program, '--repo', 'app=' + str(repo), '--area', 'a=app:a/**', '--area', 'b=app:b/**'])

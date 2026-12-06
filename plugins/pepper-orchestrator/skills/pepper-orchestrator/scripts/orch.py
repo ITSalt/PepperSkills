@@ -390,6 +390,20 @@ class Workspace:
     def wp_rows(self):
         return {plain_id(r['wp']): r for r in self.table(self.status, 'wp')[2]}
 
+    def wp_files(self, rows):
+        files = {}
+        for item in rows:
+            wp = plain_id(item['wp'])
+            path = self.wp_path(item['wp'])
+            if path and self.wp_dir in path.parents:
+                files[path.resolve()] = wp
+            elif path is None:
+                for candidate in self.wp_dir.glob(wp + '-*.md'):
+                    with candidate.open(encoding='utf-8') as package:
+                        if package.readline().startswith(f'# {wp} '):
+                            files[candidate.resolve()] = wp
+        return files
+
     def wp_path(self, row_value):
         link = re.match(r'^\[[^\]]+\]\(([^)]+)\)$', row_value)
         return self.root / link.group(1) if link else None
@@ -494,6 +508,23 @@ def cmd_init(args):
         raise OrchError(CLOUD_LOCAL_REFUSAL)
     if args.sessions == 'local' and args.cloud_environment:
         raise OrchError('--cloud-environment is only for --sessions cloud; local sessions use no cloud environment')
+    push_mode, push_remote = args.workspace_push, args.workspace_remote
+    if args.confirm_setup and not push_mode:
+        raise OrchError('ask who pushes the workspace and pass --workspace-push owner|orchestrator')
+    if args.confirm_setup and args.client == 'claude' and args.sessions == 'local' and not args.continuation:
+        raise OrchError('ask the owner for --continuation auto or manual')
+    if push_remote and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/-]*', push_remote):
+        raise OrchError('--workspace-remote requires an existing, named Git remote')
+    if args.in_repo and push_remote not in (None, 'origin'):
+        raise OrchError('in-repo workspace push must use origin, which is checked for deploy safety')
+    if push_mode == 'orchestrator' or push_remote:
+        remote = push_remote or ('origin' if args.in_repo else None)
+        target = Path.cwd() if args.in_repo else Path(args.dir or Path('features') / program).expanduser()
+        while not target.is_dir():
+            target = target.parent
+        if not remote or streams.git(target, 'remote', 'get-url', '--push', remote).returncode:
+            raise OrchError('choose an existing workspace Git remote and pass --workspace-remote NAME before init')
+        push_remote = remote
     in_repo = in_repo_setup(args, program) if args.in_repo else None
     root = in_repo['root'] if in_repo else Path(args.dir or Path('features') / program).expanduser()
     with state_io.transaction(root):
@@ -563,6 +594,13 @@ def cmd_init(args):
     if args.client == 'codex':
         config_text = codex_adapter.init_config(args) + re.sub(r'(?m)^permission_mode: .*\n', '', config_text)
         config_text = config_text.replace('branch_prefix: ' + program + '/', 'branch_prefix: codex/')
+    if push_mode:
+        value = 'true' if push_mode == 'orchestrator' else 'false'
+        config_text = re.sub(r'(?m)^push_after_milestone: .*$', f'push_after_milestone: {value}', config_text)
+        if push_remote:
+            config_text += '\nworkspace_push_remote: ' + json.dumps(push_remote) + '\n'
+    if args.client == 'claude' and args.continuation:
+        config_text += f'\ncontinuation: {args.continuation}\n'
     with state_io.transaction(root):
         if root.exists() and any(not p.is_dir() for p in root.rglob('*')):
             raise OrchError(f'{root} became nonempty during init; retry')
@@ -592,7 +630,11 @@ def cmd_init(args):
         ws.journal(f'workspace created ({lang})', evidence='orch.py init')
         ws.journal(f'session kind: {args.sessions}' + (f', environment {args.cloud_environment}' if args.cloud_environment
                                                        else '') + ', confirmed by the owner', evidence='orch.py init')
+        if push_mode:
+            ws.journal(f'workspace push: {push_mode}, remote: {push_remote or "unconfigured"}', evidence='orch.py init')
         if args.client == 'claude':
+            if args.continuation:
+                ws.journal(f'continuation: {args.continuation}, confirmed by the owner', evidence='orch.py init')
             ws.journal(f'permission mode: {args.permission_mode}, confirmed by the owner', evidence='orch.py init')
         else:
             settings = ws.config['codex']
@@ -1144,8 +1186,11 @@ def release_on_demand(ws, wp):
     repos = repos_by_id(ws)
     for lock in locks(ws):
         repo = repos.get(lock['repo'])
-        if lock['holder'] != wp or repo is None or not repo.on_demand(lock['lock'].split(':', 1)[-1]):
+        name = lock['lock'].split(':', 1)[-1]
+        if lock['holder'] != wp or repo is None or not repo.on_demand(name):
             continue
+        if repo.on_demand_path(name) and ws.wp_rows()[wp]['status'] == 'REVIEW':
+            continue  # review-start records the checked revision before releasing a path
         waiting = release(ws, lock['lock'], wp)
         ws.journal(f'on-demand lock {lock["lock"]} released at READY' +
                    (f'; next in queue: {", ".join(waiting)}' if waiting else ''), wp=wp, evidence='orch.py set')
@@ -1413,9 +1458,9 @@ def lint(ws):
         meta = streams.wp_meta(path, None)
         errors.extend(f'work-packages/{path.name}: {e}'
                       for e in streams.model_errors('header', meta.get('model'), meta.get('effort'), ws.config.get('client', 'claude')))
+    linked = ws.wp_files(wp_rows)
     for path in files:
-        wp = re.match(r'^(WP-[A-Z0-9-]+?-\d+)', path.name)
-        if not wp or wp.group(1) not in wp_ids:
+        if path.resolve() not in linked:
             errors.append(f'work-packages/{path.name}: no row in the status.md WP table')
     owner_ids = [plain_id(r['id']) for r in tables.get('owner', [])]
     for dup in sorted({i for i in owner_ids if owner_ids.count(i) > 1}):
@@ -1574,9 +1619,10 @@ def lint_warnings(ws):
                         'edit (new-wp already replaces the old "No --settings" note)')
     if ws.wp_dir.is_dir():
         rows = ws.wp_rows()
-        for path in sorted(ws.wp_dir.glob('WP-*.md')):
-            wp = re.match(r'^(WP-[A-Z0-9-]+?-\d+)', path.name)
-            module = modules.get(rows.get(wp.group(1), {}).get('module', '').lower()) if wp else None
+        for path, wp in sorted(ws.wp_files(rows.values()).items()):
+            if not path.is_file():
+                continue
+            module = modules.get(rows[wp]['module'].lower())
             if module is None:
                 continue
             _, unknown = lock_names(module.repo, streams.wp_meta(path, module))
@@ -1679,7 +1725,10 @@ def push_branch(ws, root, branch):
     """Push the current branch to the same-named branch of its remote (never via an upstream that
     points elsewhere). A closed in-repo program whose branch is gone from origin (archived by the
     owner) is not pushed again. Returns False when the push failed."""
-    remote = git(root, 'config', f'branch.{branch}.remote', check=False).stdout.strip() or 'origin'
+    remote = (ws.config.get('workspace_push_remote') or
+              git(root, 'config', f'branch.{branch}.remote', check=False).stdout.strip() or 'origin')
+    if ws.in_repo and ws.config.get('workspace_push_remote') and remote != 'origin':
+        raise OrchError('in-repo workspace push must use the deploy-checked origin')
     if ws.closed and ws.in_repo:
         heads = git(root, 'ls-remote', '--heads', remote, branch, check=False)
         if heads.returncode == 0 and not heads.stdout.strip():
@@ -1929,6 +1978,15 @@ def lock_names(repo, meta):
     return known, unknown
 
 
+def dispatch_lock_names(module, meta):
+    repo = module.repo
+    known, _ = lock_names(repo, meta)
+    names = [n for n in known if not repo.on_demand(n) and repo.resource_modes.get(n) != 'sequence']
+    if module.cloud and repo.push_deploys and 'staging' in repo.resources and 'staging' not in names:
+        names.append('staging')
+    return names
+
+
 def lock_conflicts(ws, repo, name, wp):
     """Locks of the same repository held by others that collide with name (paths by glob)."""
     kind = lock_kind(repo, name)
@@ -2064,6 +2122,10 @@ def cmd_lock(args):
     repo, key = resolve_lock_name(ws, args.name, args.wp, args.repo)
     name = key.split(':', 1)[1]
     if args.action == 'acquire':
+        if repo.on_demand_path(name):
+            _, _, meta = wp_context(ws, args.wp)
+            if not streams.covered(name, meta['shared']):
+                raise OrchError(f'declare {name} in the package Shared paths before taking the lock')
         holders = acquire(ws, repo, name, args.wp, args.note or '—')
         if holders:
             ws.journal(f'{args.wp} waits for lock {key} ({", ".join(holders)})', wp=args.wp,
@@ -2091,8 +2153,11 @@ def dispatch_problems(ws, wp, revision=False):
     rows = ws.wp_rows()
     for dep in meta['depends']:
         status = rows.get(dep, {}).get('status')
-        if status not in streams.SATISFIED:
-            problems.append(f'depends on {dep} ({status or "unknown"}), not merged yet')
+        research_wp = meta.get('execution') == 'research'
+        satisfied = status in ('ACCEPTED', 'DONE') if research_wp else status in streams.SATISFIED
+        if not satisfied:
+            expected = 'research report accepted' if research_wp else 'merged'
+            problems.append(f'depends on {dep} ({status or "unknown"}), requires {expected}')
     for other, orow in rows.items():
         if other == wp or orow['status'] not in streams.ACTIVE:
             continue
@@ -2232,6 +2297,14 @@ def cmd_dispatch(args):
                         'starts with --settings <that file>); --no-settings keeps the pre-0.6.0 start command')
     _, _, meta0 = wp_context(ws, wp)
     known, unknown = lock_names(module.repo, meta0)
+    module_research = False
+    if meta0.get('execution') == 'research':
+        import autonomy
+        import research
+        record = autonomy.registry(ws)[1].get('research', {}).get(wp)
+        module_research = research.module_executor(record)
+        if not module_research or record['phase'] != 'ready' or args.live or module.cloud:
+            problems.append('dispatch of research requires a ready local contract with executor: module')
     if args.dry_run:
         for other, orow in ws.wp_rows().items():
             if other == wp or orow['status'] != 'READY':
@@ -2283,6 +2356,18 @@ def cmd_dispatch(args):
             handover = f'[{ws.tag}] TASK {wp} :: {r["title"]} :: ref={ws.root / rel}'
         else:
             handover = command or f'{wp}: no start command in the work package; use its Start prompt section'
+    tmux_target = None
+    if not is_codex and not module.cloud and not args.live and not args.dry_run and command and use_settings:
+        import autonomy
+        import claude_adapter
+        if ws.config.get('claude_tmux') is not None:
+            _, terminal_registry = autonomy.registry(ws)
+            if wp in terminal_registry.get('tmux_windows', {}):
+                raise OrchError(f'{wp} already has a tmux reservation; reconcile its window before another launch')
+            if terminal_registry['autonomy']['enabled']:
+                tmux_target = claude_adapter.tmux_target(ws, decision_ids(ws))
+            if tmux_target and not claude_adapter.settings_current(ws, module):
+                raise OrchError('refresh the generated Claude module settings with orch.py settings before tmux launch')
     model_note = f'model {model or "owner default"}' + (f', effort {effort}' if effort else '')
     if args.dry_run:  # never writes anything, for any kind of module
         print(f'dispatch {wp}: ok (dry run); locks to take: {", ".join(wanted) or "none"}; {model_note}')
@@ -2297,10 +2382,33 @@ def cmd_dispatch(args):
             if acquire(ws, module.repo, name, wp, 'dispatch'):
                 raise OrchError(f'lock {name} became busy during dispatch; nothing handed over')
         wanted = [lock_key(module.repo, n) for n in wanted]
-        evidence = ('cloud session prompt handed to the owner' if module.cloud else
+        if module_research or tmux_target:
+            _, data = autonomy.registry(ws)
+            if module_research:
+                request = f'{wp}:module:round1'
+                data['research'][wp] = research.start_module(ws, data['research'][wp], wp, request)
+            if tmux_target:
+                windows = data.setdefault('tmux_windows', {})
+                if wp in windows:
+                    raise OrchError(f'{wp} already has a tmux reservation; inspect next --json')
+                windows[wp] = {**tmux_target, 'window': None}
+            autonomy.persist(ws, data)
+        evidence = ('tmux launch reserved' if tmux_target else
+                    'cloud session prompt handed to the owner' if module.cloud else
                     'TASK message to live session' if args.live else 'start command handed to the owner')
         cmd_set(argparse.Namespace(workspace=str(ws.root), wp=wp, column='status', text='DISPATCHING', quiet=True,
                                    evidence=evidence + f'; {model_note}' + (f'; locks {", ".join(wanted)}' if wanted else '')))
+    if tmux_target:
+        window = claude_adapter.tmux_start(tmux_target, wp, handover)
+        if not window:
+            raise OrchError(f'{wp}: tmux launch outcome is unknown; inspect the target session before any retry')
+        with state_io.transaction(ws.root):
+            _, data = autonomy.registry(ws)
+            data['tmux_windows'][wp]['window'] = window
+            autonomy.persist(ws, data)
+            ws.journal(f'{wp}: Claude terminal opened in tmux window {window}', wp=wp, evidence='orch.py dispatch')
+        print(f'{wp}: Claude terminal opened in tmux window {window}')
+        return 0
     print(handover)
     return 0
 
@@ -2383,7 +2491,7 @@ def cmd_merge(args):
     return 0
 
 
-def file_findings(wp, meta, repo, files, held):
+def file_findings(wp, meta, repo, files, held, reviewed=()):
     """Findings for the files a package's branch changes: outside its paths, shared paths
     undeclared or changed without the package holding the lock."""
     found = []
@@ -2391,7 +2499,7 @@ def file_findings(wp, meta, repo, files, held):
         if streams.matches_any(f, repo.shared_paths) or streams.matches_any(f, meta['shared']):
             if not streams.matches_any(f, meta['shared']):
                 found.append(f'{wp}: shared path {f} changed but not declared')
-            elif not streams.matches_any(f, held):
+            elif f not in reviewed and not streams.matches_any(f, held):
                 found.append(f'{wp}: shared path {f} changed without the lock')
         elif not streams.matches_any(f, meta['paths']):
             found.append(f'{wp}: {f} is outside the allowed paths')
@@ -2426,9 +2534,19 @@ def review_auto(ws, wp, module, meta, ref):
         raise OrchError(f'{ref} not found in {repo.path} (fetch it or pass --ref <sha>)')
     sha = streams.git(repo.local, 'rev-parse', resolved).stdout.strip()
     base = streams.base_ref(repo)
-    files = [f for f in streams.git(repo.local, 'diff', '--name-only', f'{base}...{sha}').stdout.split('\n') if f]
-    held = [l['lock'].split(':', 1)[-1] for l in locks(ws) if l['holder'] == wp]
-    findings = [('paths', t) for t in file_findings(wp, meta, repo, files, held)]
+    diff = streams.git(repo.local, 'diff', '--name-only', '-z', f'{base}...{sha}')
+    if diff.returncode:
+        raise OrchError(f'cannot inspect package paths at {sha}: {diff.stderr.strip()}')
+    files = [path for path in diff.stdout.split('\0') if path]
+    held = [l['lock'].split(':', 1)[-1] for l in locks(ws) if l['holder'] == wp and l['repo'] == repo.id]
+    reviewed = set()
+    if any(mode == 'on-demand' for mode in repo.path_modes.values()):
+        receipt = f'on-demand path reviewed {repo.id}:'
+        for record in ws.table(ws.status, 'journal')[2]:
+            if plain_id(record['wp']) == wp and record['evidence'] == sha and record['event'].startswith(receipt):
+                reviewed.add(record['event'][len(receipt):])
+    reviewed_files = {path for path in files if os.fsencode(path).hex() in reviewed}
+    findings = [('paths', t) for t in file_findings(wp, meta, repo, files, held, reviewed_files)]
     mb, behind, overlapping = streams.merge_base_report(repo, sha, files)
     if behind:
         if overlapping:
@@ -2516,6 +2634,14 @@ def cmd_review_start(args):
         if runtime_commands.state_version(ws) != state_version:
             raise OrchError("program state changed during external checks; retry from current files")
         safe_edit.create(path, body)
+        repo = module.repo
+        for lock in locks(ws):
+            name = lock['lock'].split(':', 1)[-1]
+            if lock['holder'] == wp and lock['repo'] == repo.id and repo.on_demand_path(name):
+                for changed in files:
+                    if streams.matches_any(changed, [name]) and streams.matches_any(changed, meta['shared']):
+                        ws.journal(f'on-demand path reviewed {repo.id}:{os.fsencode(changed).hex()}', wp=wp, evidence=sha)
+                release(ws, lock['lock'], wp)
         if args.pr:
             cmd_set(argparse.Namespace(workspace=str(ws.root), wp=wp, column='pr', text=args.pr, quiet=True,
                                        evidence=None))
@@ -3318,14 +3444,37 @@ def delivery_gates(ws, wp, args):
         merged = [q for q in rows if q['status'] == 'merged']
         if merged and not args.after_failure:
             last = merged[-1]['wp']
-            status = ws.wp_rows().get(last, {}).get('status')
-            last_sha = stand_sha(ws, last, repo)
-            if status not in ('VERIFIED_TEST', 'PROD', 'DONE') or not acceptance.finalized(ws.root, last, 'test', last_sha):
-                problems.append(f'the previous merge {last} is {status}, not VERIFIED_TEST (or --after-failure D-n)')
+            previous, previous_module, _ = wp_context(ws, last)
+            status = previous['status']
+            stand_configured = (delivery.settings(ws.config)['stand'] == 'orchestrator' or
+                                delivery.repo_setting(previous_module, 'deploy_test') or
+                                delivery.repo_setting(previous_module, 'deploy_test_mode') or
+                                delivery.repo_setting(previous_module, 'base_deploys') == 'staging' or
+                                verification.conf(previous_module, 'integration_branch') or
+                                verification.base_url(previous_module, 'test') or
+                                verify_plan(ws, previous_module, 'test'))
+            if stand_configured:
+                last_sha = stand_sha(ws, last, repo)
+                if status not in ('VERIFIED_TEST', 'PROD', 'DONE') or not acceptance.finalized(ws.root, last, 'test', last_sha):
+                    problems.append(f'the previous merge {last} is {status}, not VERIFIED_TEST (or --after-failure D-n)')
+            else:
+                previous_pr = pr_url(previous['pr'], repo) or pr_url(merged[-1]['pr'], repo)
+                proof = None
+                if previous_pr and name:
+                    try:
+                        proof = verification.pr_state(name, previous_pr)
+                    except RuntimeError as error:
+                        problems.append(f'cannot confirm the previous merge {last}: {error}')
+                if not proof or proof[0] != 'MERGED' or not SHA40.fullmatch(proof[1] or ''):
+                    problems.append(f'the previous merge {last} is unconfirmed (or --after-failure D-n)')
     known, _ = lock_names(repo, meta)
-    for name_ in known:
+    for name_ in dict.fromkeys(known + dispatch_lock_names(module, meta)):
         for lock in lock_conflicts(ws, repo, name_, wp):
-            problems.append(f'lock {lock["lock"]} is held by {lock["holder"]}')
+            optional = (name_ in repo.resources and repo.on_demand(name_) and
+                        not (name_ == 'staging' and (repo.push_deploys or
+                             delivery.settings(ws.config)['stand'] == 'orchestrator')))
+            if not optional or wp in waiting_of(lock):
+                problems.append(f'lock {lock["lock"]} is held by {lock["holder"]}')
     gates.append(('G5', not problems, '; '.join(problems) or 'queue and locks free'))
     findings = run_checks(repo, [meta['branch']] if meta.get('branch') else [])
     if delivery.settings(ws.config)['stand'] == 'orchestrator':
@@ -4692,6 +4841,8 @@ def build_parser():
     p.add_argument('--client', choices=('claude', 'codex'), default='claude')
     p.add_argument('--continuation', choices=('auto', 'manual'), help='owner choice after plan approval')
     p.add_argument('--confirm-setup', action='store_true', help='owner confirmed the applicable setup questions')
+    p.add_argument('--workspace-push', choices=('owner', 'orchestrator'), help='who pushes program milestones')
+    p.add_argument('--workspace-remote', help='existing Git remote for the program workspace')
     p.add_argument('--yolo', action='store_true', help='explicit owner choice of full access for local Codex and allowed workers')
     p.add_argument('--agent-cli', choices=('codex', 'claude'), action='append', help='allowed worker CLI, repeat for both')
     p.add_argument('--implement-cli', choices=('codex', 'claude'))

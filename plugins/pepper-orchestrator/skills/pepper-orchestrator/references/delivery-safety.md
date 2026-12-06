@@ -123,3 +123,9 @@ are cleared with journal entries, never releasing a real holder. Planning checks
 shared globs with the same conservative intersection as dispatch; dry-run diagnoses
 READY-wave collisions without taking locks. Existing shared files remain locked
 through integration. On-demand shared paths and automatic session reuse are deferred.
+
+For a sequential repository without a test stand, G5 confirms the previous
+PR reached MERGED with a full merge SHA. With a configured test stand it still
+requires recorded live acceptance of the previous revision. An optional
+on-demand resource held by another WP blocks G5 only if the delivered WP is
+waiting for it. Required staging and path locks still gate delivery.

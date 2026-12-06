@@ -18,6 +18,17 @@ def action(record):
             'accepted': 'finalize_research'}[record['phase']]
 
 
+def module_executor(record):
+    return bool(record and record['contract'].get('executor') == 'module')
+
+
+def start_module(ws, record, wp, request):
+    tasks = [{'id': request + ':' + criterion, 'criterion': criterion,
+              'missing_fact': record['contract']['criteria'][criterion]['evidence_standard'],
+              'decision': record['contract']['decision']} for criterion in record['open']]
+    return update(ws, record, 'start', {'id': request, 'tasks': tasks}, wp)
+
+
 def evidence(ws, value):
     path = (ws.root / value).resolve()
     if not path.is_relative_to(ws.root.resolve()) or not path.is_file():
@@ -50,6 +61,8 @@ def update(ws, record, event, payload, wp=None):
         for field in ('question', 'decision', 'artifact', 'criteria'):
             if not payload.get(field):
                 raise streams.StreamError('research contract requires ' + field)
+        if payload.get('executor', 'coordinator') not in ('coordinator', 'module'):
+            raise streams.StreamError('research executor must be coordinator or module')
         criteria = payload['criteria']
         if not isinstance(criteria, dict) or not all(isinstance(v, dict) and v.get('evidence_standard') and
                 type(v.get('unknown_allowed')) is bool for v in criteria.values()):

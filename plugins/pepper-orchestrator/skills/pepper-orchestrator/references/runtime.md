@@ -36,6 +36,15 @@ SQLite journal at rest (or use SQLite's backup API); do not copy an active DB fi
 alone. Lost/corrupt previously connected stores require restoration; never delete
 the binding/config to pretend it is a new store.
 
+To move a program to another host, stop its writers and watcher on the source
+and keep that program stopped. On each host run
+`orch.py id migrate --scope program --json` to locate the allocator files.
+Copy the source scope directory with `registered.json` and the SQLite database
+at rest to the reported destination directory. Preserve restrictive permissions.
+Run `orch.py id migrate --scope program --apply` on the destination, then resume
+there. This imports Markdown high-water marks while preserving even unpublished
+reservations and request IDs. Restore a backup if the original store is lost.
+
 External generator (stdlib only):
 
 ```python

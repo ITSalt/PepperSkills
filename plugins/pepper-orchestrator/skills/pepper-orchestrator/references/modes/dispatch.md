@@ -111,3 +111,21 @@ evidence. Do not poll the session.
 
 
 For Codex observation loss, follow [the autonomy recovery boundary](../autonomy.md). Retain unknown assignments; access denial or a hidden PID is not proof of exit. Do not relax sandbox/approvals or install an unverified host bridge.
+
+## Local Claude terminal in tmux
+
+After an explicit owner decision, set this in the program's orch.yaml:
+
+```yaml
+claude_tmux:
+  session: pepper
+  decision: D-7
+```
+
+The target is an existing local tmux session. With automatic continuation
+enabled, reuse a compatible attached session as usual. When next reports a
+new terminal is required, run the reserved owner-launch dispatch. Dispatch
+opens a detached window with the same command, settings and permission mode.
+If tmux or the configured session is unavailable before launch, hand over the
+printed command. An uncertain launch stays reserved. Inspect the target in
+tmux before handing off or attempting a replacement.

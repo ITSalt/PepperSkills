@@ -28,7 +28,10 @@ an answer. If a workspace already exists, inspect it and resume instead.
 4. Ask for Codex sandbox and approval policy, or explicit `--yolo` (full access
    and no approval prompts). The coordinator's current effective profile is
    evidence to show alongside the choices. Ask whether to start eligible work
-   automatically after plan approval or wait for the owner's command.
+   automatically after plan approval or wait for the owner's command. Ask who
+   pushes workspace milestones and which named Git remote they go to. For an
+   automatic push from a separate workspace, its containing Git repository
+   must already have that remote. In-repo workspaces use the checked origin.
 5. Ask which worker CLIs are allowed (Codex, Claude CLI, or both) and which CLI
    should initially implement and review. When Claude is allowed without
    `--yolo`, also ask for its permission mode (auto, acceptEdits, default or
@@ -38,6 +41,7 @@ an answer. If a workspace already exists, inspect it and resume instead.
    bypass permissions and no Bash sandbox, subject to managed policy.
 6. Read back all answers before creating the workspace. Then run init with
    `--confirm-setup --client codex --lang LANGUAGE --sessions local`,
+   `--workspace-push owner|orchestrator`, `--workspace-remote NAME` if selected,
    `--continuation auto|manual`, one `--agent-cli` per allowed CLI, and explicit
    `--implement-cli` and `--review-cli`. Pass either `--yolo` or both
    `--sandbox-mode` and `--approval-policy`, plus

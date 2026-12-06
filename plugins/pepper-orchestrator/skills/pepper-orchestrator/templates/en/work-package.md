@@ -17,7 +17,7 @@
 | Methodology commands allowed | {{METHOD_ALLOWED}} |
 | Methodology commands forbidden | {{METHOD_FORBIDDEN}} |
 | Allowed paths | {{PATHS}} |
-| Shared paths touched | <declared in advance: backticked paths from the list below, or none> |
+| Shared paths touched | <declare backticked paths before dispatch. For any on-demand path, get LOCK before editing and keep it through review-start.> |
 | Migrations | <no, or yes and the numbering rule> |
 | Resources (locks) | <backticked resources from the list below, or none> |
 | Test DB and ports | {{TEST_ENV}} |

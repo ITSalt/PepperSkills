@@ -33,6 +33,17 @@ class ReliabilityTests(unittest.TestCase):
         with patch.object(delivery.subprocess, 'run', return_value=subprocess.CompletedProcess([], code, out, err)):
             return delivery.pr_checks('example/repo', 1, **kwargs)
 
+    def test_pr_observation_accepts_successful_json_with_hint(self):
+        import autonomy
+        facts = {'state': 'OPEN', 'headRefOid': 'a' * 40}
+        ok = subprocess.CompletedProcess([], 0, json.dumps(facts), 'hint: gh event listen')
+        with patch.object(autonomy.subprocess, 'run', return_value=ok):
+            self.assertEqual(autonomy.pr_observation('fixture'), facts)
+        failed = subprocess.CompletedProcess([], 1, json.dumps(facts), 'permission denied')
+        with patch.object(autonomy.subprocess, 'run', return_value=failed):
+            with self.assertRaisesRegex(autonomy.AutonomyError, 'permission denied'):
+                autonomy.pr_observation('fixture')
+
     def test_check_read_errors_are_never_absence(self):
         for code, out, err in [(1, '', 'network unavailable'), (1, '', 'token expired'), (1, '[]', ''),
                                 (1, '[{"name":"ci","bucket":"pass"}]', 'incomplete GraphQL response'),
@@ -269,6 +280,39 @@ class ReliabilityTests(unittest.TestCase):
             delivery.merge('a/b', 1, 'merge', False, 'a' * 40)
             self.assertIn('--match-head-commit', run.call_args.args[0])
         with self.assertRaises(delivery.DeliveryError): delivery.merge('a/b', 1, 'merge', False, 'abcd123')
+
+    def test_delivery_queue_without_stand_and_with_optional_resource(self):
+        repo, root = self.h.fixture('codex')
+        self.h.cli('--workspace', root, 'new-wp', 'a', 'first')
+        sha = self.h.git(repo, 'rev-parse', 'HEAD')
+        self.h.git(repo, 'remote', 'add', 'origin', 'https://github.com/example/repo.git')
+        config = root / 'orch.yaml'
+        config.write_text(config.read_text().replace('    resources: []',
+                          '    resources:\n      - name: test-db\n        mode: on-demand'))
+        self.h.cli('--workspace', root, 'new-wp', 'b', 'second')
+        self.h.cli('--workspace', root, 'merge', 'add', 'WP-A-01', '--pr', 'https://github.com/example/repo/pull/1')
+        self.h.cli('--workspace', root, 'merge', 'done', 'WP-A-01')
+        self.h.cli('--workspace', root, 'set', 'WP-A-01', 'status', 'DONE')
+        self.h.cli('--workspace', root, 'merge', 'add', 'WP-B-01', '--pr', 'https://github.com/example/repo/pull/2')
+        self.h.cli('--workspace', root, 'lock', 'acquire', 'test-db', '--wp', 'WP-A-01')
+        ws = orch.Workspace(root)
+        card = ws.wp_path(ws.wp_rows()['WP-B-01']['wp'])
+        line = next(item for item in card.read_text().splitlines() if item.startswith('| Resources (locks) |'))
+        card.write_text(card.read_text().replace(line, '| Resources (locks) | '+chr(96)+'test-db'+chr(96)+' |'))
+        args = argparse.Namespace(after_failure=None)
+        with patch.object(delivery, 'pr_facts', return_value={}), \
+             patch.object(delivery, 'pr_checks', return_value=(True, 'fixture')), \
+             patch.object(orch.verification, 'pr_state', return_value=('MERGED', sha)) as previous:
+            gates, _ = orch.delivery_gates(orch.Workspace(root), 'WP-B-01', args)
+            self.assertTrue(next(ok for gate, ok, _ in gates if gate == 'G5'), gates)
+            previous.return_value = ('OPEN', None)
+            gates, _ = orch.delivery_gates(orch.Workspace(root), 'WP-B-01', args)
+            self.assertFalse(next(ok for gate, ok, _ in gates if gate == 'G5'), gates)
+            previous.return_value = ('MERGED', sha)
+            config.write_text(config.read_text().replace('    resources:',
+                              '    deploy_test_mode: owner\n    resources:'))
+            gates, _ = orch.delivery_gates(orch.Workspace(root), 'WP-B-01', args)
+            self.assertFalse(next(ok for gate, ok, _ in gates if gate == 'G5'), gates)
 
     def test_queued_pr_never_becomes_merged_or_starts_deploy(self):
         repo, ws, sha = self.fixture('codex')

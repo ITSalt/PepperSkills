@@ -214,7 +214,7 @@ def prompt_suffix(ws_root, wp, shell=None):
 
 
 def fields(lang, module, wp, slug, wp_path, tag, coordinator, models=None, shell=None):
-    branch = module.repo.branch_prefix + wp.lower() + '-' + slug
+    branch = module.branch_prefix + wp.lower() + '-' + slug
     directory = worktree(module, wp, slug)
     model, effort, reason = streams.choose_model(models, module)
     prompt = (f'[{tag}] TASK {wp}: read {wp_path}. Implement only the package in this worktree, '
