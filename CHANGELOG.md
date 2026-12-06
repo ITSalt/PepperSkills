@@ -1,5 +1,10 @@
 # Changelog
 
+## Pepper Orchestrator 0.16.1 — 2026-12-06, public preview
+
+- Keep the portable skill entrypoint within the Codex CLI 8,000-byte plugin prompt limit. Claude Code loads its full workflow from `references/claude.md`.
+- Check both packaged entrypoints against the limit during the plugin component tests.
+
 ## Pepper Orchestrator 0.16.0 — public preview
 
 - Ask the owner to confirm the full applicable Codex initialization checklist and execution profile.
