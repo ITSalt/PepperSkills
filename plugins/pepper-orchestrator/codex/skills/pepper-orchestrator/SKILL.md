@@ -1,8 +1,8 @@
 ---
 name: pepper-orchestrator
-description: Coordinate local Codex module sessions with explicit automatic or manual continuation, work packages, independent review and verification, and the owner queue across repositories or Git worktrees. Keep state in files; preserve Claude programs and project instructions.
+description: Coordinate local Codex and Claude CLI workers with explicit automatic or manual continuation, work packages, independent review and verification, and the owner queue across repositories or Git worktrees. Keep state in files; preserve Claude programs and project instructions.
 metadata:
-  version: 0.15.0
+  version: 0.16.0
 ---
 
 # Pepper Orchestrator for Codex CLI
@@ -22,14 +22,15 @@ Research packages, partial acceptance, stalled work and the control tick follow 
 
 Modes: `init`, `plan`, `dispatch`, `review`, `verify`, `resume`, `owner`, `decide`,
 `close`, `reopen`, `report`, `deliver`, `release`. Select the mode from the user's intent or arguments.
-Create Codex programs with `init --client codex --sessions local`. For opt-in reuse, automatic dispatch, observation and recovery, follow the autonomy
-section of the Codex workflow; never ask the owner to type /dispatch when enabled.
+For `init`, ask and confirm all applicable questions in the
+[Codex initialization checklist](../../../skills/pepper-orchestrator/references/codex-init.md)
+before running the command. Follow the Codex workflow for automatic dispatch,
+observation and recovery, including the 30-minute self-check.
 Missing `client`
 in existing programs means Claude: use explicit sequential client switching.
 
-Do not use Claude model aliases, `claude` flags, Claude settings files or SendMessage
-for Codex sessions. Independent module sessions are started by the owner. Use native
-subagents only for scoped research, review and verification; they do not replace
-those module sessions. Read both CLAUDE.md and AGENTS.md, including actual case
+Use the selected provider's models and launch options. In autonomous mode
+the coordinator starts approved CLI workers directly. Native subagents are
+available for scoped research and verification. Read both CLAUDE.md and AGENTS.md, including actual case
 variants and nested rules. Never edit another module's files or resolve conflicting
 project instructions silently.

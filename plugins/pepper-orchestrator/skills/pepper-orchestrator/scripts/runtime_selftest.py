@@ -25,6 +25,11 @@ import streams
 HERE = Path(__file__).resolve().parent
 
 
+CODEX_SETUP = ('--confirm-setup', '--continuation', 'manual',
+               '--agent-cli', 'codex', '--implement-cli', 'codex', '--review-cli', 'codex',
+               '--approval-policy', 'on-request', '--sandbox-mode', 'workspace-write')
+
+
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='pepper-runtime-test-')
@@ -74,7 +79,7 @@ class RuntimeTests(unittest.TestCase):
         home = self.root / 'home'
         home.mkdir(); self.git(home, 'init', '-b', 'main')
         ws = home / 'features/test'
-        flags = ['--permission-mode', 'default'] if client == 'claude' else []
+        flags = ['--permission-mode', 'default'] if client == 'claude' else CODEX_SETUP
         self.cli('init', 'test', '--client', client, '--sessions', 'local', '--lang', 'en',
                  '--dir', ws, '--shell', 'bash', '--repo', 'app=' + str(repo), '--area', 'a=app:a/**',
                  '--area', 'b=app:b/**', *flags)
@@ -301,9 +306,39 @@ with state_io.transaction(r):
         self.cli('--workspace', ws, 'session', 'stopped', '--wp', 'WP-A-01', '--evidence', 'owner stopped fixture')
         self.cli('--workspace', ws, 'client', 'switch', '--target', 'codex', '--stopped-evidence', 'fixture')
 
+    def test_codex_init_rejects_missing_answers_and_generates_yolo_roles(self):
+        root = self.root / 'explicit'
+        basic = ('init', 'explicit', '--client', 'codex', '--lang', 'ru', '--dir', root, '--shell', 'bash')
+        self.assertIn('ask the owner', self.cli(*basic, ok=False).stderr)
+        self.assertFalse(root.exists())
+        profile = ('--sessions', 'local', '--confirm-setup', '--continuation', 'auto', '--yolo',
+                   '--agent-cli', 'codex', '--agent-cli', 'claude', '--implement-cli', 'claude',
+                   '--review-cli', 'codex')
+        self.assertIn('complete access profile', self.cli(*basic, *profile, '--sandbox-mode', 'workspace-write',
+                                                          ok=False).stderr)
+        self.assertFalse(root.exists())
+        self.cli(*basic, *profile)
+        workspace = orch.Workspace(root)
+        config = workspace.config['codex']
+        self.assertEqual(config['sandbox_mode'], 'danger-full-access')
+        self.assertEqual(config['approval_policy'], 'never')
+        self.assertEqual(config['agent_cli'], ['codex', 'claude'])
+        self.assertIn('--yolo', codex_adapter.read_flags(workspace, 'orchestrator'))
+        self.assertIn('sandbox_mode = "danger-full-access"',
+                      (root / '.codex/agents/pepper_reviewer.toml').read_text())
+        settings = root / 'orch.yaml'
+        original = settings.read_text().replace('codex:\n', 'codex:\n  models:\n    implement: fixture\n')
+        settings.write_text(original)
+        self.cli('--workspace', root, 'autonomy', 'configure-local', '--evidence', 'owner selected standard mode',
+                 *CODEX_SETUP[1:])
+        workspace = orch.Workspace(root)
+        self.assertEqual(workspace.config['codex']['models'], {'implement': 'fixture'})
+        self.assertIn('sandbox_mode = "read-only"', (root / '.codex/agents/pepper_reviewer.toml').read_text())
+
     def test_interrupted_init_recovers_without_overwriting(self):
         root = self.root / 'new-program'
         code = '''import orch,safe_edit,sys,os
+from runtime_selftest import CODEX_SETUP
 original=safe_edit.create
 calls=0
 def crash(*a,**k):
@@ -311,10 +346,10 @@ def crash(*a,**k):
  original(*a,**k);calls+=1
  if calls==3:os._exit(9)
 safe_edit.create=crash
-orch.main(['init','recovery','--client','codex','--sessions','local','--lang','en','--shell','bash','--dir',sys.argv[1]])'''
+orch.main(['init','recovery','--client','codex','--sessions','local','--lang','en','--shell','bash','--dir',sys.argv[1],*CODEX_SETUP])'''
         p = self.child(code, root); p.communicate(timeout=10)
         self.assertEqual(p.returncode, 9)
-        self.cli('init', 'recovery', '--client', 'codex', '--sessions', 'local', '--lang', 'en', '--shell', 'powershell', '--dir', root)
+        self.cli('init', 'recovery', '--client', 'codex', *CODEX_SETUP, '--sessions', 'local', '--lang', 'en', '--shell', 'powershell', '--dir', root)
         self.assertEqual(orch.Workspace(root).config['shell'], 'powershell')
         self.assertTrue(orch.orchestrator_start(orch.Workspace(root)).splitlines()[1].startswith('& '))
 
