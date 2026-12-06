@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## Pepper Orchestrator 0.18.0 — 2026-12-06, public preview
 
 - Honor whole-repository branch prefixes and full work-package IDs, accept informational gh hints, and report the allocator restore paths for host moves.
 - Schedule optional resources independently, support on-demand shared paths, and advance sequential delivery without a stand after confirmed merge.

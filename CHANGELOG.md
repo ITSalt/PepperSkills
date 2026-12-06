@@ -1,5 +1,11 @@
 # Changelog
 
+## Pepper Orchestrator 0.18.0 — 2026-12-06, public preview
+
+- Coordinate on-demand shared paths and resources, and continue sequential merges after confirmed merge when a test stand is absent.
+- Keep complete package IDs and configured branch prefixes, tolerate informational GitHub CLI hints, and document allocator transfer with reserved IDs intact.
+- Confirm workspace push policy during setup. Add local research worktrees and opt-in tmux launch for Claude Code.
+
 ## Pepper Orchestrator 0.17.0 — 2026-12-06, public preview
 
 - Select any of the 13 orchestration modes directly from the Codex CLI `$pep` picker. The main skill still accepts a mode or a natural-language request.

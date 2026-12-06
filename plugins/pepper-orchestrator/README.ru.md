@@ -8,7 +8,7 @@
 
 > Переиспользование сессий и автоматический dispatch включаются явно. Обычный CLI/manual и Claude Code workflow сохранены; Windows имеет только core/native smoke-покрытие. См. [CHANGELOG](CHANGELOG.md).
 
-> **Preview (0.17.0).** Режимы `init`, `plan`, `dispatch`, `review`, `verify`, `deliver`, `release`, `resume`, `owner`, `decide`,
+> **Preview (0.18.0).** Режимы `init`, `plan`, `dispatch`, `review`, `verify`, `deliver`, `release`, `resume`, `owner`, `decide`,
 > `close`, `reopen`, `report`;
 > потоки в одном репозитории с worktree и замками; облачные сессии; сгенерированные настройки сессий.
 > Форматы и команды могут измениться до 1.0.0.
@@ -28,13 +28,13 @@ PROD и запись в БД остаются за владельцем — в �
 
 ## Codex private owner на Linux/macOS
 
-Скачайте [релиз 0.17.0 preview](https://github.com/ITSalt/PepperSkills/releases/tag/pepper-orchestrator-v0.17.0) и сверьте ZIP с `SHA256SUMS`. Живая приёмка private owner записана для 0.14.0; инструкция private owner описывает этот отдельный режим. По [инструкции private owner](skills/pepper-orchestrator/references/private-owner.ru.md) установите skill вне module worktree, объявите фиксированные coordinator/modules и выполните zero-model preflight перед запуском. Launcher явно запускает собственный App Server; к существующему desktop-чату он не подключается.
+Скачайте [релиз 0.18.0 preview](https://github.com/ITSalt/PepperSkills/releases/tag/pepper-orchestrator-v0.18.0) и сверьте ZIP с `SHA256SUMS`. Живая приёмка private owner записана для 0.14.0; инструкция private owner описывает этот отдельный режим. По [инструкции private owner](skills/pepper-orchestrator/references/private-owner.ru.md) установите skill вне module worktree, объявите фиксированные coordinator/modules и выполните zero-model preflight перед запуском. Launcher явно запускает собственный App Server; к существующему desktop-чату он не подключается.
 
 Git preparation остаётся внутри sandbox модуля. Владелец разрешает точный native запрос через консоль owner; права действуют в пределах turn. Review, merge, deploy и production остаются за владельцем. Перед обновлением работающего owner его нужно остановить и явно мигрировать; `--resume` требует неизменных code/config.
 
 ## Codex CLI в Windows
 
-[Релиз 0.17.0 preview](https://github.com/ITSalt/PepperSkills/releases/tag/pepper-orchestrator-v0.17.0).
+[Релиз 0.18.0 preview](https://github.com/ITSalt/PepperSkills/releases/tag/pepper-orchestrator-v0.18.0).
 Нужны Python 3.12+, Git, GitHub CLI (`gh`) и Codex CLI (проверена версия 0.154.0).
 Установка из PowerShell:
 
@@ -52,7 +52,7 @@ codex plugin list --json
 
 Для обновления: `codex plugin marketplace upgrade pepperskills`, затем
 `codex plugin add pepper-orchestrator@pepperskills`. Перезапустите Codex и проверьте
-версию 0.17.0. Пользовательские настройки сохраняйте. Установка из ZIP и сценарий
+версию 0.18.0. Пользовательские настройки сохраняйте. Установка из ZIP и сценарий
 проверки на вашей машине описаны в [Windows guide](WINDOWS.md).
 
 ## Использование
@@ -75,7 +75,7 @@ codex plugin list --json
 | `/pepper-orchestrator:report [что]` | сообщить о дефекте плагина: обезличенная запись, Issue после вашего «да» |
 | `/pepper-orchestrator:decide <текст>` | решение D-n / допущение A-n / вопрос Q-n или вопрос владельцу P-n |
 
-Версия 0.17.0 — preview (этапы 2a–2e, 3a, 3b, 3e, 3c, 3d). Модуль — весь репозиторий либо раздел или домен одного
+Версия 0.18.0 — preview (этапы 2a–2e, 3a, 3b, 3e, 3c, 3d). Модуль — весь репозиторий либо раздел или домен одного
 репозитория: каждый поток работает в своём worktree (`claude -w`), общие пути и ресурсы держатся
 замками, слияния в один репозиторий идут очередью. `review` на первой сдаче запускает агента-рецензента
 (только чтение, одноразовый клон), на пересдачах читает дифф ревизии. `verify` проверяет стенд и прод по
