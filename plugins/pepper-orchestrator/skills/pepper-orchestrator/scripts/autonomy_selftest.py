@@ -387,6 +387,33 @@ class AutonomyTests(unittest.TestCase):
         self.assertFalse(any(x['kind'] == 'dispatch' for x in plan['actions']))
         self.assertTrue(any('parallel session limit' in str(x) for x in plan['waiting']))
 
+    def test_unrelated_revision_keeps_free_codex_writer_available(self):
+        self.second_stream()
+        self.h.cli('--workspace', self.root, 'set', 'WP-B-02', 'status', 'REVISE')
+        plan = a.next_actions(orch.Workspace(self.root))
+        self.assertIn(('WP-B-02', 'reconcile'), [(x.get('wp'), x['kind']) for x in plan['actions']])
+        self.assertIn(('WP-A-02', 'dispatch'), [(x.get('wp'), x['kind']) for x in plan['actions']])
+        self.assertEqual(self.reserve()['result'], 'assigned')
+        self.assertEqual(self.reserve()['result'], 'blocked')
+
+    def test_wave_ignores_on_demand_resources(self):
+        self.second_stream()
+        config = self.root / 'orch.yaml'
+        config.write_text(config.read_text().replace('    resources: []',
+                          '    resources:\n      - name: test-db\n        mode: on-demand'))
+        ws = orch.Workspace(self.root)
+        for wp in ('WP-A-02', 'WP-B-02'):
+            path = ws.wp_path(ws.wp_rows()[wp]['wp'])
+            text = path.read_text()
+            line = next(item for item in text.splitlines() if item.startswith('| Resources (locks) |'))
+            path.write_text(text.replace(line, '| Resources (locks) | `test-db` |'))
+        _, data = a.registry(ws)
+        for instance in data['instances'].values():
+            instance['confirmation']['configuration'] = a.configuration(ws, instance)
+        a.persist(ws, data)
+        actions = a.next_actions(ws)['actions']
+        self.assertEqual([item['wp'] for item in actions if item['kind'] == 'dispatch'], ['WP-A-02', 'WP-B-02'])
+
     def test_wave_conflicting_shared_locks_not_individually_compatible(self):
         ws = self.second_stream()
         config = self.root / 'orch.yaml'

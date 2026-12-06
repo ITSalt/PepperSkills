@@ -154,6 +154,10 @@ def cmd_id(args):
             seeds['MERGE'] = max([int(x['n']) for x in ws.table(ws.status, 'merge')[2] if x['n'].isdigit()], default=0)
         result = {'scope': scope or '(new program scope on apply)', 'seeds': seeds, 'applied': args.apply,
                   'runtime': str(state_io.runtime_dir()), 'source': str(root)}
+        if scope:
+            db, marker = id_allocator.scope_paths(scope)
+            result['store'] = {'database': str(db), 'registration': str(marker),
+                               'present': db.is_file() and marker.is_file()}
         if args.apply:
             with state_io.transaction(state_io.root_for(binding or root)):
                 # A durable program/repository binding proves that this store was connected previously.

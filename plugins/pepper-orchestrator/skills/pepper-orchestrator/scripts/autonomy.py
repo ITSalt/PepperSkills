@@ -295,7 +295,7 @@ def pr_observation(url):
     r = subprocess.run(['gh', 'pr', 'view', url, '--json',
                         'url,state,headRefOid,mergeCommit,baseRefName,statusCheckRollup'],
                        capture_output=True, text=True, encoding='utf-8', timeout=30)
-    if r.returncode or r.stderr.strip():
+    if r.returncode:
         raise AutonomyError('PR observation failed: ' + (r.stderr.strip() or str(r.returncode)))
     value = json.loads(r.stdout)
     if not isinstance(value, dict) or not value.get('headRefOid') or value.get('state') not in ('OPEN', 'CLOSED', 'MERGED'):
@@ -429,7 +429,7 @@ def active_slots(ws, data, observed):
 
 def wave_conflict(ws, chosen, wp):
     _, module, meta = runtime.api().wp_context(ws, wp)
-    wanted, _ = runtime.api().lock_names(module.repo, meta)
+    wanted = runtime.api().dispatch_lock_names(module, meta)
     for old in chosen:
         _, other, ometa = runtime.api().wp_context(ws, old)
         if module.repo.key != other.repo.key:
@@ -438,8 +438,9 @@ def wave_conflict(ws, chosen, wp):
             return f'conflicts with selected {old} in the same stream/repository'
         if streams.overlap_outside_shared(meta['paths'], ometa['paths'], module.repo.shared_paths):
             return f'paths conflict with selected {old}'
-        names, _ = runtime.api().lock_names(other.repo, ometa)
-        if any(streams.patterns_overlap(a, b) for a in wanted for b in names):
+        names = runtime.api().dispatch_lock_names(other, ometa)
+        if any((a == b if a in module.repo.resources or b in other.repo.resources else
+                streams.patterns_overlap(a, b)) for a in wanted for b in names):
             return f'locks conflict with selected {old}'
     return None
 
@@ -496,8 +497,9 @@ def next_actions(ws, observed=None, now=None):
                     actions.append({'kind': kind, 'wp': wp, 'client': launch.get('client', 'codex'),
                                     'thread_id': launch['thread_id'], 'turn_id': launch['turn_id']})
             continue
-        if is_research:
-            if status in ('READY', 'IN_PROGRESS', 'REVISE') and settings['enabled'] and not ws.closed:
+        module_research = (status == 'READY' and research.module_executor(record) and record['phase'] == 'ready')
+        if is_research and not module_research:
+            if status in ('READY', 'DISPATCHING', 'IN_PROGRESS', 'REVISE') and settings['enabled'] and not ws.closed:
                 missing = [d for d in meta['depends'] if ws.wp_rows().get(d, {}).get('status') not in ('DONE', 'ACCEPTED')]
                 if missing or (status == 'READY' and capacity <= 0):
                     waiting.append({'wp': wp, 'reasons': ['research dependencies or parallel limit', *missing]})
@@ -527,12 +529,17 @@ def next_actions(ws, observed=None, now=None):
             if local_roles(ws) and ws.config.get('continuation') == 'auto':
                 # Explicit provider/model routing applies on each new assignment.
                 available = []
-            available = [k for k in available if k not in used]
+            available = [k for k in available if k not in used and not module_research]
             for key in rejected:
                 fact = observed['sessions'].get(key, {})
                 state = fact.get('thread', {}).get('status', {})
                 if fact.get('error') or state.get('type') in ('active', 'systemError'):
                     problems.append('existing session must be observed/reconciled before another writer: ' + key)
+            if module_research and any(instance.get('module') == module.id and instance.get('wp') == wp and
+                                       instance.get('state') != 'stopped' for instance in data['instances'].values()):
+                problems.append('research already has a registered module writer; reconcile that session')
+            if wp in data.get('tmux_windows', {}):
+                problems.append('this package already has a tmux reservation; reconcile its terminal')
             if problems:
                 waiting.append({'wp': wp, 'reasons': problems, 'sessions': rejected})
                 continue
@@ -596,7 +603,17 @@ def next_actions(ws, observed=None, now=None):
     external = {'prs': observed['prs'], 'sessions': {k: {'error': f.get('error'), 'git': f.get('git'),
                 'thread': {n: f.get('thread', {}).get(n) for n in ('id', 'createdAt', 'model', 'reasoningEffort', 'status', 'turns')}}
                 for k, f in observed['sessions'].items()}}
-    return {'actions': actions, 'waiting': waiting, 'fingerprint': digest([external, actions, waiting]),
+    terminals = {}
+    if is_claude(ws):
+        for wp, record in data.get('tmux_windows', {}).items():
+            terminal = claude_adapter.tmux_window(record)
+            terminals[wp] = {'window': record.get('window'), **terminal}
+            if terminal['state'] == 'reconcile':
+                waiting.append({'wp': wp, 'reasons': [terminal['detail']]})
+            elif terminal['state'] == 'open' and rows.get(wp, {}).get('status') in ('VERIFIED_TEST', 'PROD', 'DONE'):
+                terminals[wp]['owner_close_command'] = 'tmux kill-window -t ' + record['window']
+    return {'actions': actions, 'waiting': waiting, 'tmux_windows': terminals,
+            'fingerprint': digest([external, actions, waiting, terminals]),
             'situation': 'paused' if not settings['enabled'] or ws.closed else 'deadlock' if cycles else
                          'observation_error' if any(w.get('kind') == 'observation_error' for w in waiting) else
                          'actionable' if actions else 'waiting' if waiting else 'quiet',
@@ -1377,7 +1394,7 @@ def launch_local(ws, wp, coordinator, generation, cli=None, model=None, effort=N
     if not action:
         raise AutonomyError('launch blocked; inspect next --json and reconcile existing launches')
     row, module, meta = runtime.api().wp_context(ws, wp)
-    research = meta.get('execution') == 'research'
+    is_research = meta.get('execution') == 'research'
     run = selection(ws, 'implement', meta, cli, model, effort, reason)
     codex_adapter.require_live_policy(ws, coordinator)
     config = ws.config.get('codex') or {}
@@ -1397,20 +1414,17 @@ def launch_local(ws, wp, coordinator, generation, cli=None, model=None, effort=N
         previous = data['launches'].get(wp)
         if bool(previous) != bool(revision) or runtime.state_version(fresh) != plan['state_version'] or data['revision'] != plan['registry_revision']:
             raise AutonomyError('state changed or launch already exists; inspect next --json')
-        if not research:
+        record = data.get('research', {}).get(wp)
+        module_research = is_research and research.module_executor(record)
+        if not is_research or module_research:
             problems, wanted, _, _, _ = runtime.api().dispatch_problems(fresh, wp, revision=bool(revision))
             if problems:
                 raise AutonomyError('; '.join(problems))
             for lock in wanted:
                 if runtime.api().acquire(fresh, module.repo, lock, wp, 'automatic local launch'):
                     raise AutonomyError('lock changed during launch')
-        if research:
-            record = data.get('research', {}).get(wp)
-            tasks = [{'id': request + ':' + criterion, 'criterion': criterion,
-                      'missing_fact': record['contract']['criteria'][criterion]['evidence_standard'],
-                      'decision': record['contract']['decision']} for criterion in record['open']]
-            import research as research_cycle
-            data['research'][wp] = research_cycle.update(fresh, record, 'start', {'id': request, 'tasks': tasks})
+        if is_research:
+            data['research'][wp] = research.start_module(fresh, record, wp, request)
         if previous:
             data.setdefault('retired_launches', []).append(previous)
             key = previous.get('client', 'codex') + ':' + previous['thread_id']
@@ -1425,10 +1439,10 @@ def launch_local(ws, wp, coordinator, generation, cli=None, model=None, effort=N
         runtime.api().cmd_set(argparse.Namespace(workspace=str(ws.root), wp=wp, column='status',
                                                 text='DISPATCHING', quiet=True, evidence='launch ' + request))
     # Preparation failure remains visible and reserved for explicit reconciliation.
-    directory = module.repo.local if research else Path(codex_adapter.prepare(ws, wp))
+    directory = module.repo.local if is_research and not module_research else Path(codex_adapter.prepare(ws, wp))
     prompt = (f'Read {ws.wp_path(row["wp"])} and both project instruction files. '
               f'Assignment {request}. ')
-    if research:
+    if is_research:
         prompt += ('Perform the research package, resume from its saved reports, and return evidence and acceptance results. '
                    'Preserve source scope and honor explicitly authorized testbed operations. The coordinator saves the report and accepts it.')
     else:
@@ -1612,6 +1626,23 @@ def cmd_autonomy(args):
             ws.journal('continuation: ' + args.continuation, evidence=args.evidence)
         print(json.dumps({'continuation': args.continuation, 'running': False,
                           'next': 'claim this coordinator, then enable and inspect next --json' if args.continuation == 'auto' else 'wait for the owner launch command'}))
+        return 0
+    if action == 'reconcile-tmux':
+        if not is_claude(ws) or not args.evidence or not re.fullmatch(r'@\d+', args.window or ''):
+            raise AutonomyError('reconcile-tmux needs Claude, --wp, --window @ID, and owner-checked --evidence')
+        with state_io.transaction(ws.root):
+            _, data = registry(ws)
+            owner(data, args.coordinator, args.generation)
+            record = data.get('tmux_windows', {}).get(args.wp)
+            if not record or record.get('window'):
+                raise AutonomyError('no unresolved tmux reservation for this package')
+            confirmed = {**record, 'window': args.window}
+            if claude_adapter.tmux_window(confirmed)['state'] != 'open':
+                raise AutonomyError('the window is unobservable on the originally reserved tmux server/session')
+            data['tmux_windows'][args.wp] = confirmed
+            persist(ws, data)
+            ws.journal(f'{args.wp}: reconciled tmux window {args.window}', wp=args.wp, evidence=args.evidence)
+        print(f'{args.wp}: tmux window {args.window} recorded')
         return 0
     if action == 'reconcile-launch':
         print(json.dumps(reconcile_launch(ws, args.wp, args.coordinator, args.generation, args.evidence, args.role), ensure_ascii=False, indent=2))
@@ -1956,14 +1987,14 @@ def add_parsers(sub, common):
     p = sub.add_parser('next', parents=[common], help='read-only deterministic lifecycle actions and compatible dispatch wave')
     p.add_argument('--json', action='store_true'); p.set_defaults(func=cmd_next)
     p = sub.add_parser('autonomy', parents=[common], help='opt-in Codex/Claude coordinator ownership and local observation')
-    p.add_argument('action', choices=('status', 'configure', 'configure-local', 'launch', 'review', 'result', 'self-check', 'reconcile-launch', 'claim', 'recover', 'release', 'enable', 'pause', 'resume', 'watch', 'consume'))
+    p.add_argument('action', choices=('status', 'configure', 'configure-local', 'launch', 'review', 'result', 'self-check', 'reconcile-launch', 'reconcile-tmux', 'claim', 'recover', 'release', 'enable', 'pause', 'resume', 'watch', 'consume'))
     p.add_argument('--coordinator'); p.add_argument('--generation', type=int); p.add_argument('--pid', type=int)
     p.add_argument('--continuation', choices=('auto', 'manual')); p.add_argument('--wp')
     p.add_argument('--evidence'); p.add_argument('--previous-stopped')
     p.add_argument('--session-reuse', choices=('auto', 'ask', 'never'))
     p.add_argument('--max-parallel-sessions', type=int); p.add_argument('--interval-seconds', type=int)
     p.add_argument('--stall-minutes', type=int, help='no executor activity for this long raises a stalled action (default 45)')
-    p.add_argument('--signal'); p.add_argument('--token')
+    p.add_argument('--signal'); p.add_argument('--token'); p.add_argument('--window')
     p.add_argument('--cli', choices=('codex', 'claude')); p.add_argument('--model'); p.add_argument('--effort')
     p.add_argument('--reason'); p.add_argument('--role', choices=('implement', 'review'), default='implement')
     p.add_argument('--head'); p.add_argument('--since'); p.add_argument('--revision-file'); p.add_argument('--report-file')

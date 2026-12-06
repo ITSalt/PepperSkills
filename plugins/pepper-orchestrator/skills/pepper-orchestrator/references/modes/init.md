@@ -43,6 +43,16 @@ these shared questions to the Codex launch and approval options.
    sessions" -> accept (user settings, all their sessions). Without `crossSessionInbound: accept`,
    messages between sessions of different permission classes (bypass against auto, acceptEdits,
    dontAsk, default) wait for approval in the receiver's window and are dropped after 5 minutes.
+3c. **Confirm continuation and workspace push.** Ask whether local Claude
+    should continue automatically after plan approval or wait for the owner.
+    Ask who pushes workspace milestones and which Git remote to use. Pass
+    `--confirm-setup --workspace-push owner|orchestrator` and the local
+    `--continuation auto|manual` choice. Pass `--workspace-remote NAME` when
+    a remote was selected. For automatic pushes from a separate workspace, the
+    containing Git repository needs the named remote before init. In-repo
+    workspaces use the deploy-checked origin. If the owner pushes, give them the
+    push step when dispatch requires a published package.
+
 4. **Find the modules.** From the request and a read-only look around:
    - **Whole repositories** (0.1.0 form): one module per repository, `--module id=PATH[@BASE]`.
    - **One repository with several streams** (monorepo, or areas and domains of one product):
@@ -70,7 +80,8 @@ these shared questions to the Codex launch and approval options.
 6. **Workspace inside a module repository?** Use `--in-repo <repo-id>` from a checkout or clone of
    that repository (a local one, or the orchestrator's cloud session): it switches to
    `orch/<program>`, finds a directory every push workflow ignores (`paths-ignore`, branch
-   filters) and puts the workspace there, and turns on `push_after_milestone`. The session kind
+   filters) and puts the workspace there. The confirmed push choice sets
+   `push_after_milestone`. The session kind
    comes from `--sessions` as for any `init`: local streams (`claude -w`) and cloud modules are
    both supported. The check reads the workflows of the
    ref that will be pushed (`origin/orch/<program>` if it exists, else `origin/<base>`), never

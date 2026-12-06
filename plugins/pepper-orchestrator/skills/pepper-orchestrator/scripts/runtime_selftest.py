@@ -25,7 +25,7 @@ import streams
 HERE = Path(__file__).resolve().parent
 
 
-CODEX_SETUP = ('--confirm-setup', '--continuation', 'manual',
+CODEX_SETUP = ('--confirm-setup', '--workspace-push', 'owner', '--continuation', 'manual',
                '--agent-cli', 'codex', '--implement-cli', 'codex', '--review-cli', 'codex',
                '--approval-policy', 'on-request', '--sandbox-mode', 'workspace-write')
 
@@ -311,7 +311,7 @@ with state_io.transaction(r):
         basic = ('init', 'explicit', '--client', 'codex', '--lang', 'ru', '--dir', root, '--shell', 'bash')
         self.assertIn('ask the owner', self.cli(*basic, ok=False).stderr)
         self.assertFalse(root.exists())
-        profile = ('--sessions', 'local', '--confirm-setup', '--continuation', 'auto', '--yolo',
+        profile = ('--sessions', 'local', '--confirm-setup', '--workspace-push', 'owner', '--continuation', 'auto', '--yolo',
                    '--agent-cli', 'codex', '--agent-cli', 'claude', '--implement-cli', 'claude',
                    '--review-cli', 'codex')
         self.assertIn('complete access profile', self.cli(*basic, *profile, '--sandbox-mode', 'workspace-write',
@@ -330,10 +330,97 @@ with state_io.transaction(r):
         original = settings.read_text().replace('codex:\n', 'codex:\n  models:\n    implement: fixture\n')
         settings.write_text(original)
         self.cli('--workspace', root, 'autonomy', 'configure-local', '--evidence', 'owner selected standard mode',
-                 *CODEX_SETUP[1:])
+                 *CODEX_SETUP[3:])
         workspace = orch.Workspace(root)
         self.assertEqual(workspace.config['codex']['models'], {'implement': 'fixture'})
         self.assertIn('sandbox_mode = "read-only"', (root / '.codex/agents/pepper_reviewer.toml').read_text())
+
+    def test_numeric_package_id_and_implicit_branch_prefix(self):
+        repo, root = self.fixture('codex')
+        standalone = self.root / 'standalone'
+        self.git(self.root, 'clone', repo, standalone)
+        config = root / 'orch.yaml'
+        config.write_text(config.read_text().replace('modules:\n', 'modules:\n' +
+                          f'  - id: area-01\n    repo: {standalone}\n    branch_prefix: feature/\n', 1))
+        self.cli('--workspace', root, 'new-wp', 'area-01', '02-check')
+        workspace = orch.Workspace(root)
+        self.assertEqual(orch.wp_context(workspace, 'WP-AREA-01-01')[2]['branch'],
+                         'feature/wp-area-01-01-02-check')
+        self.cli('--workspace', root, 'lint')
+        self.git(root, 'config', 'user.name', 'Fixture')
+        self.git(root, 'config', 'user.email', 'fixture@example.invalid')
+        self.cli('--workspace', root, 'commit', 'numeric package')
+        self.assertIn('WP-AREA-01-01-02-check.md', self.git(root, 'ls-files'))
+
+    def test_confirmed_workspace_push_uses_named_local_remote(self):
+        parent = self.root / 'home'
+        parent.mkdir()
+        self.git(parent, 'init', '-b', 'main')
+        remote = self.root / 'mirror.git'
+        self.git(self.root, 'init', '--bare', remote)
+        self.git(parent, 'remote', 'add', 'mirror', remote)
+        self.git(parent, 'config', 'user.name', 'Fixture')
+        self.git(parent, 'config', 'user.email', 'fixture@example.invalid')
+        root = parent / 'program'
+        args = ('init', 'program', '--client', 'codex', '--sessions', 'local', '--lang', 'en',
+                '--shell', 'bash', '--dir', root, '--confirm-setup', *CODEX_SETUP[3:])
+        self.assertIn('--workspace-push', self.cli(*args, ok=False).stderr)
+        self.assertIn('--workspace-remote', self.cli(*args, '--workspace-push', 'orchestrator', ok=False).stderr)
+        self.assertFalse(root.exists())
+        self.cli(*args, '--workspace-push', 'orchestrator', '--workspace-remote', 'mirror')
+        self.cli('--workspace', root, 'commit', 'initial workspace')
+        self.assertEqual(self.git(parent, 'rev-parse', 'HEAD'), self.git(remote, 'rev-parse', 'refs/heads/main'))
+
+    def test_on_demand_path_review_records_exact_revision(self):
+        repo, root = self.fixture('codex')
+        config = root / 'orch.yaml'
+        config.write_text(config.read_text().replace('    shared_paths: []',
+                          '    shared_paths:\n      - path: docs/**\n        mode: on-demand'))
+        for module in ('a', 'b'):
+            self.cli('--workspace', root, 'new-wp', module, 'docs')
+            wp = f'WP-{module.upper()}-01'
+            ws = orch.Workspace(root)
+            card = ws.wp_path(ws.wp_rows()[wp]['wp'])
+            line = next(item for item in card.read_text().splitlines() if item.startswith('| Shared paths touched |'))
+            card.write_text(card.read_text().replace(line, '| Shared paths touched | '+chr(96)+'docs/**'+chr(96)+' |'))
+            self.cli('--workspace', root, 'set', wp, 'status', 'READY')
+            self.assertNotIn('docs/**', orch.dispatch_problems(orch.Workspace(root), wp)[1])
+        self.cli('--workspace', root, 'set', 'WP-A-01', 'status', 'IN_PROGRESS')
+        self.cli('--workspace', root, 'lock', 'acquire', 'docs/**', '--wp', 'WP-A-01')
+        self.cli('--workspace', root, 'lock', 'acquire', 'docs/**', '--wp', 'WP-B-01', ok=False)
+        writer = self.root / 'writer'
+        self.git(repo, 'worktree', 'add', '-b', 'docs-fixture', writer, 'main')
+        (writer / 'docs').mkdir()
+        doc = writer / 'docs' / 'new.md'
+        doc.write_text('first version')
+        self.git(writer, 'add', '.')
+        self.git(writer, 'commit', '-m', 'add shared document')
+        first = self.git(writer, 'rev-parse', 'HEAD')
+        review = ('--workspace', root, 'review-start', 'WP-A-01', '--no-fetch', '--json', '--ref')
+        self.assertFalse(json.loads(self.cli(*review, first).stdout)['findings'])
+        self.cli('--workspace', root, 'lock', 'acquire', 'docs/**', '--wp', 'WP-B-01')
+        self.assertFalse(json.loads(self.cli(*review, first, '--round', '2').stdout)['findings'])
+        doc.write_text('updated without lock')
+        self.git(writer, 'commit', '-am', 'change shared document')
+        result = json.loads(self.cli(*review, self.git(writer, 'rev-parse', 'HEAD'), '--round', '3').stdout)
+        self.assertTrue(any('changed without the lock' in item['finding'] for item in result['findings']))
+
+    def test_allocator_copy_preserves_unpublished_reservations(self):
+        import shutil
+        _, root = self.fixture('codex')
+        scope = orch.Workspace(root).config['numbering']['scope']
+        original = id_allocator.reserve(scope, 'R', 'unpublished', 3)
+        database, _ = id_allocator.scope_paths(scope)
+        with patch.dict(os.environ, {'ORCH_RUNTIME_DIR': str(self.root / 'destination')}):
+            migrate = ('--workspace', root, 'id', 'migrate', '--scope', 'program')
+            preview = json.loads(self.cli(*migrate).stdout)
+            self.assertFalse(preview['store']['present'])
+            self.assertIn('restore the original scope directory', self.cli(*migrate, '--apply', ok=False).stderr)
+            destination = id_allocator.scope_paths(scope)[0].parent
+            shutil.copytree(database.parent, destination)
+            self.cli(*migrate, '--apply')
+            self.assertEqual(id_allocator.reserve(scope, 'R', 'unpublished', 3), original)
+            self.assertEqual(id_allocator.reserve(scope, 'R', 'next')['first'], original['first'] + 3)
 
     def test_interrupted_init_recovers_without_overwriting(self):
         root = self.root / 'new-program'

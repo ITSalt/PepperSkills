@@ -425,7 +425,18 @@ class Repo:
         # worktree_setup is written for session worktrees and is never reused for clones.
         self.review_setup = as_list(data.get('review_setup'))
         self.merge_policy = str(data.get('merge_policy') or 'free')
-        self.shared_paths = as_list(data.get('shared_paths'))
+        self.shared_paths, self.path_modes, self.path_errors = [], {}, []
+        shared = data.get('shared_paths')
+        for item in shared if isinstance(shared, list) else as_list(shared):
+            path, mode = (item.get('path'), item.get('mode', 'package')) if isinstance(item, dict) else (item, 'package')
+            if not isinstance(path, str) or not path or mode not in ('package', 'on-demand'):
+                self.path_errors.append(f'invalid shared path {item}: use a path or {{path, mode: on-demand}}')
+                continue
+            if path in self.path_modes and self.path_modes[path] != mode:
+                self.path_errors.append(f'shared path {path} has conflicting modes')
+                mode = 'package'
+            self.shared_paths.append(path)
+            self.path_modes[path] = mode
         # Resources: a name (mode package: held from dispatch to merge or verification) or
         # {name, mode: on-demand} (taken on a LOCK message, given back on UNLOCK or READY).
         self.resources, self.resource_modes, self.resource_errors, self.sequences = [], {}, [], {}
@@ -458,8 +469,13 @@ class Repo:
         self.implicit = implicit
         self.raw = data
 
+    def on_demand_path(self, name):
+        paths = [p for p in self.shared_paths if self.path_modes[p] == 'on-demand']
+        return (name not in self.resources and bool(paths) and covered(name, paths) and
+                not any(patterns_overlap(name, p) for p in self.shared_paths if self.path_modes[p] == 'package'))
+
     def on_demand(self, name):
-        return self.resource_modes.get(name) == 'on-demand'
+        return self.resource_modes.get(name) == 'on-demand' or self.on_demand_path(name)
 
     @property
     def key(self):
@@ -492,6 +508,11 @@ class Module:
                             'allowed': as_list(methodology.get('allowed')),
                             'forbidden': as_list(methodology.get('forbidden'))}
         self.raw = data
+
+    @property
+    def branch_prefix(self):
+        override = self.raw.get('branch_prefix') if self.repo.implicit else None
+        return str(override or self.repo.branch_prefix)
 
     @property
     def worktree_mode(self):
@@ -533,7 +554,7 @@ def resolve(config, base_dir=None):
                 expand_braces(pattern)
             except StreamError as error:
                 errors.append(f'orch.yaml: repo {repo.id}: {error}')
-        errors.extend(f'orch.yaml: repo {repo.id}: {e}' for e in repo.resource_errors)
+        errors.extend(f'orch.yaml: repo {repo.id}: {e}' for e in repo.resource_errors + repo.path_errors)
         repos[repo.id] = repo
     implicit = {}
     for data in config.get('modules') or []:
@@ -1164,7 +1185,7 @@ def wp_fields(lang, module, wp, slug, wp_path, tag, coord, workspace=None, model
     package from its branch)."""
     t = TEXT[lang]
     repo = module.repo
-    branch = f'{repo.branch_prefix}{wp.lower()}-{slug}'
+    branch = f'{module.branch_prefix}{wp.lower()}-{slug}'
     remote = has_remote(repo)
     bref = f'origin/{repo.base}' if remote else repo.base
     name = f'{wp.lower()}-{slug}'

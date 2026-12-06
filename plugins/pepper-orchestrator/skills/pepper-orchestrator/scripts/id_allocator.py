@@ -37,7 +37,8 @@ def connect(scope, initialize=False):
     if marker.exists() and not db.is_file():
         raise AllocationError(f'allocator missing for {scope}; restore {db}; never reset issued numbers')
     if not marker.exists() and not initialize:
-        raise AllocationError(f'allocator not registered: {scope}; run id migrate first')
+        raise AllocationError(f'allocator not registered: {scope}; for an existing binding, restore the original '
+                              f'scope directory (including ids.sqlite3 and registered.json) to {db.parent}')
     if initialize:
         db.parent.mkdir(parents=True, exist_ok=True)
     con = None

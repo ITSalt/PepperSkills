@@ -71,7 +71,7 @@ def main():
             run(['git', '-C', str(repo), 'commit', '-m', 'fixture'])
             ws = root / 'coordinator'
             script = str(skill / 'scripts/orch.py')
-            run([sys.executable, script, 'init', 'windows', '--client', 'codex', '--confirm-setup', '--continuation', 'manual',
+            run([sys.executable, script, 'init', 'windows', '--client', 'codex', '--confirm-setup', '--workspace-push', 'owner', '--continuation', 'manual',
                  '--agent-cli', 'codex', '--implement-cli', 'codex', '--review-cli', 'codex',
                  '--approval-policy', 'on-request', '--sandbox-mode', 'workspace-write', '--lang', 'ru',
                  '--sessions', 'local', '--shell', 'powershell', '--repo', 'app=' + str(repo),

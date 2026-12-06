@@ -12,6 +12,14 @@ Mark research packages with `| Execution | research |` in their first metadata t
 including older programs whose prose already defines research. Research dependencies are
 accepted reports (ACCEPTED or DONE).
 
+Include `"executor": "module"` in the contract when a local research session
+needs to work in its module repository. The scheduler uses normal worktree
+and lock checks and opens the first collection with the launch reservation.
+Claude uses `dispatch --owner-launch` for a separate terminal or its authorized
+tmux target. A correction should return to the same module session after the
+coordinator records wave two with `research start`. Record the returned
+evidence with `research result`. Existing contracts default to the coordinator.
+
 Every research package has one question, the reader's decision, one primary artifact and at
 most 8 criteria, each with the evidence that is sufficient and whether an unknown is allowed.
 Each requirement has one owning WP. Corpus, oracle, baseline and experiment preparation budgets

@@ -103,6 +103,26 @@ class ContinuationTests(unittest.TestCase):
                                       'turns': [{'id': 'research-turn', 'status': 'completed'}]}}
         self.assertIn('review_research', [x['kind'] for x in a.next_actions(orch.Workspace(self.root))['actions']])
 
+    def test_module_research_uses_isolated_worktree(self):
+        self.research()
+        wp = 'WP-A-02'
+        _, data = a.registry(self.ws)
+        data['research'][wp]['contract']['executor'] = 'module'
+        a.persist(self.ws, data)
+        self.h.cli('--workspace', self.root, 'settings', 'all')
+        plan = a.next_actions(self.ws)
+        self.assertIn((wp, 'launch'), [(item.get('wp'), item['kind']) for item in plan['actions']])
+        with patch.object(a, 'spawn_run', return_value={'result': 'started'}) as spawn:
+            self.assertEqual(a.launch_local(self.ws, wp, 'coord', 1, 'codex', 'gpt-fixture', 'high',
+                                            'module research fixture')['result'], 'started')
+        worktree = spawn.call_args.args[5]
+        self.assertNotEqual(worktree, self.fixture.repo)
+        self.assertTrue((worktree / '.git').is_file())
+        cycle = a.registry(self.ws)[1]['research'][wp]
+        self.assertEqual((cycle['phase'], cycle['round']), ('collecting', 1))
+        self.assertFalse(any(item.get('wp') == wp and item['kind'] == 'launch'
+                             for item in a.next_actions(orch.Workspace(self.root))['actions']))
+
     def test_failed_start_keeps_reservation(self):
         self.research()
         with patch.object(transport, 'server') as server:
