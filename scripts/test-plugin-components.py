@@ -98,9 +98,12 @@ def test_real_plugins():
 
 def test_orchestrator_modes():
     skill = ROOT / 'plugins/pepper-orchestrator/skills/pepper-orchestrator'
-    text = (skill / 'SKILL.md').read_text(encoding='utf-8')
-    modes = re.findall(r'^\| `(\w+)[^`]*` \| [^|]+ \| \[references/modes/(\w+)\.md\]', text, re.M)
-    assert modes, 'mode table not found in SKILL.md'
+    entry = (skill / 'SKILL.md').read_text(encoding='utf-8')
+    for client in ('codex', 'claude'):
+        assert f'(references/{client}.md)' in entry, f'missing {client} workflow route'
+    text = (skill / 'references/claude.md').read_text(encoding='utf-8')
+    modes = re.findall(r'^\| `(\w+)[^`]*` \| [^|]+ \| \[modes/(\w+)\.md\]', text, re.M)
+    assert modes, 'mode table not found in Claude workflow'
     for mode, target in modes:
         assert mode == target, (mode, target)
         assert (skill / 'references/modes' / f'{mode}.md').is_file(), mode
@@ -134,6 +137,12 @@ def test_codex_orchestrator_bundle():
         manifest = json.loads(zf.read('pepper-orchestrator/.codex-plugin/plugin.json'))
         assert manifest['skills'] == './codex/skills/'
         base = 'pepper-orchestrator/codex/skills/pepper-orchestrator/'
+        portable = 'pepper-orchestrator/skills/pepper-orchestrator/'
+        for prefix in (portable, base):
+            # Codex CLI 0.172.0 truncates plugin skill prompts at 8,000 UTF-8 bytes.
+            assert len(zf.read(prefix + 'SKILL.md')) <= 8000, prefix
+        assert zf.read(portable + 'SKILL.md') == (canonical / 'SKILL.md').read_bytes()
+        assert zf.read(portable + 'references/claude.md') == (canonical / 'references/claude.md').read_bytes()
         adapter = zf.read(base + 'SKILL.md').decode()
         assert '../../../' not in adapter and 'references/codex.md' in adapter
         assert 'Codex CLI' in adapter and 'version: ' + version in adapter
