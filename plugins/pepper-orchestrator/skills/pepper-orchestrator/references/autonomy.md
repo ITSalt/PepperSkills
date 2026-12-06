@@ -205,6 +205,15 @@ without model/permission overrides. Unknown completion blocks reuse until checke
 and explicitly reconfirmed with attach. Never send literal `/compact` as proof,
 never automate `/clear`; prepare a new owner-launched session if context is unsafe.
 
+Ordinary wakeups are keyed on coordinator actions and observation errors. Worker
+turn history, unrelated Git progress and PR check timestamps do not bypass
+`interval_seconds`. A changed action, delivery-relevant PR fact or observation
+error can wake the coordinator on the next poll. Owner-only reminders use six
+times the interval. The last notification key and reminder deadline survive
+watcher restarts. An upgrade from legacy watcher state can emit one early signal
+when its saved observation fingerprint has changed. Codex's independent
+30-minute self-check can share a signal with a due reminder.
+
 Watcher signals contain a stable ID. The coordinator runs the provided
 `autonomy consume --signal ID --coordinator THREAD --generation N` before acting.
 It checks current pause/closed state; a stale signal grants no authority. Busy
