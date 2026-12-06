@@ -41,8 +41,11 @@ def main():
                 loaded = api.call('skills/list', {'cwds': [str(Path.cwd())], 'forceReload': True})
                 matches = [s for item in loaded['data'] for s in item['skills']
                            if s.get('pluginId') == args.expected_plugin]
-                assert len(matches) == 1, loaded
-                entrypoint = Path(matches[0]['path'])
+                expected = {'pepper-orchestrator', 'init', 'plan', 'dispatch', 'review', 'verify',
+                            'deliver', 'release', 'resume', 'owner', 'decide', 'close', 'reopen', 'report'}
+                entries = {Path(skill['path']).parent.name: Path(skill['path']) for skill in matches}
+                assert set(entries) == expected and len(matches) == len(expected), sorted(entries)
+                entrypoint = entries['pepper-orchestrator']
                 text = entrypoint.read_text(encoding='utf-8')
                 if 'Pepper Orchestrator for Codex CLI' not in text:
                     # Portable root plugin.json owns fixed skills/ discovery;

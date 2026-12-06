@@ -4,6 +4,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="${PYTHON:-python3}"
 export PYTHONDONTWRITEBYTECODE=1
+"$PYTHON" "$REPO_ROOT/scripts/sync-orchestrator-modes.py" --check
 "$PYTHON" "$REPO_ROOT/scripts/sync-skill-versions.py" --check
 "$PYTHON" "$REPO_ROOT/scripts/sync-plugin-manifests.py" --check
 "$PYTHON" "$REPO_ROOT/scripts/sync-plugin-metadata.py" --check

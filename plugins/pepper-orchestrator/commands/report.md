@@ -1,6 +1,6 @@
 ---
 description: Report a defect of the plugin itself - anonymized record, Issue in ITSalt/PepperSkills after the owner's yes
-argument-hint: [short description of the defect]
+argument-hint: "[short description of the defect]"
 ---
 
 Invoke the `pepper-orchestrator:pepper-orchestrator` skill with the arguments
