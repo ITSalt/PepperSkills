@@ -146,6 +146,16 @@ def stand_plan(module):
     return mode, command, workflows
 
 
+def valid_ci_exception(rule, decisions):
+    if not isinstance(rule, dict) or set(rule) != {'name', 'source', 'decision'}:
+        return False
+    name, source, decision = rule['name'], rule['source'], rule['decision']
+    return (isinstance(name, str) and bool(name) and
+            isinstance(source, str) and
+            re.fullmatch(r'(?:app:[A-Za-z0-9_.-]+|status:[A-Za-z0-9_.-]+(?:\[bot\])?)', source) is not None and
+            isinstance(decision, str) and re.fullmatch(r'D-\d+', decision) is not None and decision in decisions)
+
+
 def errors(config, decision_ids):
     """lint errors of the delivery block and repository delivery settings."""
     found = []
@@ -189,10 +199,8 @@ def errors(config, decision_ids):
             if item.get('deploy_test_mode') not in (None, 'command', 'workflow', 'automatic', 'owner'):
                 found.append(f'orch.yaml: {kind} {item.get("id")}: invalid deploy_test_mode')
             exceptions = item.get('nonblocking_checks')
-            if exceptions is not None and (not isinstance(exceptions, list) or any(not isinstance(e, dict) or
-                    set(e) != {'name', 'source', 'decision'} or not isinstance(e['name'], str) or not e['name'] or
-                    not re.fullmatch(r'D-\d+', str(e['decision'])) or e['decision'] not in decision_ids or not isinstance(e['source'], str) or
-                    not re.fullmatch(r'(app|status):[A-Za-z0-9_.-]+', e['source']) for e in exceptions)):
+            if exceptions is not None and (not isinstance(exceptions, list) or
+                    not all(valid_ci_exception(rule, decision_ids) for rule in exceptions)):
                 found.append(f'orch.yaml: {kind} {item.get("id")}: nonblocking_checks needs exact name, source and recorded decision')
             method = item.get('merge_method')
             if method is not None and method not in MERGE_METHODS:
@@ -304,9 +312,7 @@ def pr_checks(repo_name, number, exceptions=None, decisions=()):
     ignored = []
     if exceptions:
         try:
-            if not isinstance(exceptions, list) or any(not isinstance(e, dict) or
-                    set(e) != {'name', 'source', 'decision'} or not re.fullmatch(r'D-\d+', str(e['decision'])) or e['decision'] not in decisions or
-                    not e['name'] or not re.fullmatch(r'(app|status):[A-Za-z0-9_.-]+', e['source']) for e in exceptions):
+            if not isinstance(exceptions, list) or not all(valid_ci_exception(rule, decisions) for rule in exceptions):
                 raise DeliveryError('nonblocking_checks needs exact name, app:<slug>|status:<login>, recorded decision')
             required = subprocess.run(['gh', 'pr', 'checks', str(number), '--repo', repo_name, '--required',
                                        '--json', 'name,bucket'], encoding='utf-8', errors='replace', capture_output=True)

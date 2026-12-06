@@ -1,5 +1,10 @@
 # Changelog
 
+## Pepper Orchestrator 0.17.0 — 2026-12-06, public preview
+
+- Select any of the 13 orchestration modes directly from the Codex CLI `$pep` picker. The main skill still accepts a mode or a natural-language request.
+- Match optional GitHub commit statuses from bot accounts by exact `creator.login`, including its literal `[bot]` suffix, in configuration lint and delivery checks (#59).
+
 ## Pepper Orchestrator 0.16.1 — 2026-12-06, public preview
 
 - Keep the portable skill entrypoint within the Codex CLI 8,000-byte plugin prompt limit. Claude Code loads its full workflow from `references/claude.md`.

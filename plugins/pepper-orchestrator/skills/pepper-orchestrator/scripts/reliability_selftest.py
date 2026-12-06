@@ -74,6 +74,37 @@ class ReliabilityTests(unittest.TestCase):
                 ok, detail = delivery.pr_checks('example/repo', 1, rule, {'D-1'})
                 self.assertFalse(ok, detail)
 
+    def test_commit_status_bot_identity(self):
+        rule = {'name': 'Preview', 'source': 'status:example-ci[bot]', 'decision': 'D-1'}
+        config = {'delivery': {}, 'modules': [{'id': 'example', 'nonblocking_checks': [rule]}]}
+        def lint(source):
+            rule['source'] = source
+            return delivery.errors(config, {'D-1'})
+        for source in ('status:example-ci', 'status:example-ci[bot]', 'app:example-ci'):
+            self.assertEqual(lint(source), [], source)
+        for source in ('status:[bot]', 'status:example[other]', 'status:example[bot]x',
+                       'status:example[bot][bot]', 'app:example[bot]', 'status:example*', None):
+            self.assertTrue(lint(source), source)
+        rule['source'] = 'status:example-ci[bot]'
+        checks = subprocess.CompletedProcess([], 1, '[{"name":"Preview","bucket":"fail"}]', '')
+        no_required = subprocess.CompletedProcess([], 0, '[]', '')
+        for logins, required, passes in [
+                (['example-ci[bot]'], no_required, True),
+                (['example-ci'], no_required, False),
+                (['example-ci[bot]', 'other'], no_required, False),
+                (['example-ci[bot]'], checks, False)]:
+            statuses = [{'context': 'Preview', 'creator': {'login': login}} for login in logins]
+            with self.subTest(logins=logins, required=required), patch.object(
+                    delivery.subprocess, 'run', side_effect=[checks, required]), patch.object(
+                    delivery, 'pr_facts', return_value={'headRefOid': 'a' * 40}), patch.object(
+                    delivery, 'gh_json', side_effect=[{'check_runs': []}, statuses]):
+                ok, detail = delivery.pr_checks('example/repo', 1, [rule], {'D-1'})
+                self.assertEqual(ok, passes, detail)
+                if passes:
+                    self.assertIn('status:example-ci[bot]', detail)
+        self.assertTrue(delivery.errors(config, set()))
+        self.assertFalse(self.checks(1, checks.stdout, exceptions=[rule], decisions=set())[0])
+
     def fixture(self, client='claude'):
         repo, ws = self.h.fixture(client)
         self.h.cli('--workspace', ws, 'new-wp', 'a', 'work')

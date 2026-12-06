@@ -141,6 +141,21 @@ def test_codex_orchestrator_bundle():
         for prefix in (portable, base):
             # Codex CLI 0.172.0 truncates plugin skill prompts at 8,000 UTF-8 bytes.
             assert len(zf.read(prefix + 'SKILL.md')) <= 8000, prefix
+        commands = {p.stem for p in (plugin / 'commands').glob('*.md')}
+        assert len(commands) == 13
+        for skill_root in ('skills', 'codex/skills'):
+            prefix = f'{plugin.name}/{skill_root}/'
+            entries = {path[len(prefix):].split('/')[0] for path in names
+                       if path.startswith(prefix) and path[len(prefix):].count('/') == 1
+                       and path.endswith('/SKILL.md')}
+            assert entries == commands | {plugin.name}, (skill_root, entries)
+            for mode in commands:
+                skill = prefix + mode + '/'
+                data = zf.read(skill + 'SKILL.md')
+                assert len(data) <= 8000
+                assert f'name: {mode}\n' in data.decode() and f'`{mode}` mode' in data.decode()
+                assert '(../pepper-orchestrator/SKILL.md)' in data.decode()
+                assert zf.read(skill + 'agents/openai.yaml') == b'policy:\n  allow_implicit_invocation: false\n'
         assert zf.read(portable + 'SKILL.md') == (canonical / 'SKILL.md').read_bytes()
         assert zf.read(portable + 'references/claude.md') == (canonical / 'references/claude.md').read_bytes()
         adapter = zf.read(base + 'SKILL.md').decode()
