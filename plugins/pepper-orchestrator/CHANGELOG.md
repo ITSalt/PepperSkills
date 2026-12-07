@@ -1,5 +1,9 @@
 # Changelog
 
+## Pepper Orchestrator 0.18.1 — 2026-12-07, public preview
+
+- Coalesce AUTONOMY wakeups by coordinator work and observation errors, preserving reminder deadlines across watcher restarts. Worker progress and PR check timestamps no longer trigger repeated early signals (#62). New work and the independent 30-minute self-check retain prompt delivery.
+
 ## Pepper Orchestrator 0.18.0 — 2026-12-06, public preview
 
 - Honor whole-repository branch prefixes and full work-package IDs, accept informational gh hints, and report the allocator restore paths for host moves.

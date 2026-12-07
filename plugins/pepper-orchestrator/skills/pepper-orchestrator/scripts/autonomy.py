@@ -983,6 +983,25 @@ def write_watch(ws, value):
     state_io.atomic(watch_path(ws), (json.dumps(value, ensure_ascii=False, indent=2) + '\n').encode())
 
 
+def notification_key(plan):
+    """Identify coordinator work independently of unrelated worker observations."""
+    actions = []
+    for action in plan['actions']:
+        action = dict(action)
+        pr = action.get('pr')
+        if pr:
+            # GitHub check timestamps/URLs change without changing a delivery decision.
+            checks = [{k: check[k] for k in ('__typename', 'name', 'context', 'status',
+                       'conclusion', 'state', 'workflowName') if k in check}
+                      for check in pr.get('statusCheckRollup') or []]
+            action['pr'] = {k: pr[k] for k in ('url', 'state', 'headRefOid', 'mergeCommit',
+                           'baseRefName', 'error') if k in pr}
+            action['pr']['statusCheckRollup'] = sorted(checks, key=digest)
+        actions.append(action)
+    errors = [item for item in plan['waiting'] if item.get('kind') == 'observation_error']
+    return digest([sorted(actions, key=digest), sorted(errors, key=digest)])
+
+
 def watch_tick(ws, state, clock=None):
     now = time.time() if clock is None else clock
     _, data = registry(ws)
@@ -997,6 +1016,10 @@ def watch_tick(ws, state, clock=None):
         state = {**state, 'self_check_due': now + SELF_CHECK_SECONDS}
     due = self_check and now >= state['self_check_due']
     plan = next_actions(ws, now=now)
+    key = notification_key(plan)
+    # Upgrade an unchanged legacy snapshot without advancing its reminder deadline.
+    if 'notification_key' not in state and state.get('fingerprint') == plan['fingerprint']:
+        state = {**state, 'notification_key': key}
     signal = state.get('pending')
     if signal:
         # The coordinator consumes the signal explicitly; neither timeout nor an
@@ -1004,11 +1027,10 @@ def watch_tick(ws, state, clock=None):
         state['coalesced'] = plan['fingerprint']
         return state, None
     actionable = bool(plan['actions']) or any(w.get('kind') == 'observation_error' for w in plan['waiting'])
-    # Proactive control: a changed fact signals at once; an unchanged, still unhandled
-    # action is raised again after the recheck interval. Own commits do not change the
-    # fingerprint. Items waiting only on the owner are repeated less often.
+    # New coordinator work signals promptly. Worker progress cannot bypass the
+    # reminder deadline. Items waiting only on the owner are repeated less often.
     repeat = plan['next_check_seconds'] * (OWNER_REPEAT if all(a['kind'] == 'owner' for a in plan['actions']) else 1)
-    if not due and (not actionable or (state.get('fingerprint') == plan['fingerprint'] and now < state.get('next_due', 0))):
+    if not due and (not actionable or (state.get('notification_key') == key and now < state.get('next_due', 0))):
         return state, None
     live = observe_thread(ws, current['thread_id'])
     if live.get('status', {}).get('type') == 'notLoaded':
@@ -1034,7 +1056,8 @@ def watch_tick(ws, state, clock=None):
                        'stalls, exactly what you are waiting for, and what you launched or can launch. '
                        f'Save the same summary with autonomy self-check --signal {report_id} --report-file FILE '
                        'using this coordinator and generation. Report even when the scheduler is idle.')
-    return {**state, 'fingerprint': plan['fingerprint'], 'next_due': now + repeat, 'pending': pending}, (
+    return {**state, 'fingerprint': plan['fingerprint'], 'notification_key': key,
+            'next_due': now + repeat, 'pending': pending}, (
                 f'[{ws.tag}] AUTONOMY signal_id={sid}. Inspect current state, not this stale notification. '
                 f'Run: {consume}\n'
                 'Control tick: check each active package against its criteria and round budget, handle stalled work, '

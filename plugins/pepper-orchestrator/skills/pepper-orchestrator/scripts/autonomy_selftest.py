@@ -217,6 +217,143 @@ class AutonomyTests(unittest.TestCase):
             waiting, message = a.watch_tick(self.ws, {}, clock=100)
             self.assertIsNone(message); self.assertIn('coalesced', waiting)
 
+    def noisy_worker(self, interval=600):
+        self.h.cli('--workspace', self.root, 'set', 'WP-A-01', 'status', 'IN_PROGRESS')
+        self.h.cli('--workspace', self.root, 'set', 'WP-A-02', 'status', 'VERIFIED_TEST')
+        self.thread['status'] = {'type': 'active', 'activeFlags': []}
+        _, data = a.registry(self.ws)
+        data['autonomy']['interval_seconds'] = interval
+        a.persist(self.ws, data)
+        self.ws = orch.Workspace(self.root)
+
+    def consume_tick(self, state):
+        a.write_watch(self.ws, state)
+        a.consume(self.ws, state['pending']['id'], 'coord', 1)
+        return a.read_watch(self.ws)
+
+    def test_worker_noise_honors_deadline_across_restart(self):
+        self.noisy_worker()
+        state, message = a.watch_tick(self.ws, {}, clock=100)
+        self.assertIsNotNone(message)
+        state = self.consume_tick(state)
+        before = a.next_actions(self.ws)['fingerprint']
+        for now in range(120, 700, 20):
+            self.thread['turns'] = [{'id': str(now), 'status': 'inProgress'}]
+            (self.wt / ('progress-' + str(now))).write_text('worker progress')
+            state, message = a.watch_tick(self.ws, state, clock=now)
+            self.assertIsNone(message, now)
+            self.assertEqual(state['next_due'], 700)
+            if now == 400:
+                a.write_watch(self.ws, state)
+                state = a.read_watch(orch.Workspace(self.root))
+        self.assertNotEqual(before, a.next_actions(self.ws)['fingerprint'])
+        state, message = a.watch_tick(self.ws, state, clock=700)
+        self.assertIsNotNone(message)
+        self.assertIsNone(a.watch_tick(self.ws, state, clock=701)[1])
+
+    def test_noisy_reminder_and_self_check_share_one_signal(self):
+        self.noisy_worker(interval=1800)
+        state, _ = a.watch_tick(self.ws, {}, clock=100)
+        state = self.consume_tick(state)
+        for now in range(120, 1900, 20):
+            self.thread['turns'] = [{'id': str(now)}]
+            state, message = a.watch_tick(self.ws, state, clock=now)
+            self.assertIsNone(message, now)
+        state, message = a.watch_tick(self.ws, state, clock=1900)
+        self.assertIn('30-minute self-check', message)
+        self.assertIn('self_check', state['pending'])
+        self.assertIsNone(a.watch_tick(self.ws, state, clock=1901)[1])
+
+    def test_new_work_waits_for_delivery_gates_then_signals_promptly(self):
+        for change in ('review', 'reconcile', 'owner', 'error'):
+            with self.subTest(change=change):
+                self.noisy_worker()
+                self.thread['status'] = {'type': 'active', 'activeFlags': []}
+                state, _ = a.watch_tick(self.ws, {}, clock=100)
+                original_key = state.get('notification_key')
+                if change == 'review':
+                    self.h.cli('--workspace', self.root, 'set', 'WP-A-01', 'status', 'REVIEW')
+                    self.ws = orch.Workspace(self.root)
+                elif change == 'reconcile':
+                    _, data = a.registry(self.ws)
+                    data['instances']['codex:module-a']['assignment_id'] = 'fixture-assignment'
+                    data['assignments']['fixture-assignment'] = {
+                        'id': 'fixture-assignment', 'wp': 'WP-A-01', 'state': 'outcome_unknown',
+                        'session': 'codex:module-a'}
+                    a.persist(self.ws, data)
+                elif change == 'owner':
+                    self.thread['status']['activeFlags'] = ['waitingOnApproval']
+                else:
+                    self.thread['status'] = {'type': 'active'}
+                real = self.live
+                def live(ws, tid, history=False):
+                    if tid == 'module-a' and change == 'error':
+                        raise codex_transport.TransportError('offline')
+                    return real(ws, tid, history)
+                with patch.object(a, 'observe_thread', side_effect=live):
+                    state, message = a.watch_tick(self.ws, state, clock=120)
+                    self.assertIsNone(message)
+                    self.assertEqual(state.get('notification_key'), original_key)
+                    state = self.consume_tick(state)
+                    with patch.object(a, 'observe_thread', side_effect=lambda ws, tid, history=False:
+                                      {'status': {'type': 'active'}} if tid == 'coord' else live(ws, tid, history)):
+                        state, message = a.watch_tick(self.ws, state, clock=140)
+                    self.assertIsNone(message)
+                    self.assertEqual(state.get('notification_key'), original_key)
+                    state, message = a.watch_tick(self.ws, state, clock=160)
+                    self.assertIsNotNone(message)
+                    self.assertEqual(state['next_due'], 760)
+                _, data = a.registry(self.ws)
+                data['assignments'].clear()
+                data['instances']['codex:module-a'].pop('assignment_id', None)
+                a.persist(self.ws, data)
+
+    def test_pr_check_metadata_coalesces_but_delivery_facts_signal(self):
+        self.noisy_worker()
+        self.h.cli('--workspace', self.root, 'set', 'WP-A-02', 'status', 'VERIFYING')
+        self.h.cli('--workspace', self.root, 'set', 'WP-A-02', 'pr', 'https://github.com/example/repo/pull/2')
+        self.ws = orch.Workspace(self.root)
+        pr = {'state': 'OPEN', 'headRefOid': self.sha, 'statusCheckRollup': [
+            {'name': 'tests', 'status': 'IN_PROGRESS', 'startedAt': 'first', 'detailsUrl': 'first'},
+            {'context': 'lint', 'state': 'SUCCESS'}]}
+        with patch.object(a, 'pr_observation', return_value=pr):
+            state, _ = a.watch_tick(self.ws, {}, clock=100)
+            state = self.consume_tick(state)
+            pr['statusCheckRollup'][0].update(startedAt='later', detailsUrl='later')
+            pr['statusCheckRollup'].reverse()
+            self.assertIsNone(a.watch_tick(self.ws, state, clock=120)[1])
+            pr['statusCheckRollup'][1].update(status='COMPLETED', conclusion='SUCCESS')
+            state, message = a.watch_tick(self.ws, state, clock=140)
+            self.assertIsNotNone(message)
+            state = self.consume_tick(state)
+            pr['headRefOid'] = 'f' * 40
+            self.assertIsNotNone(a.watch_tick(self.ws, state, clock=160)[1])
+        plan = a.next_actions(self.ws)
+        reordered = {**plan, 'actions': list(reversed(plan['actions'])),
+                     'waiting': list(reversed(plan['waiting']))}
+        self.assertEqual(a.notification_key(plan), a.notification_key(reordered))
+
+    def test_legacy_watcher_key_migration_preserves_deadline_and_pending(self):
+        self.noisy_worker()
+        state, _ = a.watch_tick(self.ws, {}, clock=100)
+        pending = state['pending'].copy()
+        state.pop('notification_key', None)
+        state, message = a.watch_tick(self.ws, state, clock=120)
+        self.assertIsNone(message)
+        self.assertEqual(state['pending'], pending)
+        state = self.consume_tick(state)
+        state, message = a.watch_tick(self.ws, state, clock=140)
+        self.assertIsNone(message)
+        self.assertEqual(state['next_due'], 700)
+        self.assertIn('notification_key', state)
+        state.pop('notification_key')
+        self.thread['turns'] = [{'id': 'changed-after-upgrade'}]
+        state, message = a.watch_tick(self.ws, state, clock=160)
+        self.assertIsNotNone(message)
+        state = self.consume_tick(state)
+        self.thread['turns'] = [{'id': 'more-progress'}]
+        self.assertIsNone(a.watch_tick(self.ws, state, clock=180)[1])
+
     def test_pause_after_queued_signal_consumes_without_actions(self):
         state, _ = a.watch_tick(self.ws, {}, clock=100); a.write_watch(self.ws, state)
         _, data = a.registry(self.ws); data['autonomy']['enabled'] = False; a.persist(self.ws, data)
