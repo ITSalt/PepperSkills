@@ -1,5 +1,9 @@
 # Changelog
 
+## Pepper Orchestrator 0.18.1 — 2026-12-07, public preview
+
+- Coalesce AUTONOMY signals for unchanged coordinator work and preserve reminder deadlines across watcher restarts (#62). New actions and observation errors still signal promptly, and due reminders share the independent 30-minute self-check.
+
 ## Pepper Orchestrator 0.18.0 — 2026-12-06, public preview
 
 - Coordinate on-demand shared paths and resources, and continue sequential merges after confirmed merge when a test stand is absent.
