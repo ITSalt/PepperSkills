@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "version": {
+      "const": "1"
+    },
+    "operations": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "run.profile",
+          "deploy.env",
+          "api.call"
+        ]
+      }
+    },
+    "mode": {
+      "enum": [
+        "bound",
+        "proposal",
+        "disabled"
+      ]
+    }
+  },
+  "required": [
+    "version",
+    "operations",
+    "mode"
+  ],
+  "additionalProperties": false
+}
