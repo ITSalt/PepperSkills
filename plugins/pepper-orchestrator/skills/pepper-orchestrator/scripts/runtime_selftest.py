@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+os.environ['ORCH_SESSION_CLIENT'] = 'none'  # Hermetic: the client of the shell running the tests is not the program's.
 from pathlib import Path
 import sqlite3
 import subprocess

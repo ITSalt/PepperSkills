@@ -20,6 +20,7 @@ import uuid
 
 import claude_adapter
 import claude_worker
+import exec_worker
 import codex_adapter
 import codex_transport
 import research
@@ -604,7 +605,7 @@ def next_actions(ws, observed=None, now=None):
                 waiting.append({'wp': wp, 'reasons': problems, 'sessions': rejected})
                 continue
             if not available or settings['session_reuse'] != 'auto':
-                actions.append({'kind': 'launch' if not is_claude(ws) and ws.config.get('continuation') == 'auto' and (not available or settings['session_reuse'] == 'never') else 'owner', 'wp': wp, 'reason': 'new terminal required' if not available else 'session_reuse=' + settings['session_reuse'],
+                actions.append({'kind': 'launch' if (not is_claude(ws) or local_roles(ws)) and ws.config.get('continuation') == 'auto' and (not available or settings['session_reuse'] == 'never') else 'owner', 'wp': wp, 'reason': 'new terminal required' if not available else 'session_reuse=' + settings['session_reuse'],
                                 'launch': adapter(ws).launch(ws, module, wp, meta), 'sessions': rejected,
                                 'candidate': available[0] if available else None})
                 selected.append(wp); capacity -= 1
@@ -684,6 +685,7 @@ def next_actions(ws, observed=None, now=None):
     return {'actions': actions, 'waiting': waiting, 'tmux_windows': terminals,
             'fingerprint': digest([external, actions, waiting, terminals]),
             'live_sessions': live, 'coordinator_rotation': session_policy.rotation(ws, data, rows, clock),
+            'client_check': runtime.api().client_check(ws),
             'situation': 'paused' if not settings['enabled'] or ws.closed else 'deadlock' if cycles else
                          'observation_error' if any(w.get('kind') == 'observation_error' for w in waiting) else
                          'actionable' if actions else 'waiting' if waiting else 'quiet',
@@ -1428,13 +1430,20 @@ def reconcile_launch(ws, wp, coordinator, generation, evidence, role="implement"
             'next': 'Run next --json and inspect the actual result before acceptance.'}
 
 
+def worker_config(ws):
+    """The owner-approved worker settings: `claude:` for a Claude Code coordinator (0.20.0), `codex:` otherwise."""
+    return ws.config.get('claude' if is_claude(ws) else 'codex') or {}
+
+
 def local_roles(ws):
-    return (not is_claude(ws) and not codex_transport.private_mode()
-            and (ws.config.get('codex') or {}).get('agent_cli'))
+    """Worker CLIs the coordinator may start itself; None when it may not."""
+    if not is_claude(ws) and codex_transport.private_mode():
+        return None
+    return worker_config(ws).get('agent_cli')
 
 
 def selection(ws, role, meta, cli=None, model=None, effort=None, reason=None):
-    config = ws.config.get('codex') or {}
+    config = worker_config(ws)
     allowed = local_roles(ws)
     if not allowed:
         return {'client': 'codex', 'role': role, 'model': meta.get('model'), 'effort': meta.get('effort'),
@@ -1465,11 +1474,13 @@ def external_result(run):
     None while the recorded process lives. After it exits, the first non-empty line of its result
     file carries the status; an empty or missing file is a run that died without a result. An
     unobservable process is an observation error, never an exit."""
-    observation = process_observation(run.get('process'))
-    if observation['state'] == 'live':
-        return None
-    if observation['state'] != 'exited':
-        raise AutonomyError('external run process is not observable: ' + observation.get('reason', 'unknown'))
+    exit_file = run.get('exit_file')
+    if not (exit_file and Path(exit_file).is_file()):  # The launch wrapper records the end itself.
+        observation = process_observation(run.get('process'))
+        if observation['state'] == 'live':
+            return None
+        if observation['state'] != 'exited':
+            raise AutonomyError('external run process is not observable: ' + observation.get('reason', 'unknown'))
     path = Path(run['result_file'])
     try:
         text = path.read_text(encoding='utf-8', errors='replace') if path.is_file() else ''
@@ -1723,8 +1734,12 @@ def start_codex_turn(api, tid, prompt, effort):
 def launch_local(ws, wp, coordinator, generation, cli=None, model=None, effort=None, reason=None, revision=None,
                  session=None):
     """Reserve before external side effects. An uncertain launch is never retried."""
-    if is_claude(ws) or codex_transport.private_mode() or ws.config.get('continuation') != 'auto':
-        raise AutonomyError('automatic local launch requires Codex continuation: auto')
+    claude = is_claude(ws)
+    if (not claude and codex_transport.private_mode()) or ws.config.get('continuation') != 'auto':
+        raise AutonomyError('automatic local launch requires continuation: auto')
+    if claude and not local_roles(ws):
+        raise AutonomyError('a Claude Code coordinator launches workers after the owner approves them: '
+                            'autonomy configure-local --agent-cli ... --evidence "..."')
     plan = next_actions(ws)
     kinds = ('revise',) if revision else ('launch', 'continue_research')
     action = next((a for a in plan['actions'] if a.get('wp') == wp and a['kind'] in kinds), None)
@@ -1733,12 +1748,15 @@ def launch_local(ws, wp, coordinator, generation, cli=None, model=None, effort=N
     row, module, meta = runtime.api().wp_context(ws, wp)
     is_research = meta.get('execution') == 'research'
     run = selection(ws, 'implement', meta, cli, model, effort, reason)
-    codex_adapter.require_live_policy(ws, coordinator)
-    config = ws.config.get('codex') or {}
-    if not config.get('sandbox_mode') or not config.get('approval_policy'):
-        raise AutonomyError('record effective coordinator sandbox_mode and approval_policy in orch.yaml, then run settings all')
-    runtime.check_capabilities(ws)
-    codex_adapter.descriptor(ws, module.id, module)  # Validate explicit permissions before reserving.
+    if not claude:
+        codex_adapter.require_live_policy(ws, coordinator)
+        config = ws.config.get('codex') or {}
+        if not config.get('sandbox_mode') or not config.get('approval_policy'):
+            raise AutonomyError('record effective coordinator sandbox_mode and approval_policy in orch.yaml, then run settings all')
+        runtime.check_capabilities(ws)
+        codex_adapter.descriptor(ws, module.id, module)  # Validate explicit permissions before reserving.
+    else:
+        exec_worker.cli_path(run['client'])  # The CLI must exist before anything is reserved.
     request = str(uuid.uuid4())
     _, snapshot = registry(ws)
     reviewer = snapshot['reviews'].get(wp)
@@ -1746,7 +1764,8 @@ def launch_local(ws, wp, coordinator, generation, cli=None, model=None, effort=N
         raise AutonomyError('confirm the preceding independent reviewer finished before assigning revisions')
     resume = None
     prior = snapshot['launches'].get(wp)
-    if revision and prior and session != 'fresh' and prior.get('origin') != 'external':
+    if revision and prior and session != 'fresh' and (prior.get('origin') != 'external'
+                                                      or prior.get('launched_by') == 'autonomy'):
         advice = session_policy.resume_advice(ws, snapshot, wp, prior, time.time())
         wanted = session == 'resume' or advice['mode'] == 'resume'
         same = prior.get('client', 'codex') == run['client'] and prior.get('model') == run['model']
@@ -1800,6 +1819,9 @@ def launch_local(ws, wp, coordinator, generation, cli=None, model=None, effort=N
     else:
         prompt += ('Implement this work package in the current worktree. Return READY with PR URL, exact head and test evidence. '
                    'The coordinator handles review and delivery.')
+        if claude:
+            prompt += (' Start your final message with one line: READY <PR URL> <full head SHA>, or QUESTION: <one '
+                       'question for the coordinator>, or BLOCKED: <reason>.')
     if revision:
         prompt += f' Address these findings from the previous review:\n{revision}\n'
     prompt += (' Do not edit the program workspace. Follow the package paths and locks. '
@@ -1841,6 +1863,30 @@ def spawn_run(ws, wp, module, run, request, directory, prompt, coordinator, gene
             return record
 
     process = None
+    if is_claude(ws):
+        # A Claude Code coordinator has no App Server: codex exec or claude -p in its own process group,
+        # resolved like a registered external run (process identity, result file, exit file).
+        tid = turn_id = request
+        record = record_thread(tid)
+        worker, result_file, exit_file = exec_worker.start(ws, module, {**run, **record}, prompt, directory)
+        try:
+            process = process_identity(worker.pid)
+        except AutonomyError:
+            if not exit_file.is_file():
+                raise
+        with state_io.transaction(ws.root):
+            _, data = registry(ws); owner(data, coordinator, generation)
+            data[collection][wp].update(state='started', turn_id=turn_id, process=process, origin='external',
+                                        launched_by='autonomy', result_file=str(result_file),
+                                        exit_file=str(exit_file), pid=worker.pid, started_at=time.time(),
+                                        # codex exec names its own session; only claude -p keeps the request id.
+                                        **({'session_id': None} if run['client'] == 'codex' else {}))
+            persist(ws, data)
+            if role == 'implement':
+                runtime.api().cmd_set(argparse.Namespace(workspace=str(ws.root), wp=wp, column='status',
+                                                        text='IN_PROGRESS', quiet=True, evidence='exec ' + request))
+        return {'result': 'started', 'wp': wp, 'client': run['client'], 'thread_id': tid, 'turn_id': turn_id,
+                'request_id': request, 'pid': worker.pid, 'result_file': str(result_file)}
     if run['client'] == 'claude':
         tid = turn_id = request
         record = record_thread(tid)
@@ -1875,8 +1921,9 @@ def spawn_run(ws, wp, module, run, request, directory, prompt, coordinator, gene
 
 def launch_review(ws, args):
     if not local_roles(ws) or ws.config.get('continuation') != 'auto':
-        raise AutonomyError('independent CLI review requires ordinary local Codex continuation: auto')
-    codex_adapter.require_live_policy(ws, args.coordinator)
+        raise AutonomyError('independent CLI review requires continuation: auto and owner-approved worker CLIs')
+    if not is_claude(ws):
+        codex_adapter.require_live_policy(ws, args.coordinator)
     wp = args.wp
     row, module, _ = runtime.api().wp_context(ws, wp)
     if row['status'] != 'REVIEW' or not args.head or not re.fullmatch(r'[0-9a-f]{40}', args.head):
@@ -1926,12 +1973,60 @@ def launch_review(ws, args):
     prompt = (f'Assignment {request}. Independent review of {wp} at exact head {args.head}. {scope} '
               f'Read {ws.wp_path(row["wp"])}, prior findings for {wp} under {ws.root / "reports"}, and both project instruction files. '
               'This is a disposable clone. Return actionable findings and ACCEPTED or REVISE advice with evidence. '
+              + ('Start your final message with ACCEPTED or REVISE on its own first line; REVISE only for a blocker '
+                 'of this PR (regression, unmet acceptance criterion, permissions, money, migration, data). '
+                 if is_claude(ws) else '') +
               'Report checks you could not run. Do not edit module code or program state. Do not push, merge or deploy.')
     return spawn_run(ws, wp, module, run, request, directory, prompt, args.coordinator, args.generation)
 
 
+def configure_claude_workers(ws, args):
+    """0.20.0: the owner approves which worker CLIs a Claude Code coordinator may start itself
+    (codex exec, claude -p) and with which access; written to the claude: block of orch.yaml."""
+    if not args.evidence:
+        raise AutonomyError('configure-local requires evidence of the owner-confirmed setup')
+    if args.continuation not in ('auto', 'manual'):
+        raise AutonomyError('ask the owner for --continuation auto or manual')
+    allowed = args.agent_cli or []
+    if not allowed or len(set(allowed)) != len(allowed) or any(
+            cli not in allowed for cli in (args.implement_cli, args.review_cli)):
+        raise AutonomyError('ask for allowed --agent-cli (each once) and initial --implement-cli and --review-cli')
+    if args.yolo and (args.sandbox_mode or args.claude_permission_mode):
+        raise AutonomyError('--yolo is a complete access profile; omit other permission flags')
+    if not args.yolo and 'codex' in allowed and args.sandbox_mode not in exec_worker.SANDBOXES:
+        raise AutonomyError('ask for --sandbox-mode of codex exec workers (workspace-write recommended)')
+    settings = {'agent_cli': allowed, 'implement_cli': args.implement_cli, 'review_cli': args.review_cli,
+                'yolo': bool(args.yolo)}
+    if args.sandbox_mode:
+        settings['sandbox_mode'] = args.sandbox_mode
+    if args.claude_permission_mode:
+        settings['claude_permission_mode'] = args.claude_permission_mode
+    path = ws.root / 'orch.yaml'
+    with state_io.transaction(ws.root):
+        fresh = runtime.api().Workspace(ws.root)
+        fresh.require_open('configure-local')
+        _, data = registry(fresh)
+        if data['autonomy']['enabled']:
+            raise AutonomyError('pause existing autonomy before changing the owner-approved worker configuration')
+        old = path.read_text(encoding='utf-8')
+        block = 'claude:\n' + ''.join(f'  {key}: {json.dumps(value)}\n' for key, value in settings.items())
+        match = re.search(r'(?m)^claude:[^\n]*\n(?:^[ \t]+[^\n]*\n)*', old)
+        updated = old[:match.start()] + block + old[match.end():] if match else old.rstrip() + '\n' + block
+        setting = 'continuation: ' + args.continuation + '\n'
+        updated, changed = re.subn(r'(?m)^continuation:[^\n]*\n', lambda m: setting, updated)
+        if not changed:
+            updated = updated.rstrip() + '\n' + setting
+        if updated != old:
+            runtime.save(path, updated)
+        runtime.api().Workspace(ws.root).journal('owner approved worker CLIs for the Claude Code coordinator: '
+                                                 + ', '.join(allowed), evidence=args.evidence)
+    return {'result': 'configured', 'claude': settings, 'continuation': args.continuation}
+
+
 def configure_local(ws, args):
-    if is_claude(ws) or codex_transport.private_mode():
+    if is_claude(ws):
+        return configure_claude_workers(ws, args)
+    if codex_transport.private_mode():
         raise AutonomyError('this configuration applies to ordinary local Codex programs')
     if not args.evidence:
         raise AutonomyError('configure-local requires evidence of the owner-confirmed setup')

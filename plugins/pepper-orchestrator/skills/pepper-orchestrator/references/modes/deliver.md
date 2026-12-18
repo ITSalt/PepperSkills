@@ -35,8 +35,22 @@ The deploy command must be non-interactive: a script that asks for a TTY confirm
    this SHA; new commits after the review need a new review (gate G2).
 2. **Merge queue.** With `merge_policy: sequential`, `orch.py merge add <WP> --pr <url>`; only the head
    of the queue is delivered, and only after the previous merge is `VERIFIED_TEST` (or
-   `--after-failure D-n`: a decision recorded in decisions.md, written to the journal and the ledger).
-3. **Gates.** `orch.py deliver --check <WP>` prints G1-G10 with facts: G1 accepted with a report; G2
+   `--after-failure D-n` once: a decision recorded in decisions.md, written to the journal and the ledger).
+   **Feature integration (0.20.0).** When packages merge into a feature or integration branch and
+   are verified together, the owner decides it once instead of an `--after-failure` per merge:
+   `orch.py delivery set feature-integration on --decision D-n` (needs `merge: orchestrator`;
+   `off` restores the wait). G5 then lets the next merge go without the previous `VERIFIED_TEST`;
+   the queue order, the locks and every other gate stay; the ledger says "feature integration by
+   D-n". After the group, run `orch.py verify <WP> --env test` and the live finalization for each
+   merged package: nothing reaches `VERIFIED_TEST` or production without it.
+3. **Gates.** `orch.py deliver --check <WP>` (`--json` for machines) prints G1-G10 with facts, then
+   "Next, in order" with a ready command for every red gate (G1 accept, G2 a review of the new head
+   with `--since`, G3 the checks, G4 a base-merge-only note for a conflict, G5 the queue head and
+   its next step, G9 the exact line, G10 the delivery setting) and a summary line
+   `deliver --check <WP>: ready | N red (...)`. A `mergeable: UNKNOWN` (GitHub has not computed it
+   yet) is polled up to `ORCH_MERGEABLE_POLLS` times (default 5) before G4 decides. The queue is
+   reordered only by an explicit `merge drop`/`merge add` with an owner decision, never skipped.
+   Gates: G1 accepted with a report; G2
    PR head = accepted SHA; G3 every reported check passed or skipped (a failure to read the checks is red, never "no checks";
    only `nonblocking_checks` named with source and D-n are excluded, and shown); G4 open, mergeable, base = integration branch, title with
    `[TAG]` and the package id; G5 queue head and locks free; G6 repository `checks`; G7 no owner item

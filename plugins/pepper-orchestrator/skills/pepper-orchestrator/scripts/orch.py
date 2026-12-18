@@ -44,6 +44,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -1575,6 +1576,42 @@ def in_repo_deploy_problem(ws):
     return None
 
 
+def session_client():
+    """The client this command runs under, from its environment: codex, claude or None (unknown).
+    Codex is checked first: a Codex session started from a Claude Code shell inherits CLAUDECODE."""
+    forced = os.environ.get('ORCH_SESSION_CLIENT')
+    if forced in ('claude', 'codex', 'none'):
+        return None if forced == 'none' else forced
+    if os.environ.get('CODEX_THREAD_ID') or os.environ.get('CODEX_SANDBOX'):
+        return 'codex'
+    if os.environ.get('CLAUDECODE'):
+        return 'claude'
+    return None
+
+
+def client_check(ws):
+    """{configured, session, match, command}: a coordinator of another client than orch.yaml names must switch
+    the program first (one writer client at a time; delivery delegation is reset by the switch)."""
+    configured = ws.config.get('client', 'claude')
+    current = session_client()
+    result = {'configured': configured, 'session': current, 'match': current in (None, configured)}
+    if not result['match']:
+        result['command'] = (f'orch.py client switch --target {current} --stopped-evidence "<every {configured} '
+                             'writing session stopped>"')
+    return result
+
+
+def launched_models(ws):
+    """{wp: model} of the latest recorded launch per package (orchestration/sessions.json), if any."""
+    path = ws.root / 'orchestration' / 'sessions.json'
+    try:
+        data = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
+    except (OSError, ValueError):
+        return {}
+    return {wp: run.get('model') for wp, run in (data.get('launches') or {}).items()
+            if isinstance(run, dict) and run.get('model')}
+
+
 def lint_warnings(ws):
     """Non-blocking findings: 0.1.0 modules sharing a checkout, workspace in a module's main checkout."""
     warnings = list(ws.stream_warnings())
@@ -1588,6 +1625,20 @@ def lint_warnings(ws):
             meta = streams.wp_meta(path, None)
             if meta.get('effort') and not meta.get('model'):
                 warnings.append(f'work-packages/{path.name}: Effort without Model has no effect on the start command')
+        launched = launched_models(ws)
+        graph = ws.config.get('spec_graph', 'none')
+        for path in sorted(ws.wp_dir.glob('WP-*.md')):
+            wp_id = re.match(r'(WP-[A-Z0-9]+-\d+)', path.name)
+            meta = streams.wp_meta(path, None)
+            wp_id = wp_id.group(1) if wp_id else None
+            if wp_id in launched and meta.get('model') and launched[wp_id] != meta.get('model'):
+                warnings.append(f'work-packages/{path.name}: Model {meta["model"]} differs from the recorded launch '
+                                f'({launched[wp_id]}): orch.py model {wp_id} {launched[wp_id]} --reason "<why>"')
+            header = streams.wp_header(path.read_text(encoding='utf-8'))
+            spec = (header.get('Specification', header.get('Спецификация', '')) or '').strip()
+            if graph == 'none' and spec and not re.match(r'^(<|—|-|none|нет)', spec, re.I):
+                warnings.append(f'work-packages/{path.name}: Specification is filled but spec_graph is none: '
+                                'deliver gate G9 will require "graph: checked" in the review report')
     local = [m for m in modules.values() if not m.cloud]
     warning = streams.main_checkout_warning(ws.root, local)
     if warning:
@@ -1634,6 +1685,10 @@ def lint_warnings(ws):
     hold = delivery.settings(ws.config)['hold']
     if hold:
         warnings.insert(0, f'delivery is on hold: {hold} (orch.py unhold "<reason>" after the analysis)')
+    check = client_check(ws)
+    if not check['match']:
+        warnings.insert(0, f'this session runs {check["session"]} but orch.yaml client is {check["configured"]}: '
+                           f'do not coordinate from here; switch the program first: {check["command"]}')
     return warnings
 
 
@@ -2196,6 +2251,12 @@ def dispatch_problems(ws, wp, revision=False):
         if exact and exact[0]['holder'] == FREE and waiting_of(exact[0]) and wp not in waiting_of(exact[0]):
             busy[exact[0]['lock']] = exact[0]
             problems.append(f'lock {exact[0]["lock"]} is free but {waiting_of(exact[0])[0]} is first in its queue')
+    if not module.cloud and module.repo.local.is_dir():
+        floor = disk_floor(ws)
+        free = shutil.disk_usage(module.repo.local).free / 2 ** 30
+        if floor and free < floor:
+            problems.append(f'{free:.1f} GB free on the disk of repo {module.repo.id}, below disk.min_free_gb {floor}: '
+                            'orch.py worktrees --prune, review_clone.sh --cleanup-stale')
     if module.cloud and module.repo.push_deploys:
         if 'staging' not in module.repo.resources:
             problems.append(f'repo {module.repo.id} deploys on every push (push_deploys) but has no `staging` '
@@ -3191,6 +3252,30 @@ def cmd_accept(args):
     return 0
 
 
+def delivery_feature_integration(ws, args):
+    """A named policy instead of --after-failure on every merge: merges into a feature or integration
+    branch follow each other without waiting for the stand verification of the previous one. Every
+    other gate stays; the merged packages are verified as a group afterwards (verify --env test each)."""
+    config = ws.root / 'orch.yaml'
+    if args.value == 'on':
+        if not args.decision or not re.fullmatch(r'D-\d+', args.decision) or args.decision not in decision_ids(ws):
+            raise OrchError('feature integration is the owner\'s decision: record it (orch.py decide D "...") and '
+                            'pass --decision D-n')
+        if delivery.settings(ws.config)['merge'] != 'orchestrator':
+            raise OrchError('feature integration applies to merges by the orchestrator: delivery set merge orchestrator first')
+        delivery.set_key(config, 'feature_integration', args.decision)
+        ws.journal(f'delivery feature integration on by {args.decision}: the previous merge does not wait for its '
+                   'stand verification; merged packages are verified as a group', evidence=args.decision)
+    elif args.value == 'off':
+        delivery.set_key(config, 'feature_integration', None)
+        ws.journal('delivery feature integration off: every merge waits for the previous VERIFIED_TEST again',
+                   evidence=args.decision or 'orch.py delivery set feature-integration off')
+    else:
+        raise OrchError('delivery set feature-integration on|off [--decision D-n]')
+    print(f'feature integration: {args.value}' + (f' by {args.decision}' if args.value == 'on' else ''))
+    return 0
+
+
 def cmd_delivery(args):
     ws = Workspace(find_workspace(args.workspace))
     d = delivery.settings(ws.config)
@@ -3199,6 +3284,7 @@ def cmd_delivery(args):
             print(f'{level}: {d[level]}')
         print(f'enabled_by: {d["enabled_by"] or "—"}')
         print(f'hold: {d["hold"] or "—"}')
+        print(f'feature_integration: {d["feature_integration"] or "—"}')
         for path in sorted((ws.root / 'release').glob('delivery-state-*.json')):
             print(path.name + ': ' + path.read_text(encoding='utf-8').strip())
         return 0
@@ -3218,8 +3304,11 @@ def cmd_delivery(args):
         delivery_stage(ws, wp, 'reconciled-open', facts.get('headRefOid', ''),
                        f'{args.decision}: PR OPEN, no auto-merge request or merge queue entry')
         return 0
+    if args.level == 'feature-integration':
+        return delivery_feature_integration(ws, args)
     if args.level not in delivery.LEVELS or args.value not in delivery.VALUES:
-        raise OrchError(f'delivery set <{"|".join(delivery.LEVELS)}> <owner|orchestrator> [--decision D-n]')
+        raise OrchError(f'delivery set <{"|".join(delivery.LEVELS)}> <owner|orchestrator> [--decision D-n]; '
+                        'delivery set feature-integration on|off [--decision D-n]')
     config = ws.root / 'orch.yaml'
     if args.value == 'orchestrator':
         if not args.decision or not re.fullmatch(r'D-\d+', args.decision):
@@ -3256,6 +3345,7 @@ LEDGER = {
            'release_head': ('Date', 'Sheet', 'Repository', 'Backup', 'Promote', 'Prod SHA', 'Prod run',
                             'Prod verification', 'Rollback'),
            'merged': 'merged --{method}', 'after_failure': 'after failure by {decision}',
+           'feature_integration': 'feature integration by {decision}: verified with its group',
            'sha_unknown': 'merge SHA unknown: stand not started', 'hold': 'hold', 'release': 'release {sheet}',
            'no_rollback_test': 'no rollback_test configured', 'upgraded': 'prod and rollback columns added (0.10.0)'},
     'ru': {'title': '# Доставки', 'intro': 'Каждая доставка и релиз оркестратора (orch.py deliver, orch.py release).',
@@ -3265,6 +3355,7 @@ LEDGER = {
            'release_head': ('Дата', 'Лист', 'Репозиторий', 'Бэкап', 'Promote', 'SHA прода', 'Run прода',
                             'Проверка прода', 'Откат'),
            'merged': 'влит --{method}', 'after_failure': 'после сбоя по {decision}',
+           'feature_integration': 'feature-интеграция по {decision}: проверка группой',
            'sha_unknown': 'SHA слияния неизвестен: стенд не запускался', 'hold': 'заморозка', 'release': 'релиз {sheet}',
            'no_rollback_test': 'rollback_test не задан', 'upgraded': 'добавлены колонки прода и отката (0.10.0)'},
 }
@@ -3414,8 +3505,16 @@ def delivery_gates(ws, wp, args):
     else:
         try:
             facts = delivery.pr_facts(name, pr)
+            # GitHub computes mergeability lazily: UNKNOWN right after a push or a base change is
+            # not a refusal. Poll a bounded number of times before G4 decides.
+            for _ in range(int(os.environ.get('ORCH_MERGEABLE_POLLS', '5'))):
+                if facts.get('state') != 'OPEN' or facts.get('mergeable') != 'UNKNOWN':
+                    break
+                time.sleep(int(os.environ.get('ORCH_POLL_INTERVAL', '15')))
+                facts = delivery.pr_facts(name, pr)
         except delivery.DeliveryError as error:
             gates.append(('G2', False, f'gh pr view: {error}'))
+            facts = None
     if facts is not None:
         head = str(facts.get('headRefOid') or '')
         same = bool(SHA40.fullmatch(sha or '')) and sha == head
@@ -3433,7 +3532,7 @@ def delivery_gates(ws, wp, args):
                       f'and {"has" if f"[{ws.tag}]" in title else "lacks"} [{ws.tag}]'))
     else:
         gates += [('G3', False, 'no PR facts'), ('G4', False, 'no PR facts')]
-    problems = []
+    problems, notes = [], []
     if repo.merge_policy == 'sequential' and not ws.has_table(ws.status, 'merge'):
         problems.append('merge_policy sequential needs the merge queue table: run orch.py upgrade')
     if repo.merge_policy == 'sequential' and ws.has_table(ws.status, 'merge'):
@@ -3442,7 +3541,12 @@ def delivery_gates(ws, wp, args):
         if not queued or queued[0]['wp'] != wp:
             problems.append(f'not the head of the merge queue ({queued[0]["wp"] if queued else "empty"}; orch.py merge add)')
         merged = [q for q in rows if q['status'] == 'merged']
-        if merged and not args.after_failure:
+        feature = delivery.settings(ws.config)['feature_integration']
+        if merged and feature and not args.after_failure:
+            last = merged[-1]['wp']
+            if wp_context(ws, last)[0]['status'] not in ('VERIFIED_TEST', 'PROD', 'DONE'):
+                notes.append(f'feature integration by {feature}: the previous merge {last} is verified with its group')
+        if merged and not args.after_failure and not feature:
             last = merged[-1]['wp']
             previous, previous_module, _ = wp_context(ws, last)
             status = previous['status']
@@ -3475,7 +3579,7 @@ def delivery_gates(ws, wp, args):
                              delivery.settings(ws.config)['stand'] == 'orchestrator')))
             if not optional or wp in waiting_of(lock):
                 problems.append(f'lock {lock["lock"]} is held by {lock["holder"]}')
-    gates.append(('G5', not problems, '; '.join(problems) or 'queue and locks free'))
+    gates.append(('G5', not problems, '; '.join(problems) or '; '.join(['queue and locks free', *notes])))
     findings = run_checks(repo, [meta['branch']] if meta.get('branch') else [])
     if delivery.settings(ws.config)['stand'] == 'orchestrator':
         try:
@@ -3509,6 +3613,79 @@ def delivery_gates(ws, wp, args):
     gates.append(('G10', g10, f'merge {fresh["merge"]}, hold {fresh["hold"] or "none"}'
                   + (f'; configuration invalid: {"; ".join(invalid)}' if invalid else '')))
     return gates, {'row': r, 'module': module, 'facts': facts, 'sha': sha, 'name': name, 'pr': pr}
+
+
+def gate_hints(ws, wp, gates, ctx):
+    """Ready commands, in order, for every red gate of deliver: what to run next, not only why."""
+    row, module, facts = ctx['row'], ctx['module'], ctx.get('facts') or {}
+    name, pr, sha = ctx.get('name') or '<owner/repo>', ctx.get('pr') or '<PR URL>', ctx.get('sha')
+    head = str(facts.get('headRefOid') or '<PR head sha>')
+    number = facts.get('number') or '<n>'
+    report = f'reports/{wp.lower()}-review-<date>.md'
+    hints = {}
+    for gate, ok, fact in gates:
+        if ok:
+            continue
+        if gate == 'G1':
+            hints[gate] = [f'orch.py review-start {wp} --pr {pr} --ref {head}',
+                           f'orch.py accept {wp} {head} --report {report}']
+        elif gate == 'G2':
+            hints[gate] = ([f'orch.py review-start {wp} --pr {pr} --ref {head} --since {sha} --round <n>',
+                            f'orch.py accept {wp} {head} --report {report}'] if facts else
+                           [f'orch.py set {wp} pr <PR URL>', 'gh auth status'])
+        elif gate == 'G3':
+            hints[gate] = [f'gh pr checks {number} --repo {name}']
+        elif gate == 'G4':
+            base = verification.branch(module, 'test')
+            steps = []
+            if facts.get('mergeable') == 'CONFLICTING':
+                steps.append(f'[{ws.tag}] REVISE {wp} :: {head[:10]} :: base merge only: merge origin/{base} into the '
+                             'package branch, resolve the conflicts without any other change, push, report the new head')
+            elif facts.get('mergeable') == 'UNKNOWN':
+                steps.append(f'GitHub has not computed mergeability yet: orch.py deliver --check {wp} again later')
+            if facts and facts.get('baseRefName') != base:
+                steps.append(f'gh pr edit {number} --repo {name} --base {base}')
+            title = str(facts.get('title') or '')
+            if facts and (wp not in title or f'[{ws.tag}]' not in title):
+                steps.append(f'gh pr edit {number} --repo {name} --title "[{ws.tag}] {wp}: <title>"')
+            if facts and facts.get('state') != 'OPEN':
+                steps.append(f'gh pr view {number} --repo {name} --json state,mergeCommit')
+            hints[gate] = steps
+        elif gate == 'G5':
+            steps = []
+            queue = ([q for q in ws.table(ws.status, 'merge')[2] if q['repo'] == module.repo.id]
+                     if ws.has_table(ws.status, 'merge') else [])
+            queued = [q for q in queue if q['status'] == 'queued']
+            if not any(q['wp'] == wp for q in queued):
+                steps.append(f'orch.py merge add {wp} --pr {pr}')
+            elif queued[0]['wp'] != wp:
+                first = queued[0]['wp']
+                status = wp_context(ws, first)[0]['status']
+                steps.append(f'queue head {first} is {status}: ' + (
+                    f'orch.py deliver --check {first}' if status == 'ACCEPTED' else
+                    f'review {first} first' if status in ('READY', 'REVIEW', 'REVISE', 'IN_PROGRESS') else
+                    f'orch.py merge drop {first} only by an owner decision'))
+            if 'not VERIFIED_TEST' in fact or 'unconfirmed' in fact:
+                last = re.search(r'previous merge (\S+)', fact)
+                if last:
+                    steps.append(f'orch.py verify {last.group(1)} --env test')
+                steps.append('or, by an owner decision: orch.py delivery set feature-integration on --decision D-n '
+                             '(merges into an integration branch, verified as a group) or --after-failure D-n once')
+            for holder in re.findall(r'lock (\S+) is held by (\S+)', fact):
+                steps.append(f'lock {holder[0]} is held by {holder[1]}: wait for it, or orch.py lock list')
+            hints[gate] = steps
+        elif gate == 'G6':
+            hints[gate] = [f'fix the repository checks on the package branch: {fact}']
+        elif gate == 'G7':
+            hints[gate] = ['orch.py owner (answer the blocking owner items)', 'orch.py decide D "<decision>"']
+        elif gate == 'G9':
+            hints[gate] = [f'check the specification graph, then add the exact line "graph: checked" to '
+                           f'{report if not ctx.get("report") else ctx["report"]}']
+        elif gate == 'G10':
+            d = delivery.settings(Workspace(ws.root).config)
+            hints[gate] = (['orch.py unhold "<analysis of the failure>"'] if d['hold'] else
+                           ['orch.py delivery set merge orchestrator --decision D-n (an owner decision)'])
+    return hints
 
 
 def delivery_authority(ws, level, compensating=False):
@@ -3568,9 +3745,24 @@ def cmd_deliver(args):
         raise OrchError('deliver needs gh (gh auth login): gates read the PR, its checks and deploy runs')
     gates, ctx = delivery_gates(ws, args.wp, args)
     red = [g for g in gates if not g[1]]
-    print(f'| Gate | Verdict | Fact |\n|------|---------|------|')
-    for gate, ok, fact in gates:
-        print(f'| {gate} | {"green" if ok else "RED"} | {cell(fact)} |')
+    ctx['report'] = accepted_revision(ws, args.wp)[1]
+    hints = gate_hints(ws, args.wp, gates, ctx)
+    summary = (f'deliver --check {args.wp}: ready' if not red else
+               f'deliver --check {args.wp}: {len(red)} red ({", ".join(g for g, _, _ in red)})')
+    if getattr(args, 'json', False):
+        print(json.dumps({'wp': args.wp, 'ready': not red, 'summary': summary,
+                          'gates': [{'gate': g, 'ok': ok, 'fact': fact, 'next': hints.get(g, [])}
+                                    for g, ok, fact in gates]}, ensure_ascii=False, indent=2))
+    else:
+        print(f'| Gate | Verdict | Fact |\n|------|---------|------|')
+        for gate, ok, fact in gates:
+            print(f'| {gate} | {"green" if ok else "RED"} | {cell(fact)} |')
+        if hints:
+            print('\nNext, in order:')
+            for gate, steps in hints.items():
+                for step in steps:
+                    print(f'- {gate}: {step}')
+        print('\n' + summary)
     if args.check:
         return 1 if red else 0
     if red:
@@ -3606,8 +3798,11 @@ def cmd_deliver(args):
         merge_sha = ''
         time.sleep(interval)
     lt = LEDGER[ws.lang]
-    after_note = f'; after failure by {args.after_failure}' if args.after_failure else ''
-    after_ledger = ('; ' + lt['after_failure'].format(decision=args.after_failure)) if args.after_failure else ''
+    feature = delivery.settings(ws.config)['feature_integration']
+    after_note = (f'; after failure by {args.after_failure}' if args.after_failure else
+                  f'; feature integration by {feature}' if feature else '')
+    after_ledger = (('; ' + lt['after_failure'].format(decision=args.after_failure)) if args.after_failure else
+                    ('; ' + lt['feature_integration'].format(decision=feature)) if feature else '')
     if not merge_sha:
         delivery_stage(ws, args.wp, 'unknown', detail='merge not confirmed; may be queued by GitHub')
         ledger(ws, args.wp, pr, 'unknown',
@@ -4436,6 +4631,83 @@ def cmd_overlap(args):
     return 1 if findings else 0
 
 
+def disk_floor(ws):
+    """orch.yaml disk.min_free_gb (default 2; 0 turns the check off)."""
+    block = ws.config.get('disk') if isinstance(ws.config.get('disk'), dict) else {}
+    value = block.get('min_free_gb', 2)
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0 else 2
+
+
+FINAL_STATUSES = ('MERGED', 'VERIFYING', 'VERIFIED_TEST', 'PROD', 'DONE', 'CANCELLED')
+LIVE_RUN_STATES = ('preparing', 'sending', 'started')
+
+
+def prune_candidates(ws, report):
+    """(remove, keep): worktrees of this program's packages that can go, and the ones kept with the reason.
+    A worktree goes only when its package is merged or closed, no recorded run of it is live, it has no
+    uncommitted change and its HEAD is on the package's remote branch or on the base. Otherwise it stays."""
+    path = ws.root / 'orchestration' / 'sessions.json'
+    try:
+        data = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
+    except (OSError, ValueError):
+        data = {}
+    import autonomy
+    rows = ws.wp_rows()
+    repos = repos_by_id(ws)
+    remove, keep = [], []
+    for entry in report:
+        wp = entry.get('wp')
+        repo = repos.get(entry.get('repo'))
+        if 'error' in entry or not wp or wp == '—' or repo is None or Path(entry['path']).resolve() == repo.local.resolve():
+            continue
+        status = rows.get(wp, {}).get('status')
+        reason = None
+        if status not in FINAL_STATUSES:
+            reason = f'{wp} is {status}'
+        if not reason:
+            for collection in ('launches', 'reviews'):
+                run = (data.get(collection) or {}).get(wp) or {}
+                if run.get('state') in LIVE_RUN_STATES and run.get('process'):
+                    try:
+                        live = autonomy.process_observation(run['process'])[0] == 'live'
+                    except Exception:  # noqa: BLE001 - unobservable is never "gone"
+                        live = True
+                    if live:
+                        reason = f'a recorded {collection[:-1]} process of {wp} is live'
+        if not reason and entry.get('dirty') is not False:
+            reason = 'uncommitted changes' if entry.get('dirty') else 'status unknown'
+        if not reason:
+            head = streams.git(entry['path'], 'rev-parse', 'HEAD').stdout.strip()
+            targets = [f'origin/{entry.get("branch")}', streams.base_ref(repo)]
+            if not any(streams.git(repo.local, 'merge-base', '--is-ancestor', head, t).returncode == 0
+                       for t in targets if t):
+                reason = f'HEAD {head[:10]} is on neither origin/{entry.get("branch")} nor the base: save a patch first'
+        (keep if reason else remove).append({**entry, 'reason': reason or f'{wp} {status}, clean, HEAD published'})
+    return remove, keep
+
+
+def stale_review_clones(ws, hours=24):
+    """Clones that autonomy review runs of this program left in the runtime directory, older than hours."""
+    path = ws.root / 'orchestration' / 'sessions.json'
+    try:
+        data = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
+    except (OSError, ValueError):
+        return []
+    ours = {run.get('request_id'): run for run in [*(data.get('reviews') or {}).values(), *(data.get('retired_reviews') or [])]
+            if isinstance(run, dict)}
+    root = state_io.runtime_dir() / 'review-clones'
+    found = []
+    if root.is_dir():
+        for clone in sorted(root.iterdir()):
+            run = ours.get(clone.name)
+            if run is None or (time.time() - clone.stat().st_mtime) < hours * 3600:
+                continue
+            if run.get('state') in LIVE_RUN_STATES and run.get('process'):
+                continue
+            found.append(clone)
+    return found
+
+
 def cmd_worktrees(args):
     ws = Workspace(find_workspace(args.workspace))
     repos, modules, _ = ws.streams()
@@ -4458,6 +4730,33 @@ def cmd_worktrees(args):
             entry = {'repo': repo.id, **entry}
             entry['wp'] = branches.get(entry.get('branch'), '—')
             report.append(entry)
+    if getattr(args, 'prune', False):
+        remove, keep = prune_candidates(ws, report)
+        clones = stale_review_clones(ws)
+        if args.json:
+            print(json.dumps({'remove': remove, 'keep': keep, 'review_clones': [str(c) for c in clones],
+                              'applied': bool(args.apply)}, ensure_ascii=False, indent=2))
+        for e in remove:
+            if args.apply:
+                result = streams.git(repos_by_id(ws)[e['repo']].local, 'worktree', 'remove', e['path'])
+                outcome = 'removed' if result.returncode == 0 else 'kept: ' + (result.stderr.strip() or 'git refused')
+                if result.returncode == 0:
+                    ws.journal(f'{e["wp"]}: worktree removed {e["path"]}', wp=e['wp'], evidence=e['reason'])
+            else:
+                outcome = 'would remove'
+            if not args.json:
+                print(f'{outcome} | {e["repo"]} | {e["wp"]} | {e["path"]} | {e["reason"]}')
+        for clone in clones:
+            if args.apply:
+                shutil.rmtree(clone)
+            if not args.json:
+                print(f'{"removed" if args.apply else "would remove"} | review clone | {clone}')
+        if not args.json:
+            for e in keep:
+                print(f'kept | {e["repo"]} | {e["wp"]} | {e["path"]} | {e["reason"]}')
+            if not args.apply and (remove or clones):
+                print('run orch.py worktrees --prune --apply to remove them (git worktree remove, never --force)')
+        return 0
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
@@ -4653,6 +4952,24 @@ def cmd_close(args):
         return 1
     print('close check: no blockers')
     print('module sessions to close: ' + (', '.join(sessions) or 'none'))
+    try:
+        repos, modules, _ = ws.streams()
+        report = []
+        for repo in {m.repo.key: m.repo for m in modules.values() if not m.cloud}.values():
+            if repo.local.is_dir():
+                branches = {}
+                for wp_ in ws.wp_rows():
+                    try:
+                        branches[wp_context(ws, wp_)[2]['branch']] = wp_
+                    except OrchError:
+                        pass
+                report += [{'repo': repo.id, **e, 'wp': branches.get(e.get('branch'), '—')} for e in streams.worktrees(repo)]
+        removable = prune_candidates(ws, report)[0]
+        if removable or stale_review_clones(ws):
+            print(f'cleanup candidates: {len(removable)} worktrees, {len(stale_review_clones(ws))} review clones '
+                  '(orch.py worktrees --prune lists them; nothing is removed by close)')
+    except (OrchError, OSError, streams.StreamError) as error:
+        print(f'cleanup candidates: not listed ({error})')
     if args.check:
         return 0
     # Everything the commit and the archive need is checked before anything changes.
@@ -4986,6 +5303,7 @@ def build_parser():
     mode.add_argument('--apply', action='store_true', help='merge, stand and verification when every gate is green')
     p.add_argument('wp')
     p.add_argument('--after-failure', metavar='D-n', help='owner decision to continue the queue after a failure')
+    p.add_argument('--json', action='store_true', help='gates, facts and next commands as JSON')
     p.set_defaults(func=cmd_deliver)
 
     p = sub.add_parser('release', parents=[common], help='production release: sheet, gates P1-P7, promote, verify')
@@ -5030,6 +5348,8 @@ def build_parser():
 
     p = sub.add_parser('worktrees', parents=[common], help='worktrees of every repository (read-only)')
     p.add_argument('--json', action='store_true')
+    p.add_argument('--prune', action='store_true', help='list worktrees of merged or closed packages that can go')
+    p.add_argument('--apply', action='store_true', help='with --prune: remove them (git worktree remove)')
     p.set_defaults(func=cmd_worktrees)
 
     p = sub.add_parser('review-start', parents=[common],

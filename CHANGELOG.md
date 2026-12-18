@@ -1,5 +1,9 @@
 # Changelog
 
+## Pepper Orchestrator 0.20.0 — 2026-12-18, public preview
+
+- A Claude Code coordinator launches `codex exec` and `claude -p` executors and reviewers through `autonomy launch` / `autonomy review` after the owner approves the worker CLIs. Also: client check in `lint` and `next`, a named feature-integration delivery policy, polling of `mergeable: UNKNOWN`, `worktrees --prune` and a disk-space floor, and ready next commands in `deliver --check` (`--json`). See the [release report](docs/validation/pepper-orchestrator-0.20.0-release.md) and the [plugin changelog](plugins/pepper-orchestrator/CHANGELOG.md).
+
 ## Pepper Orchestrator 0.19.0 — 2026-12-18, public preview
 
 - Short sessions for every role: coordinator handoff (`orch.py handoff`) and rotation advice, executor resume only within an hour of the last round (otherwise a fresh brief), a new session for every review round, one live-session limit across roles, and explicit subagent models (`orch.yaml` `roles`). External `codex exec` / `claude -p` runs are registered, observed and stopped by process identity; review findings are split into blockers and non-blockers. See the [release report](docs/validation/pepper-orchestrator-0.19.0-release.md) and the [plugin changelog](plugins/pepper-orchestrator/CHANGELOG.md).

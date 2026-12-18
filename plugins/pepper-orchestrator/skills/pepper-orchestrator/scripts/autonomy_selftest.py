@@ -6,8 +6,11 @@ import contextlib
 import io
 import json
 import os
+os.environ['ORCH_SESSION_CLIENT'] = 'none'  # Hermetic: the client of the shell running the tests is not the program's.
 import queue
 from pathlib import Path
+import sys
+import time
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -1114,6 +1117,123 @@ class SessionEconomyTests(unittest.TestCase):
         _, modules, _ = ws.streams()
         data = a.claude_worker.session_settings.orchestrator_settings(ws.config, ws.root, modules, {}, orch.SKILL_DIR)
         self.assertIn('session compacted', data['hooks']['PostCompact'][0]['hooks'][0]['command'])
+
+
+EXEC_STUB = """import json, os, sys, time
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+time.sleep(float(os.environ.get('EXEC_STUB_DELAY', '0.5')))
+log = os.environ.get('EXEC_STUB_LOG')
+if log:
+    with open(log, 'a') as handle:
+        handle.write(json.dumps({'args': args, 'cwd': os.getcwd(), 'prompt': prompt}) + '\\n')
+text = os.environ.get('EXEC_STUB_TEXT', 'READY')
+if 'exec' in args:
+    with open(args[args.index('--output-last-message') + 1], 'w') as out:
+        out.write(text + '\\n')
+else:
+    print(text)
+"""
+
+
+class ClaudeLaunchTests(unittest.TestCase):
+    """0.20.0: a Claude Code coordinator starts codex exec and claude -p itself, resolved as external runs."""
+
+    setUp = ClaudeAutonomyTests.setUp
+    run_json = ClaudeAutonomyTests.run_json
+
+    def stub(self, text):
+        script = self.h.root / 'exec_stub.py'
+        script.write_text(EXEC_STUB, encoding='utf-8')
+        self.log = self.h.root / 'exec_calls.log'
+        env = patch.dict(os.environ, {'EXEC_STUB_TEXT': text, 'EXEC_STUB_LOG': str(self.log)})
+        env.start(); self.addCleanup(env.stop)
+        cli = patch.object(a.exec_worker, 'cli_path', return_value=[sys.executable, str(script)])
+        cli.start(); self.addCleanup(cli.stop)
+
+    def configure(self):
+        _, data = a.registry(self.ws)
+        data['autonomy']['enabled'] = False
+        a.persist(self.ws, data)
+        code, result = self.run_json(a.cmd_autonomy, action='configure-local', continuation='auto',
+                                     agent_cli=['codex', 'claude'], implement_cli='codex', review_cli='claude',
+                                     sandbox_mode='workspace-write', claude_permission_mode='auto', yolo=False,
+                                     evidence='owner approved codex exec and claude -p workers', coordinator=None,
+                                     generation=None, role=None)
+        self.assertEqual(result['claude']['agent_cli'], ['codex', 'claude'])
+        _, data = a.registry(self.ws)
+        data['autonomy']['enabled'] = True
+        a.persist(self.ws, data)
+        self.ws = orch.Workspace(self.root)
+
+    def wait_exit(self, run):
+        deadline = time.time() + 20
+        while time.time() < deadline and not Path(run['exit_file']).is_file():
+            time.sleep(0.2)
+        self.assertTrue(Path(run['exit_file']).is_file(), 'the wrapper records the end of the CLI')
+
+    def test_claude_coordinator_launches_codex_exec_and_claude_review(self):
+        with self.assertRaisesRegex(a.AutonomyError, 'continuation: auto'):
+            a.launch_local(self.ws, 'WP-A-02', 'coord-0001', 1, 'codex', 'gpt-fixture', 'high', 'fixture')
+        config = self.root / 'orch.yaml'
+        config.write_text(config.read_text(encoding='utf-8') + 'continuation: auto\n', encoding='utf-8')
+        with self.assertRaisesRegex(a.AutonomyError, 'configure-local'):
+            a.launch_local(orch.Workspace(self.root), 'WP-A-02', 'coord-0001', 1, 'codex', 'gpt-fixture', 'high', 'x')
+        self.configure()
+        self.assertIn('codex', orch.Workspace(self.root).config['claude']['agent_cli'])
+        launch = next(x for x in a.next_actions(self.ws)['actions'] if x.get('wp') == 'WP-A-02')
+        self.assertEqual(launch['kind'], 'launch')
+        self.stub('READY https://github.com/example/repo/pull/2 ' + self.sha)
+        started = a.launch_local(self.ws, 'WP-A-02', 'coord-0001', 1, 'codex', 'gpt-fixture', 'high', 'fixture')
+        _, data = a.registry(self.ws)
+        run = data['launches']['WP-A-02']
+        self.assertEqual((run['origin'], run['launched_by'], run['state'], run['session_id']),
+                         ('external', 'autonomy', 'started', None))
+        self.assertEqual(orch.Workspace(self.root).wp_rows()['WP-A-02']['status'], 'IN_PROGRESS')
+        self.wait_exit(run)
+        call = json.loads(self.log.read_text(encoding='utf-8').splitlines()[0])
+        self.assertEqual(call['args'][:1], ['exec'])
+        self.assertIn('--sandbox', call['args'])
+        self.assertEqual(call['args'][call['args'].index('--sandbox') + 1], 'workspace-write')
+        self.assertIn("model_reasoning_effort=\"high\"", call['args'])
+        self.assertIn('Start your final message with one line: READY', call['prompt'])
+        self.assertEqual(started['result'], 'started')
+        self.assertIn('.pepper-worktrees', call['cwd'])  # the prepared package worktree
+        action = next(x for x in a.next_actions(orch.Workspace(self.root))['actions'] if x.get('wp') == 'WP-A-02')
+        self.assertEqual((action['kind'], action['verdict']), ('review_result', 'READY'))
+        # The review: claude -p in a disposable clone, a new session, verdict on the first line.
+        self.h.cli('--workspace', self.root, 'set', 'WP-A-02', 'pr', 'https://github.com/example/repo/pull/2')
+        self.h.cli('--workspace', self.root, 'set', 'WP-A-02', 'status', 'REVIEW')
+        os.environ['EXEC_STUB_TEXT'] = 'REVISE\nblocker: regression in apps/a'
+        code, review = self.run_json(a.cmd_autonomy, action='review', coordinator='coord-0001', generation=1,
+                                     wp='WP-A-02', head=self.sha, since=None, cli='claude', model='opus',
+                                     effort='high', reason='independent review', role='review', retry=False)
+        _, data = a.registry(orch.Workspace(self.root))
+        reviewed = data['reviews']['WP-A-02']
+        self.assertEqual((reviewed['origin'], reviewed['client']), ('external', 'claude'))
+        self.wait_exit(reviewed)
+        call = json.loads(self.log.read_text(encoding='utf-8').splitlines()[-1])
+        self.assertIn('--print', call['args'])
+        self.assertIn('--session-id', call['args'])
+        self.assertIn('ACCEPTED or REVISE on its own first line', call['prompt'])
+        self.assertIn('review-clones', call['cwd'])
+        done = next(x for x in a.next_actions(orch.Workspace(self.root))['actions'] if x.get('wp') == 'WP-A-02')
+        self.assertEqual((done['kind'], done['verdict']), ('review_completed', 'REVISE'))
+
+    def test_claude_review_reuses_no_session_and_stop_kills_the_wrapper(self):
+        self.configure()
+        os.environ['EXEC_STUB_DELAY'] = '60'
+        self.addCleanup(os.environ.pop, 'EXEC_STUB_DELAY', None)
+        self.stub('READY')
+        a.launch_local(self.ws, 'WP-A-02', 'coord-0001', 1, 'claude', 'sonnet', 'high', 'fixture')
+        _, data = a.registry(self.ws)
+        run = data['launches']['WP-A-02']
+        self.assertEqual(run['session_id'], run['request_id'])  # claude -p keeps the request id as its session
+        code, stopped = self.run_json(a.cmd_autonomy, action='stop', coordinator='coord-0001', generation=1,
+                                      wp='WP-A-02', role='implement', round=None, grace=2, evidence='hung')
+        self.assertEqual(stopped['result'], 'stopped')
+        self.assertTrue(any(s.startswith('SIGTERM') for s in stopped['signals']), stopped)
+        self.assertEqual(a.process_observation(run['process'])['state'], 'exited')
 
 
 class WatcherFloorTests(unittest.TestCase):

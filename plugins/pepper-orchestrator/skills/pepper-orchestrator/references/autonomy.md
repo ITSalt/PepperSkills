@@ -129,6 +129,28 @@ refused (one review round, one new session). `next --json` then reports per run:
 again until the file changes or the package status changes, across restarts. `autonomy stop`
 stops a run by identity ([runtime](runtime.md#processes)).
 
+## Claude Code coordinator launches (0.20.0)
+
+A Claude Code coordinator starts executors and reviewers itself after the owner approves the
+worker CLIs once:
+
+```bash
+python3 scripts/orch.py --workspace /absolute/program autonomy configure-local --continuation auto \
+  --agent-cli codex --agent-cli claude --implement-cli codex --review-cli claude \
+  --sandbox-mode workspace-write --claude-permission-mode auto --evidence "owner approved ..."
+```
+
+This writes the `claude:` block of `orch.yaml` (`agent_cli`, `implement_cli`, `review_cli`,
+`sandbox_mode` of `codex exec`, `claude_permission_mode` of `claude -p`, `yolo`). Then `next --json`
+offers `launch` for READY packages and `autonomy launch` / `autonomy review` work as for a Codex
+coordinator: the same reservation, locks, prepared worktree (or disposable review clone), journal
+and status. The worker runs as `codex exec` (reviews `--sandbox read-only`) or `claude -p`
+(reviews without edit tools) in its own process group under a small wrapper that records the end
+(`exit.json`); the final message goes to a result file whose first line carries READY, QUESTION,
+BLOCKED, ACCEPTED or REVISE. The run is then an external run: `next --json` resolves it,
+`autonomy ack` and `autonomy stop` apply. `claude -p` workers keep their session ID, so a revision
+within the resume window continues it (`--resume`); `codex exec` revisions start fresh.
+
 ## Session economy (0.19.0)
 
 `next --json` also returns `live_sessions` (executing packages, running reviews and declared

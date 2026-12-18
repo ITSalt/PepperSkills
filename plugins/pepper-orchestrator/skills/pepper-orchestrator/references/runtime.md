@@ -104,6 +104,15 @@ requires the connected namespace and refuses an old lock still held by another
 WP. A sequence resource is not held for the duration of a WP. This classification
 does not change shared path locks or waive migration format/order validation.
 
+## Disk space
+
+`dispatch` and `autonomy launch` refuse when the disk of the module repository has less than
+`disk.min_free_gb` free (orch.yaml, default 2; 0 turns the check off). Free space with
+`orch.py worktrees --prune [--apply]` (worktrees of merged packages: clean, HEAD on the remote
+branch or the base, no live run) and `review_clone.sh --cleanup-stale [HOURS]` (marked review
+clones older than HOURS, default 24); `--prune` also lists this program's runtime review clones
+older than a day.
+
 ## Processes
 
 A run is stopped only by its recorded identity: `orch.py autonomy stop --wp WP --role
