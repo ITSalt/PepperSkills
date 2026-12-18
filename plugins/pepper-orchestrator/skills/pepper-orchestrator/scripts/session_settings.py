@@ -444,6 +444,11 @@ def orchestrator_settings(config, workspace_root, modules, repos, skill_dir, wor
     perms['allow'] = [r for r in perms['allow'] if r not in perms['deny']]
     data['autoMode'] = {'environment': environment(all_repos)}
     data['crossSessionInbound'] = 'accept'
+    if skill_dir:
+        # The coordinator's own compactions are counted for the rotation advice (`next --json`).
+        argv = transition_argv(workspace_root, skill_dir)
+        hook = (subprocess_list(argv) if is_windows() else shlex.join(argv)) + ' compacted'
+        data['hooks'] = {'PostCompact': [{'hooks': [{'type': 'command', 'command': hook}]}]}
     return data
 
 

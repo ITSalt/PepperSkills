@@ -64,8 +64,53 @@ action in a session; read other sections when a mode points to them.
     and `ScheduleWakeup` need a measurable condition and a limit. Follow
     [the research contract](research.md).
 
+15. **Processes by identity only.** Stop an executor or reviewer process only with
+    `orch.py autonomy stop --wp <WP> --role implement|review` (saved PID and start time). Never
+    `pkill -f`, `pgrep -f`, `killall` or `kill` by a name pattern: the pattern matches your own
+    shell. Never edit a launch wrapper while processes started by it are running, and run git in
+    another checkout only as `git -C <dir>`.
+
 Trusted delivery and final live acceptance follow [delivery safety](delivery-safety.md),
 shared by Claude and Codex. Automatic verification alone never grants VERIFIED_TEST or PROD.
+
+## Session economy
+
+A long-lived session re-reads its whole context after every pause and every compaction. State
+lives in files, so sessions are short and roles are explicit (`orch.yaml` `session_policy` and
+`roles`; all keys optional):
+
+- **Coordinator: one session per wave or per day.** `next --json` carries
+  `coordinator_rotation`: advised after `rotate_compactions` compactions since the claim (default
+  3, counted by the PostCompact hook of `orchestration/settings/orchestrator.json`), after
+  `rotate_idle_minutes` without a journal line (default 60), or at a quiet point after a
+  compaction. Then finish the step, run `orch.py handoff [--note-file F]` (writes
+  `orchestration/handoff.md`: in flight, waiting, next step), commit, give the owner the new
+  session command it prints, stop your Monitor and timers, and end the session. The new session
+  runs `resume`, reads the handoff first and claims the program with the next generation.
+- **Waiting is not working.** When only executors or the owner are awaited, wake at most every
+  20-30 minutes (`ScheduleWakeup` 1200-1800 s, or `autonomy enable --min-wake-seconds 1200`),
+  never a polling loop.
+- **Executors: resume only a warm session.** For a revision round `next --json` gives
+  `session`: `resume` with the previous session ID when that round ended within
+  `executor_resume_minutes` (default 60), otherwise `fresh` with `orch.py brief <WP> --round <n>`
+  (package, findings, last head, changed files) as the whole input.
+- **Reviews: one round, one new session**, never resumed ([review brief](review-brief.md)).
+- **Live sessions are limited across roles.** `session_policy.max_live` (default 8) counts
+  executing packages, running reviews and your declared subagents (`next --json` ->
+  `live_sessions`). Declare each subagent with `orch.py autonomy subagent-start --role <role>`
+  and end it with `subagent-end --id <id>`; over the limit, dispatch and reviews queue.
+- **Every subagent gets its role's model.** `orch.py roles` lists the model and effort per role
+  (`scout`, `analyst`, `verifier`: `sonnet`; `reviewer`, `critic`: `opus` + `high` by default;
+  `roles: {scout: haiku, critic: fable, critic_effort: max}` overrides). Pass them in every Agent
+  call; never start a subagent without its role's model. A critic should run on a model other
+  than the author's.
+- **External runs are registered.** A `codex exec` or `claude -p` you start yourself is recorded
+  with `orch.py autonomy register-run --wp <WP> --role implement|review --round <n> --cli <cli>
+  --model <m> [--effort <e>] --pid <pid> --result-file <file> [--session-id <id>] [--head <sha>]
+  --coordinator <id> --generation <g>` (needs `autonomy claim`, not `enable`). `next --json` then
+  reports `answer_question` (first result line `QUESTION`), `dead_without_result`, `review_result`
+  or `review_completed`, and `stalled`; `autonomy ack --wp <WP> --role <r> --evidence "..."`
+  marks a result handled until it changes.
 
 ## Modes
 
@@ -158,6 +203,10 @@ python3 SKILL_DIR/scripts/orch.py --help
 | `close --check \| --apply [--summary "..."] [--prs-verified "<concrete evidence>"] [--goal-confirmed "..."]` | completion check by facts; closeout report, `state: closed`, archive (a second `--apply` finishes an unfinished close) |
 | `reopen "<reason>"` | `state: active` again, journal line |
 | `review-start <WP> --pr URL --ref <PR head sha> [--since OLD --round N] [--no-fetch]` | automatic review findings, report skeleton, clone command; status `REVIEW` |
+| `handoff [--note-file F]` | `orchestration/handoff.md` for the next coordinator session: in flight, waiting, next step |
+| `brief <WP> --round N [--head SHA] [--findings PATH]` | compact brief of a round for a fresh executor session |
+| `roles [--json]` | model and effort of every subagent role (`orch.yaml` `roles`) |
+| `autonomy register-run\|stop\|ack\|subagent-start\|subagent-end ...` | record an external run, stop it by identity, mark a result handled, declare subagents (see "Session economy") |
 
 `scripts/review_clone.sh --repo <url|path> --sha <sha> [--setup CMD]... [--test CMD]... [--keep]`
 clones at a SHA into a new temporary directory, runs setup and tests, and deletes the clone
@@ -209,12 +258,13 @@ owner has not seen. Use the owner's language; owner-facing files use `owner_lang
 The core (roles, files, protocol, templates, `scripts/`) works on any agent stack that can read
 files and run Python. Client-specific capabilities are adapters:
 
-- **Subagents** for fact finding and review: the plugin ships `orchestrator-scout` (read-only
-  facts across repositories; `model: opus`) and `orchestrator-reviewer` (read-only PR review with a
-  disposable clone and mutations; no `model` field, it runs on the orchestrator's model). Where the
-  client has no plugin agents (cloud sessions, a skill installed alone), give the same brief to a
-  general subagent, passing `model: opus` for the scout brief, or do the work yourself, read-only,
-  and keep only conclusions in context.
+- **Subagents** for fact finding, review and verification: the plugin ships `orchestrator-scout`
+  (read-only facts across repositories; `model: sonnet`), `orchestrator-verifier` (`model:
+  sonnet`) and `orchestrator-reviewer` (read-only PR review with a disposable clone and mutations;
+  no `model` field). Pass the role's model from `orch.py roles` in every Agent call, the reviewer
+  included (see "Session economy"). Where the client has no plugin agents (cloud sessions, a skill
+  installed alone), give the same brief to a general subagent with the same role model, or do the
+  work yourself, read-only, and keep only conclusions in context.
 - **Cross-session messaging** (Claude Code `SendMessage` / `ListAgents`): where it is missing, the
   owner relays the one-line pointers and `resume` learns READY from `gh pr list`.
 - **Opt-in autonomy** (Claude Code 2.1.236+, local sessions): after `autonomy claim`/`enable`,

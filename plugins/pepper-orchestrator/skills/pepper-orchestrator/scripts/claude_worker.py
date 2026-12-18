@@ -59,8 +59,10 @@ def start(ws, module, run, prompt):
     path = directory(ws.root, run['request_id'])
     path.mkdir(parents=True, mode=0o700, exist_ok=False)
     mode, settings = launch_options(ws, module, run['role'], run['worktree'])
+    # A warm previous session of the same worker is continued (--resume); otherwise a new one.
+    session = ['--resume', run['resume_session']] if run.get('resume_session') else ['--session-id', run['thread_id']]
     command = [*claude_adapter.command(), '--print', '--verbose', '--output-format', 'stream-json', '--permission-prompts', 'none',
-               '--session-id', run['thread_id'], '--model', run['model'], '--effort', run['effort'],
+               *session, '--model', run['model'], '--effort', run['effort'],
                '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--settings',
                str(path / 'settings.json'), *mode]
     state_io.atomic(path / 'settings.json', json.dumps(settings).encode(), mode=0o600)
@@ -73,7 +75,8 @@ def start(ws, module, run, prompt):
 
 
 def execute(path, command):
-    session = command[command.index('--session-id') + 1]
+    flag = '--resume' if '--resume' in command else '--session-id'
+    session = command[command.index(flag) + 1]
     result = {'status': 'failed', 'text': 'Claude exited without a valid terminal result'}
     try:
         with (path / 'prompt.txt').open('rb') as prompt:

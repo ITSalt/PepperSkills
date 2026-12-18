@@ -35,10 +35,44 @@ Claims of the session to verify (from the PR body / report):
 Specific risk questions for this package:
   1. <question from the checklists below, made concrete with names from the diff>
 
-Answer in the reviewer report format: verdict; scope item -> where -> status; answers to the risk
-questions; findings by severity with file:line and failure scenario; deviations; CI, size, tests,
-mutations; cleanup.
+Round <N>. [Round 2 and later: previous findings, each to be marked fixed | still open | withdrawn:
+  1. <finding of the previous round>
+Review the delta from <previous reviewed sha>; reopen earlier code only for a regression.]
+
+Every finding is a blocker or a non-blocker (definition below). REVISE only with a blocker of this
+PR; a defect that already exists on the base is a non-blocker, reported with the base evidence.
+
+Answer in the reviewer report format: verdict on the first line (package, round, full head SHA);
+previous findings with their status; scope item -> where -> status; answers to the risk questions;
+blockers with file:line, failure scenario and the requirement they break; non-blockers one line
+each; deviations; CI, size, tests, mutations; cleanup.
 ```
+
+## One round, one new session
+
+Every review round runs in a new session: a new reviewer subagent, a new `autonomy review` run or a
+new external process registered with `autonomy register-run --role review`. Never continue the
+previous round's reviewer (no `SendMessage` to it, no `--resume`): its context holds the old diff
+and its own earlier conclusions. The input of a later round is this brief with the previous
+findings and the revision delta, nothing else. `register-run` refuses a review session ID that
+already reviewed the package.
+
+## Blocker or not
+
+A finding is a **blocker** only when this PR, at this head, does one of these:
+
+- **regression**: something the base allowed or showed breaks, disappears or behaves differently
+  without the package asking for it (red checks included);
+- **acceptance**: an acceptance criterion of the package is not met or has no test or live check;
+- **permissions**: who may read or change data widens or narrows without the package asking;
+- **money**: amounts, prices, balances or payments can come out wrong;
+- **migration**: a migration is unsafe, irreversible without saying so, or out of order;
+- **data**: data can be lost, corrupted, leaked, or shown from a fixture instead of the server.
+
+Everything else is a **non-blocker**: improvements, style, naming, missing nice-to-have tests,
+defects that exist on the base, risky optional items. Non-blockers go to the report's backlog
+section; they never cause REVISE. A full audit on every round is not a review: a later round checks
+the previous findings and the delta.
 
 ## Always ask
 

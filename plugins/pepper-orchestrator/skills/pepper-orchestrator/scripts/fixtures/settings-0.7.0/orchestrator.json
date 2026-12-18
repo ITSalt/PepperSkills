@@ -63,5 +63,17 @@
       "Trusted repo: local git repository /nonexistent-fixture/mono"
     ]
   },
-  "crossSessionInbound": "accept"
+  "crossSessionInbound": "accept",
+  "hooks": {
+    "PostCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /nonexistent-fixture/skill/scripts/orch.py --workspace /nonexistent-fixture/orch/ws session compacted"
+          }
+        ]
+      }
+    ]
+  }
 }

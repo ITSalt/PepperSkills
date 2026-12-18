@@ -100,6 +100,48 @@ system service is installed. Inspect `autonomy status` for pending signals/error
 `autonomy pause` stops new assignments/wakeups; it does not stop existing workers.
 Close and client switching also stop autonomous continuation.
 
+A hard minimum between two wakeups is `autonomy enable --min-wake-seconds N` (default 0: off). A
+changed set of actions cannot bypass it and nothing is observed inside it; the 30-minute
+self-check waits for it too. The watcher writes each tick only over the exact state it read, so a
+consume or a self-check record that lands during slow observations is never overwritten.
+
+## External runs (0.19.0)
+
+A coordinator that starts executors or reviewers itself (`codex exec`, `claude -p`, a wrapper
+script), including a Claude Code coordinator, registers each run after its start:
+
+```bash
+python3 scripts/orch.py --workspace /absolute/program autonomy register-run \
+  --wp WP-APP-01 --role implement --round 2 --cli codex --model MODEL --effort high \
+  --pid PID --result-file /absolute/WP-APP-01-r2.last.md [--session-id ID] \
+  --coordinator THREAD --generation N
+# review: --role review --head FULL_SHA [--since OLD_SHA]
+```
+
+It needs a claimed coordinator, not enabled autonomy. The record holds the PID and its start
+identity, CLI, model, effort, round and result file; a still-running previous run of the same
+role refuses a second writer, and a review session ID that already reviewed the package is
+refused (one review round, one new session). `next --json` then reports per run: live (waiting),
+`answer_question` (the first non-empty result line contains `QUESTION`), `dead_without_result`
+(the process exited, the file is empty), `review_result`, `revise` with the session advice, or
+`review_completed` with the verdict; `stalled` covers registered runs even with autonomy paused.
+`autonomy ack --wp WP --role R --evidence TEXT` marks the current result handled: it is not raised
+again until the file changes or the package status changes, across restarts. `autonomy stop`
+stops a run by identity ([runtime](runtime.md#processes)).
+
+## Session economy (0.19.0)
+
+`next --json` also returns `live_sessions` (executing packages, running reviews and declared
+subagents against `session_policy.max_live`, default 8) and `coordinator_rotation` (advice to hand
+the coordinator over after compactions, idle time or at a quiet point; the AUTONOMY signal repeats
+it). Over the live limit, new dispatches and reviews wait. For a revision, `revise` carries
+`session`: `resume` with the previous session ID while its round ended within
+`session_policy.executor_resume_minutes` (default 60), otherwise `fresh` with an `orch.py brief`
+command. `autonomy launch --revision-file F [--session auto|resume|fresh]` follows the advice: the
+same CLI and model continue the previous Codex thread (`thread/resume`) or Claude session
+(`--resume`); reviews always start a new session. `orch.py handoff` writes
+`orchestration/handoff.md` for the next coordinator session, which reads it first in `resume`.
+
 ## Discover, attach and reuse
 
 `session discover` reads live thread candidates in repository worktrees (Codex: the

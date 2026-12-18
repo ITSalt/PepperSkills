@@ -1,5 +1,9 @@
 # Changelog
 
+## Pepper Orchestrator 0.19.0 — 2026-12-18, public preview
+
+- Short sessions for every role: coordinator handoff (`orch.py handoff`) and rotation advice, executor resume only within an hour of the last round (otherwise a fresh brief), a new session for every review round, one live-session limit across roles, and explicit subagent models (`orch.yaml` `roles`). External `codex exec` / `claude -p` runs are registered, observed and stopped by process identity; review findings are split into blockers and non-blockers. See the [release report](docs/validation/pepper-orchestrator-0.19.0-release.md) and the [plugin changelog](plugins/pepper-orchestrator/CHANGELOG.md).
+
 ## Pepper Orchestrator 0.18.1 — 2026-12-07, public preview
 
 - Coalesce AUTONOMY signals for unchanged coordinator work and preserve reminder deadlines across watcher restarts (#62). New actions and observation errors still signal promptly, and due reminders share the independent 30-minute self-check.

@@ -341,6 +341,18 @@ Discrepancies go to the `status.md` journal first, then action.
   as "claims to verify".
 - A subagent's result is not retold to the owner in full: the orchestrator's decision + a link to
   the report in `reports/`.
+- Every subagent gets its role's model explicitly (`orch.yaml` `roles`: scout, analyst, verifier,
+  reviewer, critic); a subagent never inherits the orchestrator's model. A critic runs on a model
+  other than the author's.
+
+### Sessions are short
+
+A session that lives for days re-reads its whole context after every pause and every compaction.
+The state is in files, so: the orchestrator runs one session per wave or per day and hands over
+with `orch.py handoff`; an executor continues its previous session only while that round ended
+within the resume window (one hour by default), otherwise it starts fresh from a compact brief;
+every review round is a new session; the number of live sessions of all roles is limited
+(`session_policy.max_live`); waiting for executors or the owner never keeps a session busy.
 
 ## 14. Working with state files
 

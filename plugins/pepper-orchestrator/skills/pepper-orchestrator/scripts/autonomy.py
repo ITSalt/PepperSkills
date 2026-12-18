@@ -4,12 +4,14 @@ Markdown owns WP state. This registry owns routing, reservations and delivery on
 All writes use the existing transaction journal; external observations happen first.
 """
 import argparse
+import copy
 import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -21,6 +23,7 @@ import claude_worker
 import codex_adapter
 import codex_transport
 import research
+import session_policy
 import stall
 import runtime_commands as runtime
 import state_io
@@ -55,9 +58,12 @@ def registry(ws):
     data.setdefault('reviews', {})
     data.setdefault('revision', 0)
     data.setdefault('generation', 0)
+    data.setdefault('handled', {})  # request ID -> acknowledged terminal result (survives restarts)
+    data.setdefault('subagents', {})  # coordinator subagents declared for the live-session limit
     data.setdefault('autonomy', {'enabled': False, 'session_reuse': 'auto',
                                  'interval_seconds': 600, 'max_parallel_sessions': 2})
     data['autonomy'].setdefault('stall_minutes', 45)
+    data['autonomy'].setdefault('min_wake_seconds', 0)
     for wp, old in data['sessions'].items():
         key = old['client'] + ':' + old['thread_id']
         if key not in data['instances']:
@@ -159,9 +165,20 @@ def process_observation(proof):
                 else:
                     raise AutonomyError('PID exists but identity is unavailable')
             return {'state': 'exited'}
+        if current == proof and zombie(proof['pid']):
+            return {'state': 'exited'}  # It ran to the end; only its parent has not reaped it yet.
         return {'state': 'live' if current == proof else 'exited'}
     except (AutonomyError, OSError, KeyError, ValueError, subprocess.TimeoutExpired) as error:
         return {'state': 'unavailable', 'reason': str(error)}
+
+
+def zombie(pid):
+    if not sys.platform.startswith('linux'):
+        return False
+    try:
+        return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0] == 'Z'
+    except (OSError, IndexError):
+        return False
 
 
 def parent_pid(pid):
@@ -469,19 +486,59 @@ def dependency_cycles(ws):
     return [list(c) for c in sorted(cycles)]
 
 
+def external_action(ws, data, wp, run, role, status, now):
+    """('action' | 'waiting', item) for a registered external run of `role`."""
+    base = {'wp': wp, 'role': role, **run_summary(run)}
+    if run.get('state') == 'stopped':
+        return 'waiting', {**base, 'reasons': ['run stopped by the coordinator: ' + str(run.get('stop_evidence'))]}
+    try:
+        result = external_result(run)
+    except AutonomyError as error:
+        return 'waiting', {**base, 'kind': 'observation_error', 'reasons': [str(error)]}
+    if result is None:
+        return 'waiting', {**base, 'reasons': [f'{role} run is live (pid {run["process"]["pid"]})']}
+    handled = data.get('handled', {}).get(run['request_id'])
+    if handled and handled.get('digest') == result['digest'] and handled.get('status') == status:
+        return 'waiting', {**base, 'reasons': ['result handled: ' + str(handled.get('evidence'))]}
+    item = {**base, 'verdict': result['verdict'], 'first_line': result.get('first_line')}
+    if result['verdict'] == 'DEAD':
+        item.update(kind='dead_without_result',
+                    required='inspect the worktree and logs; relaunch the round or stop and reassign it')
+    elif result['verdict'] == 'QUESTION':
+        item.update(kind='answer_question', question=result['text'],
+                    required='decide within the package (record an A-n) or open an owner item; then relaunch '
+                             'or acknowledge with autonomy ack')
+    elif role == 'review':
+        item.update(kind='review_completed', required='check the verdict and the PR head yourself, then record it')
+    elif status == 'REVISE':
+        item.update(kind='revise', session=session_policy.resume_advice(ws, data, wp, run, now))
+    else:
+        item.update(kind='review_result', required='verify the submission (PR, full head, checks), then review-start')
+    return 'action', item
+
+
 def next_actions(ws, observed=None, now=None):
     _, data = registry(ws)
     version = runtime.state_version(ws)
     observed = observations(ws, data) if observed is None else observed
     settings = data['autonomy']
     actions, waiting, selected, used = [], [], [], set()
-    capacity = max(0, settings['max_parallel_sessions'] - active_slots(ws, data, observed))
+    clock = time.time() if now is None else now
+    live = session_policy.live_sessions(ws, data, ws.wp_rows(), clock)
+    parallel = settings['max_parallel_sessions'] - active_slots(ws, data, observed)
+    capacity = max(0, min(parallel, live['free']))
+    limit_reason = ('parallel session limit reached (active and reserved assignments)' if parallel <= live['free']
+                    else f'live session limit reached ({live["total"]} of session_policy.max_live {live["limit"]})')
     for wp, row in sorted(ws.wp_rows().items()):
         status = row['status']
         _, _, meta = runtime.api().wp_context(ws, wp)
         launch = data['launches'].get(wp)
         is_research = meta.get('execution') == 'research'
         record = data.get('research', {}).get(wp)
+        if launch and launch.get('origin') == 'external' and status in ('READY', 'DISPATCHING', 'IN_PROGRESS', 'REVISE'):
+            where, item = external_action(ws, data, wp, launch, 'implement', status, clock)
+            (actions if where == 'action' else waiting).append(item)
+            continue
         if launch and status in ('READY', 'DISPATCHING', 'IN_PROGRESS', 'REVISE'):
             if launch.get('state') != 'started':
                 actions.append({'kind': 'owner', 'wp': wp, 'reason': 'launch outcome requires reconciliation',
@@ -494,8 +551,11 @@ def next_actions(ws, observed=None, now=None):
                     kind = 'review_research' if is_research else 'review_result'
                     if status == 'REVISE' and not is_research and local_roles(ws):
                         kind = 'revise'
-                    actions.append({'kind': kind, 'wp': wp, 'client': launch.get('client', 'codex'),
-                                    'thread_id': launch['thread_id'], 'turn_id': launch['turn_id']})
+                    item = {'kind': kind, 'wp': wp, 'client': launch.get('client', 'codex'),
+                            'thread_id': launch['thread_id'], 'turn_id': launch['turn_id']}
+                    if kind == 'revise':
+                        item['session'] = session_policy.resume_advice(ws, data, wp, launch, clock)
+                    actions.append(item)
             continue
         module_research = (status == 'READY' and research.module_executor(record) and record['phase'] == 'ready')
         if is_research and not module_research:
@@ -522,7 +582,7 @@ def next_actions(ws, observed=None, now=None):
             if conflict:
                 problems.append(conflict)
             if capacity <= 0:
-                problems.append('parallel session limit reached (active and reserved assignments)')
+                problems.append(limit_reason)
             if ws.closed or not settings['enabled']:
                 problems.append('autonomy is paused/disabled or program is closed')
             available, rejected = candidates(ws, module, meta, data, observed)
@@ -555,8 +615,16 @@ def next_actions(ws, observed=None, now=None):
         elif status in ('REVIEW', 'ACCEPTED', 'MERGED', 'DEPLOYED_TEST', 'VERIFYING', 'VERIFIED_TEST', 'REVISE'):
             kind = {'REVIEW': 'review', 'REVISE': 'reconcile', 'ACCEPTED': 'deliver',
                     'MERGED': 'verify', 'DEPLOYED_TEST': 'verify', 'VERIFYING': 'verify', 'VERIFIED_TEST': 'release'}[status]
+            review = data['reviews'].get(wp)
+            if status == 'REVIEW' and review and review.get('origin') == 'external':
+                where, item = external_action(ws, data, wp, review, 'review', status, clock)
+                (actions if where == 'action' else waiting).append(item)
+                continue
+            if status == 'REVIEW' and not review and live['free'] <= 0:
+                waiting.append({'wp': wp, 'reasons': [f'review queued: {live["total"]} live sessions reach '
+                                                      f'session_policy.max_live {live["limit"]}']})
+                continue
             if status == 'REVIEW' and local_roles(ws) and settings['enabled'] and not ws.closed:
-                review = data['reviews'].get(wp)
                 if review and review.get('state') == 'started':
                     try:
                         result = local_result(ws, review)
@@ -586,8 +654,9 @@ def next_actions(ws, observed=None, now=None):
                 and ws.wp_rows().get(instance.get('wp'), {}).get('status') in ('DISPATCHING', 'IN_PROGRESS')):
             actions.append({'kind': 'reconcile', 'wp': assignment.get('wp') or instance.get('wp'), 'session': key,
                             'assignment_id': assignment.get('id'), 'state': assignment.get('state')})
-    if settings['enabled'] and not ws.closed:
-        actions.extend(stall.scan(ws, data, observed, time.time() if now is None else now, runtime.api().wp_context))
+    external_live = any(r.get('origin') == 'external' and r.get('state') == 'started' for r in data['launches'].values())
+    if (settings['enabled'] or external_live) and not ws.closed:
+        actions.extend(stall.scan(ws, data, observed, clock, runtime.api().wp_context))
     if ws.has_table(ws.status, 'owner'):
         for item in ws.table(ws.status, 'owner')[2]:
             if item['closed'] in ('', '—', '-'):
@@ -614,6 +683,7 @@ def next_actions(ws, observed=None, now=None):
                 terminals[wp]['owner_close_command'] = 'tmux kill-window -t ' + record['window']
     return {'actions': actions, 'waiting': waiting, 'tmux_windows': terminals,
             'fingerprint': digest([external, actions, waiting, terminals]),
+            'live_sessions': live, 'coordinator_rotation': session_policy.rotation(ws, data, rows, clock),
             'situation': 'paused' if not settings['enabled'] or ws.closed else 'deadlock' if cycles else
                          'observation_error' if any(w.get('kind') == 'observation_error' for w in waiting) else
                          'actionable' if actions else 'waiting' if waiting else 'quiet',
@@ -1011,6 +1081,12 @@ def watch_tick(ws, state, clock=None):
     if current.get('released') or not current.get('thread_id'):
         raise AutonomyError('no active coordinator; resume after ownership recovery')
     owner(data, current['thread_id'], current['generation'])
+    floor = data['autonomy'].get('min_wake_seconds') or 0
+    last = state.get('last_signal_at')
+    if floor and last is not None and now < last + floor:
+        # A hard minimum between wakeups: a changed action set cannot bypass it, and no
+        # observation is made inside it (each wakeup re-reads the coordinator's context).
+        return state, None
     self_check = not is_claude(ws) and not codex_transport.private_mode()
     if self_check and not state.get('self_check_due'):
         state = {**state, 'self_check_due': now + SELF_CHECK_SECONDS}
@@ -1056,14 +1132,32 @@ def watch_tick(ws, state, clock=None):
                        'stalls, exactly what you are waiting for, and what you launched or can launch. '
                        f'Save the same summary with autonomy self-check --signal {report_id} --report-file FILE '
                        'using this coordinator and generation. Report even when the scheduler is idle.')
+    rotate = plan.get('coordinator_rotation') or {}
+    if rotate.get('advised'):
+        instruction += ('\nSession economy: ' + '; '.join(rotate['reasons']) + '. After this step write the handoff ('
+                        + rotate['handoff'] + ') and hand over to a fresh coordinator session.')
     return {**state, 'fingerprint': plan['fingerprint'], 'notification_key': key,
-            'next_due': now + repeat, 'pending': pending}, (
+            'next_due': now + repeat, 'pending': pending, 'last_signal_at': now}, (
                 f'[{ws.tag}] AUTONOMY signal_id={sid}. Inspect current state, not this stale notification. '
                 f'Run: {consume}\n'
                 'Control tick: check each active package against its criteria and round budget, handle stalled work, '
                 'then decide: accept, accept partially, scoped revise, or launch compatible READY packages yourself. '
                 'A tick never opens a research wave beyond the recorded budget. '
                 'Reconcile unknown assignments first. Preserve all delivery gates and owner decisions.' + instruction)
+
+
+def commit_allowed(snapshot, latest):
+    """The watcher writes its tick only over the exact state it read. A consume, a self-check record
+    or a reset that landed during slow observations is never overwritten by the stale snapshot."""
+    return latest == snapshot
+
+
+def delivered_state(latest, token, signal_id, result):
+    """Record the transport outcome on the pending signal of this watcher only."""
+    value = copy.deepcopy(latest)
+    if value.get('token') == token and (value.get('pending') or {}).get('id') == signal_id:
+        value['pending']['state'] = 'queued' if result.get('queued') else 'outcome_unknown'
+    return value
 
 
 def emit(line):
@@ -1099,7 +1193,7 @@ def run_watcher(ws, token, stdout=False):
             if state.get('token') != token:
                 return 0
         try:
-            updated, message = watch_tick(ws, state)
+            updated, message = watch_tick(ws, copy.deepcopy(state))
             updated.pop('error', None)
             # Recheck pause/ownership after slow external observations, before
             # committing the send intent. Never hold state locks during queue.
@@ -1117,8 +1211,9 @@ def run_watcher(ws, token, stdout=False):
                     latest = read_watch(ws)
                     if latest.get('token') != token:
                         return 0
-                    # A consume operation can clear pending while facts are read.
-                    if latest.get('pending') != state.get('pending'):
+                    # A consume, self-check record or reset can land while facts are read:
+                    # compare the whole snapshot, never resurrect an acknowledged field.
+                    if not commit_allowed(state, latest):
                         continue
                     if updated != latest:
                         write_watch(ws, updated)
@@ -1126,22 +1221,18 @@ def run_watcher(ws, token, stdout=False):
                 if stdout:
                     emit(f'[{ws.tag}] AUTONOMY watcher stopped: autonomy paused/disabled or program closed.')
                 return 0
-            if message and stdout:
+            if message:
                 pending = updated['pending']
-                emit(message)
+                if stdout:
+                    emit(message)
+                    result = {'queued': True}
+                else:
+                    result = codex_transport.send(pending['thread'], message, remote=endpoint(ws), wake=True)
                 with state_io.transaction(path.parent):
                     latest = read_watch(ws)
-                    if (latest.get('pending') or {}).get('id') == pending['id']:
-                        latest['pending']['state'] = 'queued'
-                        write_watch(ws, latest)
-            elif message:
-                pending = updated['pending']
-                result = codex_transport.send(pending['thread'], message, remote=endpoint(ws), wake=True)
-                with state_io.transaction(path.parent):
-                    latest = read_watch(ws)
-                    if (latest.get('pending') or {}).get('id') == pending['id']:
-                        latest['pending']['state'] = 'queued' if result.get('queued') else 'outcome_unknown'
-                        write_watch(ws, latest)
+                    value = delivered_state(latest, token, pending['id'], result)
+                    if value != latest:
+                        write_watch(ws, value)
         except (OSError, ValueError, subprocess.TimeoutExpired, codex_transport.TransportError,
                 claude_adapter.ClaudeError, AutonomyError) as error:
             # Observability failure is recoverable on resume. Persist technical
@@ -1364,7 +1455,229 @@ def selection(ws, role, meta, cli=None, model=None, effort=None, reason=None):
     return {'client': cli, 'role': role, 'model': model, 'effort': effort, 'reason': reason.strip()}
 
 
+VERDICT = re.compile(r'\b(READY|QUESTION|ACCEPTED|ACCEPT|REVISE|BLOCKED|FAILED)\b')
+RESULT_TEXT_LIMIT = 4000
+
+
+def external_result(run):
+    """Terminal fact of a registered external process (`codex exec`, `claude -p`, a wrapper).
+
+    None while the recorded process lives. After it exits, the first non-empty line of its result
+    file carries the status; an empty or missing file is a run that died without a result. An
+    unobservable process is an observation error, never an exit."""
+    observation = process_observation(run.get('process'))
+    if observation['state'] == 'live':
+        return None
+    if observation['state'] != 'exited':
+        raise AutonomyError('external run process is not observable: ' + observation.get('reason', 'unknown'))
+    path = Path(run['result_file'])
+    try:
+        text = path.read_text(encoding='utf-8', errors='replace') if path.is_file() else ''
+        ended = path.stat().st_mtime if path.is_file() else None
+    except OSError as error:
+        raise AutonomyError(f'cannot read the result file {path}: {error}') from error
+    if not text.strip():
+        return {'status': 'failed', 'verdict': 'DEAD', 'text': 'the process exited without a result',
+                'digest': digest(['dead', run.get('request_id')]), 'ended_at': ended}
+    first = next(line for line in text.splitlines() if line.strip()).strip()
+    found = VERDICT.search(first.upper())
+    verdict = {'ACCEPT': 'ACCEPTED'}.get(found.group(1), found.group(1)) if found else 'UNKNOWN'
+    return {'status': 'failed' if verdict == 'FAILED' else 'completed', 'verdict': verdict,
+            'first_line': first[:300], 'text': text[:RESULT_TEXT_LIMIT],
+            'digest': hashlib.sha256(text.encode('utf-8')).hexdigest(), 'ended_at': ended}
+
+
+def run_finished(ws, run):
+    """A previous run of the same role may be replaced only after its end is a fact."""
+    if not run or run.get('state') in ('stopped', 'retired'):
+        return True
+    if run.get('state') != 'started':
+        return False
+    try:
+        return bool(local_result(ws, run))
+    except (OSError, ValueError, codex_transport.TransportError, AutonomyError):
+        return False
+
+
+def run_summary(run):
+    return {k: run.get(k) for k in ('role', 'round', 'client', 'model', 'effort', 'request_id', 'session_id',
+                                    'result_file', 'state', 'started_at') if run.get(k) is not None} | (
+        {'pid': run['process']['pid']} if run.get('process') else {})
+
+
+def register_run(ws, args):
+    """Record a run the coordinator started outside the plugin (0.19.0). The plugin then observes it
+    like its own launches: question, death without a result, completion, stall and stop."""
+    ws.require_open('register-run')
+    role = args.role or 'implement'
+    if not args.wp or not args.round or args.round < 1:
+        raise AutonomyError('register-run requires --wp and --round N (1 or more)')
+    if not args.cli or not args.model:
+        raise AutonomyError('register-run requires --cli and --model of the process actually started')
+    if not args.result_file:
+        raise AutonomyError('register-run requires --result-file, the file the process writes its final message to')
+    for value in (args.model, args.effort):
+        if value is not None and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/\[\]-]*', str(value)):
+            raise AutonomyError(f'invalid model or effort: {value!r}')
+    row, module, meta = runtime.api().wp_context(ws, args.wp)
+    allowed = ('REVIEW',) if role == 'review' else ('READY', 'DISPATCHING', 'IN_PROGRESS', 'REVISE')
+    if row['status'] not in allowed:
+        raise AutonomyError(f'{args.wp} is {row["status"]}: a {role} run is registered while the package is '
+                            + ' or '.join(allowed) + (' (run review-start first)' if role == 'review' else ''))
+    if role == 'review' and not re.fullmatch(r'[0-9a-f]{40}', args.head or ''):
+        raise AutonomyError('a review run needs the full --head SHA it reviews')
+    process = process_identity(args.pid)
+    result_file = Path(args.result_file).expanduser().resolve()
+    collection = 'reviews' if role == 'review' else 'launches'
+    _, before = registry(ws)
+    previous = before[collection].get(args.wp)
+    if previous and not run_finished(ws, previous):
+        raise AutonomyError(f'the previous {role} run of {args.wp} has not ended; stop it with autonomy stop '
+                            'or reconcile it before registering another writer')
+    if role == 'review' and args.session_id:
+        used = {r.get('session_id') for r in [previous, *before.get('retired_reviews', [])] if r and r.get('wp') == args.wp}
+        if args.session_id in used:
+            raise AutonomyError('a review round runs in a new session: this session already reviewed '
+                                f'{args.wp}; start a fresh one with the delta and the previous findings')
+    request = str(uuid.uuid4())
+    with state_io.transaction(ws.root):
+        fresh = runtime.api().Workspace(ws.root)
+        _, data = registry(fresh)
+        owner(data, args.coordinator, args.generation)
+        if data[collection].get(args.wp) != previous or fresh.wp_rows()[args.wp]['status'] != row['status']:
+            raise AutonomyError('the package or its run changed during registration; inspect next --json')
+        if previous:
+            data.setdefault('retired_' + collection, []).append({**previous, 'state': previous.get('state')})
+        record = {'origin': 'external', 'role': role, 'round': args.round, 'client': args.cli, 'model': args.model,
+                  'effort': args.effort, 'reason': args.reason, 'request_id': request, 'thread_id': request,
+                  'turn_id': request, 'session_id': args.session_id, 'state': 'started', 'wp': args.wp,
+                  'process': process, 'result_file': str(result_file), 'started_at': time.time(),
+                  'generation': args.generation, 'coordinator': args.coordinator}
+        if role == 'review':
+            record['head'] = args.head
+            if args.since:
+                record['since'] = args.since
+        data[collection][args.wp] = record
+        persist(fresh, data)
+        fresh.journal(f'{args.wp}: {role} round {args.round} via {args.cli} {args.model}'
+                      + (f' {args.effort}' if args.effort else '') + f' (external pid {process["pid"]})',
+                      wp=args.wp, evidence=request)
+        if role == 'implement' and row['status'] in ('READY', 'DISPATCHING'):
+            runtime.api().cmd_set(argparse.Namespace(workspace=str(ws.root), wp=args.wp, column='status',
+                                                    text='IN_PROGRESS', quiet=True, evidence='external run ' + request))
+    rows = runtime.api().Workspace(ws.root).wp_rows()
+    live = session_policy.live_sessions(ws, registry(ws)[1], rows, time.time())
+    result = {'result': 'registered', 'wp': args.wp, 'role': role, 'request_id': request, 'live_sessions': live}
+    if live['total'] > live['limit']:
+        result['warning'] = (f'{live["total"]} live sessions exceed session_policy.max_live {live["limit"]}: '
+                             'start nothing new until some end')
+    return result
+
+
+def stop_run(ws, args):
+    """Stop a recorded run by its saved PID and start time only; never by a name pattern."""
+    role = args.role or 'implement'
+    collection = 'reviews' if role == 'review' else 'launches'
+    if not args.evidence:
+        raise AutonomyError('stop requires --evidence: why the run is stopped')
+    _, data = registry(ws)
+    owner(data, args.coordinator, args.generation)
+    run = data[collection].get(args.wp or '')
+    if not run or not run.get('process'):
+        raise AutonomyError('no recorded process for this run: stop it in its own client and reconcile')
+    if args.round and run.get('round') and int(run['round']) != args.round:
+        raise AutonomyError(f'the recorded {role} run of {args.wp} is round {run["round"]}, not {args.round}')
+    proof = run['process']
+    observation = process_observation(proof)
+    if observation['state'] == 'unavailable':
+        raise AutonomyError('the process cannot be observed; nothing was signalled: ' + observation['reason'])
+    signalled = []
+    if observation['state'] == 'live':
+        pid = proof['pid']
+        group = None
+        if os.name != 'nt':
+            try:
+                group = os.getpgid(pid) if os.getpgid(pid) == pid else None
+            except ProcessLookupError:
+                group = None
+        for sig in ((signal.SIGTERM,) if os.name == 'nt' else (signal.SIGTERM, signal.SIGKILL)):
+            # Recheck the identity before every signal: a reused PID is never signalled.
+            if process_observation(proof)['state'] != 'live':
+                break
+            try:
+                os.killpg(group, sig) if group else os.kill(pid, sig)
+                signalled.append(sig.name + (' (group)' if group else ''))
+            except ProcessLookupError:
+                break
+            deadline = time.time() + (args.grace if args.grace is not None else 10)
+            while time.time() < deadline and process_observation(proof)['state'] == 'live':
+                time.sleep(0.2)
+        if process_observation(proof)['state'] == 'live':
+            raise AutonomyError('the process did not exit after SIGTERM and SIGKILL; the run stays recorded')
+    with state_io.transaction(ws.root):
+        fresh = runtime.api().Workspace(ws.root)
+        _, current = registry(fresh); owner(current, args.coordinator, args.generation)
+        if current[collection].get(args.wp, {}).get('request_id') != run['request_id']:
+            raise AutonomyError('the run changed while it was stopped; inspect next --json')
+        current[collection][args.wp].update(state='stopped', stopped_at=time.time(), stop_evidence=args.evidence)
+        persist(fresh, current)
+        fresh.journal(f'{args.wp}: {role} run stopped' + (f' ({", ".join(signalled)})' if signalled else ' (already exited)'),
+                      wp=args.wp, evidence=args.evidence)
+    return {'result': 'stopped', 'wp': args.wp, 'role': role, 'signals': signalled,
+            'was': observation['state'], 'request_id': run['request_id']}
+
+
+def ack_result(ws, args):
+    """Mark the current terminal result of a run as handled: it is not raised again until it changes
+    or the package moves to another status. Survives watcher and session restarts."""
+    role = args.role or 'implement'
+    if not args.evidence:
+        raise AutonomyError('ack requires --evidence: what was done with the result')
+    _, data = registry(ws)
+    run = data['reviews' if role == 'review' else 'launches'].get(args.wp or '')
+    if not run or run.get('state') != 'started':
+        raise AutonomyError('no started run to acknowledge')
+    result = local_result(ws, run)
+    if not result:
+        raise AutonomyError('the run has no terminal result yet')
+    status = ws.wp_rows()[args.wp]['status']
+    with state_io.transaction(ws.root):
+        _, current = registry(ws); owner(current, args.coordinator, args.generation)
+        current['handled'][run['request_id']] = {'digest': result.get('digest') or digest(result), 'status': status,
+                                                 'evidence': args.evidence, 'at': time.time(), 'wp': args.wp}
+        persist(ws, current)
+    return {'result': 'acknowledged', 'wp': args.wp, 'role': role, 'request_id': run['request_id']}
+
+
+def subagent(ws, args):
+    """Declare the coordinator's own subagents for session_policy.max_live (the plugin cannot see them)."""
+    now = time.time()
+    with state_io.transaction(ws.root):
+        _, data = registry(ws)
+        data['subagents'] = session_policy.live_subagents(data, now)
+        if args.subagent_action == 'start':
+            if args.role not in session_policy.ROLE_DEFAULTS:
+                raise AutonomyError('subagent start requires --role ' + '|'.join(session_policy.ROLE_DEFAULTS))
+            rows = runtime.api().Workspace(ws.root).wp_rows()
+            live = session_policy.live_sessions(ws, data, rows, now)
+            if live['free'] <= 0 and not args.force:
+                raise AutonomyError(f'{live["total"]} live sessions reach session_policy.max_live {live["limit"]}: '
+                                    'wait for one to end (or pass --force with a reason in the journal)')
+            sid = str(uuid.uuid4())[:8]
+            data['subagents'][sid] = {'role': args.role, 'started_at': now, 'label': args.reason}
+            result = {'result': 'started', 'id': sid, 'model': session_policy.roles(ws.config)[args.role]}
+        else:
+            if not args.id or args.id not in data['subagents']:
+                raise AutonomyError('subagent end requires a live --id')
+            data['subagents'].pop(args.id)
+            result = {'result': 'ended', 'id': args.id}
+        persist(ws, data)
+    return result
+
+
 def local_result(ws, run):
+    if run.get('origin') == 'external':
+        return external_result(run)
     if run['client'] == 'claude':
         result = claude_worker.receipt(ws.root, run['request_id'])
         if not result and process_observation(run.get('process')).get('state') != 'live':
@@ -1407,7 +1720,8 @@ def start_codex_turn(api, tid, prompt, effort):
                     **({'effort': effort} if effort else {})})['turn']['id']
 
 
-def launch_local(ws, wp, coordinator, generation, cli=None, model=None, effort=None, reason=None, revision=None):
+def launch_local(ws, wp, coordinator, generation, cli=None, model=None, effort=None, reason=None, revision=None,
+                 session=None):
     """Reserve before external side effects. An uncertain launch is never retried."""
     if is_claude(ws) or codex_transport.private_mode() or ws.config.get('continuation') != 'auto':
         raise AutonomyError('automatic local launch requires Codex continuation: auto')
@@ -1430,6 +1744,17 @@ def launch_local(ws, wp, coordinator, generation, cli=None, model=None, effort=N
     reviewer = snapshot['reviews'].get(wp)
     if revision and reviewer and (reviewer.get('state') != 'started' or not local_result(ws, reviewer)):
         raise AutonomyError('confirm the preceding independent reviewer finished before assigning revisions')
+    resume = None
+    prior = snapshot['launches'].get(wp)
+    if revision and prior and session != 'fresh' and prior.get('origin') != 'external':
+        advice = session_policy.resume_advice(ws, snapshot, wp, prior, time.time())
+        wanted = session == 'resume' or advice['mode'] == 'resume'
+        same = prior.get('client', 'codex') == run['client'] and prior.get('model') == run['model']
+        if wanted and same and session_policy.run_session(prior):
+            # The cache is warm and the worker is the same: continue its session, not a new one.
+            resume = session_policy.run_session(prior)
+        elif session == 'resume':
+            raise AutonomyError('resume needs the same CLI and model as the previous round and a known session')
     with state_io.transaction(ws.root):
         fresh = runtime.api().Workspace(ws.root)
         _, data = registry(fresh)
@@ -1451,11 +1776,15 @@ def launch_local(ws, wp, coordinator, generation, cli=None, model=None, effort=N
         if previous:
             data.setdefault('retired_launches', []).append(previous)
             key = previous.get('client', 'codex') + ':' + previous['thread_id']
-            data['instances'][key]['state'] = 'stopped'
+            if key in data['instances']:
+                data['instances'][key]['state'] = 'stopped'
             if wp in data['reviews']:
                 data.setdefault('retired_reviews', []).append(data['reviews'].pop(wp))
         data['launches'][wp] = {**run, 'request_id': request, 'state': 'preparing', 'wp': wp,
-                                'generation': generation, 'coordinator': coordinator}
+                                'generation': generation, 'coordinator': coordinator, 'started_at': time.time(),
+                                'round': session_policy.next_round(data, wp, previous) if previous else 1,
+                                'session_id': resume or (request if run['client'] == 'claude' else None),
+                                **({'resume_session': resume} if resume else {})}
         fresh.journal(f"{wp}: implement via {run['client']} {run['model']} {run['effort']} ({run['reason']})",
                       wp=wp, evidence=request)
         persist(fresh, data)
@@ -1482,6 +1811,10 @@ def launch_local(ws, wp, coordinator, generation, cli=None, model=None, effort=N
     return spawn_run(ws, wp, module, run, request, directory, prompt, coordinator, generation)
 
 
+def data_resume(ws, collection, wp):
+    return (registry(ws)[1][collection].get(wp) or {}).get('resume_session')
+
+
 def spawn_run(ws, wp, module, run, request, directory, prompt, coordinator, generation):
     role = run['role']
     collection = 'launches' if role == 'implement' else 'reviews'
@@ -1494,6 +1827,8 @@ def spawn_run(ws, wp, module, run, request, directory, prompt, coordinator, gene
             if record['request_id'] != request or record['state'] != 'preparing':
                 raise AutonomyError('launch reservation changed before delivery')
             record.update(state='sending', thread_id=tid, worktree=str(directory))
+            record.setdefault('session_id', None)
+            record['session_id'] = record['session_id'] or tid
             if role == 'implement':
                 key = run['client'] + ':' + tid
                 _, _, meta = runtime.api().wp_context(ws, wp)
@@ -1518,7 +1853,14 @@ def spawn_run(ws, wp, module, run, request, directory, prompt, coordinator, gene
                     raise
     else:
         with codex_transport.server(shared=True, remote=endpoint(ws)) as api:
-            tid = start_codex(ws, api, module, directory, run)
+            resume = data_resume(ws, collection, wp)
+            if resume:
+                # Same worker, warm cache: subscribe to the loaded thread; its validated
+                # sandbox and approval policy are those of the original start.
+                api.call('thread/resume', {'threadId': resume, 'excludeTurns': True})
+                tid = resume
+            else:
+                tid = start_codex(ws, api, module, directory, run)
             record_thread(tid)
             turn_id = start_codex_turn(api, tid, prompt, run['effort'])
     with state_io.transaction(ws.root):
@@ -1547,6 +1889,9 @@ def launch_review(ws, args):
     run = selection(ws, 'review', {}, args.cli, args.model, args.effort, args.reason)
     request = str(uuid.uuid4())
     prior = registry(ws)[1]['reviews'].get(wp)
+    live = session_policy.live_sessions(ws, registry(ws)[1], ws.wp_rows(), time.time())
+    if live['free'] <= 0:
+        raise AutonomyError(f'review queued: {live["total"]} live sessions reach session_policy.max_live {live["limit"]}')
     if getattr(args, 'retry', False):
         existing = (local_result(ws, prior) if prior and prior['state'] == 'started'
                     and prior['head'] == args.head else None)
@@ -1628,6 +1973,10 @@ def configure_local(ws, args):
 def cmd_autonomy(args):
     ws = runtime.workspace(args)
     action = args.action
+    if action != 'subagent-start':
+        args.role = getattr(args, 'role', None) or 'implement'
+        if args.role not in ('implement', 'review'):
+            raise AutonomyError(f'--role must be implement or review for {action}, not {args.role}')
     if action == 'configure-local':
         print(json.dumps(configure_local(ws, args), ensure_ascii=False, indent=2))
         return 0
@@ -1673,7 +2022,16 @@ def cmd_autonomy(args):
     if action == 'launch':
         revision = Path(args.revision_file).read_text(encoding='utf-8').strip() if args.revision_file else None
         print(json.dumps(launch_local(ws, args.wp, args.coordinator, args.generation,
-                                     args.cli, args.model, args.effort, args.reason, revision), ensure_ascii=False, indent=2))
+                                     args.cli, args.model, args.effort, args.reason, revision,
+                                     getattr(args, 'session', None)), ensure_ascii=False, indent=2))
+        return 0
+    if action in ('register-run', 'stop', 'ack', 'subagent-start', 'subagent-end'):
+        if action.startswith('subagent-'):
+            args.subagent_action = action.split('-', 1)[1]
+            result = subagent(ws, args)
+        else:
+            result = {'register-run': register_run, 'stop': stop_run, 'ack': ack_result}[action](ws, args)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     if action == 'review':
         print(json.dumps(launch_review(ws, args), ensure_ascii=False, indent=2))
@@ -1754,7 +2112,7 @@ def cmd_autonomy(args):
             data['generation'] += 1
             result = {'thread_id': args.coordinator, 'generation': data['generation'], 'process': proof,
                       'identity': thread_identity(live), 'evidence': args.evidence, 'released': False,
-                      'lease_until': time.time() + 1800}
+                      'claimed_at': time.time(), 'lease_until': time.time() + 1800}
             data['coordinator'] = result; persist(ws, data)
     elif action == 'consume':
         result = consume(ws, args.signal, args.coordinator, args.generation, args.evidence)
@@ -1773,12 +2131,14 @@ def cmd_autonomy(args):
                 if ws.config.get('client', 'claude') not in ('codex', 'claude') or (ws.config.get('sessions') or 'local') != 'local':
                     raise AutonomyError('autonomy requires a local Codex or Claude Code program')
                 settings = data['autonomy']
-                for name in ('max_parallel_sessions', 'interval_seconds', 'session_reuse', 'stall_minutes'):
+                for name in ('max_parallel_sessions', 'interval_seconds', 'session_reuse', 'stall_minutes', 'min_wake_seconds'):
                     value = getattr(args, name, None)
                     if value is not None:
                         settings[name] = value
                 if settings['max_parallel_sessions'] < 1 or settings['interval_seconds'] < 10 or settings['stall_minutes'] < 5:
                     raise AutonomyError('positive parallel limit, interval >= 10 seconds and stall >= 5 minutes are required')
+                if settings.get('min_wake_seconds', 0) < 0:
+                    raise AutonomyError('min_wake_seconds must be 0 (off) or more')
                 if not settings['enabled']:
                     reset_self_check(ws)
                 settings['enabled'] = True
@@ -2010,7 +2370,8 @@ def add_parsers(sub, common):
     p = sub.add_parser('next', parents=[common], help='read-only deterministic lifecycle actions and compatible dispatch wave')
     p.add_argument('--json', action='store_true'); p.set_defaults(func=cmd_next)
     p = sub.add_parser('autonomy', parents=[common], help='opt-in Codex/Claude coordinator ownership and local observation')
-    p.add_argument('action', choices=('status', 'configure', 'configure-local', 'launch', 'review', 'result', 'self-check', 'reconcile-launch', 'reconcile-tmux', 'claim', 'recover', 'release', 'enable', 'pause', 'resume', 'watch', 'consume'))
+    p.add_argument('action', choices=('status', 'configure', 'configure-local', 'launch', 'review', 'result', 'self-check', 'reconcile-launch', 'reconcile-tmux', 'claim', 'recover', 'release', 'enable', 'pause', 'resume', 'watch', 'consume',
+                                      'register-run', 'stop', 'ack', 'subagent-start', 'subagent-end'))
     p.add_argument('--coordinator'); p.add_argument('--generation', type=int); p.add_argument('--pid', type=int)
     p.add_argument('--continuation', choices=('auto', 'manual')); p.add_argument('--wp')
     p.add_argument('--evidence'); p.add_argument('--previous-stopped')
@@ -2019,7 +2380,9 @@ def add_parsers(sub, common):
     p.add_argument('--stall-minutes', type=int, help='no executor activity for this long raises a stalled action (default 45)')
     p.add_argument('--signal'); p.add_argument('--token'); p.add_argument('--window')
     p.add_argument('--cli', choices=('codex', 'claude')); p.add_argument('--model'); p.add_argument('--effort')
-    p.add_argument('--reason'); p.add_argument('--role', choices=('implement', 'review'), default='implement')
+    p.add_argument('--reason')
+    p.add_argument('--role', help='implement or review (default implement); subagent-start: '
+                   + ', '.join(session_policy.ROLE_DEFAULTS))
     p.add_argument('--head'); p.add_argument('--since'); p.add_argument('--revision-file'); p.add_argument('--report-file')
     p.add_argument('--retry', action='store_true', help='repeat a failed independent review at the same head')
     p.add_argument('--yolo', action='store_true')
@@ -2030,4 +2393,16 @@ def add_parsers(sub, common):
     p.add_argument('--review-cli', choices=('codex', 'claude'))
     p.add_argument('--claude-permission-mode', choices=('auto', 'acceptEdits', 'default', 'dontAsk'))
     p.add_argument('--stdout', action='store_true', help='Claude: print signals for the coordinator Monitor')
+    p.add_argument('--min-wake-seconds', type=int,
+                   help='hard minimum between two coordinator wakeups; new actions cannot bypass it (default 0: off)')
+    p.add_argument('--round', type=int, help='register-run, stop: round number of the run')
+    p.add_argument('--result-file', help='register-run: file the external process writes its final message to')
+    p.add_argument('--session-id', help='register-run: CLI session/thread ID of the external process, when known')
+    p.add_argument('--session', choices=('auto', 'resume', 'fresh'),
+                   help='launch with --revision-file: continue the previous worker session or start a new one '
+                        '(auto: session_policy.executor_resume)')
+    p.add_argument('--grace', type=float, help='stop: seconds to wait after SIGTERM before SIGKILL (default 10)')
+    p.add_argument('--id', help='subagent-end: ID returned by subagent-start')
+    p.add_argument('--force', action='store_true', help='subagent-start beyond session_policy.max_live')
     p.set_defaults(func=cmd_autonomy)
+    session_policy.add_parsers(sub, common)

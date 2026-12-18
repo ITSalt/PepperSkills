@@ -2,11 +2,17 @@
 
 Round {{ROUND}}. Diff: {{STAT}} ({{FILES}} files).
 
-**Decision: `<ACCEPTED | REVISE> {{WP}}`** — <one line: why>.
+**Decision: `<ACCEPTED | REVISE> {{WP}}`** — <one line: why>. REVISE only with a blocker of this PR.
 
-## REVISE items
+## Previous findings
 
-<numbered: `file:line` -> failure scenario -> requirement; severity>
+<round 2 and later: every finding of the previous round -> fixed | still open | withdrawn, with
+evidence; the new findings below come from the revision delta. Round 1: "none">
+
+## REVISE items (blockers)
+
+<numbered: `file:line` -> failure scenario -> requirement it breaks; blocker class: regression |
+acceptance | permissions | money | migration | data>
 
 ### Not required
 
@@ -17,9 +23,10 @@ Round {{ROUND}}. Diff: {{STAT}} ({{FILES}} files).
 <P-n raised in this review: question, options, recommendation; conditional REVISE items name
 the P-n they depend on>
 
-## Accepted as is / backlog
+## Non-blockers (backlog)
 
-<low and informational findings, deviations accepted, backlog candidates>
+<numbered, one line each with `file:line`: improvements, style, defects that already exist on the
+base, accepted deviations. They never cause REVISE; `close` collects them for the backlog>
 
 ## Automatic findings
 

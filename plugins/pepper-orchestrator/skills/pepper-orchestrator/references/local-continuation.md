@@ -68,6 +68,11 @@ the cause and repeat the review with `--retry` at the same head. For an
 automatic `revise` action, save the scoped findings in a file and call
 `autonomy launch` with `--revision-file FILE` and the next provider/model
 choices. The launcher first checks that the previous writer and reviewer ended.
+The action's `session` field follows `session_policy`: `resume` continues the
+previous worker session (same CLI and model, round ended within
+`executor_resume_minutes`), `fresh` starts a new one; pass `--session` to
+override, and give a fresh session the `orch.py brief` file. A review is always
+a new session.
 
 The watcher observes completion and wakes the coordinator. For research,
 check the actual result against the acceptance criteria, request any permitted

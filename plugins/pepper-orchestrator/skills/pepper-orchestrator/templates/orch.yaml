@@ -39,6 +39,26 @@ workspace_mode: separate
 #   escalate: opus
 #   escalate_effort: high
 
+# Session economy (all keys optional; the values shown are the defaults). Long sessions re-read their
+# whole context after every pause and compaction, so sessions stay short and the state stays in files.
+# session_policy:
+#   max_live: 8                    # live sessions of all roles: executing packages, reviews, subagents
+#   executor_resume: if_recent     # if_recent | never | always: continue the previous executor session
+#   executor_resume_minutes: 60    # ...only while its round ended this recently; otherwise a fresh brief
+#   rotate_compactions: 3          # coordinator compactions that advise a new coordinator session (0: off)
+#   rotate_idle_minutes: 60        # minutes without a journal line that advise it (0: off)
+#   rotate_quiet_point: true       # nothing in flight after a compaction: hand over now
+# Models of the coordinator's subagents (Claude aliases or claude-... ids); a subagent never inherits
+# the coordinator's model. `orch.py roles` prints the result.
+# roles:
+#   scout: sonnet
+#   analyst: sonnet
+#   verifier: sonnet
+#   reviewer: opus
+#   reviewer_effort: high
+#   critic: opus                   # prefer a model other than the author's
+#   critic_effort: high
+
 # Repositories shared by several modules (streams). One writing session per worktree and branch.
 repos: []
 # Example repository:
