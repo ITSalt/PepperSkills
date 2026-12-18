@@ -1616,9 +1616,17 @@ def stop_run(ws, args):
             if process_observation(proof)['state'] != 'live':
                 break
             try:
-                os.killpg(group, sig) if group else os.kill(pid, sig)
-                signalled.append(sig.name + (' (group)' if group else ''))
-            except ProcessLookupError:
+                if os.name == 'nt':
+                    # TerminateProcess ends one process; the CLI under a launch wrapper would keep running
+                    # and holding the worktree. taskkill /T ends the recorded process and its children.
+                    tree = subprocess.run(['taskkill', '/T', '/F', '/PID', str(pid)], capture_output=True)
+                    if tree.returncode:
+                        os.kill(pid, sig)
+                    signalled.append('taskkill /T' if not tree.returncode else sig.name)
+                else:
+                    os.killpg(group, sig) if group else os.kill(pid, sig)
+                    signalled.append(sig.name + (' (group)' if group else ''))
+            except (ProcessLookupError, OSError):
                 break
             deadline = time.time() + (args.grace if args.grace is not None else 10)
             while time.time() < deadline and process_observation(proof)['state'] == 'live':
