@@ -9,6 +9,7 @@
 - **Cleanup and disk space.** `worktrees --prune [--apply]` lists and removes worktrees of merged packages that are clean, published and have no live run (`git worktree remove`, never `--force`), and stale runtime review clones; `review_clone.sh --cleanup-stale [HOURS]` removes marked review clones; `dispatch` and `autonomy launch` refuse below `disk.min_free_gb` (default 2); `close --check` names the candidates.
 - **Delivery diagnostics.** `deliver --check` prints a ready command for every red gate, in order, and a summary line; `--json` returns gates, facts and next commands.
 - **Stop on Windows.** `autonomy stop` ends the recorded process and its children (`taskkill /T`), so a CLI under a launch wrapper no longer keeps running and holding the worktree.
+- **Atomic writes on Windows.** State and report writes retry the final rename for a moment when another process is reading the file (a Windows sharing violation), instead of failing the command.
 
 ## Pepper Orchestrator 0.19.0 — 2026-12-18, public preview
 

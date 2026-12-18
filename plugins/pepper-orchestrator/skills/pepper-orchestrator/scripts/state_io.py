@@ -56,11 +56,23 @@ def atomic(path, data, mode=None):
             os.fsync(f.fileno())
         if mode is not None:
             os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        replace(tmp, path)
         fsync_directory(path.parent)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+
+
+def replace(source, target, attempts=40):
+    """os.replace that waits out Windows sharing violations: another process reading the target holds it
+    open without FILE_SHARE_DELETE for a moment, and the rename is denied (WinError 5/32) until it closes."""
+    for attempt in range(attempts if os.name == 'nt' else 1):
+        try:
+            return os.replace(source, target)
+        except PermissionError:
+            if os.name != 'nt' or attempt == attempts - 1:
+                raise
+            time.sleep(min(0.25, 0.01 * (attempt + 1)))
 
 
 def fsync_directory(directory):
