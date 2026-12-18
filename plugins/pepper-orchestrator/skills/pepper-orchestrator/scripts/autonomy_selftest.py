@@ -1236,7 +1236,8 @@ class ClaudeLaunchTests(unittest.TestCase):
                                       wp='WP-A-02', role='implement', round=None, grace=2, evidence='hung')
         self.assertEqual((stopped['result'], stopped['was']), ('stopped', 'live'))
         if os.name != 'nt':
-            os.waitpid(run['pid'], 0)  # The test process is the wrapper's parent; orch.py exits after a launch.
+            with contextlib.suppress(ChildProcessError):  # subprocess may have reaped it already
+                os.waitpid(run['pid'], 0)  # The test process is the wrapper's parent; orch.py exits after a launch.
         self.assertNotEqual(a.process_observation(run['process'])['state'], 'live')
 
 
