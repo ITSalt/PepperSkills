@@ -92,6 +92,7 @@ def settings(config):
     return {**{level: str(block.get(level) or 'owner') for level in LEVELS},
             'enabled_by': block.get('enabled_by'), 'hold': block.get('hold') or None,
             'release_policy': block.get('release_policy'), 'release_window': block.get('release_window'),
+            'feature_integration': block.get('feature_integration') or None,
             'max_prod_releases_per_day': block.get('max_prod_releases_per_day')}
 
 
@@ -176,6 +177,11 @@ def errors(config, decision_ids):
         found.append('orch.yaml: delivery.enabled_by must name an owner decision D-n, not an assumption/question')
     elif trusted and str(d['enabled_by']) not in decision_ids:
         found.append(f'orch.yaml: delivery.enabled_by {d["enabled_by"]} is not in decisions.md')
+    feature = d['feature_integration']
+    if feature is not None and not re.fullmatch(r'D-\d+', str(feature)):
+        found.append('orch.yaml: delivery.feature_integration must name the owner decision D-n')
+    elif feature is not None and str(feature) not in decision_ids:
+        found.append(f'orch.yaml: delivery.feature_integration {feature} is not in decisions.md')
     if d['prod'] == 'orchestrator' and d['merge'] == 'owner':
         found.append('orch.yaml: delivery.prod: orchestrator needs delivery.merge: orchestrator (a prod release '
                      'without its own merge and stand makes no sense)')

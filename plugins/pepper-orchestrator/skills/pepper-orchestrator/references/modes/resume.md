@@ -38,6 +38,11 @@ step. No argument, or the program name when several workspaces exist.
    sessions in another permission class are dropped after 5 minutes. `lint` warns about missing or
    stale settings files (`orch.py settings all`). The protocol never relies on messages: READY is
    also found by `gh pr list` and `orch.py ready`.
+2a'. **Client.** `orch.py lint` warns first when this session's client (Claude Code or Codex) is
+   not the `client` of `orch.yaml`, and `next --json` carries `client_check`. Then do not
+   coordinate from this session: one writer client at a time. The owner stops the other client's
+   writing sessions and runs `orch.py client switch --target <client> --stopped-evidence "..."`
+   (delivery delegation is reset by the switch and handed over again).
 2b. **Handoff first.** If `orchestration/handoff.md` exists (written by `orch.py handoff` when the
    previous coordinator session ended), read it before anything else: in flight, waiting, next
    step, the previous session's note. It is a hint, not a fact: every line is reconciled in step 4.

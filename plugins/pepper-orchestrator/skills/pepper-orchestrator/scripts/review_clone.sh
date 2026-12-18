@@ -2,6 +2,7 @@
 # Disposable clone for reviews: clone at a SHA, set up, run tests, delete.
 #   review_clone.sh --repo SRC --sha SHA [--setup CMD]... [--test CMD]... [--keep]
 #   review_clone.sh --cleanup DIR
+#   review_clone.sh --cleanup-stale [HOURS]   (marked clones in TMPDIR older than HOURS, default 24)
 # SRC is a clone URL or a local path. The clone lives in a new temporary directory
 # (TMPDIR, marked with .orch-review-clone) and is removed at the end unless --keep;
 # --keep prints the directory for mutation runs, --cleanup removes only marked ones.
@@ -11,7 +12,7 @@
 # Never pushes, never changes SRC.
 set -uo pipefail
 marker=".orch-review-clone"
-usage() { sed -n '2,11p' "$0" >&2; exit 2; }
+usage() { sed -n '2,12p' "$0" >&2; exit 2; }
 need() { [[ $# -ge 2 && -n "$2" ]] || { echo "review_clone: $1 needs a value" >&2; exit 2; }; }
 repo="" sha="" keep=0 setups=() tests=()
 while [[ $# -gt 0 ]]; do
@@ -27,6 +28,17 @@ while [[ $# -gt 0 ]]; do
         echo "review_clone: $dir is not a review clone directory" >&2; exit 2
       fi
       rm -rf "$dir"; echo "removed $dir"; exit 0 ;;
+    --cleanup-stale)
+      hours="${2:-24}"
+      [[ "$hours" =~ ^[0-9]+$ ]] || { echo "review_clone: --cleanup-stale takes whole hours" >&2; exit 2; }
+      removed=0
+      for dir in "${TMPDIR:-/tmp}"/orch-review.*; do
+        [[ -d "$dir" && -f "$dir/$marker" ]] || continue
+        if [[ -n "$(find "$dir/$marker" -maxdepth 0 -mmin +$((hours * 60)) 2>/dev/null)" ]]; then
+          rm -rf "$dir"; echo "removed $dir"; removed=$((removed + 1))
+        fi
+      done
+      echo "stale review clones removed: $removed (older than $hours h)"; exit 0 ;;
     -h|--help) usage ;;
     *) echo "review_clone: unknown argument $1" >&2; usage ;;
   esac

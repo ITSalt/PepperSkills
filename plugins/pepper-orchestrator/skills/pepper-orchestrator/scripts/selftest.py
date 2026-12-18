@@ -2,6 +2,7 @@
 """Offline self-test for orch.py and safe_edit.py (standard library + git only)."""
 import json
 import os
+os.environ['ORCH_SESSION_CLIENT'] = 'none'  # Hermetic: the client of the shell running the tests is not the program's.
 from pathlib import Path
 import re
 import shutil
@@ -2062,7 +2063,13 @@ with open(os.path.join(root, 'calls.log'), 'a') as log:
 def load(name):
     return open(os.path.join(root, name)).read()
 if args[:2] == ['pr', 'view']:
-    print(load('pr.json'))
+    sequence = os.path.join(root, 'pr_sequence.json')
+    items = json.loads(load('pr_sequence.json')) if os.path.exists(sequence) else []
+    if items:
+        open(sequence, 'w').write(json.dumps(items[1:]))
+        print(json.dumps(items[0]))
+    else:
+        print(load('pr.json'))
 elif args[:2] == ['api', 'graphql']:
     print(json.dumps({'data': {'repository': {'pullRequest': {'mergeQueueEntry': None}}}}))
 elif args[:2] == ['pr', 'checks']:
@@ -2086,6 +2093,74 @@ elif args[:2] == ['run', 'watch']:
 else:
     sys.exit(3)
 """
+
+
+def test_prune_and_disk_floor(tmp):
+    """0.20.0: worktrees --prune removes only clean worktrees of merged packages with a published HEAD;
+    dispatch refuses below disk.min_free_gb."""
+    mono = make_monorepo(tmp / 'prune')
+    home = tmp / 'prune/home'
+    home.mkdir()
+    git(home, 'init', '-q')
+    run(home, 'init', 'pru', '--lang', 'en', '--sessions', 'local', '--permission-mode', 'auto',
+        '--repo', f'mono={mono}', '--area', 'app=mono:apps/app/**')
+    for slug in ('orders', 'cart', 'fees', 'tax'):
+        run(home, 'new-wp', 'app', slug)
+    ws = orch.Workspace(home / 'features/pru')
+    trees = {}
+    for wp in ('WP-APP-01', 'WP-APP-02', 'WP-APP-03'):
+        branch = orch.wp_context(ws, wp)[2]['branch']
+        tree = tmp / 'prune' / wp.lower()
+        git(mono, 'worktree', 'add', '-q', '-b', branch, str(tree))
+        (tree / 'apps/app' / f'{wp}.txt').write_text(wp, encoding='utf-8')
+        git(tree, 'add', '-A')
+        git(tree, 'commit', '-qm', wp)
+        trees[wp] = (tree, branch)
+    git(trees['WP-APP-01'][0], 'push', '-q', 'origin', trees['WP-APP-01'][1])  # published
+    (trees['WP-APP-02'][0] / 'apps/app/draft.txt').write_text('draft', encoding='utf-8')  # dirty
+    for wp in ('WP-APP-01', 'WP-APP-02', 'WP-APP-03'):
+        run(home, 'set', wp, 'status', 'MERGED')
+    listed = run(home, 'worktrees', '--prune').stdout
+    assert f'would remove | mono | WP-APP-01 | {trees["WP-APP-01"][0].resolve()}' in listed, listed  # macOS: /var -> /private/var
+    assert 'kept | mono | WP-APP-02' in listed and 'uncommitted changes' in listed, listed
+    assert 'kept | mono | WP-APP-03' in listed and 'save a patch first' in listed, listed  # HEAD never pushed
+    assert trees['WP-APP-01'][0].exists(), 'the listing changes nothing'
+    run(home, 'worktrees', '--prune', '--apply')
+    assert not trees['WP-APP-01'][0].exists() and trees['WP-APP-02'][0].exists() and trees['WP-APP-03'][0].exists()
+    assert 'worktree removed' in (ws.root / 'status.md').read_text(encoding='utf-8')
+    config = ws.root / 'orch.yaml'
+    config.write_text(config.read_text(encoding='utf-8') + '\ndisk:\n  min_free_gb: 1000000\n', encoding='utf-8')
+    run(home, 'set', 'WP-APP-04', 'status', 'READY')
+    refused = run(home, 'dispatch', 'WP-APP-04', ok=False)
+    assert 'below disk.min_free_gb 1000000' in refused.stdout + refused.stderr, refused.stdout + refused.stderr
+    print('PASS prune: merged clean published worktree removed, dirty and unpublished kept; disk floor')
+
+
+def test_client_and_header_warnings(tmp):
+    """0.20.0: lint names a session of another client than orch.yaml, a header model that differs from the
+    recorded launch, and a Specification nobody can check without a spec graph."""
+    mono = make_monorepo(tmp / 'client')
+    home = tmp / 'client/home'
+    home.mkdir()
+    git(home, 'init', '-q')
+    run(home, 'init', 'cli', '--lang', 'en', '--sessions', 'local', '--permission-mode', 'auto',
+        '--repo', f'mono={mono}', '--area', 'app=mono:apps/app/**')
+    ws = home / 'features/cli'
+    run(home, 'new-wp', 'app', 'orders')
+    same = run(home, 'lint', extra_env={'ORCH_SESSION_CLIENT': 'claude'})
+    assert same.stdout.startswith('lint: clean') and 'this session runs' not in same.stderr, same.stderr
+    other = run(home, 'lint', extra_env={'ORCH_SESSION_CLIENT': 'codex'}).stderr
+    assert 'this session runs codex but orch.yaml client is claude' in other and \
+        'orch.py client switch --target codex' in other, other
+    run(home, 'model', 'WP-APP-01', 'sonnet', '--reason', 'routine package')
+    (ws / 'orchestration').mkdir(exist_ok=True)
+    (ws / 'orchestration/sessions.json').write_text(json.dumps({'launches': {'WP-APP-01': {'model': 'opus'}}}),
+                                                     encoding='utf-8')
+    fill_header(ws / 'work-packages/WP-APP-01-orders.md', 'Specification', 'UC-3')
+    warned = run(home, 'lint').stderr
+    assert 'Model sonnet differs from the recorded launch (opus)' in warned, warned
+    assert 'Specification is filled but spec_graph is none' in warned, warned
+    print('PASS client check: session of another client, header model vs launch, specification without a graph')
 
 
 def test_deliver(tmp):
@@ -2171,9 +2246,22 @@ def test_deliver(tmp):
     (ws / 'status.md').write_text(status_text, encoding='utf-8')
     g5 = run(home, 'deliver', '--check', 'WP-APP-01', extra_env=env, ok=False).stdout
     assert '| G5 | RED |' in g5 and 'merge queue' in g5, g5  # sequential policy: the queue first
+    # 0.20.0: every red gate comes with the next command, and a summary line closes the output.
+    assert '- G5: orch.py merge add WP-APP-01 --pr https://github.com/example/mono/pull/5' in g5, g5
+    assert 'deliver --check WP-APP-01: 1 red (G5)' in g5, g5
     run(home, 'merge', 'add', 'WP-APP-01', '--pr', 'https://github.com/example/mono/pull/5')
     green = run(home, 'deliver', '--check', 'WP-APP-01', extra_env=env).stdout
     assert 'RED' not in green and '| G10 | green |' in green, green
+    assert 'deliver --check WP-APP-01: ready' in green and 'Next, in order' not in green, green
+    # GitHub reports UNKNOWN right after a push: polled, not refused (R6).
+    current = json.loads((stub / 'pr.json').read_text(encoding='utf-8'))
+    (stub / 'pr_sequence.json').write_text(json.dumps([{**current, 'mergeable': 'UNKNOWN'}] * 2), encoding='utf-8')
+    assert '| G4 | green |' in run(home, 'deliver', '--check', 'WP-APP-01', extra_env=env).stdout
+    assert json.loads((stub / 'pr_sequence.json').read_text(encoding='utf-8')) == [], 'both UNKNOWN views consumed'
+    (stub / 'pr_sequence.json').write_text(json.dumps([{**current, 'mergeable': 'CONFLICTING'}]), encoding='utf-8')
+    conflict = json.loads(run(home, 'deliver', '--check', 'WP-APP-01', '--json', extra_env=env, ok=False).stdout)
+    g4 = next(g for g in conflict['gates'] if g['gate'] == 'G4')
+    assert not conflict['ready'] and not g4['ok'] and 'base merge only' in g4['next'][0], conflict
     applied = run(home, 'deliver', '--apply', 'WP-APP-01', extra_env=env).stdout
     assert f'merged (squash) at {merge_sha[:10]}' in applied and 'VERIFIED_TEST' in applied, applied
     calls = [json.loads(line) for line in (stub / 'calls.log').read_text(encoding='utf-8').splitlines()]
@@ -2207,8 +2295,19 @@ def test_deliver(tmp):
     assert '| G10 | RED |' in stopped.stdout and 'hold' in stopped.stdout, stopped.stdout
     assert '| G5 | RED |' in stopped.stdout and 'not VERIFIED_TEST' in stopped.stdout
     assert 'WP-APP-03: delivery refused' in (ws / 'status.md').read_text(encoding='utf-8')
+    assert '- G5: orch.py verify WP-APP-02 --env test' in stopped.stdout, stopped.stdout
     run(home, 'unhold', 'analysed: flaky runner, rerun is green')
     assert 'hold' not in orch.parse_yaml(config.read_text(encoding='utf-8'))['delivery']
+    # R5: a named feature-integration policy instead of --after-failure on every merge.
+    assert 'decision' in run(home, 'delivery', 'set', 'feature-integration', 'on', ok=False).stderr
+    run(home, 'delivery', 'set', 'feature-integration', 'on', '--decision', 'D-1')
+    assert orch.parse_yaml(config.read_text(encoding='utf-8'))['delivery']['feature_integration'] == 'D-1'
+    feature = run(home, 'deliver', '--check', 'WP-APP-03', extra_env=env).stdout
+    assert '| G5 | green |' in feature and 'feature integration by D-1' in feature, feature
+    assert 'feature_integration: D-1' in run(home, 'delivery', 'show').stdout
+    run(home, 'delivery', 'set', 'feature-integration', 'off')
+    assert 'feature_integration' not in orch.parse_yaml(config.read_text(encoding='utf-8'))['delivery']
+    assert '| G5 | RED |' in run(home, 'deliver', '--check', 'WP-APP-03', extra_env=env, ok=False).stdout
     # GitHub refuses the merge: an owner item, never a bypass.
     (stub / 'watch_rc.txt').write_text('0', encoding='utf-8')
     (stub / 'fail_merge').write_text('x', encoding='utf-8')
@@ -2922,6 +3021,8 @@ def main():
             test_windows_paths(tmp)
             test_report(tmp)
             test_deliver(tmp)
+            test_client_and_header_warnings(tmp)
+            test_prune_and_disk_floor(tmp)
             test_encoding_and_pr_cell(tmp)
             test_release(tmp)
             test_release_ff_and_ledger(tmp)

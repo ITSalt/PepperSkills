@@ -104,6 +104,13 @@ lives in files, so sessions are short and roles are explicit (`orch.yaml` `sessi
   `roles: {scout: haiku, critic: fable, critic_effort: max}` overrides). Pass them in every Agent
   call; never start a subagent without its role's model. A critic should run on a model other
   than the author's.
+- **Launch workers through the plugin (0.20.0).** After the owner approves worker CLIs once
+  (`autonomy configure-local --agent-cli codex --agent-cli claude ... --evidence`, see
+  [autonomy](autonomy.md#claude-code-coordinator-launches-0200)), start executors with
+  `autonomy launch --wp <WP> --cli <cli> --model <m> --effort <e> --reason "..."` and reviews with
+  `autonomy review --wp <WP> --head <full sha> [--since <sha>] --cli <cli> ...`: the plugin
+  reserves, prepares the worktree or review clone, starts `codex exec` / `claude -p`, records the
+  process and resolves its first-line verdict. Use your own wrappers only when this is unavailable.
 - **External runs are registered.** A `codex exec` or `claude -p` you start yourself is recorded
   with `orch.py autonomy register-run --wp <WP> --role implement|review --round <n> --cli <cli>
   --model <m> [--effort <e>] --pid <pid> --result-file <file> [--session-id <id>] [--head <sha>]
@@ -195,6 +202,8 @@ python3 SKILL_DIR/scripts/orch.py --help
 | `lock acquire\|release\|list <name> --wp <WP>` | locks on shared paths (colliding by glob) and resources (only names from `resources`); busy -> queued; a released lock with a queue stays as a free row |
 | `merge add\|done\|drop\|list <WP>` | merge queue per repository; `done` releases path locks |
 | `worktrees` | worktrees of every repository: branch, dirty, ahead/behind, package (read-only) |
+| `worktrees --prune [--apply]` | worktrees of merged packages that can go (clean, published, no live run) and stale review clones |
+| `delivery set feature-integration on\|off [--decision D-n]` | merges into an integration branch without waiting for the previous VERIFIED_TEST; verified as a group |
 | `upgrade` | add the locks and merge queue tables to a 0.1.0 `status.md` |
 | `ready [--json]` | dispatched packages whose branch is on origin (READY without messages) |
 | `model <WP> <model> [--effort E] --reason "..."` | implementer model and effort in the package header and its start command |

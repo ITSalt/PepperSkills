@@ -133,7 +133,7 @@ def _atomic_write(path: Path, data: bytes, create_only=False) -> None:
             os.link(tmp, path)  # atomic create: refuses even a non-cooperating writer's file
             os.unlink(tmp)
         else:
-            os.replace(tmp, path)
+            state_io.replace(tmp, path)
         state_io.fsync_directory(path.parent)
     except BaseException:
         if os.path.exists(tmp):

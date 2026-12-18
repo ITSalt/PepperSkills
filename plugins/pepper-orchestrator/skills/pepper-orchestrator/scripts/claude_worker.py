@@ -26,7 +26,8 @@ def receipt(workspace, request):
 def preflight(ws):
     if claude_adapter.version() < (2, 1, 285):
         raise streams.StreamError('Claude CLI workers require Claude Code 2.1.285 or later')
-    if os.name == 'nt' and not ws.config['codex'].get('yolo'):
+    config = (ws.config.get('claude') or {}) if ws.config.get('client', 'claude') == 'claude' else ws.config['codex']
+    if os.name == 'nt' and not config.get('yolo'):
         raise streams.StreamError('Claude Bash sandbox requires macOS, Linux or WSL; run the sandboxed worker there')
     try:
         result = subprocess.run([*claude_adapter.command(), 'auth', 'status', '--json'],
@@ -39,12 +40,14 @@ def preflight(ws):
 
 
 def launch_options(ws, module, role, cwd):
-    config = ws.config['codex']
+    claude = ws.config.get('client', 'claude') == 'claude'
+    # A Codex coordinator keeps its worker settings under codex:, a Claude Code coordinator under claude: (0.20.0).
+    config = (ws.config.get('claude') or {}) if claude else ws.config['codex']
     yolo = config.get('yolo') is True
     settings, _ = session_settings.module_settings(ws.config, ws.root, module, ws.in_repo)
     settings['sandbox'] = {'enabled': not yolo, 'failIfUnavailable': not yolo,
                            'allowUnsandboxedCommands': False}
-    permission = config.get('claude_permission_mode')
+    permission = config.get('claude_permission_mode') or (ws.config.get('permission_mode') if claude else None)
     if not yolo and permission not in ('auto', 'acceptEdits', 'default', 'dontAsk'):
         raise streams.StreamError('record the owner-approved Claude permission mode before launching')
     mode = ['--dangerously-skip-permissions'] if yolo else [

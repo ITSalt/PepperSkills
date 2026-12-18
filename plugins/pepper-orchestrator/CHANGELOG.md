@@ -1,5 +1,16 @@
 # Changelog
 
+## Pepper Orchestrator 0.20.0 — 2026-12-18, public preview
+
+- **Claude Code coordinator launches workers.** `autonomy configure-local` now records owner-approved worker CLIs for a Claude Code coordinator (`claude:` block: `agent_cli`, `implement_cli`, `review_cli`, `sandbox_mode`, `claude_permission_mode`). `next --json` offers `launch`, and `autonomy launch` / `autonomy review` start `codex exec` or `claude -p` with the same reservation, locks, prepared worktree or disposable review clone as a Codex coordinator. The worker runs in its own process group under a wrapper that records its end; the first line of its result carries the verdict, and the run is resolved, acknowledged and stopped like a registered external run.
+- **Client check.** `lint` warns first and `next --json` reports `client_check` when the session's client (Claude Code or Codex) is not the `client` of `orch.yaml`; `resume` stops and asks for `client switch`. `lint` also warns when a package header model differs from its recorded launch and when a Specification is filled while `spec_graph` is none.
+- **Feature integration.** `delivery set feature-integration on --decision D-n` replaces `--after-failure` on every merge into an integration branch: G5 no longer waits for the previous VERIFIED_TEST, every other gate and the queue order stay, and the merged packages are verified as a group.
+- **Mergeability.** `deliver` polls a `mergeable: UNKNOWN` PR (`ORCH_MERGEABLE_POLLS`, default 5) before G4 decides; a conflict comes with a base-merge-only note.
+- **Cleanup and disk space.** `worktrees --prune [--apply]` lists and removes worktrees of merged packages that are clean, published and have no live run (`git worktree remove`, never `--force`), and stale runtime review clones; `review_clone.sh --cleanup-stale [HOURS]` removes marked review clones; `dispatch` and `autonomy launch` refuse below `disk.min_free_gb` (default 2); `close --check` names the candidates.
+- **Delivery diagnostics.** `deliver --check` prints a ready command for every red gate, in order, and a summary line; `--json` returns gates, facts and next commands.
+- **Stop on Windows.** `autonomy stop` ends the recorded process and its children (`taskkill /T`), so a CLI under a launch wrapper no longer keeps running and holding the worktree.
+- **Atomic writes on Windows.** State and report writes retry the final rename for a moment when another process is reading the file (a Windows sharing violation), instead of failing the command.
+
 ## Pepper Orchestrator 0.19.0 — 2026-12-18, public preview
 
 Lessons of a 12-day, 225-package program run by a Claude Code coordinator.

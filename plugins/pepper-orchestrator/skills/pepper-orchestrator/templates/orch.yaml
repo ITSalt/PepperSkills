@@ -147,6 +147,17 @@ modules: []
 #   max_prod_releases_per_day: 2
 #   enabled_by: D-n                 # written by delivery set; lint refuses orchestrator without it
 #   hold: "<reason>"                # orch.py hold / unhold: stops every delivery
+#   feature_integration: D-n        # delivery set feature-integration on: no wait for the previous VERIFIED_TEST
+# Free disk space below which dispatch and autonomy launch refuse (GB; 0 = off):
+# disk:
+#   min_free_gb: 2
+# Worker CLIs a Claude Code coordinator starts itself (autonomy configure-local writes this block):
+# claude:
+#   agent_cli: ["codex", "claude"]
+#   implement_cli: codex
+#   review_cli: claude
+#   sandbox_mode: workspace-write   # codex exec of executors; reviews always run read-only
+#   claude_permission_mode: auto    # claude -p workers
 environments: {}
 guards: {}
 # Optional source of facts: none | nacl. Tasks and statuses always stay in files.
