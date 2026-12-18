@@ -2136,6 +2136,155 @@ def test_prune_and_disk_floor(tmp):
     print('PASS prune: merged clean published worktree removed, dirty and unpublished kept; disk floor')
 
 
+def test_review_quality(tmp):
+    """0.21.0: frozen acceptance criteria, trial merge, ledgers, generated files, review-finish and filled
+    reports at accept, coordinator acceptance, scope add, answer, ledger apply, path rules."""
+    mono = make_monorepo(tmp / 'quality')
+    (mono / 'apps/app/x.txt').write_text('base\n', encoding='utf-8')
+    (mono / 'docs').mkdir()
+    (mono / 'docs/ledger.md').write_text('# Ledger\n', encoding='utf-8')
+    git(mono, 'add', '-A')
+    git(mono, 'commit', '-qm', 'ledger and x')
+    git(mono, 'push', '-q', 'origin', 'main')
+    home = tmp / 'quality/home'
+    home.mkdir()
+    git(home, 'init', '-q')
+    run(home, 'init', 'qa', '--lang', 'en', '--sessions', 'local', '--permission-mode', 'auto',
+        '--repo', f'mono={mono}', '--area', 'app=mono:apps/app/**')
+    root = home / 'features/qa'
+
+    def W():
+        return orch.Workspace(root)
+    config = root / 'orch.yaml'
+    safe_edit.replace_once(config, '    checks: []\n', '    checks: []\n    shared_paths: [docs/ledger.md]\n'
+                           '    ledger_paths: [docs/ledger.md]\n'
+                           '    generated: [{paths: ["apps/app/gen/**"], command: "true"}]\n'
+                           '    path_rules: [{when: "apps/app/**", add: ["packages/contract/**"]}]\n')
+    for slug in ('orders', 'cart'):
+        run(home, 'new-wp', 'app', slug)
+    wpfile = orch.wp_file(W(), 'WP-APP-01')
+    text = wpfile.read_text(encoding='utf-8')
+    assert '1. [AC-1] Fixture command produces its expected output' in text and '| Must not rewrite |' in text
+    wpfile.write_text(text.replace('1. [AC-1] Fixture command produces its expected output',
+                                   '1. [AC-1] Orders list loads\n2. [AC-2] Totals match the prototype'), encoding='utf-8')
+    run(home, 'set', 'WP-APP-01', 'status', 'READY')
+    run(home, 'set', 'WP-APP-01', 'status', 'DISPATCHING')
+    frozen = json.loads((W().root / 'orchestration/criteria.json').read_text(encoding='utf-8'))
+    assert sorted(frozen['WP-APP-01']) == ['AC-1', 'AC-2'], frozen
+    wpfile.write_text(wpfile.read_text(encoding='utf-8').replace('2. [AC-2] Totals match the prototype\n', ''),
+                      encoding='utf-8')
+    assert 'criterion AC-2 was removed after dispatch' in lint_errors(home), lint_errors(home)
+    run(home, 'decide', 'D', 'WP-APP-01 AC-2: the owner moves totals to a later package')
+    warned = run(home, 'lint')  # clean again: the decision names the criterion
+    assert 'paths cover apps/app/**, which usually also needs packages/contract/**' in warned.stderr + warned.stdout
+    # The branch: its own change, a conflicting change, a ledger edit and a generated file.
+    branch = orch.wp_context(W(), 'WP-APP-01')[2]['branch']
+    tree = tmp / 'quality/wp1'
+    git(mono, 'worktree', 'add', '-q', '-b', branch, str(tree), 'origin/main')
+    for rel, content in {'apps/app/x.txt': 'branch\n', 'docs/ledger.md': '# Ledger\n- WP-APP-01\n',
+                         'apps/app/gen/api.ts': 'export {};\n'}.items():
+        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tree / rel).write_text(content, encoding='utf-8')
+    git(tree, 'add', '-A')
+    git(tree, 'commit', '-qm', 'wp1')
+    git(tree, 'push', '-q', 'origin', branch)
+    head = git(tree, 'rev-parse', 'HEAD').strip()
+    (mono / 'apps/app/x.txt').write_text('main\n', encoding='utf-8')
+    git(mono, 'commit', '-qam', 'main moves')
+    git(mono, 'push', '-q', 'origin', 'main')
+    started = json.loads(run(home, 'review-start', 'WP-APP-01', '--json').stdout)
+    kinds = {f['kind'] for f in started['findings']}
+    assert {'conflict', 'ledger', 'generated'} <= kinds, started['findings']
+    assert 'apps/app/x.txt' in next(f['finding'] for f in started['findings'] if f['kind'] == 'conflict')
+    assert '--test \'true && git diff --exit-code -- ' in started['clone_command'] and \
+        ':(glob)apps/app/gen/**' in started['clone_command'], started['clone_command']
+    report = Path(started['report'])
+    assert '| AC-1 | Orders list loads | <met / not met / not checked> |' in report.read_text(encoding='utf-8')
+    refused = run(home, 'accept', 'WP-APP-01', head, '--report', str(report), ok=False).stderr
+    assert 'is not filled' in refused, refused
+    result = tmp / 'quality/result-r1.md'
+    result.write_text('REVISE - the merge with main conflicts\n\n## REVISE items (blockers)\n\n'
+                      '1. `apps/app/x.txt:1` -> conflict with main -> AC-1; blocker class: regression\n', encoding='utf-8')
+    wrong = run(home, 'review-finish', 'WP-APP-01', '--round', '1', '--sha', git(mono, 'rev-parse', 'HEAD').strip(),
+                '--from', str(result), ok=False).stderr
+    assert 'is not the head of origin/' in wrong, wrong
+    finished = run(home, 'review-finish', 'WP-APP-01', '--round', '1', '--sha', head, '--from', str(result)).stdout
+    assert 'round 1 REVISE' in finished and W().wp_rows()['WP-APP-01']['status'] == 'REVISE', finished
+    text = report.read_text(encoding='utf-8')
+    assert '**Decision: `REVISE WP-APP-01`** — the merge with main conflicts.' in text, text
+    assert '1. `apps/app/x.txt:1` -> conflict with main' in text.split('## Reviewer report')[0]
+    assert text.rstrip().endswith('blocker class: regression')
+    started = json.loads(run(home, 'review-start', 'WP-APP-01', '--round', '2', '--since', head, '--json').stdout)
+    result.write_text('ACCEPTED: conflict accepted as a base-merge note for delivery\n\n## Previous findings\n\n'
+                      '1. conflict -> withdrawn: main is merged at delivery\n\n## REVISE items (blockers)\n\nnone\n\n'
+                      '### Not required\n\nnone\n\n## Owner questions\n\nnone\n\n## Non-blockers (backlog)\n\nnone\n\n'
+                      '## Acceptance criteria\n\n| Criterion | Text | Result | Evidence |\n|---|---|---|---|\n'
+                      '| AC-1 | Orders list loads | met | fixture test |\n', encoding='utf-8')
+    accepted = run(home, 'review-finish', 'WP-APP-01', '--round', '2', '--sha', head, '--from', str(result)).stdout
+    assert f'next: orch.py accept WP-APP-01 {head}' in accepted, accepted
+    run(home, 'accept', 'WP-APP-01', head, '--report', started['report'])
+    assert W().wp_rows()['WP-APP-01']['status'] == 'ACCEPTED'
+    # Scope: an active package overlapping the path refuses; a decision widens a package's paths.
+    run(home, 'set', 'WP-APP-02', 'status', 'READY')
+    overlap = run(home, 'scope', 'add', 'WP-APP-02', 'apps/app/x.txt', '--decision', 'D-1', ok=False).stderr
+    assert 'overlaps the paths of active packages WP-APP-01' in overlap, overlap
+    run(home, 'scope', 'add', 'WP-APP-02', 'docs/ledger.md', '--decision', 'D-1')
+    assert '`docs/ledger.md`' in [l for l in orch.wp_file(W(), 'WP-APP-02').read_text(encoding='utf-8').splitlines()
+                                  if l.startswith('| Allowed paths |')][0]
+    answered = run(home, 'answer', 'WP-APP-02', '--decision', 'D-1', '--text', 'Keep the prototype markup').stdout
+    assert 'send this file to the module session' in answered
+    assert 'Keep the prototype markup' in (W().root / 'reports/wp-app-02-answer-r1.md').read_text(encoding='utf-8')
+    # Ledger apply: fragments merged in one commit under the ledger lock of the applying package.
+    ledger_tree = tmp / 'quality/ledger'
+    git(mono, 'worktree', 'add', '-q', '-b', 'ledger-apply', str(ledger_tree), 'origin/main')
+    (ledger_tree / '.orch-ledger').mkdir()
+    (ledger_tree / '.orch-ledger/WP-APP-01.md').write_text('- WP-APP-01: orders list\n', encoding='utf-8')
+    git(ledger_tree, 'add', '-A')
+    git(ledger_tree, 'commit', '-qm', 'fragment')
+    nolock = run(home, 'ledger', 'apply', '--repo', 'mono', '--worktree', str(ledger_tree), '--wp', 'WP-APP-02',
+                 ok=False).stderr
+    assert 'take the ledger locks first' in nolock, nolock
+    run(home, 'lock', 'acquire', 'docs/ledger.md', '--wp', 'WP-APP-02')
+    run(home, 'ledger', 'apply', '--repo', 'mono', '--worktree', str(ledger_tree), '--wp', 'WP-APP-02')
+    assert (ledger_tree / 'docs/ledger.md').read_text(encoding='utf-8') == '# Ledger\n- WP-APP-01: orders list\n'
+    assert not (ledger_tree / '.orch-ledger/WP-APP-01.md').exists()
+    assert 'ledger: apply 1 fragments (WP-APP-01)' in git(ledger_tree, 'log', '-1', '--format=%s')
+    # Coordinator acceptance: only for an allowed class, with exit codes and every required suite run.
+    safe_edit.replace_once(config, 'spec_graph: none\n', 'spec_graph: none\ncoordinator_acceptance:\n'
+                           '  decision: D-1\n  classes: [docs]\n  suites:\n    "apps/app/**": ["unit"]\n')
+    run(home, 'set', 'WP-APP-02', 'status', 'IN_PROGRESS')
+    branch2 = orch.wp_context(W(), 'WP-APP-02')[2]['branch']
+    tree2 = tmp / 'quality/wp2'
+    git(mono, 'worktree', 'add', '-q', '-b', branch2, str(tree2), 'origin/main')
+    (tree2 / 'apps/app/notes.md').write_text('notes\n', encoding='utf-8')
+    git(tree2, 'add', '-A')
+    git(tree2, 'commit', '-qm', 'wp2')
+    git(tree2, 'push', '-q', 'origin', branch2)
+    head2 = git(tree2, 'rev-parse', 'HEAD').strip()
+    other = run(home, 'review-start', 'WP-APP-02', '--coordinator-acceptance', ok=False).stderr
+    assert 'class — is not accepted by the coordinator' in other, other
+    header = orch.wp_file(W(), 'WP-APP-02')
+    header.write_text(re.sub(r'(?m)^\| Class \|.*$', '| Class | docs |', header.read_text(encoding='utf-8')),
+                      encoding='utf-8')
+    started = json.loads(run(home, 'review-start', 'WP-APP-02', '--coordinator-acceptance', '--json').stdout)
+    report2 = Path(started['report'])
+    text = report2.read_text(encoding='utf-8')
+    assert text.startswith('# Coordinator acceptance') and '- [ ] `unit`' in text, text
+    filled = re.sub(r'(?m)^\*\*Decision: .*$', '**Decision: `ACCEPTED WP-APP-02`** — docs only.', text)
+    filled = filled.replace('<each command run in the disposable clone at this SHA with its exit code: `command` -> '
+                            'exit 0>', '`npm test` -> exit 0')
+    filled = filled.replace('<the change that must make a test fail (revert a line, flip a condition), the test that '
+                            'failed, the restore>', 'reverted notes.md line 1: docs test failed (exit 1); restored')
+    filled = filled.replace('<met / not met / not checked>', 'met').replace('<evidence>', 'npm test')
+    report2.write_text(filled, encoding='utf-8')
+    suite = run(home, 'accept', 'WP-APP-02', head2, '--report', str(report2), ok=False).stderr
+    assert 'a required suite is not marked run' in suite, suite
+    report2.write_text(filled.replace('- [ ] `unit`', '- [x] `unit`'), encoding='utf-8')
+    run(home, 'accept', 'WP-APP-02', head2, '--report', str(report2))
+    print('PASS review quality: frozen criteria, trial merge, ledger and generated findings, review-finish, '
+          'filled reports, coordinator acceptance, scope add, answer, ledger apply, path rules')
+
+
 def test_client_and_header_warnings(tmp):
     """0.20.0: lint names a session of another client than orch.yaml, a header model that differs from the
     recorded launch, and a Specification nobody can check without a spec graph."""
@@ -3023,6 +3172,7 @@ def main():
             test_deliver(tmp)
             test_client_and_header_warnings(tmp)
             test_prune_and_disk_floor(tmp)
+            test_review_quality(tmp)
             test_encoding_and_pr_cell(tmp)
             test_release(tmp)
             test_release_ff_and_ledger(tmp)

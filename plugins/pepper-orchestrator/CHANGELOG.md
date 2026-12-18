@@ -1,5 +1,14 @@
 # Changelog
 
+## Pepper Orchestrator 0.21.0 — 2026-12-18, public preview
+
+- **Acceptance criteria survive the chain.** Package criteria carry plan IDs (`1. [AC-1] ...`); `dispatch` freezes them in `orchestration/criteria.json` and `lint` refuses a changed or removed criterion unless a decision names `WP-X AC-n`. Review reports list the criteria by ID. With `reference_ui: {decision: D-n}` reports need a "Reference / ours" section and a `deviation:` line becomes an owner item. New package header rows: Must not rewrite, Conditional paths, Own temporary DB, Base merge commit, Class.
+- **`review-finish`.** `review-finish <WP> --round N --sha <full> --from <result>` checks that the result is ACCEPTED or REVISE for this round and that the SHA is the PR head, writes the decision line, copies the reviewer's sections into the report, appends the verbatim report and sets REVISE. `accept` refuses a report that still holds template placeholders.
+- **Coordinator acceptance.** `coordinator_acceptance: {decision, classes, suites}` in `orch.yaml` and `review-start --coordinator-acceptance` give an acceptance report with commands and exit codes, a directed breakage and the suites the path map requires; `accept` checks the class, the exit codes and that every suite ran. G1 and G2 are unchanged.
+- **Trial merge.** `review-start` merges the head into the base with `git merge-tree` (read-only); a conflict is an automatic finding with a base-merge-only note.
+- **Shared ledgers and generated files.** `ledger_paths`: packages write `.orch-ledger/<WP>.md` instead of the ledger, and `ledger apply --repo R --worktree DIR --wp WP` merges the fragments in one commit under the ledger locks. `generated: [{paths, command}]`: the review clone regenerates and requires no difference.
+- **Paths and questions.** `path_rules` make `lint` suggest closure paths; `scope add <WP> <path> --decision D-n` widens a package after checking active packages; `answer <WP> --decision D-n` writes the answer to an executor question for the same session and prints the next commands. The package template asks the session to decide forks by the reference, record an assumption and go on.
+
 ## Pepper Orchestrator 0.20.0 — 2026-12-18, public preview
 
 - **Claude Code coordinator launches workers.** `autonomy configure-local` now records owner-approved worker CLIs for a Claude Code coordinator (`claude:` block: `agent_cli`, `implement_cli`, `review_cli`, `sandbox_mode`, `claude_permission_mode`). `next --json` offers `launch`, and `autonomy launch` / `autonomy review` start `codex exec` or `claude -p` with the same reservation, locks, prepared worktree or disposable review clone as a Codex coordinator. The worker runs in its own process group under a wrapper that records its end; the first line of its result carries the verdict, and the run is resolved, acknowledged and stopped like a registered external run.

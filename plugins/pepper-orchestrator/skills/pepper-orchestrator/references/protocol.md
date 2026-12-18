@@ -76,6 +76,20 @@ row and writes the journal line in one step.
   row names the package to rebase after; the owner merges one at a time and waits for the green
   stand deploy and health check before the next.
 - A 0.1.0 workspace gets both tables with `orch.py upgrade`; nothing else changes.
+- **Shared ledgers (0.21.0).** A path in the repository's `ledger_paths` is never edited by a
+  package: the session writes its entry to `<ledger_fragments>/<WP>.md` (default `.orch-ledger/`;
+  first line `ledger: <path>` when there are several ledgers). `orch.py ledger apply --repo R
+  --worktree DIR --wp WP` merges the fragments in one commit under the ledger locks held by WP.
+- **Generated files (0.21.0).** Paths in `generated: [{paths, command}]` keep their declarations
+  and locks; the review clone regenerates them with the command and requires no difference.
+  Regeneration makes a new head: a new review round and a new `accept`.
+- **Paths (0.21.0).** `orch.py scope add <WP> <path> --decision D-n` widens a package after
+  checking active packages that cover the path (a shared path still needs its lock). A
+  conditional path may be changed only to fix a test that failed because of the package.
+- **Forks (0.21.0).** A session that meets a fork the package does not settle chooses what is
+  closest to the reference or the package, records it as an assumption in its report and goes on;
+  it asks (QUESTION) only when the choice changes scope, data or money. The coordinator answers with
+  `orch.py answer <WP> --decision D-n [--text]`; the file goes to the same session.
 
 A repository can declare an on-demand shared path with a YAML list entry
 containing `path: docs/**` and `mode: on-demand`. String entries still take

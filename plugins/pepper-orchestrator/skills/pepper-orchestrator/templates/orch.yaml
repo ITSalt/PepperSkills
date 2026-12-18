@@ -73,6 +73,9 @@ repos: []
 #    resources: [staging, migrations, {name: ci-gate, mode: on-demand}]   # on-demand: LOCK/UNLOCK messages
 #    checks: ["./scripts/check-migration-order.sh"]   # read-only commands; see below
 #    review_setup: ["cp \"$ORCH_MAIN_CHECKOUT/.env\" .env", "pnpm install --frozen-lockfile"]  # review clones
+#    ledger_paths: [docs/registry.md]            # packages write .orch-ledger/<WP>.md; orch.py ledger apply merges them
+#    generated: [{paths: ["src/api/gen/**"], command: "pnpm gen:api"}]   # proved by regeneration in the review clone
+#    path_rules: [{when: "api/openapi.yaml", add: ["src/api/gen/**", "examples/**"]}]   # lint suggests closure paths
 #    deploy_workflows: [deploy.yml]   # or {test: [...], prod: [...]}: resume (who holds the stand) and verify (run for the SHA)
 #    integration_branch: main         # branch the stand deploys from (verify --env test; default: base)
 #    prod_branch: main                # branch production deploys from (verify --env prod; default: base)
@@ -162,6 +165,15 @@ environments: {}
 guards: {}
 # Optional source of facts: none | nacl. Tasks and statuses always stay in files.
 spec_graph: none
+# Reference interface (screens, prototype) the packages must match; review and verify then need pairs
+# "reference / ours", and a deviation becomes an owner item:
+# reference_ui: {decision: D-n}
+# Acceptance by the coordinator for package classes the owner allowed (header row Class), with the suites
+# required by changed paths:
+# coordinator_acceptance:
+#   decision: D-n
+#   classes: [docs, config]
+#   suites: {"apps/web/**": ["pnpm test --filter web"]}
 # Live checks: playwright | none.
 e2e: none
 

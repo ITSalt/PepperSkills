@@ -25,6 +25,15 @@ def criteria(text):
     return [m.group(1).strip() for m in re.finditer(r'(?m)^\s*\d+\.\s+(.+)', section.group(1))]
 
 
+def criteria_ids(text):
+    """(id, text) of the acceptance criteria: `[AC-n]` when the plan named it (0.21.0), `#n` otherwise."""
+    found = []
+    for n, item in enumerate(criteria(text), 1):
+        match = re.match(r'\[(AC-\d+)\]\s*(.*)', item)
+        found.append((match.group(1), match.group(2).strip()) if match else (f'#{n}', item))
+    return found
+
+
 def concrete(value):
     value = value.strip().strip('`')
     return bool(value) and not re.search(r'<|\b(TODO|TBD|pending|placeholder)\b|^[-—]+$', value, re.I)

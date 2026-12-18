@@ -44,6 +44,8 @@ WP_LABELS = {
     'model': ('Model', 'Модель'),
     'effort': ('Effort', 'Усилие'),
     'model_reason': ('Model reason', 'Почему такая модель'),
+    'conditional': ('Conditional paths', 'Условные пути'),
+    'class': ('Class', 'Класс'),
 }
 
 TEXT = {
@@ -460,6 +462,22 @@ class Repo:
             self.resources.append(str(name))
             self.resource_modes[str(name)] = mode
         self.checks = as_list(data.get('checks'))
+        # 0.21.0: shared ledgers are written through per-package fragments, generated files are proved by
+        # regeneration, and path rules suggest the closure of a package's paths.
+        self.ledger_paths = [str(p) for p in as_list(data.get('ledger_paths'))]
+        self.ledger_dir = str(data.get('ledger_fragments') or '.orch-ledger').strip('/')
+        self.generated, self.path_rules = [], []
+        for item in data.get('generated') if isinstance(data.get('generated'), list) else []:
+            paths = as_list(item.get('paths')) if isinstance(item, dict) else []
+            if not paths or not isinstance(item.get('command'), str) or not item['command'].strip():
+                self.path_errors.append(f'generated entry {item}: use {{paths: [...], command: "..."}}')
+                continue
+            self.generated.append({'paths': [str(p) for p in paths], 'command': item['command']})
+        for item in data.get('path_rules') if isinstance(data.get('path_rules'), list) else []:
+            if not isinstance(item, dict) or not isinstance(item.get('when'), str) or not as_list(item.get('add')):
+                self.path_errors.append(f'path rule {item}: use {{when: "<glob>", add: ["<glob>", ...]}}')
+                continue
+            self.path_rules.append({'when': item['when'], 'add': [str(p) for p in as_list(item['add'])]})
         self.deploy_workflows = as_list(data.get('deploy_workflows'))
         self.base_deploys = str(data.get('base_deploys') or 'none')
         self.push_deploys = bool(data.get('push_deploys'))
@@ -676,11 +694,12 @@ def wp_meta(path, module):
 
     def plain(key):
         value = (ticks(field(key)) or [(field(key) or '').strip()])[0]
-        return value if value and value not in ('—', '-', 'none', 'нет') else None
+        return value if value and value not in ('—', '-', 'none', 'нет') and not value.startswith('<') else None
 
     return {'execution': (header.get('Execution') or header.get('Исполнение') or 'code').strip('` ').lower(),
             'paths': paths, 'shared': ticks(field('shared')), 'resources': ticks(field('resources')),
-            'depends': depends, 'branch': branch, 'model': plain('model'), 'effort': plain('effort')}
+            'depends': depends, 'branch': branch, 'model': plain('model'), 'effort': plain('effort'),
+            'conditional': ticks(field('conditional')), 'class': plain('class')}
 
 
 # ---------------------------------------------------------------- git helpers
