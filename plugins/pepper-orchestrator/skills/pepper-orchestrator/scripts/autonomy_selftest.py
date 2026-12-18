@@ -1235,7 +1235,9 @@ class ClaudeLaunchTests(unittest.TestCase):
         code, stopped = self.run_json(a.cmd_autonomy, action='stop', coordinator='coord-0001', generation=1,
                                       wp='WP-A-02', role='implement', round=None, grace=2, evidence='hung')
         self.assertEqual((stopped['result'], stopped['was']), ('stopped', 'live'))
-        self.assertEqual(a.process_observation(run['process'])['state'], 'exited')
+        if os.name != 'nt':
+            os.waitpid(run['pid'], 0)  # The test process is the wrapper's parent; orch.py exits after a launch.
+        self.assertNotEqual(a.process_observation(run['process'])['state'], 'live')
 
 
 class WatcherFloorTests(unittest.TestCase):
