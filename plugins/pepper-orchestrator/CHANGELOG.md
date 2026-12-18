@@ -1,5 +1,17 @@
 # Changelog
 
+## Pepper Orchestrator 0.19.0 — 2026-12-18, public preview
+
+Lessons of a 12-day, 225-package program run by a Claude Code coordinator.
+
+- **Short sessions.** `orch.py handoff` writes `orchestration/handoff.md` (in flight, waiting, next step) for the next coordinator session; `resume` reads it first. `next --json` advises `coordinator_rotation` after compactions (counted by a new PostCompact hook in the orchestrator settings), idle time or at a quiet point.
+- **Executor and review sessions.** `orch.yaml` `session_policy`: a revision continues the previous executor session only within `executor_resume_minutes` (default 60) of that round (Codex `thread/resume`, Claude `--resume`), otherwise starts fresh from `orch.py brief <WP> --round N`; every review round is a new session.
+- **One live-session limit.** `session_policy.max_live` (default 8) counts executing packages, running reviews and declared subagents (`autonomy subagent-start|end`); over it, dispatch and reviews queue. `next --json` reports `live_sessions`.
+- **Explicit subagent models.** `orch.yaml` `roles` (scout, analyst, verifier: sonnet; reviewer, critic: opus + high) and `orch.py roles`; the modes pass them on every call. `orchestrator-scout` moves from Opus to Sonnet, `orchestrator-verifier` gets Sonnet.
+- **External runs.** `autonomy register-run` records a `codex exec` or `claude -p` the coordinator started itself (PID and start identity, CLI, model, round, result file). `next --json` reports `answer_question`, `dead_without_result`, `review_result`, `review_completed` and stalls; `autonomy ack` marks a result handled across restarts; `autonomy stop` signals only the recorded process identity. Pattern kills (`pkill -f`) are forbidden in the instructions.
+- **Cheaper waiting.** `autonomy enable --min-wake-seconds N` sets a hard floor between wakeups; the watcher writes a tick only over the exact state it read, so a consume or self-check record is never overwritten. The instructions limit waiting wakeups to every 20-30 minutes.
+- **Review: blocker or not.** Every finding is a blocker (regression against the base, unmet acceptance criterion, permissions, money, migration or data) or a non-blocker for the backlog; REVISE only with a blocker of this PR. Later rounds start with the status of previous findings.
+
 ## Pepper Orchestrator 0.18.1 — 2026-12-07, public preview
 
 - Coalesce AUTONOMY wakeups by coordinator work and observation errors, preserving reminder deadlines across watcher restarts. Worker progress and PR check timestamps no longer trigger repeated early signals (#62). New work and the independent 30-minute self-check retain prompt delivery.

@@ -49,7 +49,7 @@ deploy, whoever made it (the owner, or a delivery mode later). Arguments: `<WP> 
    the environment, as the concept section 9 describes, with the brief in
    [../verify-brief.md](../verify-brief.md):
    - command checks: the `orchestrator-verifier` agent (read-only, the configured verify commands
-     and read-only queries only);
+     and read-only queries only), with the `verifier` role model from `orch.py roles`;
    - browser checks (`e2e: playwright`): a general subagent with the browser tools and the same
      brief;
    - record the result in the report's "Live scenario" section by point edit (`safe_edit.py`).

@@ -14,8 +14,11 @@ free text. Requires a workspace; if none exists, run `init` first and say so.
 1. **Read state.** `status.md`, the tail of `decisions.md`, `PLAN.md`, `orch.yaml`. If the plan
    already exists, this is a re-plan: keep existing IDs, add or cancel, never renumber.
 2. **Find facts, delegated.** Anything that needs many files or long runs goes to read-only
-   subagents where the client has them (otherwise do it yourself, read-only). Brief each one per
-   concept section 13: goal, inputs, constraints (read-only, no edits, database SELECT only),
+   subagents where the client has them (otherwise do it yourself, read-only). Give every subagent
+   its role's model and effort from `orch.py roles` (`scout` and `analyst` for facts, `critic` for
+   an independent check of the plan), declare it for the live limit (`orch.py autonomy
+   subagent-start --role <role>`, `subagent-end` when it returns), and start a new one instead of
+   continuing an old one. Brief each one per concept section 13: goal, inputs, constraints (read-only, no edits, database SELECT only),
    specific questions, answer format. Collect facts with `file:line`, SELECT results, log lines.
    A `spec_graph` other than `none` is only another read-only source of facts.
 3. **Write `PLAN.md` by point edits.** Goal and its **completion condition** (verifiable facts;

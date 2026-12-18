@@ -231,8 +231,15 @@ def record_compaction(root, payload):
     if payload.get('hook_event_name') != 'PostCompact' or not payload.get('session_id'):
         return None
     path = compaction_path(root, payload['session_id'])
+    now = time.time()
+    try:
+        previous = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+    except (OSError, ValueError):
+        previous = {}
+    # The history counts compactions of a long-lived session (coordinator rotation advice, 0.19.0).
+    times = [t for t in previous.get('times', []) if isinstance(t, (int, float))][-49:] + [now]
     receipt = {'session_id': payload['session_id'], 'cwd': payload.get('cwd'),
-               'trigger': payload.get('trigger'), 'at': time.time()}
+               'trigger': payload.get('trigger'), 'at': now, 'times': times}
     state_io.atomic(path, (json.dumps(receipt) + '\n').encode())
     return receipt
 

@@ -37,7 +37,14 @@ merge (for example `mcp__github__merge_pull_request`): never call them.
    automatic findings, the session's claims, and **specific risk questions** from the checklists
    that match the diff. Send it to the `orchestrator-reviewer` agent where the client has plugin
    agents; otherwise to a general subagent with the same brief, or do the review yourself in the
-   same order. Forward clarifications from the session as claims to verify. Facts that need MCP
+   same order. Pass the `reviewer` role model and effort from `orch.py roles` explicitly in the
+   Agent call (a subagent without a model inherits the orchestrator's), and start a **new**
+   subagent for every round: never continue an earlier reviewer with `SendMessage`. An external
+   reviewer process (`codex exec`, `claude -p`) is a new process every round too; register it with
+   `orch.py autonomy register-run --wp <WP> --role review --round <n> --cli <cli> --model <m>
+   --pid <pid> --result-file <file> --head <full sha> --coordinator <id> --generation <g>`, and
+   `next --json` reports `review_completed` with its verdict when it exits. When live sessions
+   reach `session_policy.max_live`, `next --json` queues the review instead. Forward clarifications from the session as claims to verify. Facts that need MCP
    tools (GitHub tools without `gh`, databases, logs) are collected by you and put into the brief:
    the plugin agents have only Read, Grep, Glob and Bash.
    **Cloud sessions:** plugin agents are not loaded, so the reviewer is a general subagent that may
@@ -55,20 +62,22 @@ merge (for example `mcp__github__merge_pull_request`): never call them.
 4. **Resubmission: yourself.** Read the revision diff and CI; they are usually a few lines. Check
    each REVISE item against the new code and that nothing else changed unexpectedly. Delegate
    only when the revision is large.
-5. **Decide.**
-   - `REVISE` when there is a regression against the base, a violated acceptance criterion, a
-     production risk, or an automatic finding that matters (outside paths, shared path without
-     the lock, stale merge-base with overlapping files). While the PR is open and the session is
-     alive, one REVISE round beats a follow-up package.
-   - `ACCEPTED` when everything in scope holds and remaining findings are low or informational;
-     they go to "Accepted as is / backlog".
+5. **Decide.** Every finding is a blocker or a non-blocker
+   ([definition](../review-brief.md#blocker-or-not)).
+   - `REVISE` only with a blocker of this PR: a regression against the base, a violated acceptance
+     criterion, a permissions, money, migration or data risk, or an automatic finding that matters
+     (outside paths, shared path without the lock, stale merge-base with overlapping files). A
+     defect that already exists on the base is not a blocker of this PR. While the PR is open and
+     the session is alive, one REVISE round beats a follow-up package.
+   - `ACCEPTED` when no blocker remains; non-blockers go to "Non-blockers (backlog)".
    - A product question found in the review goes to the owner as P-n (section "Owner questions" of
      the report). When the fix is small and only needs the owner's consent, make it a
      **conditional REVISE item** ("do X unless the owner answers P-n otherwise") instead of a
      follow-up package; a large or unclear one stays a question and, if needed, a new package.
-6. **Write the report** by point edits of the skeleton: decision line, REVISE items
-   (`file:line` -> failure scenario -> requirement), "Not required", accepted and backlog, and the
-   reviewer's report verbatim below the line. Do not retell the reviewer's report to the owner.
+6. **Write the report** by point edits of the skeleton: decision line, previous findings with their
+   status (round 2 and later), REVISE items as blockers (`file:line` -> failure scenario ->
+   requirement -> blocker class), "Not required", non-blockers for the backlog, and the reviewer's
+   report verbatim below the line. Do not retell the reviewer's report to the owner.
 7. **Record and hand over.**
    - REVISE: `orch.py set <WP> status REVISE --evidence reports/<file>`; message line
      `[TAG] REVISE <WP> :: <sha> :: PR #N - k items, the rest accepted. Report: <path>` with the

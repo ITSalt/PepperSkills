@@ -632,6 +632,8 @@ def resolve(config, base_dir=None):
             errors.append(f'orch.yaml: models has unknown keys: {", ".join(sorted(unknown))}')
         errors.extend(model_errors('orch.yaml: models.implement', models.get('implement'), models.get('implement_effort'), defaults['client']))
         errors.extend(model_errors('orch.yaml: models.escalate', models.get('escalate'), models.get('escalate_effort'), defaults['client']))
+    import session_policy  # Imported late: it depends on this module.
+    errors.extend(session_policy.config_errors(config))
     return repos, modules, errors, warnings
 
 

@@ -48,16 +48,24 @@ and its output, a test run.
 
 ## Report format
 
-1. **Verdict:** `ACCEPT`, `ACCEPT with condition` or `REVISE`, with one paragraph why.
+1. **Verdict** on the first line: `ACCEPT`, `ACCEPT with condition` or `REVISE`, the package, the
+   round and the full head SHA; then one paragraph why. `REVISE` only with a blocker of this PR.
+1a. **Previous findings** (round 2 and later): each finding the brief lists -> fixed, still open or
+   withdrawn, with evidence. Then review the revision delta; reopen earlier code only for a regression.
 2. **Scope item -> where in code -> status** table (head SHA in the header).
 3. **Answers to the brief's risk questions**, one paragraph each, with evidence.
-4. **Findings by decreasing severity** (High, Medium, Low, Info): `file:line`, the failure scenario
-   (concrete input or state -> wrong outcome), what to require. Mark regressions against the base.
+4. **Blockers**, then **non-blockers** ([definition](../skills/pepper-orchestrator/references/review-brief.md#blocker-or-not)):
+   a blocker is a regression against the base, an unmet acceptance criterion, or a permissions,
+   money, migration or data risk of this PR; give `file:line`, the failure scenario (concrete input
+   or state -> wrong outcome), the requirement it breaks and its class. Everything else, including
+   defects that already exist on the base, is a non-blocker: one line each with `file:line`.
 5. **Deviations** from the PR body: accepted or not, and why.
 6. **CI, size, tests, mutations:** CI state, diff size, commands run with results, mutation outcomes.
 7. **Cleanup:** the clone directory removed.
 
-## Model
+## Model and session
 
-This agent has no `model` field on purpose: it runs on the orchestrator's model, so the review is
-at least as strong as the orchestrator itself.
+This agent has no `model` field: the orchestrator passes the `reviewer` role model and effort from
+`orch.py roles` (default `opus`, `high`) on every call, so the review is never weaker than intended
+and never silently inherits a model. Every round is a new subagent with this brief; it is never
+continued from an earlier round.

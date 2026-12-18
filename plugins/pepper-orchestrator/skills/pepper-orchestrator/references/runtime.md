@@ -104,6 +104,15 @@ requires the connected namespace and refuses an old lock still held by another
 WP. A sequence resource is not held for the duration of a WP. This classification
 does not change shared path locks or waive migration format/order validation.
 
+## Processes
+
+A run is stopped only by its recorded identity: `orch.py autonomy stop --wp WP --role
+implement|review [--round N]` signals the saved PID after checking its start time (Linux: boot ID,
+start ticks and PID namespace), first SIGTERM, then SIGKILL after `--grace` seconds, and records
+the stop. A reused PID, an unobservable process or a different round is refused and nothing is
+signalled. Never stop processes by a name pattern (`pkill -f`, `pgrep -f`, `killall`): the pattern
+also matches the coordinator's own shell. A zombie (exited, not yet reaped) counts as exited.
+
 Delivery/acceptance evidence and recovery follow [delivery-safety.md](delivery-safety.md).
 Only explicitly scoped WPs may synchronize instruction pairs; ordinary pairing drift is advisory.
 

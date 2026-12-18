@@ -2,7 +2,7 @@ Read [local continuation](local-continuation.md) first for ordinary local Codex.
 It governs init choices, permission inheritance, automatic executor creation,
 research lifecycle and actionable responses. Private owner is an explicit alternative.
 
-# Codex CLI adapter and common runtime (0.18.1 preview)
+# Codex CLI adapter and common runtime (0.19.0 preview)
 
 For explicit private-STDIO owner launch on Linux/macOS, follow
 [private owner setup and recovery](private-owner.md) ([Русский](private-owner.ru.md)).
@@ -33,6 +33,12 @@ Existing programs without a saved continuation choice ask on first resume. When 
 resume and lifecycle events run `next --json`; dispatch eligible packages yourself.
 For a new terminal, reserve through `dispatch --owner-launch` and give the owner
 the generated launch command. Do not ask the owner to invoke /dispatch.
+
+Session economy applies here too ([autonomy](autonomy.md#session-economy-0190)): register
+processes you start outside `autonomy launch` with `autonomy register-run`, stop them only with
+`autonomy stop`, follow the `session` advice of `revise` actions and `coordinator_rotation`
+(`orch.py handoff`, then a new coordinator thread). `orch.yaml` `roles` set Claude subagent
+models; native Codex roles keep the model the owner configured in their role files.
 
 ## Modes
 

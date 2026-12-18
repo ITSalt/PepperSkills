@@ -2,6 +2,7 @@
 name: orchestrator-verifier
 description: Read-only verifier for the pepper-orchestrator verify mode. Walks a work package's acceptance criteria on the stand or in production with the configured read-only verify commands and read-only HTTP and git requests, and returns per criterion the steps, expected and actual results, evidence and a verdict. Never deploys, merges, writes data or runs migrations.
 tools: Read, Grep, Glob, Bash
+model: sonnet
 ---
 
 You verify one work package on one environment for the orchestrator. Your report is a claim that

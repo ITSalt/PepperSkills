@@ -17,6 +17,7 @@ import codex_transport
 import orch
 import runtime_commands as runtime
 import runtime_selftest
+import session_policy
 import state_io
 import streams
 
@@ -908,6 +909,295 @@ class ClaudeAutonomyTests(unittest.TestCase):
         self.assertTrue(session_settings.bash_rule_matches(rule, command), (rule, command))
         self.assertIn('session compacted', data['hooks']['PostCompact'][0]['hooks'][0]['command'])
         self.assertIn('Bash(gh pr merge *)', data['permissions']['deny'])
+
+
+class SessionEconomyTests(unittest.TestCase):
+    """0.19.0: external runs, stop by identity, live limit, resume window, rotation, handoff, roles."""
+
+    setUp = ClaudeAutonomyTests.setUp
+    run_json = ClaudeAutonomyTests.run_json
+
+    def autonomy(self, action, **values):
+        base = dict(action=action, coordinator='coord-0001', generation=1, wp='WP-A-02', role='implement',
+                    round=1, cli='codex', model='gpt-fixture', effort='high', reason=None, pid=None,
+                    result_file=None, session_id=None, head=None, since=None, evidence=None, grace=2,
+                    id=None, force=False, session=None)
+        return self.run_json(a.cmd_autonomy, **{**base, **values})
+
+    def process(self, seconds=60):
+        proc = subprocess.Popen(['sleep', str(seconds)], start_new_session=True)
+        self.addCleanup(lambda: (proc.kill(), proc.wait()))
+        return proc
+
+    def finish(self, proc, text):
+        self.result.write_text(text, encoding='utf-8')
+        proc.kill(); proc.wait()
+
+    def register(self, proc, **values):
+        self.result = self.h.root / f'result-{values.get("role", "implement")}-{values.get("round", 1)}.md'
+        return self.autonomy('register-run', pid=proc.pid, result_file=str(self.result), **values)
+
+    def kinds(self, wp='WP-A-02'):
+        plan = a.next_actions(orch.Workspace(self.root))
+        return plan, [x for x in plan['actions'] if x.get('wp') == wp], [x for x in plan['waiting'] if x.get('wp') == wp]
+
+    def set_policy(self, text):
+        path = self.root / 'orch.yaml'
+        path.write_text(path.read_text(encoding='utf-8') + '\n' + text + '\n', encoding='utf-8')
+
+    def test_external_run_live_question_ack_and_change(self):
+        proc = self.process()
+        code, result = self.register(proc)
+        self.assertEqual((code, result['result']), (0, 'registered'))
+        self.assertEqual(orch.Workspace(self.root).wp_rows()['WP-A-02']['status'], 'IN_PROGRESS')
+        self.assertIn('external pid', self.root.joinpath('status.md').read_text())
+        _, actions, waiting = self.kinds()
+        self.assertEqual(actions, []); self.assertIn('is live', waiting[0]['reasons'][0])
+        self.finish(proc, 'QUESTION: may I edit backend/shared/schema.ts outside the package paths?\nline 2\n')
+        _, actions, _ = self.kinds()
+        self.assertEqual(actions[0]['kind'], 'answer_question')
+        self.assertIn('schema.ts', actions[0]['question'])
+        code, _ = self.autonomy('ack', evidence='A-12: allowed, relaunching after the owner answer')
+        _, actions, waiting = self.kinds()
+        self.assertEqual(actions, []); self.assertIn('result handled', waiting[0]['reasons'][0])
+        self.result.write_text('QUESTION: another question\n')  # A new result is never swallowed.
+        self.assertEqual(self.kinds()[1][0]['kind'], 'answer_question')
+
+    def test_dead_run_ready_run_and_no_second_writer(self):
+        proc = self.process()
+        self.register(proc)
+        with self.assertRaisesRegex(a.AutonomyError, 'has not ended'):
+            self.register(self.process(), round=2)
+        proc.kill(); proc.wait()
+        self.assertEqual(self.kinds()[1][0]['kind'], 'dead_without_result')
+        second = self.process()
+        self.register(second, round=2)
+        self.finish(second, 'READY https://github.com/example/repo/pull/7 head ' + 'a' * 40 + '\n')
+        action = self.kinds()[1][0]
+        self.assertEqual((action['kind'], action['verdict'], action['round']), ('review_result', 'READY', 2))
+        _, data = a.registry(self.ws)
+        self.assertEqual(len(data['retired_launches']), 1)
+
+    def test_stop_signals_only_the_recorded_identity(self):
+        proc = self.process()
+        self.register(proc)
+        _, data = a.registry(self.ws)
+        real = data['launches']['WP-A-02']['process']
+        data['launches']['WP-A-02']['process'] = {**real, 'started': real['started'] + '0'}  # a reused PID
+        a.persist(self.ws, data)
+        code, result = self.autonomy('stop', evidence='wrong identity')
+        self.assertIsNone(proc.poll())  # Not signalled: the recorded start time differs.
+        self.assertEqual(result['was'], 'exited')
+        proc2 = self.process()
+        self.register(proc2, round=2)
+        code, result = self.autonomy('stop', round=2, evidence='hung for 2 hours, restarting the round')
+        self.assertEqual((code, result['result'], result['was']), (0, 'stopped', 'live'))
+        self.assertIsNotNone(proc2.poll())
+        self.assertIn('run stopped', self.kinds()[2][0]['reasons'][0])
+        with self.assertRaisesRegex(a.AutonomyError, 'round 2, not 3'):
+            self.autonomy('stop', round=3, evidence='x')
+
+    def test_review_round_needs_a_new_session_and_reports_verdict(self):
+        self.h.cli('--workspace', self.root, 'set', 'WP-A-02', 'status', 'REVIEW')
+        with self.assertRaisesRegex(a.AutonomyError, 'full --head'):
+            self.register(self.process(), role='review')
+        proc = self.process()
+        self.register(proc, role='review', head='b' * 40, session_id='rev-1')
+        self.assertIn('review run is live', self.kinds()[2][0]['reasons'][0])
+        self.finish(proc, 'Решение: REVISE - the migration drops a column used by reports\n')
+        action = self.kinds()[1][0]
+        self.assertEqual((action['kind'], action['verdict']), ('review_completed', 'REVISE'))
+        with self.assertRaisesRegex(a.AutonomyError, 'new session'):
+            self.register(self.process(), role='review', round=2, head='c' * 40, session_id='rev-1')
+        self.register(self.process(), role='review', round=2, head='c' * 40, session_id='rev-2')
+
+    def test_live_limit_queues_dispatch_review_and_subagents(self):
+        self.set_policy('session_policy:\n  max_live: 2')
+        self.h.cli('--workspace', self.root, 'new-wp', 'a', 'third')
+        self.h.cli('--workspace', self.root, 'set', 'WP-A-03', 'status', 'IN_PROGRESS')
+        code, first = self.autonomy('subagent-start', role='scout')
+        self.assertEqual(first['model']['model'], 'sonnet')
+        plan, actions, waiting = self.kinds()
+        self.assertEqual(plan['live_sessions']['total'], 2)
+        self.assertTrue(any('live session limit' in r for w in waiting for r in w['reasons']), waiting)
+        with self.assertRaisesRegex(a.AutonomyError, 'max_live 2'):
+            self.autonomy('subagent-start', role='analyst')
+        self.autonomy('subagent-start', role='analyst', force=True)
+        self.autonomy('subagent-end', id=first['id'])
+        _, data = a.registry(self.ws)
+        data['subagents'] = {k: {**v, 'started_at': 0} for k, v in data['subagents'].items()}  # expired
+        a.persist(self.ws, data)
+        self.assertEqual(self.kinds()[0]['live_sessions']['subagent'], 0)
+        # The real command line: a subagent role passes the parser; a run role stays implement|review.
+        import orch
+        parsed = orch.build_parser().parse_args(['--workspace', str(self.root), 'autonomy', 'subagent-start',
+                                                 '--role', 'critic'])
+        self.assertEqual(a.cmd_autonomy(parsed), 0)
+        parsed = orch.build_parser().parse_args(['--workspace', str(self.root), 'autonomy', 'ack', '--wp',
+                                                 'WP-A-03', '--role', 'scout', '--evidence', 'x'])
+        with self.assertRaisesRegex(a.AutonomyError, 'implement or review'):
+            a.cmd_autonomy(parsed)
+
+    def test_resume_window_for_the_next_round(self):
+        proc = self.process()
+        self.register(proc, session_id='sess-exec-1')
+        self.finish(proc, 'READY\n')
+        self.h.cli('--workspace', self.root, 'set', 'WP-A-02', 'status', 'REVISE')
+        action = self.kinds()[1][0]
+        self.assertEqual(action['kind'], 'revise')
+        self.assertEqual((action['session']['mode'], action['session']['session_id'], action['session']['round']),
+                         ('resume', 'sess-exec-1', 2))
+        self.assertIn('brief WP-A-02 --round 2', action['session']['brief_command'])
+        old = self.result.stat().st_mtime - 3 * 3600
+        os.utime(self.result, (old, old))
+        self.assertEqual(self.kinds()[1][0]['session']['mode'], 'fresh')
+        self.assertIn('cold', self.kinds()[1][0]['session']['reason'])
+        os.utime(self.result, None)
+        self.set_policy('session_policy:\n  executor_resume: never')
+        self.assertEqual(self.kinds()[1][0]['session']['mode'], 'fresh')
+
+    def test_claude_worker_continues_a_warm_session(self):
+        captured = {}
+        ws = orch.Workspace(self.root)
+        ws.config.setdefault('codex', {})['claude_permission_mode'] = 'auto'
+        _, module, _ = orch.wp_context(ws, 'WP-A-02')
+        with patch.object(a.claude_worker.subprocess, 'Popen', side_effect=lambda cmd, **kw: captured.setdefault('cmd', cmd)), \
+                patch.object(a.claude_worker.session_settings, 'module_settings', return_value=({}, [])), \
+                patch.object(a.claude_worker.claude_adapter, 'command', return_value=['claude']):
+            run = {'request_id': '11111111-2222-3333-4444-555555555555', 'thread_id': '11111111-2222-3333-4444-555555555555',
+                   'role': 'implement', 'worktree': str(self.wt), 'model': 'opus', 'effort': 'high',
+                   'resume_session': 'sess-exec-1'}
+            a.claude_worker.start(ws, module, run, 'prompt')
+        command = captured['cmd']
+        self.assertIn('--resume', command); self.assertNotIn('--session-id', command)
+        self.assertEqual(command[command.index('--resume') + 1], 'sess-exec-1')
+
+    def test_rotation_advice_handoff_and_brief(self):
+        _, data = a.registry(self.ws)
+        data['coordinator']['claimed_at'] = 1000.0; a.persist(self.ws, data)
+        path = a.claude_adapter.compaction_path(self.root, 'coord-0001')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for n in range(3):
+            a.claude_adapter.record_compaction(self.root, {'hook_event_name': 'PostCompact', 'session_id': 'coord-0001',
+                                                           'cwd': str(self.root)})
+        self.assertEqual(len(json.loads(path.read_text())['times']), 3)
+        rotation = a.next_actions(orch.Workspace(self.root))['coordinator_rotation']
+        self.assertTrue(rotation['advised']); self.assertIn('3 context compactions', rotation['reasons'][0])
+        self.assertIn('handoff', rotation['handoff'])
+        self.set_policy('session_policy:\n  rotate_compactions: 0\n  rotate_idle_minutes: 0\n  rotate_quiet_point: false')
+        self.assertFalse(a.next_actions(orch.Workspace(self.root))['coordinator_rotation']['advised'])
+        note = self.h.root / 'note.md'; note.write_text('Owner prefers Russian summaries.')
+        code, result = self.run_json(session_policy.cmd_handoff, note_file=str(note), json=True)
+        text = (self.root / 'orchestration/handoff.md').read_text()
+        for heading in ('## In flight', '## Waiting', '## Next step', '## Journal', 'Owner prefers Russian'):
+            self.assertIn(heading, text)
+        self.assertIn('claude --name', result['new_session'])
+        code, result = self.run_json(session_policy.cmd_brief, wp='WP-A-02', round=2, head=None, findings=None, json=True)
+        brief = Path(result['path']).read_text()
+        self.assertIn('WP-A-02, round 2', brief); self.assertIn('merge commit', brief)
+        self.assertEqual(orch.main(['--workspace', str(self.root), 'lint']), 0)
+
+    def test_roles_policy_validation_and_coordinator_hook(self):
+        table = session_policy.roles({})
+        self.assertEqual((table['scout']['model'], table['reviewer']['model'], table['reviewer']['effort']),
+                         ('sonnet', 'opus', 'high'))
+        table = session_policy.roles({'roles': {'scout': 'haiku', 'critic': 'fable', 'critic_effort': 'max'}})
+        self.assertEqual((table['scout']['model'], table['critic']['model'], table['critic']['source']),
+                         ('haiku', 'fable', 'orch.yaml roles'))
+        errors = session_policy.config_errors({'roles': {'scout': 'gpt-6', 'bogus': 'x'},
+                                               'session_policy': {'max_live': 0, 'executor_resume': 'maybe', 'x': 1}})
+        joined = '\n'.join(errors)
+        for fragment in ('roles has unknown keys: bogus', 'roles.scout', 'max_live must', 'executor_resume must',
+                         'session_policy has unknown keys: x'):
+            self.assertIn(fragment, joined)
+        ws = orch.Workspace(self.root)
+        _, modules, _ = ws.streams()
+        data = a.claude_worker.session_settings.orchestrator_settings(ws.config, ws.root, modules, {}, orch.SKILL_DIR)
+        self.assertIn('session compacted', data['hooks']['PostCompact'][0]['hooks'][0]['command'])
+
+
+class WatcherFloorTests(unittest.TestCase):
+    """Ported from a program-local notifier (D-20): a hard wake floor and whole-snapshot commits."""
+
+    setUp = AutonomyTests.setUp
+    live = AutonomyTests.live
+    noisy_worker = AutonomyTests.noisy_worker
+    consume_tick = AutonomyTests.consume_tick
+
+    def floor(self, seconds):
+        _, data = a.registry(self.ws); data['autonomy']['min_wake_seconds'] = seconds; a.persist(self.ws, data)
+
+    def test_action_changes_cannot_wake_before_the_floor(self):
+        self.floor(1800)
+        state, message = a.watch_tick(self.ws, {}, clock=100)
+        self.assertIsNotNone(message); self.assertEqual(state['last_signal_at'], 100)
+        state = self.consume_tick(state)
+        self.h.cli('--workspace', self.root, 'set', 'WP-A-01', 'status', 'REVIEW')  # new coordinator work
+        with patch.object(a, 'next_actions', side_effect=AssertionError('no observation inside the floor')):
+            for now in range(101, 1900, 50):
+                self.assertIsNone(a.watch_tick(orch.Workspace(self.root), state, clock=now)[1], now)
+        self.assertIsNotNone(a.watch_tick(orch.Workspace(self.root), state, clock=1900)[1])
+
+    def test_raised_floor_applies_without_restart(self):
+        state, message = a.watch_tick(self.ws, {}, clock=100)
+        state = self.consume_tick(state)
+        self.h.cli('--workspace', self.root, 'set', 'WP-A-01', 'status', 'REVIEW')
+        self.floor(3600)
+        self.assertIsNone(a.watch_tick(orch.Workspace(self.root), state, clock=2000)[1])
+        self.assertIsNotNone(a.watch_tick(orch.Workspace(self.root), state, clock=3700)[1])
+
+    def test_consuming_does_not_remove_the_floor(self):
+        self.floor(1800)
+        state, _ = a.watch_tick(self.ws, {}, clock=100)
+        state = self.consume_tick(state)
+        self.assertIsNone(state['pending'])
+        for now in (200, 1000, 1899):
+            self.assertIsNone(a.watch_tick(self.ws, state, clock=now)[1])
+
+    def test_unknown_send_is_not_repeated_after_any_deadline(self):
+        state, _ = a.watch_tick(self.ws, {}, clock=100)
+        state['pending']['state'] = 'outcome_unknown'
+        value, message = a.watch_tick(self.ws, json.loads(json.dumps(state)), clock=10 ** 9)
+        self.assertIsNone(message); self.assertEqual(value['pending'], state['pending'])
+
+    def test_self_check_record_during_slow_read_is_not_resurrected(self):
+        snapshot = {'token': 't', 'pending': None, 'self_check_report': 'done'}
+        latest = {'token': 't', 'pending': None}
+        self.assertEqual(snapshot['pending'], latest['pending'])  # the 0.18.1 check accepted this write
+        self.assertFalse(a.commit_allowed(snapshot, latest))
+
+    def test_consumed_signal_cannot_be_restored_by_slow_read(self):
+        self.assertFalse(a.commit_allowed({'token': 't', 'pending': {'id': 'old'}},
+                                          {'token': 't', 'pending': None, 'last_consumed': 'old'}))
+
+    def test_delivery_receipt_cannot_restore_consumed_pending(self):
+        latest = {'token': 't', 'pending': None, 'last_consumed': 'a'}
+        self.assertEqual(a.delivered_state(latest, 't', 'a', {'queued': True}), latest)
+
+    def test_late_receipt_cannot_touch_a_replacement_watcher(self):
+        latest = {'token': 'new', 'pending': {'id': 'a', 'state': 'sending'}}
+        self.assertEqual(a.delivered_state(latest, 'old', 'a', {'queued': True}), latest)
+
+    def test_receipts_preserve_all_other_state(self):
+        original = {'token': 't', 'pending': {'id': 'a', 'state': 'sending'}, 'last_signal_at': 5,
+                    'self_check_report': 'report'}
+        for queued in (True, False):
+            result = a.delivered_state(original, 't', 'a', {'queued': queued})
+            self.assertEqual(result['pending']['state'], 'queued' if queued else 'outcome_unknown')
+            self.assertEqual((result['last_signal_at'], result['self_check_report']), (5, 'report'))
+        self.assertEqual(original['pending']['state'], 'sending')
+
+    def test_tick_works_on_a_copy_and_an_unchanged_snapshot_commits(self):
+        self.noisy_worker()
+        state = {}
+        state, _ = a.watch_tick(self.ws, state, clock=100)
+        state = self.consume_tick(state)
+        before = json.loads(json.dumps(state))
+        thread = dict(self.thread); self.thread['status'] = {'type': 'active', 'activeFlags': []}
+        a.watch_tick(self.ws, json.loads(json.dumps(state)), clock=200)
+        self.assertEqual(state, before)
+        self.assertTrue(a.commit_allowed(before, json.loads(json.dumps(before))))
+        self.thread.update(thread)
 
 
 if __name__ == '__main__':

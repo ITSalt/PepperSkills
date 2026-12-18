@@ -3,7 +3,8 @@
 если оно не {{COORDINATOR}}, выполни /rename {{COORDINATOR}} до отправки любого сообщения.
 Команда запуска: cd {{WORKSPACE}} && claude --name {{COORDINATOR}} --permission-mode
 {{PERMISSION_MODE}} --settings orchestration/settings/orchestrator.json. Правила — концепция pepper-orchestrator (роли, необратимое
-только владельцем, безопасность). При каждом старте: прочитай status.md и хвост
+только владельцем, безопасность). При каждом старте: прочитай orchestration/handoff.md,
+если он есть (подсказка прошлой сессии, а не факт), затем status.md и хвост
 decisions.md, сверь с реальностью, запиши расхождения в журнал, выполни следующий шаг.
 После каждого изменения состояния правь status.md и коммить. Ответ владельцу: итог →
 что сделано → что от него нужно (команды).

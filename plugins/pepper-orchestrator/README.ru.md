@@ -8,7 +8,7 @@
 
 > Переиспользование сессий и автоматический dispatch включаются явно. Обычный CLI/manual и Claude Code workflow сохранены; Windows имеет только core/native smoke-покрытие. См. [CHANGELOG](CHANGELOG.md).
 
-> **Preview (0.18.1).** Режимы `init`, `plan`, `dispatch`, `review`, `verify`, `deliver`, `release`, `resume`, `owner`, `decide`,
+> **Preview (0.19.0).** Режимы `init`, `plan`, `dispatch`, `review`, `verify`, `deliver`, `release`, `resume`, `owner`, `decide`,
 > `close`, `reopen`, `report`;
 > потоки в одном репозитории с worktree и замками; облачные сессии; сгенерированные настройки сессий.
 > Форматы и команды могут измениться до 1.0.0.
@@ -28,13 +28,13 @@ PROD и запись в БД остаются за владельцем — в �
 
 ## Codex private owner на Linux/macOS
 
-Скачайте [релиз 0.18.1 preview](https://github.com/ITSalt/PepperSkills/releases/tag/pepper-orchestrator-v0.18.1) и сверьте ZIP с `SHA256SUMS`. Живая приёмка private owner записана для 0.14.0; инструкция private owner описывает этот отдельный режим. По [инструкции private owner](skills/pepper-orchestrator/references/private-owner.ru.md) установите skill вне module worktree, объявите фиксированные coordinator/modules и выполните zero-model preflight перед запуском. Launcher явно запускает собственный App Server; к существующему desktop-чату он не подключается.
+Скачайте [релиз 0.19.0 preview](https://github.com/ITSalt/PepperSkills/releases/tag/pepper-orchestrator-v0.19.0) и сверьте ZIP с `SHA256SUMS`. Живая приёмка private owner записана для 0.14.0; инструкция private owner описывает этот отдельный режим. По [инструкции private owner](skills/pepper-orchestrator/references/private-owner.ru.md) установите skill вне module worktree, объявите фиксированные coordinator/modules и выполните zero-model preflight перед запуском. Launcher явно запускает собственный App Server; к существующему desktop-чату он не подключается.
 
 Git preparation остаётся внутри sandbox модуля. Владелец разрешает точный native запрос через консоль owner; права действуют в пределах turn. Review, merge, deploy и production остаются за владельцем. Перед обновлением работающего owner его нужно остановить и явно мигрировать; `--resume` требует неизменных code/config.
 
 ## Codex CLI в Windows
 
-[Релиз 0.18.1 preview](https://github.com/ITSalt/PepperSkills/releases/tag/pepper-orchestrator-v0.18.1).
+[Релиз 0.19.0 preview](https://github.com/ITSalt/PepperSkills/releases/tag/pepper-orchestrator-v0.19.0).
 Нужны Python 3.12+, Git, GitHub CLI (`gh`) и Codex CLI (проверена версия 0.154.0).
 Установка из PowerShell:
 
@@ -52,7 +52,7 @@ codex plugin list --json
 
 Для обновления: `codex plugin marketplace upgrade pepperskills`, затем
 `codex plugin add pepper-orchestrator@pepperskills`. Перезапустите Codex и проверьте
-версию 0.18.1. Пользовательские настройки сохраняйте. Установка из ZIP и сценарий
+версию 0.19.0. Пользовательские настройки сохраняйте. Установка из ZIP и сценарий
 проверки на вашей машине описаны в [Windows guide](WINDOWS.md).
 
 ## Использование
@@ -75,7 +75,7 @@ codex plugin list --json
 | `/pepper-orchestrator:report [что]` | сообщить о дефекте плагина: обезличенная запись, Issue после вашего «да» |
 | `/pepper-orchestrator:decide <текст>` | решение D-n / допущение A-n / вопрос Q-n или вопрос владельцу P-n |
 
-Версия 0.18.1 — preview (этапы 2a–2e, 3a, 3b, 3e, 3c, 3d). Модуль — весь репозиторий либо раздел или домен одного
+Версия 0.19.0 — preview (этапы 2a–2e, 3a, 3b, 3e, 3c, 3d). Модуль — весь репозиторий либо раздел или домен одного
 репозитория: каждый поток работает в своём worktree (`claude -w`), общие пути и ресурсы держатся
 замками, слияния в один репозиторий идут очередью. `review` на первой сдаче запускает агента-рецензента
 (только чтение, одноразовый клон), на пересдачах читает дифф ревизии. `verify` проверяет стенд и прод по
@@ -231,7 +231,15 @@ codex plugin list --json
   станет вашим умолчанием для всех новых сессий. Используйте флаги запуска или пикер `/model` и `s`.
   Не задавайте `ANTHROPIC_MODEL` в облачном окружении, общем с оркестратором, и не кладите секреты
   в переменные окружения.
-- Агенты: `orchestrator-scout` работает на Opus; `orchestrator-reviewer` и `orchestrator-verifier` — на модели оркестратора.
+- **Роли субагентов.** `roles` в `orch.yaml` задаёт модель и усилие каждой роли: `scout`, `analyst` и
+  `verifier` по умолчанию на `sonnet`, `reviewer` и `critic` — на `opus` + `high` (таблица —
+  `orch.py roles`). Оркестратор передаёт их при каждом вызове, и субагент не наследует молча его модель.
+- **Короткие сессии (0.19.0).** `session_policy` в `orch.yaml`: у координатора одна сессия на волну
+  или на день (`orch.py handoff` пишет `orchestration/handoff.md`, новая сессия поднимается из него);
+  исполнитель продолжает прежнюю сессию, только если её круг кончился в пределах часа, иначе
+  начинает заново с `orch.py brief`; каждый круг ревью — новая сессия; `max_live` (по умолчанию 8)
+  ограничивает живые сессии всех ролей. Процессы, которые координатор запускает сам (`codex exec`,
+  `claude -p`), учитываются через `autonomy register-run` и останавливаются только `autonomy stop`.
 
 ## Облачные сессии
 

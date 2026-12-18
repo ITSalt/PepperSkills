@@ -38,7 +38,13 @@ step. No argument, or the program name when several workspaces exist.
    sessions in another permission class are dropped after 5 minutes. `lint` warns about missing or
    stale settings files (`orch.py settings all`). The protocol never relies on messages: READY is
    also found by `gh pr list` and `orch.py ready`.
-2b. **Delivery on hold?** `orch.py delivery show` (and the first `lint` warning) names a hold with
+2b. **Handoff first.** If `orchestration/handoff.md` exists (written by `orch.py handoff` when the
+   previous coordinator session ended), read it before anything else: in flight, waiting, next
+   step, the previous session's note. It is a hint, not a fact: every line is reconciled in step 4.
+   Claim the program with the next generation (`autonomy claim`) when autonomy or registered
+   external runs are used. Long sessions are expensive: this session too ends with a handoff when
+   `next --json` advises `coordinator_rotation` (see "Session economy" in `claude.md`).
+2c. **Delivery on hold?** `orch.py delivery show` (and the first `lint` warning) names a hold with
    its reason: say it first; nothing is delivered until the analysis ends with
    `orch.py unhold "<reason>"` (the orchestrator after the facts, or the owner).
 3. **Read state.** `status.md` (WP table, owner queue, top of the journal), the tail of
@@ -57,6 +63,7 @@ step. No argument, or the program name when several workspaces exist.
    | trusted delivery | `orch.py delivery show`; for `ACCEPTED` packages with delivery handed over, `orch.py deliver --check <WP>` |
    | verification | `orch.py verify --list`: merged packages without `VERIFIED_TEST` (suggest `verify <WP> --env test` once the deploy run for the merge commit succeeded) and packages verified on test waiting for prod; only `VERIFIED_TEST` packages may go to a release sheet |
    | plugin defects and updates | `orch.py report --status`: recorded `PLUGIN-BUG-<n>` with their Issues; with `gh`, one line when a newer plugin version is on the marketplace (`claude plugin update pepper-orchestrator@pepperskills`) |
+   | external runs | `next --json`: registered `codex exec` / `claude -p` processes (`register-run`) with `answer_question`, `dead_without_result`, `review_result`, `review_completed`, `stalled`; `live_sessions` against `session_policy.max_live`; stop a hung one only with `autonomy stop` |
    | research rounds | `orch.py research status --wp <WP>` for each `Execution: research` package: round, open criteria, outstanding tasks; results returned before /clear are recorded, not collected again |
    | goals and timers | active `/goal`, `/loop` and `CronList` jobs: each needs a measurable condition and a limit from its package ([research contract](../research.md#goals-and-loops-claude-code)); drop those whose package is done |
    | on-demand locks | `orch.py lock list` / `lint`: a lock held longer than `lock_stale_hours` (default 4) is a warning: ask its session whether it still needs it |
