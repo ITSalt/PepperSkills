@@ -120,9 +120,12 @@ def test_orchestrator_modes():
     scout, _ = frontmatter(agents / 'orchestrator-scout.md')
     reviewer, _ = frontmatter(agents / 'orchestrator-reviewer.md')
     verifier, _ = frontmatter(agents / 'orchestrator-verifier.md')
-    assert 'model' not in verifier and verifier.get('tools') == 'Read, Grep, Glob, Bash', 'verifier: read-only tools'
-    assert scout.get('model') == 'opus', 'orchestrator-scout runs on opus (owner decision)'
-    assert 'model' not in reviewer, 'orchestrator-reviewer inherits the orchestrator model'
+    # 0.19.0 (owner decision): fact finding and verification run on Sonnet; the reviewer has no
+    # model field because the orchestrator passes the `reviewer` role model on every call.
+    assert verifier.get('model') == 'sonnet' and verifier.get('tools') == 'Read, Grep, Glob, Bash', \
+        'verifier: sonnet, read-only tools'
+    assert scout.get('model') == 'sonnet', 'orchestrator-scout runs on sonnet (owner decision, 0.19.0)'
+    assert 'model' not in reviewer, 'orchestrator-reviewer gets the reviewer role model from the call'
     print(f'PASS pepper-orchestrator: modes, mode files and commands agree ({len(modes)}); agent models')
 
 
