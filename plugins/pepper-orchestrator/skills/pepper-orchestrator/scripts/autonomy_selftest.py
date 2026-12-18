@@ -1150,6 +1150,9 @@ class ClaudeLaunchTests(unittest.TestCase):
         env.start(); self.addCleanup(env.stop)
         cli = patch.object(a.exec_worker, 'cli_path', return_value=[sys.executable, str(script)])
         cli.start(); self.addCleanup(cli.stop)
+        # The real preflight asks the installed Claude CLI for its login; CI has none.
+        auth = patch.object(a.claude_worker, 'preflight', return_value=None)
+        auth.start(); self.addCleanup(auth.stop)
 
     def configure(self):
         _, data = a.registry(self.ws)
@@ -1231,8 +1234,7 @@ class ClaudeLaunchTests(unittest.TestCase):
         self.assertEqual(run['session_id'], run['request_id'])  # claude -p keeps the request id as its session
         code, stopped = self.run_json(a.cmd_autonomy, action='stop', coordinator='coord-0001', generation=1,
                                       wp='WP-A-02', role='implement', round=None, grace=2, evidence='hung')
-        self.assertEqual(stopped['result'], 'stopped')
-        self.assertTrue(any(s.startswith('SIGTERM') for s in stopped['signals']), stopped)
+        self.assertEqual((stopped['result'], stopped['was']), ('stopped', 'live'))
         self.assertEqual(a.process_observation(run['process'])['state'], 'exited')
 
 

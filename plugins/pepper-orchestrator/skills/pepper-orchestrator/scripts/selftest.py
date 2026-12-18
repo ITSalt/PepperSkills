@@ -2121,7 +2121,7 @@ def test_prune_and_disk_floor(tmp):
     for wp in ('WP-APP-01', 'WP-APP-02', 'WP-APP-03'):
         run(home, 'set', wp, 'status', 'MERGED')
     listed = run(home, 'worktrees', '--prune').stdout
-    assert f'would remove | mono | WP-APP-01 | {trees["WP-APP-01"][0]}' in listed, listed
+    assert f'would remove | mono | WP-APP-01 | {trees["WP-APP-01"][0].resolve()}' in listed, listed  # macOS: /var -> /private/var
     assert 'kept | mono | WP-APP-02' in listed and 'uncommitted changes' in listed, listed
     assert 'kept | mono | WP-APP-03' in listed and 'save a patch first' in listed, listed  # HEAD never pushed
     assert trees['WP-APP-01'][0].exists(), 'the listing changes nothing'
