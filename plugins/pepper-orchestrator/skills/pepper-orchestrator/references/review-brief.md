@@ -42,6 +42,13 @@ Review the delta from <previous reviewed sha>; reopen earlier code only for a re
 Every finding is a blocker or a non-blocker (definition below). REVISE only with a blocker of this
 PR; a defect that already exists on the base is a non-blocker, reported with the base evidence.
 
+Acceptance criteria by ID (each: met | not met | not checked, with evidence):
+  <AC-n lines from the package; with reference_ui, pairs "reference / ours" and `deviation:` lines>
+
+Use the report's headings so review-finish copies your sections: "## Previous findings",
+"## REVISE items (blockers)", "### Not required", "## Owner questions", "## Non-blockers (backlog)",
+"## Acceptance criteria" (and "## Reference / ours").
+
 Answer in the reviewer report format: verdict on the first line (package, round, full head SHA);
 previous findings with their status; scope item -> where -> status; answers to the risk questions;
 blockers with file:line, failure scenario and the requirement they break; non-blockers one line

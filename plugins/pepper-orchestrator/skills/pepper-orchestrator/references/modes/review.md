@@ -74,10 +74,19 @@ merge (for example `mcp__github__merge_pull_request`): never call them.
      the report). When the fix is small and only needs the owner's consent, make it a
      **conditional REVISE item** ("do X unless the owner answers P-n otherwise") instead of a
      follow-up package; a large or unclear one stays a question and, if needed, a new package.
-6. **Write the report** by point edits of the skeleton: decision line, previous findings with their
-   status (round 2 and later), REVISE items as blockers (`file:line` -> failure scenario ->
-   requirement -> blocker class), "Not required", non-blockers for the backlog, and the reviewer's
-   report verbatim below the line. Do not retell the reviewer's report to the owner.
+6. **Write the report.** `orch.py review-finish <WP> --round <n> --sha <full head> --from <result>`
+   checks that the result is of this package, round and SHA and that the SHA is the PR head; it
+   writes the decision line, copies the reviewer's sections with the report's headings (previous
+   findings, REVISE items, "Not required", owner questions, non-blockers, acceptance criteria by
+   AC-n, reference / ours), appends the reviewer's report verbatim and sets REVISE when the verdict
+   is REVISE. With `reference_ui`, a `deviation:` line becomes an owner item. Fill what is still a
+   placeholder by point edits: `accept` refuses a report with template placeholders. Do not retell
+   the reviewer's report to the owner.
+   **Coordinator acceptance.** For a package class the owner allowed (`coordinator_acceptance:
+   {decision: D-n, classes: [...], suites: {"<glob>": ["<suite>"]}}`), `review-start
+   --coordinator-acceptance` writes an acceptance report instead: commands with exit codes, a
+   directed breakage, the suites the path map requires (each marked `- [x]`). `accept` checks the
+   class, the exit codes and the suites; G1 and G2 stay.
 7. **Record and hand over.**
    - REVISE: `orch.py set <WP> status REVISE --evidence reports/<file>`; message line
      `[TAG] REVISE <WP> :: <sha> :: PR #N - k items, the rest accepted. Report: <path>` with the

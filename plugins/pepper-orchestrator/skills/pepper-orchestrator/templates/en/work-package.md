@@ -17,10 +17,15 @@
 | Methodology commands allowed | {{METHOD_ALLOWED}} |
 | Methodology commands forbidden | {{METHOD_FORBIDDEN}} |
 | Allowed paths | {{PATHS}} |
+| Conditional paths | <backticked tests the session may fix only when they fail because of this package; none> |
+| Must not rewrite | <existing code, markup or contracts the package keeps as they are; none> |
 | Shared paths touched | <declare backticked paths before dispatch. For any on-demand path, get LOCK before editing and keep it through review-start.> |
 | Migrations | <no, or yes and the numbering rule> |
 | Resources (locks) | <backticked resources from the list below, or none> |
 | Test DB and ports | {{TEST_ENV}} |
+| Own temporary DB | <yes: create and drop your own database for tests / no> |
+| Base merge commit | <allowed: merging the base into the branch is fine / rebase only> |
+| Class | <package class for coordinator acceptance (coordinator_acceptance.classes), or none> |
 | Merge slot | <position in the merge queue, set when accepted> |
 | Contract | <contract version, or none> |
 | Depends on | <WP ids, or none> |
@@ -61,7 +66,11 @@ links. Facts, not retelling.
 
 ## 3. Acceptance criteria
 
-1. <verifiable: test, measurement, live scenario, SELECT>
+1. [AC-1] <verifiable: test, measurement, live scenario, SELECT>
+
+Criteria keep their AC-n from the plan. After dispatch only a decision naming "<WP> AC-n" may narrow
+or remove one (`lint` checks it). At a fork the package does not settle, choose what is closest to
+the reference or this package, record it as an assumption in the report and go on.
 
 ## 4. Delivery
 

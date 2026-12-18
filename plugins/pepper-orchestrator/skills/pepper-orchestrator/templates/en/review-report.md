@@ -4,6 +4,10 @@ Round {{ROUND}}. Diff: {{STAT}} ({{FILES}} files).
 
 **Decision: `<ACCEPTED | REVISE> {{WP}}`** — <one line: why>. REVISE only with a blocker of this PR.
 
+## Acceptance criteria
+
+{{CRITERIA}}
+{{REFERENCE}}
 ## Previous findings
 
 <round 2 and later: every finding of the previous round -> fixed | still open | withdrawn, with

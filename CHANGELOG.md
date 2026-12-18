@@ -1,5 +1,9 @@
 # Changelog
 
+## Pepper Orchestrator 0.21.0 — 2026-12-18, public preview
+
+- Review and acceptance quality: acceptance criteria with plan IDs frozen at dispatch, `review-finish` from the reviewer's result at the PR head, `accept` refusing unfilled reports, coordinator acceptance for owner-allowed classes, a trial merge with the base, shared-ledger fragments with `ledger apply`, generated files proved by regeneration, `scope add`, `answer` and path-closure hints. See the [release report](docs/validation/pepper-orchestrator-0.21.0-release.md) and the [plugin changelog](plugins/pepper-orchestrator/CHANGELOG.md).
+
 ## Pepper Orchestrator 0.20.0 — 2026-12-18, public preview
 
 - A Claude Code coordinator launches `codex exec` and `claude -p` executors and reviewers through `autonomy launch` / `autonomy review` after the owner approves the worker CLIs. Also: client check in `lint` and `next`, a named feature-integration delivery policy, polling of `mergeable: UNKNOWN`, `worktrees --prune` and a disk-space floor, and ready next commands in `deliver --check` (`--json`). See the [release report](docs/validation/pepper-orchestrator-0.20.0-release.md) and the [plugin changelog](plugins/pepper-orchestrator/CHANGELOG.md).

@@ -1175,6 +1175,8 @@ def cmd_set(args):
             clear_waits(ws, args.wp)
         if value == 'REVISE':
             escalate_on_revise(ws, args.wp)
+        if value in ('DISPATCHING', 'IN_PROGRESS'):
+            criteria_snapshot(ws, args.wp)
     if not getattr(args, 'quiet', False):
         print(f'{args.wp} {column} = {value}')
     return 0
@@ -1535,6 +1537,7 @@ def lint(ws):
     dec_ids = [plain_id(r['id']) for r in tables.get('decisions', [])]
     for dup in sorted({i for i in dec_ids if dec_ids.count(i) > 1}):
         errors.append(f'decisions.md: duplicate {dup}')
+    errors.extend(criteria_errors(ws))
 
     for path in sorted(ws.root.rglob('*')):
         rel = path.relative_to(ws.root)
@@ -1639,6 +1642,23 @@ def lint_warnings(ws):
             if graph == 'none' and spec and not re.match(r'^(<|—|-|none|нет)', spec, re.I):
                 warnings.append(f'work-packages/{path.name}: Specification is filled but spec_graph is none: '
                                 'deliver gate G9 will require "graph: checked" in the review report')
+        try:
+            rows = ws.wp_rows()
+        except OrchError:
+            rows = {}
+        for wp_id, row in rows.items():
+            module = modules.get(row['module'].lower())
+            path = ws.wp_path(row['wp'])
+            if is_terminal(row['status']) or module is None or not module.repo.path_rules or not path or not path.is_file():
+                continue
+            paths = streams.wp_meta(path, module)['paths']
+            for rule in module.repo.path_rules:
+                if any(streams.patterns_overlap(rule['when'], p) for p in paths):
+                    missing = [a for a in rule['add'] if not any(streams.patterns_overlap(a, p) for p in paths)]
+                    if missing:
+                        warnings.append(f'{wp_id}: paths cover {rule["when"]}, which usually also needs '
+                                        f'{", ".join(missing)} (path_rules): orch.py scope add {wp_id} <path> '
+                                        '--decision D-n, or the session will stop with a question')
     local = [m for m in modules.values() if not m.cloud]
     warning = streams.main_checkout_warning(ws.root, local)
     if warning:
@@ -2556,15 +2576,49 @@ def file_findings(wp, meta, repo, files, held, reviewed=()):
     """Findings for the files a package's branch changes: outside its paths, shared paths
     undeclared or changed without the package holding the lock."""
     found = []
+    fragment = f'{repo.ledger_dir}/{wp}.md'
     for f in files:
+        if f == fragment:
+            continue  # the package's own ledger fragment (ledger_paths, 0.21.0)
         if streams.matches_any(f, repo.shared_paths) or streams.matches_any(f, meta['shared']):
             if not streams.matches_any(f, meta['shared']):
                 found.append(f'{wp}: shared path {f} changed but not declared')
             elif f not in reviewed and not streams.matches_any(f, held):
                 found.append(f'{wp}: shared path {f} changed without the lock')
         elif not streams.matches_any(f, meta['paths']):
-            found.append(f'{wp}: {f} is outside the allowed paths')
+            if streams.matches_any(f, meta.get('conditional') or []):
+                found.append(f'{wp}: {f} is a conditional path: accepted only when a test failed because of this '
+                             'package; the session says which')
+            else:
+                found.append(f'{wp}: {f} is outside the allowed paths')
     return found
+
+
+def trial_merge(repo, base, sha):
+    """Files a merge of sha into base conflicts in ([] when clean); None when git cannot tell (before 2.38).
+    Read-only: `git merge-tree --write-tree` writes objects, never a ref, the index or a worktree."""
+    result = streams.git(repo.local, 'merge-tree', '--write-tree', '--name-only', '--no-messages', base, sha)
+    if result.returncode == 0:
+        return []
+    if result.returncode == 1:
+        return sorted({line.strip() for line in result.stdout.split('\n')[1:] if line.strip()})
+    return None
+
+
+def generated_changes(repo, files):
+    """[(generated entry, changed files)] for the generated paths a package changes."""
+    found = []
+    for entry in repo.generated:
+        changed = [f for f in files if streams.matches_any(f, entry['paths'])]
+        if changed:
+            found.append((entry, changed))
+    return found
+
+
+def regeneration_test(entry):
+    """The clone test that proves generated files: regenerate, then no difference in their paths."""
+    paths = ' '.join(shlex_quote(':(glob)' + p) for p in entry['paths'])
+    return f'{entry["command"]} && git diff --exit-code -- {paths}'
 
 
 def run_checks(repo, branches):
@@ -2608,6 +2662,19 @@ def review_auto(ws, wp, module, meta, ref):
                 reviewed.add(record['event'][len(receipt):])
     reviewed_files = {path for path in files if os.fsencode(path).hex() in reviewed}
     findings = [('paths', t) for t in file_findings(wp, meta, repo, files, held, reviewed_files)]
+    for f in files:
+        if streams.matches_any(f, repo.ledger_paths):
+            findings.append(('ledger', f'{wp}: {f} is a shared ledger: write the entry to {repo.ledger_dir}/{wp}.md '
+                                       'instead; orch.py ledger apply merges the fragments under the lock'))
+    for entry, changed in generated_changes(repo, files):
+        findings.append(('generated', f'{wp}: changes generated files {", ".join(changed[:5])}: the clone test '
+                                      f'regenerates them with `{entry["command"]}` and must leave no difference; a '
+                                      'content finding on them closes only by that test'))
+    conflicts = trial_merge(repo, base, sha)
+    if conflicts:
+        findings.append(('conflict', f'{wp}: merging {sha[:10]} into {base} conflicts in {len(conflicts)} files: '
+                                     + ', '.join(conflicts[:10]) + f' - return with a base-merge-only note: merge {base} '
+                                     'into the branch, resolve only these conflicts, change nothing else, re-run the tests'))
     mb, behind, overlapping = streams.merge_base_report(repo, sha, files)
     if behind:
         if overlapping:
@@ -2623,10 +2690,68 @@ def review_auto(ws, wp, module, meta, ref):
 
 REPORT_TEXT = {
     'en': {'none': 'none found', 'kinds': {'paths': 'paths and locks', 'merge-base': 'merge-base',
-                                          'check': 'repository check'}},
+                                          'check': 'repository check', 'conflict': 'trial merge',
+                                          'ledger': 'shared ledger', 'generated': 'generated files'},
+           'criteria': ('| Criterion | Text | Result | Evidence |', '<met / not met / not checked>', '<evidence>',
+                        'none in the package'),
+           'reference': ('\n## Reference / ours\n\n<pairs: reference (screen, file or URL) -> ours, with screenshots '
+                         'or paths; a line `deviation: <what differs>` opens an owner item at review-finish>\n')},
     'ru': {'none': 'не найдено', 'kinds': {'paths': 'пути и замки', 'merge-base': 'merge-base',
-                                          'check': 'проверка репозитория'}},
+                                          'check': 'проверка репозитория', 'conflict': 'пробное слияние',
+                                          'ledger': 'общий реестр', 'generated': 'производные файлы'},
+           'criteria': ('| Критерий | Текст | Итог | Доказательство |', '<выполнен / не выполнен / не проверялся>',
+                        '<доказательство>', 'в пакете нет'),
+           'reference': ('\n## Эталон / наш\n\n<пары: эталон (экран, файл или URL) -> наш, со снимками или путями; '
+                         'строка `deviation: <что отличается>` открывает пункт владельцу в review-finish>\n')},
 }
+REFERENCE_HEADINGS = ('## Reference / ours', '## Эталон / наш')
+VERBATIM_HEADINGS = ('## Reviewer report (verbatim)', '## Отчёт рецензента (дословно)')
+ACCEPTANCE_TITLES = ('# Coordinator acceptance', '# Приёмка координатором')
+
+
+def wp_file(ws, wp):
+    """The work package file of a plain id (WP-X-01), or None."""
+    row = ws.wp_rows().get(wp)
+    return ws.wp_path(row['wp']) if row else None
+
+
+def criteria_table(ws, wp):
+    text = REPORT_TEXT[ws.lang]['criteria']
+    path = wp_file(ws, wp)
+    items = acceptance.criteria_ids(path.read_text(encoding='utf-8')) if path and path.is_file() else []
+    if not items:
+        return text[3]
+    rows = [text[0], '|---|---|---|---|']
+    rows += [f'| {cid} | {body.replace("|", chr(92) + "|")} | {text[1]} | {text[2]} |' for cid, body in items]
+    return '\n'.join(rows)
+
+
+def template_placeholders():
+    """Placeholder lines of the report templates: a report still holding one is not filled."""
+    lines = set()
+    for lang in ('en', 'ru'):
+        for name in ('review-report.md', 'coordinator-acceptance.md'):
+            path = TEMPLATES / lang / name
+            if path.is_file():
+                lines |= {line.strip() for line in path.read_text(encoding='utf-8').splitlines()
+                          if line.strip().startswith('<') and len(line.strip()) > 3}
+        lines |= {line.strip() for line in REPORT_TEXT[lang]['reference'].splitlines() if line.strip().startswith('<')}
+    return lines
+
+
+def unfilled(text):
+    """Lines of a review or acceptance report that are still template placeholders."""
+    placeholders = template_placeholders()
+    tokens = ('<ACCEPTED | REVISE>',) + tuple(REPORT_TEXT[lang]['criteria'][1] for lang in REPORT_TEXT)
+    return [line.strip() for line in text.splitlines()
+            if line.strip() in placeholders or any(token in line for token in tokens)
+            or re.search(r'\{\{[A-Z_]+\}\}', line)]
+
+
+def report_section(text, heading):
+    """Body of a `## heading` section (up to the next heading of the same or a higher level), or None."""
+    match = re.search(r'(?ms)^' + re.escape(heading) + r'[ \t]*\n(.*?)(?=^#{1,3} |\Z)', text)
+    return match.group(1).strip() if match else None
 
 
 def cmd_review_start(args):
@@ -2675,9 +2800,19 @@ def cmd_review_start(args):
                     else f'git -C {module.repo.path} diff {old} {sha}')
     date = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d')
     reports = ws.root / 'reports'
-    name = f'{wp.lower()}-review-{date}' + (f'-r{args.round}' if args.round else '') + '.md'
+    kind = 'acceptance' if getattr(args, 'coordinator_acceptance', False) else 'review'
+    name = f'{wp.lower()}-{kind}-{date}' + (f'-r{args.round}' if args.round else '') + '.md'
     path = reports / name
-    template = (TEMPLATES / ws.lang / 'review-report.md').read_text(encoding='utf-8')
+    template = (TEMPLATES / ws.lang / ('coordinator-acceptance.md' if kind == 'acceptance' else 'review-report.md')
+                ).read_text(encoding='utf-8')
+    extra = {'CRITERIA': criteria_table(ws, wp),
+             'REFERENCE': REPORT_TEXT[ws.lang]['reference'] if ws.config.get('reference_ui') else ''}
+    if kind == 'acceptance':
+        policy = coordinator_acceptance_policy(ws, wp, meta)
+        extra.update(CLASS=meta.get('class') or '—', DECISION=policy['decision'],
+                     SUITES=required_suites(policy, files))
+    for entry, _ in generated_changes(module.repo, files):
+        warnings.append(f'generated files changed: the clone command proves them with `{regeneration_test(entry)}`')
     import autonomy
     escalation = None
     if (args.round or 1) >= 3 and not (autonomy.local_roles(ws) and ws.config.get('continuation') == 'auto'):
@@ -2690,7 +2825,7 @@ def cmd_review_start(args):
         auto += f'\n- **escalation**: {escalation}'
     body = fill(template, {'WP': wp, 'PR': args.pr or r['pr'], 'SHA': sha[:10], 'BASE': base_label, 'DATE': today(),
                            'ROUND': str(args.round or 1), 'FILES': str(len(files)), 'STAT': stat or '—',
-                           'AUTO': auto, 'REVISION': revision or '—'})
+                           'AUTO': auto, 'REVISION': revision or '—', **extra})
     with state_io.transaction(ws.root):
         if runtime_commands.state_version(ws) != state_version:
             raise OrchError("program state changed during external checks; retry from current files")
@@ -2721,6 +2856,8 @@ def cmd_review_start(args):
         clone += ['--setup', c]
     for c in commands:
         clone += ['--test', c]
+    for entry, _ in generated_changes(module.repo, files):
+        clone += ['--test', regeneration_test(entry)]
     result = {'wp': wp, 'sha': sha, 'base': base_label, 'files': files, 'stat': stat, 'report': str(path),
               'warnings': warnings,
               'findings': [{'kind': k, 'finding': t} for k, t in findings],
@@ -3224,6 +3361,333 @@ def accepted_revision(ws, wp):
     return None, None
 
 
+def coordinator_acceptance_policy(ws, wp, meta):
+    """The owner's policy for acceptance by the coordinator (0.21.0): which package classes, by which D-n."""
+    policy = ws.config.get('coordinator_acceptance') or {}
+    classes = streams.as_list(policy.get('classes'))
+    if not classes or not policy.get('decision'):
+        raise OrchError('coordinator acceptance needs coordinator_acceptance: {decision: D-n, classes: [...]} in '
+                        'orch.yaml, written after the owner\'s decision')
+    if policy['decision'] not in decision_ids(ws):
+        raise OrchError(f'coordinator_acceptance.decision {policy["decision"]} is not in decisions.md')
+    if meta.get('class') not in classes:
+        raise OrchError(f'{wp}: class {meta.get("class") or "—"} is not accepted by the coordinator '
+                        f'(allowed: {", ".join(classes)}); run an independent review')
+    suites = policy.get('suites') if isinstance(policy.get('suites'), dict) else {}
+    return {'decision': policy['decision'], 'classes': classes, 'suites': suites}
+
+
+def required_suites(policy, files):
+    """Checklist of the suites the path map requires for the changed files."""
+    lines = []
+    for pattern, suites in policy['suites'].items():
+        touched = [f for f in files if streams.matches_any(f, [pattern])]
+        for suite in streams.as_list(suites) if touched else []:
+            lines.append(f'- [ ] `{suite}` (paths `{pattern}`: {", ".join(touched[:3])})')
+    return '\n'.join(lines) or '- none required by the path map'
+
+
+def report_problems(ws, wp, text, rel, meta):
+    """accept refuses a report that is not filled (0.21.0): template placeholders, a missing reference
+    comparison, a coordinator acceptance outside the owner's policy or without its evidence."""
+    left = unfilled(text)
+    if left:
+        raise OrchError(f'{rel} is not filled: ' + '; '.join(line[:80] for line in left[:5])
+                        + ' - write each section (orch.py review-finish copies the reviewer\'s report) and accept again')
+    if ws.config.get('reference_ui') and not text.startswith(ACCEPTANCE_TITLES):
+        if not any(report_section(text, heading) for heading in REFERENCE_HEADINGS):
+            raise OrchError(f'{rel}: reference_ui is set: the report needs the "Reference / ours" section with pairs')
+    if text.startswith(ACCEPTANCE_TITLES):
+        coordinator_acceptance_policy(ws, wp, meta)
+        commands = report_section(text, '## Commands (exit codes)') or report_section(text, '## Команды (коды выхода)') or ''
+        if not re.search(r'(?i)(exit|код выхода)\s*(code)?\s*[:=]?\s*\d+', commands):
+            raise OrchError(f'{rel}: coordinator acceptance lists no command with its exit code')
+        if re.search(r'(?m)^- \[ \] ', text):
+            raise OrchError(f'{rel}: a required suite is not marked run (- [x])')
+
+
+def round_report(ws, wp, number, explicit=None):
+    if explicit:
+        path = Path(explicit) if Path(explicit).is_absolute() else ws.root / explicit
+        if not path.is_file():
+            raise OrchError(f'{explicit}: no such report')
+        return path
+    found = []
+    for path in (ws.root / 'reports').glob(f'{wp.lower()}-*.md'):
+        match = re.fullmatch(re.escape(wp.lower()) + r'-(?:review|acceptance)-\d{8}(?:-r(\d+))?\.md', path.name)
+        if match and int(match.group(1) or 1) == number:
+            found.append(path)
+    if not found:
+        raise OrchError(f'{wp}: no report of round {number}; run review-start --round {number} first')
+    return max(found, key=lambda p: (p.stat().st_mtime_ns, p.name))
+
+
+def pr_head(ws, module, r, meta):
+    """(full head SHA, source) of the package's PR, or (None, None) when it cannot be established."""
+    url, origin = pr_url(r['pr'], module.repo), streams.origin_name(module.repo)
+    if url and origin and shutil.which('gh'):
+        try:
+            head = (delivery.pr_facts(origin, url) or {}).get('headRefOid')
+            if head:
+                return head, 'PR'
+        except Exception:  # noqa: BLE001 - fall back to the pushed branch
+            pass
+    branch = meta.get('branch')
+    if branch and streams.ref_exists(module.repo.local, f'origin/{branch}'):
+        return streams.git(module.repo.local, 'rev-parse', f'origin/{branch}').stdout.strip(), f'origin/{branch}'
+    return None, None
+
+
+def cmd_review_finish(args):
+    """Close a review round from the reviewer's result (0.21.0): the result belongs to this package, round
+    and full SHA, the SHA is the current PR head; the report gets the decision, the reviewer's sections
+    and the verbatim report; REVISE sets the status. accept stays a separate step."""
+    ws = Workspace(find_workspace(args.workspace))
+    ws.require_open('review-finish')
+    r, module, meta = wp_context(ws, args.wp)
+    if r['status'] != 'REVIEW':
+        raise OrchError(f'{args.wp} is {r["status"]}: review-finish closes a round in REVIEW')
+    if not SHA40.fullmatch(args.sha or ''):
+        raise OrchError('review-finish requires --sha <full 40-character SHA> of the reviewed head')
+    sha = resolve_commit(module.repo, args.sha)
+    head, source = pr_head(ws, module, r, meta)
+    if head is None:
+        raise OrchError(f'{args.wp}: cannot establish the PR head (no PR with gh, no origin/<branch>)')
+    if head != sha:
+        raise OrchError(f'{args.wp}: the reviewed SHA {sha[:10]} is not the head of {source} ({head[:10]}); '
+                        f'review the new head: review-start {args.wp} --since {sha[:10]} --round {args.round + 1}')
+    result = Path(args.from_file)
+    if not result.is_file():
+        raise OrchError(f'{args.from_file}: no such result file')
+    verdict_text = result.read_text(encoding='utf-8', errors='replace').strip()
+    lines = [line for line in verdict_text.splitlines() if line.strip()]
+    found = re.match(r'[\s*`#>-]*(ACCEPTED|REVISE)\b[\s*`:.\-—]*(.*)', lines[0] if lines else '')
+    if not found:
+        raise OrchError(f'{args.from_file}: the first line must be ACCEPTED or REVISE')
+    verdict, why = found.group(1), found.group(2).strip(' *`') or (lines[1].strip() if len(lines) > 1 else '')
+    report = round_report(ws, args.wp, args.round, args.report)
+    rel = os.path.relpath(report.resolve(), ws.root.resolve())
+    text = report.read_text(encoding='utf-8')
+    if f'`{sha[:10]}`' not in text.split('\n', 1)[0]:
+        raise OrchError(f'{rel} was written for another revision; run review-start for {sha[:10]}')
+    why = why or ('see the reviewer report' if ws.lang == 'en' else 'см. отчёт рецензента')
+    text = re.sub(r'(?m)^\*\*(Decision|Решение): `<ACCEPTED \| REVISE> ' + re.escape(args.wp) + r'`\*\* — <[^>\n]*>\.',
+                  lambda m: f'**{m.group(1)}: `{verdict} {args.wp}`** — {why}.', text, count=1)
+    # The reviewer's sections with the same headings replace the template placeholders.
+    placeholders = template_placeholders()
+    for heading in re.findall(r'(?m)^(#{2,3} .+?)[ \t]*$', text):
+        body, given = report_section(text, heading), report_section(verdict_text, heading)
+        if given and body is not None and (not body or body.splitlines()[0].strip() in placeholders or unfilled(body)):
+            text = re.sub(r'(?ms)^(' + re.escape(heading) + r'[ \t]*\n)(.*?)(?=^#{1,3} |\Z)',
+                          lambda m: m.group(1) + '\n' + given + '\n\n', text, count=1)
+    for heading in VERBATIM_HEADINGS:
+        if heading in text:
+            text = text.split(heading, 1)[0] + heading + '\n\n' + verdict_text + '\n'
+    deviations = [d.strip() for d in re.findall(r'(?im)^\s*[-*]?\s*deviation:\s*(.+)$', verdict_text)]
+    with state_io.transaction(ws.root):
+        runtime_commands.save(report, text)
+        items = [owner_item(ws, f'{args.wp}: reference deviation: {d}', rel,
+                            dedup=f'{args.wp}: reference deviation: {d[:40]}') for d in deviations
+                 if ws.config.get('reference_ui')]
+        if verdict == 'REVISE':
+            cmd_set(argparse.Namespace(workspace=str(ws.root), wp=args.wp, column='status', text='REVISE', quiet=True,
+                                       evidence=f'{sha[:10]}; {rel}'))
+        ws.journal(f'{args.wp}: review round {args.round} finished {verdict} at {sha[:10]}', wp=args.wp,
+                   evidence=f'{rel}; result {result.name}')
+    print(f'{args.wp}: round {args.round} {verdict} at {sha[:10]} (report {rel})')
+    for item in items:
+        print(f'owner item {item}: reference deviation')
+    left = unfilled(text)
+    if left:
+        print('still to fill before accept: ' + '; '.join(line[:60] for line in left[:5]))
+    if verdict == 'ACCEPTED':
+        print(f'next: orch.py accept {args.wp} {sha} --report {rel}')
+    else:
+        print(f'next: send the REVISE items to the session (autonomy launch --wp {args.wp} --revision-file {rel} ... '
+              'or the module session)')
+    return 0
+
+
+def criteria_snapshot(ws, wp):
+    """Freeze the named acceptance criteria of a package when it is dispatched (0.21.0)."""
+    path = wp_file(ws, wp)
+    if not path or not path.is_file():
+        return
+    items = [(cid, body) for cid, body in acceptance.criteria_ids(path.read_text(encoding='utf-8'))
+             if cid.startswith('AC-')]
+    store = ws.root / 'orchestration' / 'criteria.json'
+    data = json.loads(store.read_text(encoding='utf-8')) if store.is_file() else {}
+    if not items or wp in data:
+        return
+    data[wp] = {cid: acceptance.digest(body) for cid, body in items}
+    store.parent.mkdir(parents=True, exist_ok=True)
+    runtime_commands.save(store, json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + '\n')
+
+
+def criteria_errors(ws):
+    """A frozen criterion changed or removed without a decision that names it ("WP-X AC-n")."""
+    store = ws.root / 'orchestration' / 'criteria.json'
+    if not store.is_file():
+        return []
+    try:
+        data = json.loads(store.read_text(encoding='utf-8'))
+    except ValueError:
+        return ['orchestration/criteria.json: not valid JSON']
+    decisions = ws.decisions.read_text(encoding='utf-8') if ws.decisions.is_file() else ''
+    errors = []
+    for wp, frozen in sorted(data.items()):
+        path = wp_file(ws, wp)
+        if not path or not path.is_file():
+            continue
+        current = dict(acceptance.criteria_ids(path.read_text(encoding='utf-8')))
+        for cid, value in sorted(frozen.items()):
+            if cid in current and acceptance.digest(current[cid]) == value or f'{wp} {cid}' in decisions:
+                continue
+            errors.append(f'{wp}: acceptance criterion {cid} was {"changed" if cid in current else "removed"} after '
+                          f'dispatch; only a decision naming "{wp} {cid}" may narrow or remove it '
+                          f'(orch.py decide D "{wp} {cid}: ...")')
+    return errors
+
+
+def cmd_scope(args):
+    """scope add WP PATH --decision D-n (0.21.0): widen a package's allowed paths by an owner decision,
+    after checking the active packages that already cover the path."""
+    ws = Workspace(find_workspace(args.workspace))
+    ws.require_open('scope')
+    r, module, meta = wp_context(ws, args.wp)
+    if is_terminal(r['status']):
+        raise OrchError(f'{args.wp} is {r["status"]}: its scope is closed')
+    if not args.decision or args.decision not in decision_ids(ws):
+        raise OrchError('scope add needs --decision D-n recorded in decisions.md')
+    path = args.path.strip().strip('`')
+    if streams.matches_any(path, meta['paths']) and path in meta['paths']:
+        raise OrchError(f'{path} is already in the allowed paths of {args.wp}')
+    others = []
+    for wp, row in ws.wp_rows().items():
+        if wp == args.wp or is_terminal(row['status']) or row['status'] == 'DRAFT' or row['module'] != r['module']:
+            continue
+        _, _, their = wp_context(ws, wp)
+        if any(streams.patterns_overlap(path, p) for p in their['paths']):
+            others.append(wp)
+    shared = streams.matches_any(path, module.repo.shared_paths)
+    if others and not shared:
+        raise OrchError(f'{path} overlaps the paths of active packages {", ".join(others)}: declare it a shared path '
+                        'in orch.yaml (then lock it), or wait for them')
+    file = wp_file(ws, args.wp)
+    text = file.read_text(encoding='utf-8')
+    label = next((l for l in streams.WP_LABELS['paths'] if re.search(r'(?m)^\| ' + re.escape(l) + r' \|', text)), None)
+    if label is None:
+        raise OrchError(f'{args.wp}: no "Allowed paths" row in the header')
+    text = re.sub(r'(?m)^(\| ' + re.escape(label) + r' \|)(.*?)\|[ \t]*$',
+                  lambda m: f'{m.group(1)}{m.group(2).rstrip()}, `{path}` |', text, count=1)
+    runtime_commands.save(file, text)
+    ws.journal(f'{args.wp}: scope add {path}' + (f' (overlaps {", ".join(others)})' if others else ''), wp=args.wp,
+               evidence=args.decision)
+    print(f'{args.wp}: allowed paths + `{path}` by {args.decision}')
+    if shared:
+        print(f'{path} is a shared path: declare it in "Shared paths touched" and take the lock before editing: '
+              f'orch.py lock acquire {path} --wp {args.wp}')
+    return 0
+
+
+def cmd_answer(args):
+    """answer WP --decision D-n (0.21.0): the coordinator's answer to an executor question, as a file the
+    same session continues from; the question stays recorded with the decision."""
+    ws = Workspace(find_workspace(args.workspace))
+    ws.require_open('answer')
+    r, module, meta = wp_context(ws, args.wp)
+    if not args.decision or args.decision not in decision_ids(ws):
+        raise OrchError('answer needs --decision D-n recorded in decisions.md (orch.py decide D "...")')
+    decision = next((row for row in ws.table(ws.decisions, 'decisions')[2] if plain_id(row['id']) == args.decision), {})
+    question, run = None, None
+    if (ws.root / 'orchestration' / 'sessions.json').is_file():
+        import autonomy
+        run = autonomy.registry(ws)[1]['launches'].get(args.wp)
+        if run and run.get('origin') == 'external' and run.get('state') == 'started':
+            try:
+                result = autonomy.external_result(run)
+            except autonomy.AutonomyError:
+                result = None
+            if result and result.get('verdict') == 'QUESTION':
+                question = result.get('text', '').strip()
+    reports = ws.root / 'reports'
+    number = len(list(reports.glob(f'{args.wp.lower()}-answer-r*.md'))) + 1
+    path = reports / f'{args.wp.lower()}-answer-r{number}.md'
+    body = [f'# Answer — {args.wp} ({number}) — {today()}', '',
+            '## Question', '', question or '—', '',
+            f'## Decision {args.decision}', '', ' '.join(v for k, v in decision.items() if k not in ('id',)).strip() or '—',
+            '']
+    if args.text:
+        body += ['## Answer', '', args.text.strip(), '']
+    body += ['Continue the package with this answer in the same session. At a further fork choose what is closest to '
+             'the reference or the package, record it as an assumption (A-n in your report) and go on.', '']
+    safe_edit.create(path, '\n'.join(body))
+    rel = os.path.relpath(path, ws.root)
+    ws.journal(f'{args.wp}: answered by {args.decision}', wp=args.wp, evidence=rel)
+    print(f'{args.wp}: answer {rel}')
+    if question is not None:
+        print(f'next: orch.py autonomy ack --wp {args.wp} --evidence "answered in {rel}" --coordinator <id> '
+              f'--generation <g>, then orch.py autonomy launch --wp {args.wp} --revision-file {rel} '
+              f'--cli {run.get("client") or run.get("cli")} --model {run.get("model")} --reason "answer {args.decision}"')
+    else:
+        print('next: send this file to the module session (it continues the same thread)')
+    return 0
+
+
+def cmd_ledger(args):
+    """ledger apply --repo R --worktree DIR --wp WP (0.21.0): merge the per-package fragments into the
+    shared ledgers in one commit, under the locks of the ledger paths held by WP. No push."""
+    ws = Workspace(find_workspace(args.workspace))
+    ws.require_open('ledger')
+    repo = repos_by_id(ws).get(args.repo)
+    if repo is None or not repo.ledger_paths:
+        raise OrchError(f'{args.repo}: no repository with ledger_paths in orch.yaml')
+    tree = Path(args.worktree).resolve()
+    common = [Path(streams.git(d, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip()).resolve()
+              for d in (tree, repo.local)]
+    if common[0] != common[1]:
+        raise OrchError(f'{tree} is not a worktree of {repo.id}')
+    if streams.git(tree, 'status', '--porcelain').stdout.strip():
+        raise OrchError(f'{tree} has uncommitted changes')
+    held = {l['lock'].split(':', 1)[-1] for l in locks(ws) if l['repo'] == repo.id and l['holder'] == args.wp}
+    missing = [p for p in repo.ledger_paths if p not in held]
+    if missing:
+        raise OrchError(f'take the ledger locks first: ' + '; '.join(f'orch.py lock acquire {p} --wp {args.wp}'
+                                                                     for p in missing))
+    fragments = sorted((tree / repo.ledger_dir).glob('*.md'))
+    if not fragments:
+        print(f'{repo.id}: no ledger fragments in {repo.ledger_dir}/')
+        return 0
+    applied = []
+    for fragment in fragments:
+        lines = fragment.read_text(encoding='utf-8').splitlines()
+        target = re.match(r'(?:<!--\s*)?ledger:\s*(\S+?)\s*(?:-->)?$', lines[0].strip()) if lines else None
+        if target:
+            lines = lines[1:]
+        name = target.group(1) if target else (repo.ledger_paths[0] if len(repo.ledger_paths) == 1 else None)
+        if name not in repo.ledger_paths:
+            raise OrchError(f'{fragment.name}: name its ledger on the first line (ledger: <path>), one of '
+                            + ', '.join(repo.ledger_paths))
+        ledger = tree / name
+        old = ledger.read_text(encoding='utf-8') if ledger.is_file() else ''
+        ledger.write_text(old + ('' if not old or old.endswith('\n') else '\n') + '\n'.join(lines).strip('\n') + '\n',
+                          encoding='utf-8')
+        for step in (['add', '--', name], ['rm', '-q', '--', fragment.relative_to(tree).as_posix()]):
+            done = streams.git(tree, *step)
+            if done.returncode:
+                raise OrchError(f'git {" ".join(step)}: {done.stderr.strip()}')
+        applied.append(fragment.stem)
+    committed = streams.git(tree, 'commit', '-q', '-m', f'ledger: apply {len(applied)} fragments ({", ".join(applied)})')
+    if committed.returncode:
+        raise OrchError(f'git commit failed: {committed.stderr.strip()}')
+    sha = streams.git(tree, 'rev-parse', 'HEAD').stdout.strip()
+    with state_io.transaction(ws.root):
+        ws.journal(f'ledger applied in {repo.id}: {", ".join(applied)}', wp=args.wp, evidence=sha)
+    print(f'{repo.id}: {len(applied)} ledger fragments applied in {sha[:10]} ({", ".join(applied)}); push it with '
+          'the package that holds the locks')
+    return 0
+
+
 def cmd_accept(args):
     """ACCEPTED at the reviewed revision: the SHA and the report that deliver checks (gates G1, G2)."""
     ws = Workspace(find_workspace(args.workspace))
@@ -3240,6 +3704,7 @@ def cmd_accept(args):
     if not re.fullmatch(r'[0-9a-f]{7,40}', sha):
         raise OrchError(f'{args.sha}: a commit SHA of 7-40 hex characters')
     sha = resolve_commit(module.repo, sha)
+    report_problems(ws, args.wp, report.read_text(encoding='utf-8'), rel, wp_context(ws, args.wp)[2])
     # The PR URL is extracted by search, so an older free-text cell never refuses the acceptance.
     url = pr_url(r['pr'], module.repo)
     note = f'{url} (accepted {sha[:10]})' if url else f'(accepted {sha[:10]})'
@@ -5279,6 +5744,35 @@ def build_parser():
     p.add_argument('--confirmed', action='store_true', help='the owner explicitly said yes to publishing')
     p.set_defaults(func=cmd_report)
 
+    p = sub.add_parser('review-finish', parents=[common],
+                       help='close a review round from the reviewer result: decision, sections, status')
+    p.add_argument('wp')
+    p.add_argument('--round', type=int, required=True)
+    p.add_argument('--sha', required=True, help='full SHA of the reviewed head (must be the PR head)')
+    p.add_argument('--from', dest='from_file', required=True, help='the reviewer result (first line ACCEPTED|REVISE)')
+    p.add_argument('--report', help='the round report (default: reports/<wp>-review-<date>[-rN].md)')
+    p.set_defaults(func=cmd_review_finish)
+
+    p = sub.add_parser('scope', parents=[common], help='widen a package\'s allowed paths by an owner decision')
+    p.add_argument('action', choices=('add',))
+    p.add_argument('wp')
+    p.add_argument('path')
+    p.add_argument('--decision', required=True)
+    p.set_defaults(func=cmd_scope)
+
+    p = sub.add_parser('answer', parents=[common], help='answer an executor question by a decision D-n')
+    p.add_argument('wp')
+    p.add_argument('--decision', required=True)
+    p.add_argument('--text', help='the answer beyond the decision text')
+    p.set_defaults(func=cmd_answer)
+
+    p = sub.add_parser('ledger', parents=[common], help='merge ledger fragments into the shared ledgers (one commit)')
+    p.add_argument('action', choices=('apply',))
+    p.add_argument('--repo', required=True)
+    p.add_argument('--worktree', required=True, help='a clean worktree of the repository, on the branch to commit to')
+    p.add_argument('--wp', required=True, help='the package holding the locks of the ledger paths')
+    p.set_defaults(func=cmd_ledger)
+
     p = sub.add_parser('accept', parents=[common], help='ACCEPTED at the reviewed revision (deliver merges this SHA)')
     p.add_argument('wp')
     p.add_argument('sha')
@@ -5359,6 +5853,8 @@ def build_parser():
     p.add_argument('--pr', help='PR URL, recorded in the WP row')
     p.add_argument('--since', help='previous reviewed SHA: prints the revision diff command')
     p.add_argument('--round', type=int, help='resubmission number (report file suffix -rN)')
+    p.add_argument('--coordinator-acceptance', action='store_true',
+                   help='acceptance by the coordinator for a package class the owner allowed (coordinator_acceptance)')
     p.add_argument('--no-fetch', action='store_true',
                    help='do not fetch origin (by default review-start updates remote-tracking refs)')
     p.add_argument('--json', action='store_true')

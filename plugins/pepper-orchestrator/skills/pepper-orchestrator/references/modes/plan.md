@@ -42,6 +42,15 @@ free text. Requires a workspace; if none exists, run `init` first and say so.
 
    Fill every section of the created file by point edits: header (mode, contract, depends on,
    size, optional specification IDs, decisions), facts, scope, not in scope, acceptance criteria.
+   **Acceptance criteria keep their plan IDs** (`1. [AC-1] ...`): the review report, its brief and
+   `verify` list them by ID; after dispatch `lint` refuses a changed or removed criterion unless a
+   decision names it ("WP-X AC-n: ..."). Fill **Must not rewrite** (code, markup or contracts the
+   package keeps), **Conditional paths** (tests the session may fix only if they fail because of
+   the package), **Own temporary DB**, **Base merge commit** and, for coordinator acceptance,
+   **Class**. With a reference interface (`reference_ui: {decision: D-n}`), a criterion that
+   says "matches the reference" needs pairs "reference / ours" in review and verify; a deviation
+   becomes an owner item, never a silent narrowing. `lint` suggests missing closure paths from
+   `path_rules` (contract -> generated client -> examples -> fixtures -> tests).
    For a stream, also declare in advance, in backticks: **shared paths touched** (from the
    repository's `shared_paths`) and **resources** that need a lock (for example `migrations`),
    the migration rule, the line (base or a backport branch). Keep the generated sections 0, 4 and

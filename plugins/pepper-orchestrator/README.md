@@ -8,7 +8,7 @@
 
 > Local session reuse and autonomous dispatch remain opt-in. Existing CLI/manual and Claude Code workflows are retained; Windows has core/native smoke coverage only. See the [changelog](CHANGELOG.md).
 
-> **Preview (0.20.0).** Modes `init`, `plan`, `dispatch`, `review`, `verify`, `deliver`, `release`, `resume`, `owner`, `decide`,
+> **Preview (0.21.0).** Modes `init`, `plan`, `dispatch`, `review`, `verify`, `deliver`, `release`, `resume`, `owner`, `decide`,
 > `close`, `reopen`, `report`;
 > streams in one repository with worktrees and locks; cloud sessions; generated session settings.
 > Formats and commands may change before 1.0.0.
@@ -28,13 +28,13 @@ Installation and update models: [English guide](../../docs/installation-and-upda
 
 ## Codex private owner on Linux/macOS
 
-Download the [0.20.0 preview release](https://github.com/ITSalt/PepperSkills/releases/tag/pepper-orchestrator-v0.20.0) and verify the ZIP against `SHA256SUMS`. Live private-owner acceptance was recorded for 0.14.0; the private-owner guide describes that separate runtime. Follow the [private-owner guide](skills/pepper-orchestrator/references/private-owner.md) to install outside module worktrees, declare the fixed coordinator/modules and run a zero-model preflight before launch. This explicitly starts its own App Server; it does not attach to an existing desktop chat.
+Download the [0.21.0 preview release](https://github.com/ITSalt/PepperSkills/releases/tag/pepper-orchestrator-v0.21.0) and verify the ZIP against `SHA256SUMS`. Live private-owner acceptance was recorded for 0.14.0; the private-owner guide describes that separate runtime. Follow the [private-owner guide](skills/pepper-orchestrator/references/private-owner.md) to install outside module worktrees, declare the fixed coordinator/modules and run a zero-model preflight before launch. This explicitly starts its own App Server; it does not attach to an existing desktop chat.
 
 Git preparation stays inside each module sandbox. The owner grants each exact native permission request through the owner console; permissions are scoped to the turn. Merge, deployment and production decisions remain with the owner. Upgrading a running owner requires stopping it and an explicit migration; `--resume` requires unchanged code/configuration.
 
 ## Codex CLI on Windows
 
-[Download 0.20.0 preview](https://github.com/ITSalt/PepperSkills/releases/tag/pepper-orchestrator-v0.20.0).
+[Download 0.21.0 preview](https://github.com/ITSalt/PepperSkills/releases/tag/pepper-orchestrator-v0.21.0).
 Use Python 3.12+, Git, GitHub CLI (`gh`) and Codex CLI (tested: 0.154.0).
 In PowerShell, install the native plugin:
 
@@ -52,7 +52,7 @@ Claude permission settings described below belong to Claude Code.
 
 To update an existing installation, run `codex plugin marketplace upgrade pepperskills`
 and `codex plugin add pepper-orchestrator@pepperskills`, then restart Codex and check
-version 0.20.0. Preserve customized files. A manual ZIP installation and a Windows
+version 0.21.0. Preserve customized files. A manual ZIP installation and a Windows
 acceptance checklist are in the [Windows guide](WINDOWS.md).
 
 ## Use
@@ -75,7 +75,7 @@ Say "plan X by the single-orchestrator concept", or use the short commands:
 | `/pepper-orchestrator:reopen <reason>` | reopen a closed program whose goal is not reached |
 | `/pepper-orchestrator:report [what]` | report a defect of the plugin: anonymized record, Issue after your yes |
 
-Version 0.20.0 is a preview (stages 2a-2e, 3a, 3b, 3e, 3c, 3d). Modules can be whole repositories or areas and
+Version 0.21.0 is a preview (stages 2a-2e, 3a, 3b, 3e, 3c, 3d). Modules can be whole repositories or areas and
 domains of one repository: each stream runs in its own worktree (`claude -w`), shared paths and
 resources are held by locks, merges into one repository go through a queue. `review` runs a
 read-only reviewer agent with a disposable clone on the first submission and reads the revision diff
@@ -240,6 +240,12 @@ commands are not installed, call `/pepper-orchestrator <mode> ...` or use a phra
   `scout`, `analyst` and `verifier` default to `sonnet`, `reviewer` and `critic` to `opus` + `high`
   (`orch.py roles` prints the table). The orchestrator passes them on every call, so a subagent
   never silently inherits the orchestrator's model.
+- **Review and acceptance quality (0.21.0).** Acceptance criteria keep plan IDs (`[AC-n]`) and are
+  frozen at dispatch: only a decision naming `WP-X AC-n` narrows one. `review-finish` closes a round
+  from the reviewer's result at the PR head and fills the report; `accept` refuses a report with
+  template placeholders. Also: coordinator acceptance for owner-allowed package classes, a trial
+  merge with the base at review, shared ledgers through fragments (`ledger apply`), generated files
+  proved by regeneration, `scope add`, `answer`, and path-closure hints.
 - **Claude Code coordinator launches (0.20.0).** After the owner approves worker CLIs
   (`autonomy configure-local --agent-cli codex --agent-cli claude ... --evidence`), a Claude Code
   coordinator starts executors and reviewers with `autonomy launch` / `autonomy review`: `codex exec`

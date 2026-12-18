@@ -202,6 +202,10 @@ python3 SKILL_DIR/scripts/orch.py --help
 | `lock acquire\|release\|list <name> --wp <WP>` | locks on shared paths (colliding by glob) and resources (only names from `resources`); busy -> queued; a released lock with a queue stays as a free row |
 | `merge add\|done\|drop\|list <WP>` | merge queue per repository; `done` releases path locks |
 | `worktrees` | worktrees of every repository: branch, dirty, ahead/behind, package (read-only) |
+| `review-finish <WP> --round N --sha <full> --from <result>` | close a review round from the reviewer result at the PR head: decision, sections, verbatim report, REVISE status |
+| `scope add <WP> <path> --decision D-n` | widen a package's allowed paths after checking active packages |
+| `answer <WP> --decision D-n [--text]` | answer an executor question with a file the same session continues from |
+| `ledger apply --repo R --worktree DIR --wp WP` | merge ledger fragments into shared ledgers in one commit under the ledger locks |
 | `worktrees --prune [--apply]` | worktrees of merged packages that can go (clean, published, no live run) and stale review clones |
 | `delivery set feature-integration on\|off [--decision D-n]` | merges into an integration branch without waiting for the previous VERIFIED_TEST; verified as a group |
 | `upgrade` | add the locks and merge queue tables to a 0.1.0 `status.md` |
