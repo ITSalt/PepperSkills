@@ -43,6 +43,12 @@ The deploy command must be non-interactive: a script that asks for a TTY confirm
    the queue order, the locks and every other gate stay; the ledger says "feature integration by
    D-n". After the group, run `orch.py verify <WP> --env test` and the live finalization for each
    merged package: nothing reaches `VERIFIED_TEST` or production without it.
+   **Batch (0.22.0).** Only by an owner decision: `orch.py deliver --apply --batch WP1,WP2,...
+   --decision D-n` (`--check --batch` first). Every package passes its own gates; merges go in the
+   queue order and the first failure stops the batch; inside the batch G5 does not wait for the
+   previous member's verification; the stand is deployed once, on the last merge; the composition
+   (packages, merge SHAs) goes to `release/batch-<date>-<n>.md`; then `verify <WP> --env test` for
+   each package: nothing reaches `VERIFIED_TEST` without its own verification.
 3. **Gates.** `orch.py deliver --check <WP>` (`--json` for machines) prints G1-G10 with facts, then
    "Next, in order" with a ready command for every red gate (G1 accept, G2 a review of the new head
    with `--since`, G3 the checks, G4 a base-merge-only note for a conflict, G5 the queue head and

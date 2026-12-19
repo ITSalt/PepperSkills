@@ -645,9 +645,15 @@ def resolve(config, base_dir=None):
     if models is not None and not isinstance(models, dict):
         errors.append('orch.yaml: models must be a mapping (implement, implement_effort, escalate, escalate_effort)')
     elif models:
-        unknown = set(models) - {'implement', 'implement_effort', 'escalate', 'escalate_effort'}
+        unknown = set(models) - {'implement', 'implement_effort', 'escalate', 'escalate_effort', 'fallback'}
         if unknown:
             errors.append(f'orch.yaml: models has unknown keys: {", ".join(sorted(unknown))}')
+        fallback = models.get('fallback')
+        if fallback is not None and (not isinstance(fallback, dict) or not all(
+                isinstance(chain, list) and chain and all(isinstance(m, str) and m for m in chain)
+                for chain in fallback.values())):
+            errors.append('orch.yaml: models.fallback maps a model to a non-empty list of models, '
+                          'for example {opus: [sonnet]}')
         errors.extend(model_errors('orch.yaml: models.implement', models.get('implement'), models.get('implement_effort'), defaults['client']))
         errors.extend(model_errors('orch.yaml: models.escalate', models.get('escalate'), models.get('escalate_effort'), defaults['client']))
     import session_policy  # Imported late: it depends on this module.

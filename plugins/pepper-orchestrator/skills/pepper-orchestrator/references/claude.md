@@ -202,6 +202,9 @@ python3 SKILL_DIR/scripts/orch.py --help
 | `lock acquire\|release\|list <name> --wp <WP>` | locks on shared paths (colliding by glob) and resources (only names from `resources`); busy -> queued; a released lock with a queue stays as a free row |
 | `merge add\|done\|drop\|list <WP>` | merge queue per repository; `done` releases path locks |
 | `worktrees` | worktrees of every repository: branch, dirty, ahead/behind, package (read-only) |
+| `deliver --apply --batch WP,WP --decision D-n` | owner-approved batch: gates per package, merges in order, one stand deploy, record |
+| `revisions import\|set\|summary` | owner revision items: import a document, link items to packages, status summary |
+| `inflight` | what is in flight and waiting, without writing a handoff |
 | `review-finish <WP> --round N --sha <full> --from <result>` | close a review round from the reviewer result at the PR head: decision, sections, verbatim report, REVISE status |
 | `scope add <WP> <path> --decision D-n` | widen a package's allowed paths after checking active packages |
 | `answer <WP> --decision D-n [--text]` | answer an executor question with a file the same session continues from |

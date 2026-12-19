@@ -1,5 +1,15 @@
 # Changelog
 
+## Pepper Orchestrator 0.22.0 — 2026-12-18, public preview
+
+- **Batch delivery.** `deliver --apply --batch WP1,WP2,... --decision D-n` (`--check --batch` first), only by an owner decision: every package passes its own gates, merges go in the queue order and the first failure stops the batch, G5 does not wait for the previous member's verification inside the batch, the stand is deployed once on the last merge, the composition goes to `release/batch-<date>-<n>.md`, and each package is still verified on its own.
+- **Owner revisions.** `revisions import <file> --source ...` turns the numbered or bulleted lines of an owner revision document into `revisions.md` items (`V-n`, `[Screen]` prefix fills the screen); `revisions set V-n --wp --status --class`; `revisions summary [--json]` prints the status table after a rollout.
+- **Backlog at close.** `close --check` lists backlog candidates (the "Non-blockers (backlog)" sections of review reports, assumptions A-n marked "revisit", open revision items) and `close --apply` carries them to `backlog.md`, without duplicates.
+- **In flight.** `orch.py inflight` prints the in-flight and waiting part of a handoff without writing a file; `resume` uses it when there is no `handoff.md`.
+- **Fallback models.** `models.fallback: {opus: [sonnet]}`: when a run ends on a limit, an overload or a refusal, `next --json` offers `fallback` with the next model and a ready launch command. Other failures never fall back.
+- **Analysts and a critic, customer questions.** The plan mode describes N analyst subagents plus a critic with another model; `customer-questions.md` (template) keeps questions with options and a default, and `decide D "<answer>" --question CQ-n` records the answer and fills the row.
+- **Ergonomics.** `decide --file <path>` for long decisions; `HOLD (<reason>)` status for a package the owner pauses; `lock` suggests the closest shared path or resource; `new-wp` shows a slug example; a refused `decide` no longer uses up an ID.
+
 ## Pepper Orchestrator 0.21.0 — 2026-12-18, public preview
 
 - **Acceptance criteria survive the chain.** Package criteria carry plan IDs (`1. [AC-1] ...`); `dispatch` freezes them in `orchestration/criteria.json` and `lint` refuses a changed or removed criterion unless a decision names `WP-X AC-n`. Review reports list the criteria by ID. With `reference_ui: {decision: D-n}` reports need a "Reference / ours" section and a `deviation:` line becomes an owner item. New package header rows: Must not rewrite, Conditional paths, Own temporary DB, Base merge commit, Class.

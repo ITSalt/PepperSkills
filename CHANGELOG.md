@@ -1,5 +1,9 @@
 # Changelog
 
+## Pepper Orchestrator 0.22.0 — 2026-12-18, public preview
+
+- Closing and ergonomics: owner-approved batch delivery with one stand deploy and per-package verification, owner revision documents as tracked items with a status summary, backlog candidates collected at close, `inflight`, fallback models after limits and refusals, analysts plus a critic in planning, customer questions closed by decisions, `decide --file`, `HOLD` status and clearer `lock` and `new-wp` errors. See [the plugin changelog](plugins/pepper-orchestrator/CHANGELOG.md).
+
 ## Pepper Orchestrator 0.21.0 — 2026-12-18, public preview
 
 - Review and acceptance quality: acceptance criteria with plan IDs frozen at dispatch, `review-finish` from the reviewer's result at the PR head, `accept` refusing unfilled reports, coordinator acceptance for owner-allowed classes, a trial merge with the base, shared-ledger fragments with `ledger apply`, generated files proved by regeneration, `scope add`, `answer` and path-closure hints. See the [release report](docs/validation/pepper-orchestrator-0.21.0-release.md) and the [plugin changelog](plugins/pepper-orchestrator/CHANGELOG.md).

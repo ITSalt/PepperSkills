@@ -487,6 +487,38 @@ def dependency_cycles(ws):
     return [list(c) for c in sorted(cycles)]
 
 
+LIMIT_SIGNS = re.compile(r'rate.?limit|usage limit|quota|overloaded|capacity|429|content.?filter|refus|'
+                         r'policy violation|safety system', re.I)
+
+
+def run_error_text(run, result):
+    """What the run left about its end: the result text, and the wrapper's error log when there is one."""
+    text = result.get('text') or ''
+    exit_file = run.get('exit_file')
+    if exit_file:
+        log = Path(exit_file).with_name('error.log')
+        try:
+            text += '\n' + log.read_text(encoding='utf-8', errors='replace')[-4000:] if log.is_file() else ''
+        except OSError:
+            pass
+    return text
+
+
+def fallback_reason(run, result):
+    found = LIMIT_SIGNS.search(run_error_text(run, result))
+    return found.group(0).lower() if found else 'limit'
+
+
+def fallback_model(ws, run, result):
+    """0.22.0: the next model of models.fallback after a run that ended on a limit or a refusal, or None."""
+    if result.get('verdict') not in ('DEAD', 'FAILED', 'UNKNOWN', 'BLOCKED'):
+        return None
+    chain = ((ws.config.get('models') or {}).get('fallback') or {}).get(run.get('model') or '')
+    if not chain or not LIMIT_SIGNS.search(run_error_text(run, result)):
+        return None
+    return chain[0]
+
+
 def external_action(ws, data, wp, run, role, status, now):
     """('action' | 'waiting', item) for a registered external run of `role`."""
     base = {'wp': wp, 'role': role, **run_summary(run)}
@@ -502,6 +534,18 @@ def external_action(ws, data, wp, run, role, status, now):
     if handled and handled.get('digest') == result['digest'] and handled.get('status') == status:
         return 'waiting', {**base, 'reasons': ['result handled: ' + str(handled.get('evidence'))]}
     item = {**base, 'verdict': result['verdict'], 'first_line': result.get('first_line')}
+    fallback = fallback_model(ws, run, result)
+    if fallback:
+        item.update(kind='fallback', model=fallback, reason=fallback_reason(run, result),
+                    command=(f'orch.py autonomy launch --wp {wp} --cli {run.get("client") or run.get("cli")} '
+                             f'--model {fallback} --effort {run.get("effort") or "high"} --reason '
+                             f'"fallback from {run.get("model")}: {fallback_reason(run, result)}"'
+                             if role == 'implement' else
+                             f'orch.py autonomy review --wp {wp} --head <full sha> --cli {run.get("client") or run.get("cli")} '
+                             f'--model {fallback} --reason "fallback from {run.get("model")}"'),
+                    required='the model hit a limit or a refusal: relaunch the round on the next model of '
+                             'models.fallback (the launch command records the choice)')
+        return 'action', item
     if result['verdict'] == 'DEAD':
         item.update(kind='dead_without_result',
                     required='inspect the worktree and logs; relaunch the round or stop and reassign it')

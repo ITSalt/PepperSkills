@@ -2062,6 +2062,12 @@ with open(os.path.join(root, 'calls.log'), 'a') as log:
     log.write(json.dumps(args) + '\\n')
 def load(name):
     return open(os.path.join(root, name)).read()
+def pr_file():
+    # Batch tests keep one PR per number (pr-<n>.json); the others share pr.json.
+    import re
+    number = re.search(r'(\\d+)$', args[2]) if len(args) > 2 else None
+    name = 'pr-%s.json' % number.group(1) if number else 'pr.json'
+    return name if os.path.exists(os.path.join(root, name)) else 'pr.json'
 if args[:2] == ['pr', 'view']:
     sequence = os.path.join(root, 'pr_sequence.json')
     items = json.loads(load('pr_sequence.json')) if os.path.exists(sequence) else []
@@ -2069,7 +2075,7 @@ if args[:2] == ['pr', 'view']:
         open(sequence, 'w').write(json.dumps(items[1:]))
         print(json.dumps(items[0]))
     else:
-        print(load('pr.json'))
+        print(load(pr_file()))
 elif args[:2] == ['api', 'graphql']:
     print(json.dumps({'data': {'repository': {'pullRequest': {'mergeQueueEntry': None}}}}))
 elif args[:2] == ['pr', 'checks']:
@@ -2081,10 +2087,11 @@ elif args[:2] == ['pr', 'merge']:
     if os.path.exists(os.path.join(root, 'fail_merge')):
         sys.stderr.write('GraphQL: At least 1 approving review is required\\n')
         sys.exit(1)
-    pr = json.loads(load('pr.json'))
+    name = pr_file()
+    pr = json.loads(load(name))
     pr['state'] = 'MERGED'
     pr['mergeCommit'] = {'oid': load('merge_sha.txt').strip()}
-    open(os.path.join(root, 'pr.json'), 'w').write(json.dumps(pr))
+    open(os.path.join(root, name), 'w').write(json.dumps(pr))
     print('Merged pull request #%s' % pr['number'])
 elif args[:2] == ['run', 'list']:
     print(load('runs.json'))
@@ -2093,6 +2100,128 @@ elif args[:2] == ['run', 'watch']:
 else:
     sys.exit(3)
 """
+
+
+def test_deliver_batch(tmp):
+    """0.22.0: an owner-approved batch: each package passes its gates, merges go in order, the first failure
+    stops the batch, the stand is deferred to the last merge, the composition is recorded."""
+    mono = make_monorepo(tmp / 'batch')
+    stub = tmp / 'batch/stub'
+    (stub / 'bin').mkdir(parents=True)
+    (stub / 'bin/gh').write_text(DELIVER_GH_STUB, encoding='utf-8')
+    (stub / 'bin/gh').chmod(0o755)
+    git(mono, 'commit', '--allow-empty', '-qm', 'reviewed head')
+    head = git(mono, 'rev-parse', 'HEAD').strip()
+    for n, wp in ((5, 'WP-APP-01'), (6, 'WP-APP-02'), (8, 'WP-APP-04')):
+        (stub / f'pr-{n}.json').write_text(json.dumps({
+            'number': n, 'url': f'https://github.com/example/mono/pull/{n}', 'state': 'OPEN', 'headRefOid': head,
+            'mergeable': 'MERGEABLE', 'baseRefName': 'main', 'title': f'[SHOP] {wp}: work', 'mergeCommit': None,
+            'autoMergeRequest': None, 'mergeStateStatus': 'CLEAN'}), encoding='utf-8')
+    (stub / 'pr.json').write_text((stub / 'pr-5.json').read_text(encoding='utf-8'), encoding='utf-8')
+    (stub / 'checks.json').write_text(json.dumps([{'name': 'ubuntu', 'bucket': 'pass'}]), encoding='utf-8')
+    (stub / 'merge_sha.txt').write_text(head, encoding='utf-8')
+    env = {'ORCH_NO_GH': '', 'GH_STUB_DIR': str(stub), 'ORCH_POLL_INTERVAL': '0',
+           'PATH': f'{stub / "bin"}{os.pathsep}{os.environ["PATH"]}'}
+    home = tmp / 'batch/home'
+    home.mkdir()
+    git(home, 'init', '-q')
+    run(home, 'init', 'shop', '--lang', 'en', '--sessions', 'local', '--permission-mode', 'auto',
+        '--repo', f'mono={mono}', '--area', 'app=mono:apps/app/**')
+    ws = home / 'features/shop'
+    git(mono, 'remote', 'set-url', 'origin', 'https://github.com/example/mono.git')
+    git(mono, 'config', f'url.{tmp / "batch/mono.git"}.insteadOf', 'https://github.com/example/mono.git')
+    for slug in ('orders', 'cart', 'fees', 'tax'):
+        run(home, 'new-wp', 'app', slug)
+    for n, wp in enumerate(('WP-APP-01', 'WP-APP-02', 'WP-APP-03', 'WP-APP-04'), 5):
+        run(home, 'set', wp, 'pr', f'https://github.com/example/mono/pull/{n}')
+        run(home, 'set', wp, 'status', 'REVIEW')
+    (ws / 'reports').mkdir(exist_ok=True)
+    for wp in ('WP-APP-01', 'WP-APP-02', 'WP-APP-04'):
+        (ws / f'reports/{wp.lower()}-review.md').write_text('# Review\n\nAccepted.\n', encoding='utf-8')
+        run(home, 'accept', wp, head, '--report', f'reports/{wp.lower()}-review.md')
+    for wp in ('WP-APP-01', 'WP-APP-02'):
+        run(home, 'merge', 'add', wp)
+    run(home, 'decide', 'D', 'The orchestrator merges accepted packages')
+    run(home, 'delivery', 'set', 'merge', 'orchestrator', '--decision', 'D-1')
+    one = run(home, 'deliver', '--apply', '--batch', 'WP-APP-01', '--decision', 'D-1', extra_env=env, ok=False).stderr
+    assert 'two or more distinct packages' in one, one
+    nodecision = run(home, 'deliver', '--apply', '--batch', 'WP-APP-01,WP-APP-02', extra_env=env, ok=False).stderr
+    assert "a batch delivery is the owner's decision" in nodecision, nodecision
+    assert 'deliver takes a package' in run(home, 'deliver', '--check', extra_env=env, ok=False).stderr
+    done = run(home, 'deliver', '--apply', '--batch', 'WP-APP-01,WP-APP-02', '--decision', 'D-1', extra_env=env).stdout
+    assert 'WP-APP-01: stand deferred to the end of the batch' in done, done
+    assert 'next: orch.py verify WP-APP-01 --env test' in done and 'next: orch.py verify WP-APP-02 --env test' in done
+    record = next((ws / 'release').glob('batch-*-1.md')).read_text(encoding='utf-8')
+    assert 'Merged: 2 of 2' in record and f'| WP-APP-02 | {head[:10]}' in record, record
+    rows = orch.Workspace(ws).wp_rows()
+    assert rows['WP-APP-01']['status'] == rows['WP-APP-02']['status'] == 'MERGED', rows
+    run(home, 'merge', 'add', 'WP-APP-04')
+    stopped = run(home, 'deliver', '--apply', '--batch', 'WP-APP-03,WP-APP-04', '--decision', 'D-1', extra_env=env,
+                  ok=False)
+    assert 'batch stopped at WP-APP-03' in stopped.stderr, stopped.stderr
+    assert orch.Workspace(ws).wp_rows()['WP-APP-04']['status'] == 'ACCEPTED', 'nothing after the failure merges'
+    print('PASS deliver batch: decision required, gates per package, stand deferred, record, first failure stops')
+
+
+def test_owner_revisions_backlog_and_ergonomics(tmp):
+    """0.22.0: owner revisions (import, set, summary), backlog candidates at close, inflight, HOLD,
+    decide --file, clearer lock and new-wp errors."""
+    mono = make_monorepo(tmp / 'ergo')
+    home = tmp / 'ergo/home'
+    home.mkdir()
+    git(home, 'init', '-q')
+    run(home, 'init', 'erg', '--lang', 'en', '--sessions', 'local', '--permission-mode', 'auto',
+        '--repo', f'mono={mono}', '--area', 'app=mono:apps/app/**')
+    root = home / 'features/erg'
+    safe_edit.replace_once(root / 'orch.yaml', '    checks: []\n', '    checks: []\n    shared_paths: [pnpm-lock.yaml]\n')
+    for slug in ('orders', 'cart'):
+        run(home, 'new-wp', 'app', slug)
+    slug = run(home, 'new-wp', 'app', 'Orders List', ok=False).stderr
+    assert 'for example: orders-list' in slug, slug
+    lock = run(home, 'lock', 'acquire', 'pnpm-lok.yaml', '--wp', 'WP-APP-01', ok=False).stderr
+    assert "did you mean 'pnpm-lock.yaml'?" in lock, lock
+    run(home, 'set', 'WP-APP-02', 'status', 'HOLD (the owner pauses the cart until the new prices)')
+    assert orch.Workspace(root).wp_rows()['WP-APP-02']['status'].startswith('HOLD (')
+    assert 'one of them' in run(home, 'decide', 'D', ok=False).stderr
+    long = tmp / 'ergo/decision.md'
+    long.write_text('The owner keeps the prototype markup\nfor every screen | including the cart.\n', encoding='utf-8')
+    assert run(home, 'decide', 'D', '--file', str(long)).stdout.strip() == 'D-1'
+    decisions = (root / 'decisions.md').read_text(encoding='utf-8')
+    assert 'The owner keeps the prototype markup for every screen \\| including the cart.' in decisions, decisions
+    run(home, 'decide', 'A', 'Totals are rounded per line; revisit after the customer answer')
+    questions = (orch.TEMPLATES / 'en/customer-questions.md').read_text(encoding='utf-8')
+    (root / 'customer-questions.md').write_text(questions.replace(
+        '| CQ-1 | <question> | <a / b> | <recommended option and why> | <date> | <answer or —> | <D-n or —> |',
+        '| CQ-1 | Round totals per line or per order? | line / order | line | 2026-12-18 | — | — |'), encoding='utf-8')
+    assert 'no such question' in run(home, 'decide', 'D', 'per order', '--question', 'CQ-7', ok=False).stderr
+    out = run(home, 'decide', 'D', 'Totals are rounded per order', '--question', 'cq-1')
+    assert out.stdout.strip() == 'D-2', (out.stdout, out.stderr)  # a refused call allocates no ID
+    answered = (root / 'customer-questions.md').read_text(encoding='utf-8')
+    assert '| line | 2026-12-18 | Totals are rounded per order | D-2 |' in answered, answered
+    assert 'customer answer CQ-1' in (root / 'decisions.md').read_text(encoding='utf-8')
+    assert 'already answered by D-2' in run(home, 'decide', 'D', 'again', '--question', 'CQ-1', ok=False).stderr
+    document = tmp / 'ergo/owner-review.md'
+    document.write_text('Review of 18.12\n\n1. [Orders] Button color differs from the prototype\n'
+                        '2. Totals are misaligned\n- [Cart] Empty state text is missing\n', encoding='utf-8')
+    assert '3 items imported' in run(home, 'revisions', 'import', str(document), '--source', 'owner review 18.12').stdout
+    run(home, 'revisions', 'set', 'V-1', '--wp', 'WP-APP-01', '--status', 'done', '--class', 'layout')
+    assert 'no such package' in run(home, 'revisions', 'set', 'V-2', '--wp', 'WP-APP-09', ok=False).stderr
+    summary = run(home, 'revisions', 'summary').stdout
+    assert 'Owner revisions: 3 items; open 2, in-progress 0, done 1, rejected 0' in summary, summary
+    assert '| V-1 | Button color differs from the prototype | Orders | WP-APP-01 | done |' in summary, summary
+    (root / 'reports').mkdir(exist_ok=True)
+    (root / 'reports/wp-app-01-review-20261218.md').write_text(
+        '# Review\n\n## Non-blockers (backlog)\n\n1. rename the totals helper\n2. none\n\n## Automatic findings\n\n- none\n',
+        encoding='utf-8')
+    found = orch.backlog_candidates(orch.Workspace(root))
+    items = [item for _, item in found]
+    assert items[0] == 'rename the totals helper' and len(found) == 4, found
+    assert any('revisit after the customer answer' in i for i in items) and 'Totals are misaligned' in items
+    orch.add_backlog(orch.Workspace(root), 'rename the totals helper', 'reports/wp-app-01-review-20261218.md', 'test')
+    assert len(orch.backlog_candidates(orch.Workspace(root))) == 3, 'an item already in backlog.md is not collected again'
+    flight = run(home, 'inflight').stdout
+    assert flight.startswith('## In flight') and '## Waiting' in flight and '## Journal' not in flight, flight
+    print('PASS owner revisions, backlog candidates, inflight, HOLD, decide --file, lock and slug errors')
 
 
 def test_prune_and_disk_floor(tmp):
@@ -3170,6 +3299,8 @@ def main():
             test_windows_paths(tmp)
             test_report(tmp)
             test_deliver(tmp)
+            test_deliver_batch(tmp)
+            test_owner_revisions_backlog_and_ergonomics(tmp)
             test_client_and_header_warnings(tmp)
             test_prune_and_disk_floor(tmp)
             test_review_quality(tmp)

@@ -30,6 +30,15 @@ orch/<program>` (branch gone), then `orch.py owner close R-n "<facts>"` and `orc
 The commit stays local: a closed in-repo program whose branch is gone from origin is never
 pushed again (the branch would come back).
 
+## Owner revision documents (0.22.0)
+
+When the owner sends a revision document (a list of remarks after a rollout), import it:
+`orch.py revisions import <file> --source "<where from>"` (numbered or bulleted lines; `[Screen]` at
+the start of a line fills the screen). Link items to packages and statuses with
+`orch.py revisions set V-n --wp <WP> --status open|in-progress|done|rejected --class <cause>`.
+After the next rollout, `orch.py revisions summary` prints the status table for the owner. The copy
+in `revisions.md` is the source of truth; open items become backlog candidates at close.
+
 ## The owner says an item is done
 
 1. Verify the fact yourself, read-only: `gh pr view`, `gh run view`, SELECT through a read-only

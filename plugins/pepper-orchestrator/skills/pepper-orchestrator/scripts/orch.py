@@ -71,7 +71,7 @@ LANGUAGES = ('en', 'ru')
 
 STATUSES = ('DRAFT', 'READY', 'DISPATCHING', 'IN_PROGRESS', 'REVIEW', 'REVISE', 'ACCEPTED',
             'MERGED', 'TEST-APPLIED', 'DEPLOYED_TEST', 'VERIFYING', 'VERIFIED_TEST', 'PROD', 'DONE')
-REASON_STATUSES = ('BLOCKED', 'CANCELLED')
+REASON_STATUSES = ('BLOCKED', 'CANCELLED', 'HOLD')  # HOLD (reason), 0.22.0: paused by the owner, not terminal
 
 # Machine markers: tables are located by these comments, never by localized headings.
 TABLES = {
@@ -82,6 +82,9 @@ TABLES = {
     'locks': ('<!-- orch:locks -->', ('lock', 'repo', 'holder', 'since', 'waiting', 'note')),
     'merge': ('<!-- orch:merge -->', ('n', 'repo', 'wp', 'pr', 'rebase_after', 'status')),
     'backlog': ('<!-- orch:backlog -->', ('id', 'date', 'item', 'origin', 'reason')),
+    'revisions': ('<!-- orch:revisions -->', ('id', 'item', 'screen', 'class', 'wp', 'status', 'source')),
+    'customer_questions': ('<!-- orch:customer-questions -->',
+                           ('id', 'question', 'options', 'default', 'asked', 'answer', 'decision')),
     'deliveries': ('<!-- orch:deliveries -->', ('date', 'wp', 'pr', 'merge_sha', 'stand_run', 'stand_verify',
                                                 'prod_run', 'prod_verify', 'rollback', 'note')),
     'releases': ('<!-- orch:releases -->', ('date', 'sheet', 'repo', 'backup', 'promote', 'prod_sha', 'prod_run',
@@ -968,7 +971,8 @@ def cmd_new_wp(args):
         known = ', '.join(sorted(modules)) or 'none'
         raise OrchError(f'unknown module {mod!r} (orch.yaml modules: {known})')
     if not re.fullmatch(r'[a-z0-9][a-z0-9-]*', args.slug):
-        raise OrchError('slug must match [a-z0-9][a-z0-9-]*')
+        raise OrchError(f'slug {args.slug!r} must match [a-z0-9][a-z0-9-]* (lowercase words joined by hyphens, '
+                        'for example: orders-list); the title goes to --title "..."')
     module = modules[mod]
     prefix = f'WP-{mod.upper()}-'
     _, _, rows = ws.table(ws.status, 'wp')
@@ -1140,7 +1144,7 @@ def cmd_set(args):
         guard_new_delivery(ws, args.wp, value)
     if column == 'status' and not valid_status(value):
         raise OrchError(f'invalid status {value!r}; allowed: {", ".join(STATUSES)}, '
-                        'BLOCKED (reason), CANCELLED (reason)')
+                        'BLOCKED (reason), CANCELLED (reason), HOLD (reason)')
     if column == 'status' and value in ('ACCEPTED', 'DONE'):
         _, _, meta = wp_context(ws, args.wp)
         if meta.get('execution') == 'research':
@@ -1331,15 +1335,131 @@ def cmd_owner(args):
 
 def carry_to_backlog(ws, item_id, item, reason):
     """Append an open owner item to backlog.md (created from the template on first use)."""
+    return add_backlog(ws, item['text'], item_id, reason)
+
+
+def add_backlog(ws, text, origin, reason):
     path = ws.root / 'backlog.md'
     if not path.is_file():
         template = (TEMPLATES / ws.lang / 'backlog.md').read_text(encoding='utf-8')
         safe_edit.create(path, fill(template, {'PROGRAM_TITLE': ws.config.get('title') or ws.config.get('program')}))
     _, _, rows = ws.table(path, 'backlog')
     new = next_id([plain_id(r['id']) for r in rows], 'B', ws)
-    line = row([new, today(), item['text'], item_id, reason])
+    line = row([new, today(), text, origin, reason])
     ws.rewrite_table(path, 'backlog', lambda body: body + [line])
     return new
+
+
+NONE_ITEMS = ('none', 'нет', '—', '-', 'n/a')
+
+
+def backlog_candidates(ws):
+    """(origin, item) collected at close (0.22.0): non-blockers of review reports, assumptions marked for a
+    revisit, open owner revision items; without those already in backlog.md."""
+    path = ws.root / 'backlog.md'
+    known = {r['item'] for r in ws.table(path, 'backlog')[2]} if path.is_file() else set()
+    found = []
+    for report in sorted((ws.root / 'reports').glob('*.md')) if (ws.root / 'reports').is_dir() else []:
+        if not re.search(r'-(review|acceptance)-\d{8}', report.name) and not report.name.endswith('-review.md'):
+            continue
+        text = report.read_text(encoding='utf-8')
+        body = report_section(text, '## Non-blockers (backlog)') or report_section(text, '## Не блокеры (backlog)')
+        if not body or unfilled(body):
+            continue
+        for line in body.splitlines():
+            item = re.sub(r'^\s*(\d+[.)]|[-*])\s*', '', line).strip()
+            if item and item.lower().strip('.') not in NONE_ITEMS:
+                found.append((f'reports/{report.name}', item))
+    for r in ws.table(ws.decisions, 'decisions')[2]:
+        if plain_id(r['id']).startswith('A-') and re.search(r'revisit|review later|пересмотр', r['text'], re.I):
+            found.append((plain_id(r['id']), r['text']))
+    revisions = ws.root / 'revisions.md'
+    if revisions.is_file():
+        for r in ws.table(revisions, 'revisions')[2]:
+            if r['status'] not in ('done', 'rejected'):
+                found.append((plain_id(r['id']), r['item']))
+    seen, unique = set(known), []
+    for origin, item in found:
+        text = ' '.join(item.split())
+        if text not in seen:
+            seen.add(text)
+            unique.append((origin, text))
+    return unique
+
+
+REVISION_STATUSES = ('open', 'in-progress', 'done', 'rejected')
+
+
+def cmd_revisions(args):
+    """Owner revision documents (0.22.0): import their items into revisions.md, link them to packages and
+    statuses, print the status summary for the owner after a rollout."""
+    ws = Workspace(find_workspace(args.workspace))
+    path = ws.root / 'revisions.md'
+    if args.action != 'summary':
+        ws.require_open('revisions')
+        if not path.is_file():
+            template = (TEMPLATES / ws.lang / 'revisions.md').read_text(encoding='utf-8')
+            safe_edit.create(path, fill(template, {'PROGRAM_TITLE': ws.config.get('title') or ws.config.get('program')}))
+    rows = ws.table(path, 'revisions')[2] if path.is_file() else []
+    if args.action == 'import':
+        source = Path(args.target or '')
+        if not source.is_file():
+            raise OrchError('revisions import takes the owner\'s document: a file with numbered or bulleted items')
+        items = []
+        for line in source.read_text(encoding='utf-8').splitlines():
+            found = re.match(r'^\s*(?:\d+[.)]|[-*])\s+(.+)$', line)
+            if found:
+                screen = re.match(r'\[([^\]]+)\]\s*(.*)', found.group(1).strip())
+                items.append((screen.group(2), screen.group(1)) if screen else (found.group(1).strip(), '—'))
+        if not items:
+            raise OrchError(f'{source}: no numbered or bulleted items')
+        ids, lines = [plain_id(r['id']) for r in rows], []
+        for text, screen in items:
+            new = next_id(ids, 'V', ws)
+            ids.append(new)
+            lines.append(row([new, text, screen, '—', '—', 'open', args.source or source.name]))
+        ws.rewrite_table(path, 'revisions', lambda body: body + lines)
+        ws.journal(f'{len(lines)} owner revision items imported ({ids[-len(lines)]}..{ids[-1]})',
+                   evidence=args.source or source.name)
+        print(f'revisions: {len(lines)} items imported into revisions.md')
+        return 0
+    if args.action == 'set':
+        target = (args.target or '').upper()
+        if target not in [plain_id(r['id']) for r in rows]:
+            raise OrchError(f'{args.target}: no such revision item (V-n)')
+        if args.status and args.status not in REVISION_STATUSES:
+            raise OrchError(f'--status takes {", ".join(REVISION_STATUSES)}')
+        if args.wp and args.wp not in ws.wp_rows():
+            raise OrchError(f'{args.wp}: no such package')
+        if not (args.status or args.wp or args.cls):
+            raise OrchError('revisions set V-n takes --status, --wp or --class')
+        columns = TABLES['revisions'][1]
+
+        def transform(body):
+            result = []
+            for line in body:
+                cells = split_row(line)
+                if cells and plain_id(cells[0]) == target:
+                    for key, value in (('status', args.status), ('wp', args.wp), ('class', args.cls)):
+                        if value:
+                            cells[columns.index(key)] = cell(value)
+                    line = '| ' + ' | '.join(cells) + ' |'
+                result.append(line)
+            return result
+        ws.rewrite_table(path, 'revisions', transform)
+        ws.journal(f'{target}: ' + ', '.join(f'{k} {v}' for k, v in (('status', args.status), ('wp', args.wp),
+                                                                     ('class', args.cls)) if v), evidence='orch.py revisions set')
+        print(f'{target} updated')
+        return 0
+    counts = {s: sum(1 for r in rows if r['status'] == s) for s in REVISION_STATUSES}
+    if args.json:
+        print(json.dumps({'total': len(rows), 'by_status': counts, 'items': rows}, ensure_ascii=False, indent=2))
+        return 0
+    print(f'Owner revisions: {len(rows)} items; ' + ', '.join(f'{s} {n}' for s, n in counts.items()))
+    print('\n| ID | Item | Screen | WP | Status |\n|---|---|---|---|---|')
+    for r in rows:
+        print(f'| {plain_id(r["id"])} | {r["item"]} | {r["screen"]} | {r["wp"]} | {r["status"]} |')
+    return 0
 
 
 def open_owner_items(ws):
@@ -1366,16 +1486,51 @@ def cmd_decide(args):
     kind = args.kind.upper()
     if kind not in ('D', 'A', 'Q'):
         raise OrchError('decide takes D (decision), A (assumption) or Q (question)')
-    _, _, rows = ws.table(ws.decisions, 'decisions')
-    new = next_id([plain_id(r['id']) for r in rows], kind, ws)
-    source = args.source or (args.closes and f'answer to {args.closes.upper()}') or '—'
-    line = row([new, today(), args.text, source])
+    if bool(args.text) == bool(getattr(args, 'file', None)):
+        raise OrchError('decide takes the text or --file <path>, one of them')
+    if args.file:  # 0.22.0: long decisions without shell quoting; one table cell
+        source_file = Path(args.file)
+        if not source_file.is_file():
+            raise OrchError(f'{args.file}: no such file')
+        args.text = ' '.join(source_file.read_text(encoding='utf-8').split())
+        if not args.text:
+            raise OrchError(f'{args.file} is empty')
+    question = (getattr(args, 'question', None) or '').upper()
+    questions = ws.root / 'customer-questions.md'
+    if question:  # 0.22.0: the customer's answer closes the question with this decision
+        if kind != 'D':
+            raise OrchError('--question takes a decision: decide D "<answer>" --question CQ-n')
+        rows_q = ws.table(questions, 'customer_questions')[2] if questions.is_file() else []
+        match = [r for r in rows_q if plain_id(r['id']) == question]
+        if len(match) != 1:
+            raise OrchError(f'{question}: no such question in customer-questions.md')
+        if match[0]['decision'] not in ('', '—', '-') and not match[0]['decision'].startswith('<'):
+            raise OrchError(f'{question} is already answered by {match[0]["decision"]}')
     if args.closes:
         target = args.closes.upper()
         owner_rows = [r for r in open_owner_items(ws) if r['id'] == target]
         if len(owner_rows) != 1:
             raise OrchError(f'{target}: not an open owner item')
+    _, _, rows = ws.table(ws.decisions, 'decisions')
+    new = next_id([plain_id(r['id']) for r in rows], kind, ws)
+    source = args.source or (args.closes and f'answer to {args.closes.upper()}') or \
+        (question and f'customer answer {question}') or '—'
+    line = row([new, today(), args.text, source])
     ws.rewrite_table(ws.decisions, 'decisions', lambda body: body + [line])
+    if question:
+        columns = TABLES['customer_questions'][1]
+
+        def answered(body):
+            result = []
+            for text_line in body:
+                cells = split_row(text_line)
+                if cells and plain_id(cells[0]) == question:
+                    cells[columns.index('answer')] = cell(args.text)
+                    cells[columns.index('decision')] = new
+                    text_line = '| ' + ' | '.join(cells) + ' |'
+                result.append(text_line)
+            return result
+        ws.rewrite_table(questions, 'customer_questions', answered)
     ws.journal(f'{new} recorded', evidence=source)
     if args.closes:
         cmd_owner(argparse.Namespace(workspace=str(ws.root), action='close', target=target,
@@ -2034,9 +2189,13 @@ def lock_kind(repo, name):
             return 'path'
     except streams.StreamError as error:
         raise OrchError(str(error))
+    import difflib
+    close = difflib.get_close_matches(name, [*repo.resources, *repo.shared_paths], n=1)
     raise OrchError(f'unknown lock {name!r} in repo {repo.id}: not one of its resources '
                     f'({", ".join(repo.resources) or "none"}) and not within its shared_paths '
-                    f'({", ".join(repo.shared_paths) or "none"})')
+                    f'({", ".join(repo.shared_paths) or "none"})'
+                    + (f'; did you mean {close[0]!r}?' if close else '')
+                    + '. A new resource or shared path is added to the repository in orch.yaml first')
 
 
 def lock_names(repo, meta):
@@ -4007,10 +4166,15 @@ def delivery_gates(ws, wp, args):
             problems.append(f'not the head of the merge queue ({queued[0]["wp"] if queued else "empty"}; orch.py merge add)')
         merged = [q for q in rows if q['status'] == 'merged']
         feature = delivery.settings(ws.config)['feature_integration']
+        batch = getattr(args, 'batch_members', None) or ()
+        if merged and not feature and not args.after_failure and merged[-1]['wp'] in batch:
+            # 0.22.0: inside an owner-approved batch the previous member is verified with the batch.
+            feature = getattr(args, 'batch_decision', None)
         if merged and feature and not args.after_failure:
             last = merged[-1]['wp']
             if wp_context(ws, last)[0]['status'] not in ('VERIFIED_TEST', 'PROD', 'DONE'):
-                notes.append(f'feature integration by {feature}: the previous merge {last} is verified with its group')
+                notes.append(f'{"batch" if last in batch else "feature integration"} by {feature}: the previous merge '
+                             f'{last} is verified with its group')
         if merged and not args.after_failure and not feature:
             last = merged[-1]['wp']
             previous, previous_module, _ = wp_context(ws, last)
@@ -4179,7 +4343,69 @@ def delivery_progress(ws, wp):
         raise OrchError(f'preserve and reconcile {path}: {error}')
 
 
+def cmd_deliver_batch(args):
+    """deliver --batch WP1,WP2 --decision D-n (0.22.0): an owner-approved batch. Every package passes its
+    own gates; merges go in order and the first failure stops the batch; the stand is deployed once, on
+    the last merge; the composition (packages, merge SHAs) is recorded; each package is verified on its own."""
+    ws = Workspace(find_workspace(args.workspace))
+    ws.require_open('deliver')
+    members = [w.strip() for w in args.batch.split(',') if w.strip()]
+    if len(members) < 2 or len(set(members)) != len(members):
+        raise OrchError('--batch takes two or more distinct packages: WP-A-01,WP-A-02')
+    if not args.decision or args.decision not in decision_ids(ws):
+        raise OrchError('a batch delivery is the owner\'s decision: record it (orch.py decide D "...") and pass '
+                        '--decision D-n')
+    if args.after_failure:
+        raise OrchError('--after-failure does not apply to a batch; deliver the packages one by one instead')
+    for wp in members:
+        wp_context(ws, wp)
+    if args.check:
+        code = 0
+        for n, wp in enumerate(members):
+            print(f'## {wp}')
+            code |= cmd_deliver(argparse.Namespace(**{**vars(args), 'wp': wp, 'batch': None, 'apply': False,
+                                                      'check': True, 'batch_members': members[:n],
+                                                      'batch_decision': args.decision}))
+        print(f'deliver --check --batch: {"ready" if not code else "not ready"} (the next members are checked '
+              'against the queue after each merge)')
+        return code
+    merged = []
+    for n, wp in enumerate(members):
+        last = n == len(members) - 1
+        code = cmd_deliver(argparse.Namespace(**{**vars(args), 'wp': wp, 'batch': None, 'skip_stand': not last,
+                                                  'batch_members': members[:n], 'batch_decision': args.decision}))
+        row = wp_context(Workspace(ws.root), wp)[0]
+        sha = next((r['merge_sha'] for r in reversed(ledger_rows(Workspace(ws.root))) if r['wp'] == wp), '—')
+        if row['status'] in ('MERGED', 'TEST-APPLIED', 'DEPLOYED_TEST', 'VERIFYING', 'VERIFIED_TEST'):
+            merged.append((wp, sha))
+        if code and not (last and row['status'] in ('MERGED', 'DEPLOYED_TEST', 'VERIFYING')):
+            print(f'batch stopped at {wp}: the remaining packages are not merged '
+                  f'({", ".join(members[n + 1:]) or "none"})', file=sys.stderr)
+            break
+    date = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d')
+    release_dir = ws.root / 'release'
+    release_dir.mkdir(exist_ok=True)
+    number = len(list(release_dir.glob(f'batch-{date}-*.md'))) + 1
+    path = release_dir / f'batch-{date}-{number}.md'
+    lines = [f'# Batch {date}-{number} by {args.decision}', '',
+             f'Members: {", ".join(members)}. Merged: {len(merged)} of {len(members)}. The stand was deployed once, '
+             'on the last merge; every package is verified on its own.', '',
+             '| WP | Merge SHA | Verification |', '|---|---|---|']
+    lines += [f'| {wp} | {sha} | orch.py verify {wp} --env test |' for wp, sha in merged]
+    with state_io.transaction(ws.root):
+        safe_edit.create(path, '\n'.join(lines) + '\n')
+        ws.journal(f'batch {date}-{number}: {len(merged)} of {len(members)} merged', evidence=args.decision)
+    print(f'batch record: {os.path.relpath(path, ws.root)}')
+    for wp, _ in merged:
+        print(f'next: orch.py verify {wp} --env test')
+    return 0 if len(merged) == len(members) else 1
+
+
 def cmd_deliver(args):
+    if getattr(args, 'batch', None):
+        return cmd_deliver_batch(args)
+    if not args.wp:
+        raise OrchError('deliver takes a package, or --batch WP,WP --decision D-n')
     ws = Workspace(find_workspace(args.workspace))
     ws.require_open('deliver')
     d = delivery.settings(ws.config)
@@ -4290,6 +4516,9 @@ def cmd_deliver(args):
     delivery_stage(ws, args.wp, 'not-started', merge_sha, 'merge confirmed; stand not started')
     ledger(ws, args.wp, pr, merge_sha, note=note)
     print(f'{args.wp}: merged ({method}) at {merge_sha[:10]}')
+    if getattr(args, 'skip_stand', False):
+        print(f'{args.wp}: stand deferred to the end of the batch')
+        return 0
     if d['stand'] != 'orchestrator':
         print(f'stand: the owner\'s (delivery.stand: owner): after the deploy, orch.py verify {args.wp} --env test')
         return 0
@@ -5435,6 +5664,10 @@ def cmd_close(args):
                   '(orch.py worktrees --prune lists them; nothing is removed by close)')
     except (OrchError, OSError, streams.StreamError) as error:
         print(f'cleanup candidates: not listed ({error})')
+    candidates = backlog_candidates(ws)
+    print(f'backlog candidates: {len(candidates)}' + (' (close --apply carries them to backlog.md)' if candidates else ''))
+    for origin, item in candidates[:20]:
+        print(f'- {item} (from {origin})')
     if args.check:
         return 0
     # Everything the commit and the archive need is checked before anything changes.
@@ -5446,6 +5679,8 @@ def cmd_close(args):
     with state_io.transaction(ws.root):
         if runtime_commands.state_version(ws) != state_version:
             raise OrchError("program state changed during external checks; retry from current files")
+        for origin, item in candidates:
+            add_backlog(ws, item, origin, 'collected at close')
         rows = ws.wp_rows()
         date = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d')
         plan = (ws.root / 'PLAN.md').read_text(encoding='utf-8') if (ws.root / 'PLAN.md').is_file() else ''
@@ -5687,9 +5922,11 @@ def build_parser():
 
     p = sub.add_parser('decide', parents=[common], help='append D-n, A-n or Q-n to decisions.md')
     p.add_argument('kind', help='D, A or Q')
-    p.add_argument('text')
+    p.add_argument('text', nargs='?')
+    p.add_argument('--file', help='read the text from a file (newlines become spaces)')
     p.add_argument('--source')
     p.add_argument('--closes', help='owner question P-n answered by this decision')
+    p.add_argument('--question', help='customer question CQ-n (customer-questions.md) answered by this decision')
     p.set_defaults(func=cmd_decide)
 
     p = sub.add_parser('lint', parents=[common], help='workspace integrity checks')
@@ -5753,6 +5990,16 @@ def build_parser():
     p.add_argument('--report', help='the round report (default: reports/<wp>-review-<date>[-rN].md)')
     p.set_defaults(func=cmd_review_finish)
 
+    p = sub.add_parser('revisions', parents=[common], help='owner revision items: import, set, summary')
+    p.add_argument('action', choices=('import', 'set', 'summary'))
+    p.add_argument('target', nargs='?', help='import: the owner document; set: the item V-n')
+    p.add_argument('--source', help='import: where the document came from')
+    p.add_argument('--wp')
+    p.add_argument('--status', help='open | in-progress | done | rejected')
+    p.add_argument('--class', dest='cls', help='class of the cause (layout, data, behaviour, ...)')
+    p.add_argument('--json', action='store_true')
+    p.set_defaults(func=cmd_revisions)
+
     p = sub.add_parser('scope', parents=[common], help='widen a package\'s allowed paths by an owner decision')
     p.add_argument('action', choices=('add',))
     p.add_argument('wp')
@@ -5795,9 +6042,11 @@ def build_parser():
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument('--check', action='store_true', help='gates G1-G10 only')
     mode.add_argument('--apply', action='store_true', help='merge, stand and verification when every gate is green')
-    p.add_argument('wp')
+    p.add_argument('wp', nargs='?')
     p.add_argument('--after-failure', metavar='D-n', help='owner decision to continue the queue after a failure')
     p.add_argument('--json', action='store_true', help='gates, facts and next commands as JSON')
+    p.add_argument('--batch', metavar='WP,WP', help='an owner-approved batch: merges in order, one stand deploy')
+    p.add_argument('--decision', metavar='D-n', help='the owner decision for --batch')
     p.set_defaults(func=cmd_deliver)
 
     p = sub.add_parser('release', parents=[common], help='production release: sheet, gates P1-P7, promote, verify')
