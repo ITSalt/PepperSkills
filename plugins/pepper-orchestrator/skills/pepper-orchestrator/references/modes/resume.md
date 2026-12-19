@@ -45,7 +45,9 @@ step. No argument, or the program name when several workspaces exist.
    (delivery delegation is reset by the switch and handed over again).
 2b. **Handoff first.** If `orchestration/handoff.md` exists (written by `orch.py handoff` when the
    previous coordinator session ended), read it before anything else: in flight, waiting, next
-   step, the previous session's note. It is a hint, not a fact: every line is reconciled in step 4.
+   step, the previous session's note. Without it, `orch.py inflight` prints the same in-flight and
+   waiting summary from the current state (launched, submitted without review, accepted without
+   delivery, merged without verification, questions without an answer). It is a hint, not a fact: every line is reconciled in step 4.
    Claim the program with the next generation (`autonomy claim`) when autonomy or registered
    external runs are used. Long sessions are expensive: this session too ends with a handoff when
    `next --json` advises `coordinator_rotation` (see "Session economy" in `claude.md`).

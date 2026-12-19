@@ -77,6 +77,17 @@ free text. Requires a workspace; if none exists, run `init` first and say so.
    package, or by accepting that the shared path is serialized by its lock.
 8. **Verify and commit.** `orch.py lint`, then `orch.py commit "<program>: plan <topic>"`.
 
+## Analysts and a critic (large or unclear scope)
+
+When the scope is large or the customer's material is ambiguous, run N analyst subagents (role
+`analyst`, its model from `orch.py roles`) on separate slices: each reads the stand, the code and
+the documents of its slice and returns facts with `file:line`, open questions and a proposed
+package split. Then one critic (role `critic`, a model other than the analysts') reads the stand and
+the code itself and checks the analysts' claims, missing slices and the split. Questions that only
+the customer can answer go to `customer-questions.md` (copied from `templates/<lang>/` on first
+use) with a default recommendation; the plan
+follows the default until the answer becomes a decision.
+
 ## Result for the owner
 
 - Outcome: number of waves and packages, which are READY, which wait for answers.

@@ -129,6 +129,15 @@ refused (one review round, one new session). `next --json` then reports per run:
 again until the file changes or the package status changes, across restarts. `autonomy stop`
 stops a run by identity ([runtime](runtime.md#processes)).
 
+## Fallback models (0.22.0)
+
+`models.fallback` in `orch.yaml` maps a model to the models to try next, for example
+`{opus: [sonnet], gpt-5.5: [gpt-5.4]}`. When an external or launched run ends on a limit or a
+refusal (rate or usage limit, quota, overload, content filter, refusal in its result or error log),
+`next --json` offers `fallback` with the next model and a ready `autonomy launch` (or `review`)
+command; the choice is still recorded by that launch command. A run that ends for any other reason
+never falls back.
+
 ## Claude Code coordinator launches (0.20.0)
 
 A Claude Code coordinator starts executors and reviewers itself after the owner approves the

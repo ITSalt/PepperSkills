@@ -38,6 +38,7 @@ workspace_mode: separate
 #   implement: sonnet
 #   escalate: opus
 #   escalate_effort: high
+#   fallback: {opus: [sonnet]}     # after a limit or a refusal next --json offers the next model
 
 # Session economy (all keys optional; the values shown are the defaults). Long sessions re-read their
 # whole context after every pause and compaction, so sessions stay short and the state stays in files.

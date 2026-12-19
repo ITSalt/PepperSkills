@@ -966,6 +966,20 @@ class SessionEconomyTests(unittest.TestCase):
         self.result.write_text('QUESTION: another question\n')  # A new result is never swallowed.
         self.assertEqual(self.kinds()[1][0]['kind'], 'answer_question')
 
+    def test_fallback_model_after_a_limit(self):
+        """0.22.0: a run that ends on a limit or a refusal gets the next model of models.fallback."""
+        self.set_policy('models:\n  fallback:\n    gpt-fixture: [gpt-small, gpt-tiny]')
+        self.assertEqual(orch.lint(orch.Workspace(self.root)), [])
+        proc = self.process()
+        self.register(proc)
+        self.finish(proc, 'BLOCKED: usage limit reached for this model, try again later\n')
+        action = self.kinds()[1][0]
+        self.assertEqual((action['kind'], action['model']), ('fallback', 'gpt-small'))
+        self.assertIn('--model gpt-small', action['command'])
+        self.assertIn('usage limit', action['reason'])
+        self.result.write_text('BLOCKED: the migration needs the owner\n')  # Not a limit: no fallback.
+        self.assertNotEqual(self.kinds()[1][0]['kind'], 'fallback')
+
     def test_dead_run_ready_run_and_no_second_writer(self):
         proc = self.process()
         self.register(proc)

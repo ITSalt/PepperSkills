@@ -350,6 +350,21 @@ def _api():
     return runtime_commands.api()
 
 
+def cmd_inflight(args):
+    """0.22.0: the in-flight and waiting part of a handoff, printed for resume; nothing is written."""
+    import autonomy
+    import runtime_commands
+    ws = runtime_commands.workspace(args)
+    now = time.time()
+    plan = autonomy.next_actions(ws, now=now)
+    _, data = autonomy.registry(ws)
+    text = handoff_text(ws, plan, data, now)
+    start = text.index('## In flight')
+    end = text.index('## Journal')
+    print(text[start:end].rstrip())
+    return 0
+
+
 def cmd_handoff(args):
     import autonomy
     import runtime_commands
@@ -462,6 +477,8 @@ def add_parsers(sub, common):
     p.add_argument('--note-file', help='a short note of the coordinator (at most 2000 characters)')
     p.add_argument('--json', action='store_true')
     p.set_defaults(func=cmd_handoff)
+    p = sub.add_parser('inflight', parents=[common], help='print what is in flight and waiting (resume reads it first)')
+    p.set_defaults(func=cmd_inflight)
     p = sub.add_parser('brief', parents=[common], help='compact brief of a package round for a fresh executor session')
     p.add_argument('wp')
     p.add_argument('--round', type=int, required=True, help='the round this brief starts')
