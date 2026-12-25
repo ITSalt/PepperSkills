@@ -310,29 +310,37 @@ def prepare_reuse(ws, wp, directory):
 
 def copy_included(source, directory):
     """Copy the files `.worktreeinclude` lists from the main checkout into a new worktree, as `claude -w`
-    does (#76): only files Git ignores, never over an existing file, never through a symlink. Returns the
-    copied paths; contents are never read into output or state."""
-    include = Path(source) / '.worktreeinclude'
-    if not include.is_file():
+    does (#76): only files that Git ignores in both places, never over an existing file, never through a
+    symlink. Returns the copied paths; contents are never read into output or state."""
+    source, directory = Path(source), Path(directory)
+    include = source / '.worktreeinclude'
+    if not include.is_file() or include.is_symlink():
         return []
-    listed = streams.git(source, 'ls-files', '-z', '--others', '--ignored', '--exclude-from=' + str(include))
+
+    def git(where, *argv, stdin=None):
+        return subprocess.run(['git', '-C', str(where), *argv], input=stdin, capture_output=True)
+    listed = git(source, 'ls-files', '-z', '--others', '--ignored', '--exclude-from=' + str(include))
     if listed.returncode:
-        raise streams.StreamError(f'.worktreeinclude: {listed.stderr.strip()}')
-    names = [n for n in listed.stdout.split('\0') if n]
-    ignored = subprocess.run(['git', '-C', str(source), 'check-ignore', '-z', '--stdin'], input='\0'.join(names),
-                             capture_output=True, encoding='utf-8', errors='replace') if names else None
-    allowed = set(ignored.stdout.split('\0')) if ignored else set()
+        raise streams.StreamError('.worktreeinclude: ' + listed.stderr.decode('utf-8', 'replace').strip())
+    names = set(listed.stdout.split(b'\0')) - {b''}
+    for where in (source, directory):  # A file the new branch does not ignore could be committed there.
+        if names:
+            names &= set(git(where, 'check-ignore', '-z', '--stdin', stdin=b'\0'.join(names)).stdout.split(b'\0'))
     copied = []
-    for name in names:
-        origin, target = Path(source) / name, Path(directory) / name
-        parents = [Path(source, *Path(name).parts[:n]) for n in range(1, len(Path(name).parts) + 1)]
-        into = [Path(directory, *Path(name).parts[:n]) for n in range(1, len(Path(name).parts) + 1)]
-        if name not in allowed or not origin.is_file() or any(p.is_symlink() for p in (*parents, *into)) or target.exists():
+    for name in sorted(os.fsdecode(n) for n in names):
+        parts = Path(name).parts
+        inside = [root.joinpath(*parts[:n]) for root in (source, directory) for n in range(1, len(parts) + 1)]
+        if parts[0] in ('.git', '.codex', '.pepper-worktrees') or any(p.is_symlink() for p in inside) or \
+                not (source / name).is_file():
             continue
-        if Path(name).parts[0] in ('.git', '.codex', '.pepper-worktrees'):
-            continue
+        target = directory / name
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(origin, target)
+        try:
+            with (source / name).open('rb') as reader, target.open('xb') as writer:
+                shutil.copymode(source / name, target)  # The mode comes before the first byte.
+                shutil.copyfileobj(reader, writer)
+        except FileExistsError:
+            continue
         copied.append(name)
     return copied
 

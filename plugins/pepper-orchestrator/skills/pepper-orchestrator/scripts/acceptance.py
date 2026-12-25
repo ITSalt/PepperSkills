@@ -34,13 +34,13 @@ def criteria_ids(text):
     return found
 
 
-STUB = re.compile(r'<[^<>]*>|(TODO|TBD|pending|placeholder)\s*([.…]*|:.*)|[-—.…\s]+', re.I | re.S)
+STUB = re.compile(r'<[^<>]*>|(TODO|TBD|pending|placeholder)(\s+\S+)?\s*([.…]*|:.*)|[-—.…\s]+', re.I | re.S)
 
 
 def concrete(value):
     """False for an empty cell or one that is only a placeholder. Markup, comparisons and status names inside
     a real sentence are content: '`<select>` element', 'status becomes `pending/0`' (#64)."""
-    value = value.strip().strip('`').strip()
+    value = re.sub(r'^\[AC-\d+\]\s*', '', value.strip()).strip('`').strip()
     return bool(value) and not STUB.fullmatch(value)
 
 

@@ -340,6 +340,8 @@ def observations(ws, data):
                     # Started by a Claude Code coordinator: the end is its result and exit file, not a receipt (#72).
                     fact = external_result(run)
                     fact = {'status': fact['status'], 'verdict': fact['verdict']} if fact else None
+                    if fact and not Path(instance['worktree']).is_dir():
+                        continue  # Finished and its worktree pruned: nothing left to observe or to reuse.
                 else:
                     fact = claude_worker.receipt(ws.root, instance['thread_id'])
                     observation = process_observation(run.get('process')) if not fact else None
@@ -539,7 +541,8 @@ def external_action(ws, data, wp, run, role, status, now):
     if handled and handled.get('digest') == result['digest'] and handled.get('status') == status:
         if handled.get('answer') and role == 'implement':
             return 'action', {**base, 'kind': 'continue_answered', 'answer': handled['answer'],
-                              'session': session_policy.resume_advice(ws, data, wp, run, now),
+                              'answer_digest': handled['answer_digest'],
+                              'session': session_policy.resume_advice(ws, data, wp, run, now, run.get('round') or 1),
                               'required': f'autonomy launch --wp {wp} --revision-file {handled["answer"]}: the worker '
                                           'continues with the answer; this is not a review round'}
         return 'waiting', {**base, 'reasons': ['result handled: ' + str(handled.get('evidence'))]}
@@ -1539,6 +1542,19 @@ VERDICT = re.compile(r'\b(READY|QUESTION|ACCEPTED|ACCEPT|REVISE|BLOCKED|FAILED)\
 RESULT_TEXT_LIMIT = 4000
 
 
+def group_alive(pid):
+    """True while the process group that a launch wrapper led still has a live member (POSIX)."""
+    if os.name == 'nt':
+        return False
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def external_result(run):
     """Terminal fact of a registered external process (`codex exec`, `claude -p`, a wrapper).
 
@@ -1552,6 +1568,8 @@ def external_result(run):
             return None
         if observation['state'] != 'exited':
             raise AutonomyError('external run process is not observable: ' + observation.get('reason', 'unknown'))
+        if run.get('launched_by') == 'autonomy' and group_alive(run['process']['pid']):
+            return None  # The wrapper is gone without exit.json, but the CLI it started still runs.
     path = Path(run['result_file'])
     try:
         text = path.read_text(encoding='utf-8', errors='replace') if path.is_file() else ''
@@ -1825,8 +1843,9 @@ def launch_local(ws, wp, coordinator, generation, cli=None, model=None, effort=N
     if not action:
         raise AutonomyError('launch blocked; inspect next --json and reconcile existing launches')
     answered = action['kind'] == 'continue_answered'
-    if answered and revision.strip() != (ws.root / action['answer']).read_text(encoding='utf-8').strip():
-        raise AutonomyError(f'the worker waits for the recorded answer: pass --revision-file {action["answer"]}')
+    if answered and runtime.api().acceptance.digest(revision) != action['answer_digest']:
+        raise AutonomyError(f'the worker waits for the recorded answer: pass --revision-file {action["answer"]} '
+                            'unchanged, or record another one with orch.py answer')
     row, module, meta = runtime.api().wp_context(ws, wp)
     is_research = meta.get('execution') == 'research'
     run = selection(ws, 'implement', meta, cli, model, effort, reason)
@@ -1873,7 +1892,7 @@ def launch_local(ws, wp, coordinator, generation, cli=None, model=None, effort=N
             for lock in wanted:
                 if runtime.api().acquire(fresh, module.repo, lock, wp, 'automatic local launch'):
                     raise AutonomyError('lock changed during launch')
-        if is_research:
+        if is_research and not answered:  # An answered worker continues the collection it started.
             data['research'][wp] = research.start_module(fresh, record, wp, request)
         if previous:
             data.setdefault('retired_launches', []).append(previous)

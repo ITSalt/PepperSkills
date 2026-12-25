@@ -507,9 +507,15 @@ def shell_command(command, shell):
     if not match:
         return command
     where = match.group(1).strip()
-    if len(where) >= 2 and where[0] == where[-1] and where[0] in '\'"':
-        where = where[1:-1]
-    return f'cd "{PureWindowsPath(where).as_posix() if re.match(r"^[A-Za-z]:", where) else where}"; {match.group(2)}'
+    try:
+        parts = shlex.split(where)  # Undo the bash quoting, also of an apostrophe inside the path.
+        where = parts[0] if len(parts) == 1 and '\\' not in where else where.strip('\'"')
+    except ValueError:
+        where = where.strip('\'"')
+    where = PureWindowsPath(where).as_posix() if re.match(r'^[A-Za-z]:', where) else where
+    if re.search('[$`"]', where):  # PowerShell expands these inside double quotes.
+        return "cd '" + where.replace("'", "''") + f"'; {match.group(2)}"
+    return f'cd "{where}"; {match.group(2)}'
 
 
 def render(data):

@@ -1049,9 +1049,8 @@ def escalation_restart(ws, module, wp):
     branch = wp_context(ws, wp)[2].get('branch')
     trees = [e for e in streams.worktrees(module.repo) if branch and e.get('branch') == branch
              and streams.is_linked_worktree(e['path'])] if module.repo.local.is_dir() else []
-    where = (shlex_quote(session_settings.command_path(trees[0]['path'])) if trees else module.repo.path
-             if module.repo.path.startswith(('/', '~')) and ' ' not in module.repo.path
-             else shlex_quote(session_settings.command_path(module.repo.local)))
+    where = (module.repo.path if not trees and re.fullmatch(r'~[\w./-]*', module.repo.path) else
+             shlex_quote(session_settings.command_path(trees[0]['path'] if trees else module.repo.local)))
     command = streams.apply_model_flags(f'cd {where} && claude --resume {module.session} --name {module.session}',
                                         target, target_effort)
     settings = session_settings.settings_path(ws.root, module.id)
@@ -2272,10 +2271,14 @@ def queue_wp(ws, lock, wp):
 
 
 def leave_queues(ws, repo, wp, name):
-    """wp got the lock `name`: drop it from the queues of that lock and of overlapping path locks. Its places
-    in the queues of other locks stay (#65)."""
+    """wp got the lock `name`: drop it from the queue of that lock and of path locks nested with it.
+    Its places in every other queue stay (#65)."""
+    kind = lock_kind(repo, name)
     for lock in locks(ws):
-        if lock['repo'] != repo.id or wp not in waiting_of(lock) or not lock_collides(repo, lock, name):
+        other = lock['lock'].split(':', 1)[-1]
+        if lock['repo'] != repo.id or wp not in waiting_of(lock) or not (
+                other == name or kind == 'path' and other not in repo.resources and
+                (streams.covered(other, [name]) or streams.covered(name, [other]))):
             continue
         rest = [w for w in waiting_of(lock) if w != wp]
         if lock['holder'] == FREE and not rest:
@@ -3406,7 +3409,7 @@ def report_check(ws, args, repos, modules, names, terms):
         values = {'ID': rid, 'TITLE': title, 'DATE': today(), 'PLUGIN': facts['plugin'], 'VERSION': facts['version'],
                   'CLAUDE': clean(facts['claude']), 'OS': clean(facts['os']), 'PYTHON': clean(facts['python']), 'SHELL': clean(facts['shell']),
                   'SHAPE': clean(plugin_report.workspace_shape(ws.config, repos, modules)), 'FINGERPRINT': clean(fp),
-                  'COMMAND': clean(args.command or '—'), 'OUTPUT': output, 'EXPECTED_ACTUAL': expected_actual,
+                  'COMMAND': plugin_report.anonymize(args.command or '—', names, terms, SECRET_PATTERNS, command=True), 'OUTPUT': output, 'EXPECTED_ACTUAL': expected_actual,
                   'WORKAROUND': workaround, 'ISSUE_FILE': issue_rel}
         record = fill((TEMPLATES / ws.lang / 'plugin-bug.md').read_text(encoding='utf-8'), values)
         issue = fill((TEMPLATES / 'issue-body.md').read_text(encoding='utf-8'), values)
@@ -3806,7 +3809,7 @@ def cmd_answer(args):
     body += ['Continue the package with this answer in the same session. At a further fork choose what is closest to '
              'the reference or the package, record it as an assumption (A-n in your report) and go on.', '']
     safe_edit.create(path, '\n'.join(body))
-    rel = os.path.relpath(path, ws.root)
+    rel = path.relative_to(ws.root).as_posix()
     ws.journal(f'{args.wp}: answered by {args.decision}', wp=args.wp, evidence=rel)
     print(f'{args.wp}: answer {rel}')
     if question is not None:
@@ -3814,10 +3817,12 @@ def cmd_answer(args):
         with state_io.transaction(ws.root):
             _, data = autonomy.registry(ws)
             data['handled'][run['request_id']] = {'digest': result['digest'], 'status': r['status'], 'answer': rel,
+                                                  'answer_digest': acceptance.digest(path.read_text(encoding='utf-8')),
                                                   'evidence': f'answered in {rel}', 'at': time.time(), 'wp': args.wp}
             autonomy.persist(ws, data)
         print(f'next: orch.py autonomy launch --wp {args.wp} --revision-file {rel} --coordinator <id> --generation <g> '
-              f'--cli {run.get("client") or run.get("cli")} --model {run.get("model")} --reason "answer {args.decision}"')
+              f'--cli {run.get("client") or run.get("cli")} --model {run.get("model")} '
+              f'--effort {run.get("effort") or "high"} --reason "answer {args.decision}"')
     else:
         print('next: send this file to the module session (it continues the same thread)')
     return 0
@@ -5586,7 +5591,7 @@ def completion_condition(ws):
     plan = (ws.root / 'PLAN.md').read_text(encoding='utf-8') if (ws.root / 'PLAN.md').is_file() else ''
     goal = section(plan, ('Goal and completion condition', 'Цель и условие завершения', 'Goal', 'Цель'))
     # A note may stand before the colon, and the facts may follow as a list (#77).
-    match = re.search(r'(?:Completion condition|Условие завершения)[^:\n]*:[*_]*[ \t]*(.*)', goal)
+    match = re.search(r'(?:Completion condition|Условие завершения)[*_ \t]*(?:\([^)\n]*\))?[*_ \t]*:[*_]*[ \t]*(.*)', goal)
     condition = (match.group(1).strip() or goal[match.end():].strip().split('\n\n', 1)[0].strip()) if match else None
     condition = condition or None
     if condition and condition.startswith('<'):

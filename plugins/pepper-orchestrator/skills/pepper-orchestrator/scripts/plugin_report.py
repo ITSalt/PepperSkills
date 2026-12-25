@@ -199,11 +199,16 @@ def private_names(config, repos, modules, workspace_root, home_repo=None):
     return unique
 
 
-def _pattern(value):
-    """Where value is a private name. A name of one or two characters may be an ordinary word ("an"), so it
-    counts only inside an identifier: next to `/`, `-`, `:`, `=`, `.` + a letter, or alone in backticks (#67)."""
+# Module and program ids of one or two letters that are also ordinary words of the report languages.
+WORDS = set('a i ad ai am an as at be by do go he hi id if in is it me my no of ok on or os so to up us vs we '
+            'а в и к о с у я бы во да до же за из ко ли мы на не ни но ну об он от по со та те то ту ты'.split())
+
+
+def _pattern(value, command=False):
+    """Where value is a private name. An ordinary short word ("an") is a name only inside an identifier: next to
+    `/`, `-`, `:`, `=`, `.` + a letter, or alone in backticks (#67). Every other name counts everywhere."""
     name = re.escape(value)
-    if len(value) > 2:
+    if command or value.lower() not in WORDS:
         return re.compile(r'(?<![A-Za-z0-9_])' + name + r'(?![A-Za-z0-9_])', re.I)
     return re.compile(r'(?<=[/\\:=`-])' + name + r'(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])' + name
                       + r'(?=[/\\=`-]|[.:][A-Za-z0-9_/\\])', re.I)
@@ -211,27 +216,28 @@ def _pattern(value):
 
 def without_template(text, template):
     """Issue text without the plugin's own template: only what a program put into it can be private (#67).
-    A line that is not exactly a template line keeps everything outside the template's fixed fragments."""
+    A filled `label: {{VALUE}}` line keeps its value; any other line stays whole."""
     fixed, patterns = set(), []
     for line in template.splitlines():
         parts = re.split(r'\{\{[A-Z_]+\}\}', line)
         if len(parts) == 1:
             fixed.add(line.strip())
-        else:
-            patterns.append(re.compile('(.*)'.join(re.escape(p) for p in parts)))
+        elif len(parts) == 2 and re.search(r'\w', parts[0]):
+            patterns.append(re.compile(re.escape(parts[0]) + '(.*)' + re.escape(parts[1])))
     kept = []
     for line in text.splitlines():
         if line.strip() in fixed:
             continue
-        match = next((m for m in (p.fullmatch(line) for p in patterns if p.pattern != '(.*)') if m), None)
-        kept.append('\n'.join(match.groups()) if match else line)
+        match = next((m for m in (p.fullmatch(line) for p in patterns) if m), None)
+        kept.append(match.group(1) if match else line)
     return '\n'.join(kept)
 
 
-def anonymize(text, names, terms, secret_patterns):
+def anonymize(text, names, terms, secret_patterns, command=False):
+    """In a command every token is an argument, so a short word counts as a name there too."""
     home = str(Path.home())
     for value, placeholder in names:
-        text = _pattern(value).sub(placeholder, text)
+        text = _pattern(value, command).sub(placeholder, text)
     if len(home) > 1:
         text = text.replace(home, '~')
     text = HOME_PATHS.sub('<home>', text)
