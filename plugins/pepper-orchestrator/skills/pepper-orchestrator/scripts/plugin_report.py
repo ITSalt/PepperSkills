@@ -216,8 +216,9 @@ def _places(value, text, strict=False):
         return [m.span() for m in found]
     spans = []
     for m in found:
-        before = text[text.rfind('\n', 0, m.start()) + 1:m.start()]
-        after = text[m.end():].split('\n', 1)[0]
+        # Without Markdown emphasis: '**Module:** an (failed)', 'an **error**'.
+        before = re.sub(r'[*_~]', '', text[text.rfind('\n', 0, m.start()) + 1:m.start()])
+        after = re.sub(r'[*_~]', '', text[m.end():].split('\n', 1)[0])
         if (re.search(r'[/\\=`"\':-]$|\b' + NAME_WORDS + r'(?:\s+id)?\s*[:=]?\s+$|^\s*\$ |orch\.py\b|/pepper-orchestrator:', before, re.I)
                 or re.match(r'[/\\=`"\'-]|[.:][A-Za-z0-9_/\\]', after)
                 or before.endswith(': ') and not re.match(r'\s+[\w`"\']', after)   # a value, not the start of a phrase

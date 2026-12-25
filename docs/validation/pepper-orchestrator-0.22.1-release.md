@@ -52,8 +52,8 @@ scale planned for 0.23.0 (impact, likelihood, origin). At most three rounds.
   them critical or high; they were fixed with tests.
 - Round 3, the last one: 6 of the 8 confirmed as fixed, two still open and two new, all critical or high but
   uncommon. By the rules planned for 0.23.0 they went to the backlog and blocked the publication, so a separate
-  fix package closed them before the release. Its own review found eight more cases in the new code; they are
-  fixed, and path globs are now compared exactly instead of by prefix.
+  fix package closed them before the release. Its own two review rounds found ten more cases in the new code; they
+  are fixed, and path globs are now compared exactly instead of by prefix.
 - One finding existed before this release and stays open: a review that runs through the Codex App Server
   for more than 24 hours has no process ID, so `worktrees --prune` may offer its clone for removal
   (impact high, likelihood low).

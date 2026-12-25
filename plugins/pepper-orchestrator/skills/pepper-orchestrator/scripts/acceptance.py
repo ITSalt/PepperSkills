@@ -34,10 +34,11 @@ def criteria_ids(text):
     return found
 
 
+BLANK = re.compile(r'<[^<>]*>|[-—.…\s]+|(TODO|TBD|pending|placeholder)\s*([.…]*|:.*)', re.I | re.S)  # the word alone or with its note
 STUB = re.compile(
-    r'<[^<>]*>|[-—.…\s]+|(TODO|TBD|pending|placeholder)\s*([.…]*|:.*)'   # the word alone or with its note
-    r'|(TODO|TBD)\s+(add|fill|write|define|describe|specify|decide|check|clarify|complete|provide|agree|by)\b.*'
-    r'|(pending|placeholder)(\s+[^\W\d_]+)?\s+(review|approval|confirmation|evidence|decision|QA|check|verification|text)[.…]*',
+    r'(TODO|TBD)\s+(add|fill|write|define|describe|specify|decide|check|clarify|complete|provide|agree|run|test|verify|'
+    r'implement|finish|update|by)\b.*'
+    r'|(pending|placeholder)(\s+[^\W\d_]+)?\s+(review|approval|confirmation|evidence|decision|QA|tests?|check|verification|text)[.…]*',
     re.I | re.S)
 UNFILLED = re.compile(r'\s*(pending|placeholder)\b|.*\b(TODO|TBD)\b|.*<[A-Za-z][^<>]*>', re.I | re.S)
 UNFILLED_HINT = ('a cell with TODO, TBD, <field> or a leading "pending" or "placeholder" is not filled in; '
@@ -47,8 +48,12 @@ UNFILLED_HINT = ('a cell with TODO, TBD, <field> or a leading "pending" or "plac
 def concrete(value):
     """False for an empty criterion or one that is only a placeholder. Markup, comparisons and status names inside
     a real sentence are content: '`<select>` element', 'status becomes `pending/0`', 'TODO items are sorted' (#64)."""
-    value = re.sub(r'^\[AC-\d+\]\s*', '', value.strip()).strip('`').strip()
-    return bool(value) and not STUB.fullmatch(value)
+    value = re.sub(r'^\[AC-\d+\]\s*', '', value.strip())
+    span = re.fullmatch(r'`([^`]*)`', value)  # Quoted as a whole: only a bare placeholder is one.
+    if span:
+        value = span.group(1).strip()
+        return bool(value) and not BLANK.fullmatch(value)
+    return bool(value) and not BLANK.fullmatch(value) and not STUB.fullmatch(value)
 
 
 def filled(value):

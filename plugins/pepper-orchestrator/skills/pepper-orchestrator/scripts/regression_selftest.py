@@ -339,10 +339,10 @@ class WorkspaceTests(unittest.TestCase):
         for text in ('the form uses a plain `<select>` element', 'status becomes `pending/0`',
                      'the old placeholder text is removed', 'a TODO list item is shown', 'latency < 200 ms',
                      '[AC-1] pending <10', 'pending <=5', 'pending orders are listed', 'Placeholder color is grey', '`TODO`-list opens',
-                     '[AC-1] TODO count <=5', '[AC-1] TODO items are sorted by priority'):
+                     '[AC-1] TODO count <=5', '[AC-1] `todo add milk` creates one task', '`Pending QA`', '`placeholder text` is shown', '[AC-1] TODO items are sorted by priority'):
             self.assertTrue(acceptance.concrete(text), text)
         for text in ('', '-', '—', 'TODO', 'TBD.', '`pending`', '<fill in>', '`<expected result>`', 'TODO: fill in',
-                     'placeholder', '...', '[AC-1] TODO', '[AC-1] pending owner review', '[AC-1] TODO add evidence', 'pending QA', '[AC-1] <verifiable: test, measurement, live scenario, SELECT>'):
+                     'placeholder', '...', '[AC-1] TODO', '[AC-1] pending owner review', '[AC-1] TODO add evidence', 'pending QA', '[AC-1] TODO run tests', '[AC-1] pending tests', '`TODO`', '`...`', '[AC-1] <verifiable: test, measurement, live scenario, SELECT>'):
             self.assertFalse(acceptance.concrete(text), text)
             self.assertFalse(acceptance.filled(text), text)
 
@@ -451,6 +451,9 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn('next in queue: WP-A-02\n', queue('mod/*', 'mod/{prod, test}.py'))
         take('mod/{prod, test}.py')
         self.assertEqual(rows(), {})
+        self.assertIn('next in queue: WP-A-02\n', queue('reports/*', 'reports/{WP-A-01, WP-A-03, WP-A-04}.md'))
+        take('reports/{WP-A-01, WP-A-03, WP-A-04}.md')
+        self.assertEqual(rows(), {})
         # An entry written before 0.22.1 has no path: the lock it waited for clears it.
         queue('src/*.py', 'src/prod.py')
         status = self.root / 'status.md'
@@ -542,10 +545,10 @@ class WorkspaceTests(unittest.TestCase):
         for text in ('{"module": "an"}', 'module: an', "session 'an'"):
             self.assertTrue(plugin_report.leaks(text, names, [], []), text)
         for text in ('Actual module: an, status: failed', 'Run orch.py new-wp an orders', 'the module an stopped', 'модуль an упал',
-                     'modules: an; b', '$ tool an', 'in (module: an)', 'Actual module: an (failed)', 'module id: an failed', 'module: an "failed"', 'Actual: an [x]', 'an, then b', 'stopped at an.'):
+                     'modules: an; b', '$ tool an', 'in (module: an)', 'Actual module: an (failed)', '**Module:** an (failed)', '- *module* an stopped', 'module id: an failed', 'module: an "failed"', 'Actual: an [x]', 'an, then b', 'stopped at an.'):
             self.assertTrue(plugin_report.leaks(text, names, [], []), text)
             self.assertEqual(plugin_report.leaks(plugin_report.anonymize(text, names, [], []), names, [], []), [], text)
-        for text in ('an error of the module', 'Expected: an explicit answer', 'it is an open question.', 'an `x` value', 'Actual: an "x" value'):
+        for text in ('an error of the module', 'Expected: an explicit answer', 'it is an open question.', 'an `x` value', 'Saving shows an **error** instead.', 'it is an _open_ question', 'Actual: an "x" value'):
             self.assertEqual(plugin_report.anonymize(text, names, [], []), text)
         for word in ('ai', 'id', 'go'):  # Not function words: private in prose too.
             self.assertTrue(plugin_report.leaks(f'orch.py new-wp {word} orders', [(word, '<m>')], [], []), word)

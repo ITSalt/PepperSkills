@@ -2189,7 +2189,13 @@ def finalize_verify(args):
 
 def wait_entries(lock):
     """The queue of a lock row: `WP`, or `WP (path)` with the requested path when it can differ from the row."""
-    return [w for w in re.split(r', (?=' + streams.WP_ID + r'(?: \(|, |$))', lock['waiting']) if w and w != FREE]
+    entries, depth, start, text = [], 0, 0, lock['waiting']
+    for n, char in enumerate(text):
+        depth += (char == '{') - (char == '}')
+        if not depth and text.startswith(', ', n):  # Not inside the braces of a requested glob.
+            entries.append(text[start:n])
+            start = n + 2
+    return [w for w in (*entries, text[start:]) if w and w != FREE]
 
 
 def waiting_of(lock):
