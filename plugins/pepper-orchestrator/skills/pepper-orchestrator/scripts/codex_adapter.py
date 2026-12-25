@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import os
 import sys
@@ -307,6 +308,49 @@ def prepare_reuse(ws, wp, directory):
     return runtime_commands.reuse_setup(ws, wp, directory, rules)
 
 
+def copy_included(source, directory):
+    """Copy the files `.worktreeinclude` lists from the main checkout into a new worktree, as `claude -w`
+    does (#76): only files that Git ignores in both places, never over an existing file, never through a
+    symlink. Returns the copied paths; contents are never read into output or state."""
+    source, directory = Path(source), Path(directory)
+    include = source / '.worktreeinclude'
+    if not include.is_file() or include.is_symlink():
+        return []
+
+    def git(where, *argv, stdin=None):
+        return subprocess.run(['git', '-C', str(where), *argv], input=stdin, capture_output=True)
+    listed = git(source, 'ls-files', '-z', '--others', '--ignored', '--exclude-from=' + str(include))
+    if listed.returncode:
+        raise streams.StreamError('.worktreeinclude: ' + listed.stderr.decode('utf-8', 'replace').strip())
+
+    def usable(raw):
+        name = os.fsdecode(raw)
+        parts = Path(name).parts
+        inside = [root.joinpath(*parts[:n]) for root in (source, directory) for n in range(1, len(parts) + 1)]
+        # An ignore file would change what Git ignores in the worktree.
+        return parts[0] not in ('.git', '.codex', '.pepper-worktrees') and parts[-1] != '.gitignore' and \
+            not any(p.is_symlink() for p in inside) and (source / name).is_file()
+    names = {raw for raw in listed.stdout.split(b'\0') if raw and usable(raw)}
+    for where in (source, directory):  # A file the new branch does not ignore could be committed there.
+        if names:
+            ignored = git(where, 'check-ignore', '-z', '--stdin', stdin=b'\0'.join(names))
+            if ignored.returncode not in (0, 1):
+                raise streams.StreamError('.worktreeinclude: ' + ignored.stderr.decode('utf-8', 'replace').strip())
+            names &= set(ignored.stdout.split(b'\0'))
+    copied = []
+    for name in sorted(os.fsdecode(n) for n in names):
+        target = directory / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with (source / name).open('rb') as reader, target.open('xb') as writer:
+                shutil.copymode(source / name, target)  # The mode comes before the first byte.
+                shutil.copyfileobj(reader, writer)
+        except FileExistsError:
+            continue
+        copied.append(name)
+    return copied
+
+
 def prepare(ws, wp):
     r = ws.wp_rows().get(wp)
     if not r:
@@ -331,6 +375,7 @@ def prepare(ws, wp):
     marker = directory / '.codex/pepper-setup.json'
     setup = json.dumps({'branch': branch, 'commands': module.repo.worktree_setup})
     if not marker.exists() or marker.read_text(encoding='utf-8') != setup:
+        copy_included(module.repo.local, directory)
         for command in module.repo.worktree_setup:
             subprocess.run(command, cwd=directory, shell=True, check=True)
         state_io.atomic(marker, setup.encode())

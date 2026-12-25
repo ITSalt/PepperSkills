@@ -336,10 +336,17 @@ def observations(ws, data):
         try:
             if instance.get('local_worker'):
                 run = data['launches'].get(instance['wp'], {})
-                fact = claude_worker.receipt(ws.root, instance['thread_id'])
-                observation = process_observation(run.get('process')) if not fact else None
-                if observation and observation.get('state') != 'live':
-                    raise AutonomyError('Claude worker outcome is unknown; inspect its session before replacement')
+                if run.get('origin') == 'external' and run.get('request_id') == instance['thread_id']:
+                    # Started by a Claude Code coordinator: the end is its result and exit file, not a receipt (#72).
+                    fact = external_result(run)
+                    fact = {'status': fact['status'], 'verdict': fact['verdict']} if fact else None
+                    if fact and not Path(instance['worktree']).is_dir():
+                        continue  # Finished and its worktree pruned: nothing left to observe or to reuse.
+                else:
+                    fact = claude_worker.receipt(ws.root, instance['thread_id'])
+                    observation = process_observation(run.get('process')) if not fact else None
+                    if observation and observation.get('state') != 'live':
+                        raise AutonomyError('Claude worker outcome is unknown; inspect its session before replacement')
                 thread = {'status': {'type': 'idle' if fact else 'active'}, 'turns': []}
                 if fact:
                     thread['turns'].append({'id': instance['thread_id'], **fact})
@@ -532,6 +539,12 @@ def external_action(ws, data, wp, run, role, status, now):
         return 'waiting', {**base, 'reasons': [f'{role} run is live (pid {run["process"]["pid"]})']}
     handled = data.get('handled', {}).get(run['request_id'])
     if handled and handled.get('digest') == result['digest'] and handled.get('status') == status:
+        if handled.get('answer') and role == 'implement':
+            return 'action', {**base, 'kind': 'continue_answered', 'answer': handled['answer'],
+                              'answer_digest': handled['answer_digest'],
+                              'session': session_policy.resume_advice(ws, data, wp, run, now, run.get('round') or 1),
+                              'required': f'autonomy launch --wp {wp} --revision-file {handled["answer"]}: the worker '
+                                          'continues with the answer; this is not a review round'}
         return 'waiting', {**base, 'reasons': ['result handled: ' + str(handled.get('evidence'))]}
     item = {**base, 'verdict': result['verdict'], 'first_line': result.get('first_line')}
     fallback = fallback_model(ws, run, result)
@@ -551,8 +564,8 @@ def external_action(ws, data, wp, run, role, status, now):
                     required='inspect the worktree and logs; relaunch the round or stop and reassign it')
     elif result['verdict'] == 'QUESTION':
         item.update(kind='answer_question', question=result['text'],
-                    required='decide within the package (record an A-n) or open an owner item; then relaunch '
-                             'or acknowledge with autonomy ack')
+                    required='decide within the package (record an A-n) or open an owner item; then '
+                             f'orch.py answer {wp} --decision D-n --text "..." and launch with that file')
     elif role == 'review':
         item.update(kind='review_completed', required='check the verdict and the PR head yourself, then record it')
     elif status == 'REVISE':
@@ -788,7 +801,7 @@ def reserve(ws, wp, thread, generation, plan=None):
     plan = next_actions(ws) if plan is None else plan
     chosen = next((a for a in plan['actions'] if a.get('wp') == wp and a['kind'] == 'dispatch'), None)
     if not chosen:
-        return {'result': 'blocked', 'wp': wp, 'plan': public_plan(plan)}
+        return {'result': 'blocked', 'wp': wp, 'reasons': blocked_reasons(ws, plan, wp), 'plan': public_plan(plan)}
     _, module, meta = runtime.api().wp_context(ws, wp)
     if is_claude(ws):
         claude_adapter.capabilities()
@@ -1359,6 +1372,19 @@ def cmd_next(args):
     return 0
 
 
+def blocked_reasons(ws, plan, wp):
+    """Why this package cannot be dispatched now: its own reasons only, not those of other packages (#53)."""
+    reasons = []
+    for item in plan['waiting']:
+        if item.get('wp') == wp:
+            reasons += item['reasons']
+            reasons += [f'{key}: {"; ".join(why)}' for key, why in (item.get('sessions') or {}).items()]
+    reasons += [f'{a["kind"]}: {a.get("reason") or a.get("required") or "see next --json"}'
+                for a in plan['actions'] if a.get('wp') == wp]
+    status = ws.wp_rows().get(wp, {}).get('status')
+    return reasons or [f'{wp} is {status or "unknown"}']
+
+
 def cmd_dispatch(args):
     ws = runtime.workspace(args)
     plan = next_actions(ws)
@@ -1370,9 +1396,13 @@ def cmd_dispatch(args):
     elif args.dry_run:
         result = {'result': 'reuse_candidate' if chosen and chosen['kind'] == 'dispatch' else 'needs_new_session' if chosen else 'blocked',
                   'wp': args.wp, 'candidate': chosen, 'plan': public_plan(plan)}
+        if not chosen:
+            result['reasons'] = blocked_reasons(ws, plan, args.wp)
     elif not chosen or chosen['kind'] != 'dispatch':
         result = {'result': 'needs_new_session' if chosen else 'blocked', 'wp': args.wp,
                   'candidate': chosen, 'plan': public_plan(plan)}
+        if not chosen:
+            result['reasons'] = blocked_reasons(ws, plan, args.wp)
     else:
         result = reserve(ws, args.wp, args.coordinator, args.generation, plan)
         if result['result'] == 'assigned':
@@ -1512,6 +1542,19 @@ VERDICT = re.compile(r'\b(READY|QUESTION|ACCEPTED|ACCEPT|REVISE|BLOCKED|FAILED)\
 RESULT_TEXT_LIMIT = 4000
 
 
+def group_alive(pid):
+    """True while the process group that a launch wrapper led still has a live member (POSIX)."""
+    if os.name == 'nt':
+        return False
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def external_result(run):
     """Terminal fact of a registered external process (`codex exec`, `claude -p`, a wrapper).
 
@@ -1525,6 +1568,8 @@ def external_result(run):
             return None
         if observation['state'] != 'exited':
             raise AutonomyError('external run process is not observable: ' + observation.get('reason', 'unknown'))
+        if run.get('launched_by') == 'autonomy' and group_alive(run['process']['pid']):
+            return None  # The wrapper is gone without exit.json, but the CLI it started still runs.
     path = Path(run['result_file'])
     try:
         text = path.read_text(encoding='utf-8', errors='replace') if path.is_file() else ''
@@ -1793,10 +1838,14 @@ def launch_local(ws, wp, coordinator, generation, cli=None, model=None, effort=N
         raise AutonomyError('a Claude Code coordinator launches workers after the owner approves them: '
                             'autonomy configure-local --agent-cli ... --evidence "..."')
     plan = next_actions(ws)
-    kinds = ('revise',) if revision else ('launch', 'continue_research')
+    kinds = ('revise', 'continue_answered') if revision else ('launch', 'continue_research')
     action = next((a for a in plan['actions'] if a.get('wp') == wp and a['kind'] in kinds), None)
     if not action:
         raise AutonomyError('launch blocked; inspect next --json and reconcile existing launches')
+    answered = action['kind'] == 'continue_answered'
+    if answered and runtime.api().acceptance.digest(revision.strip()) != action['answer_digest']:
+        raise AutonomyError(f'the worker waits for the recorded answer: pass --revision-file {action["answer"]} '
+                            'unchanged, or record another one with orch.py answer')
     row, module, meta = runtime.api().wp_context(ws, wp)
     is_research = meta.get('execution') == 'research'
     run = selection(ws, 'implement', meta, cli, model, effort, reason)
@@ -1836,13 +1885,14 @@ def launch_local(ws, wp, coordinator, generation, cli=None, model=None, effort=N
         record = data.get('research', {}).get(wp)
         module_research = is_research and research.module_executor(record)
         if not is_research or module_research:
-            problems, wanted, _, _, _ = runtime.api().dispatch_problems(fresh, wp, revision=bool(revision))
+            problems, wanted, _, _, _ = runtime.api().dispatch_problems(
+                fresh, wp, revision='answer' if answered else bool(revision))
             if problems:
                 raise AutonomyError('; '.join(problems))
             for lock in wanted:
                 if runtime.api().acquire(fresh, module.repo, lock, wp, 'automatic local launch'):
                     raise AutonomyError('lock changed during launch')
-        if is_research:
+        if is_research and not answered:  # An answered worker continues the collection it started.
             data['research'][wp] = research.start_module(fresh, record, wp, request)
         if previous:
             data.setdefault('retired_launches', []).append(previous)
@@ -1853,7 +1903,8 @@ def launch_local(ws, wp, coordinator, generation, cli=None, model=None, effort=N
                 data.setdefault('retired_reviews', []).append(data['reviews'].pop(wp))
         data['launches'][wp] = {**run, 'request_id': request, 'state': 'preparing', 'wp': wp,
                                 'generation': generation, 'coordinator': coordinator, 'started_at': time.time(),
-                                'round': session_policy.next_round(data, wp, previous) if previous else 1,
+                                'round': (previous.get('round') or 1 if answered else
+                                          session_policy.next_round(data, wp, previous)) if previous else 1,
                                 'session_id': resume or (request if run['client'] == 'claude' else None),
                                 **({'resume_session': resume} if resume else {})}
         fresh.journal(f"{wp}: implement via {run['client']} {run['model']} {run['effort']} ({run['reason']})",
@@ -1874,7 +1925,9 @@ def launch_local(ws, wp, coordinator, generation, cli=None, model=None, effort=N
         if claude:
             prompt += (' Start your final message with one line: READY <PR URL> <full head SHA>, or QUESTION: <one '
                        'question for the coordinator>, or BLOCKED: <reason>.')
-    if revision:
+    if answered:
+        prompt += f' You asked the coordinator a question. Continue with this answer:\n{revision}\n'
+    elif revision:
         prompt += f' Address these findings from the previous review:\n{revision}\n'
     prompt += (' Do not edit the program workspace. Follow the package paths and locks. '
                'Never push to base, merge, deploy, write to databases or change permissions.')

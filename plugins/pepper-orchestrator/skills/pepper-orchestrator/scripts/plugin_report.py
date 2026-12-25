@@ -199,14 +199,59 @@ def private_names(config, repos, modules, workspace_root, home_repo=None):
     return unique
 
 
-def _pattern(value):
-    return re.compile(r'(?<![A-Za-z0-9_])' + re.escape(value) + r'(?![A-Za-z0-9_])', re.I)
+# Function words that may also be a module id. Only these are left alone in prose; any other id ("ai", "qx") is
+# private everywhere.
+WORDS = set('a an as at be by do he i if in is it me my no of on or so to we'.split())
 
 
-def anonymize(text, names, terms, secret_patterns):
+NAME_WORDS = r'(?:module|stream|area|domain|repo|repository|session|package|модул[ьея]|поток[ае]?|репозитори[йяи])'
+
+
+def _places(value, text, strict=False):
+    """Spans of text where value is a private name: everywhere, except that a function word ("an") counts in prose
+    only as an identifier: joined to one, quoted, after a `label:` or a word such as "module", or in a command
+    (#67). In commands and logs (strict) every word is program data, so it counts there too."""
+    found = re.compile(r'(?<![A-Za-z0-9_])' + re.escape(value) + r'(?![A-Za-z0-9_])', re.I).finditer(text)
+    if strict or value.lower() not in WORDS:
+        return [m.span() for m in found]
+    spans = []
+    for m in found:
+        # Without Markdown emphasis: '**Module:** an (failed)', 'an **error**'.
+        before = re.sub(r'[*_~]', '', text[text.rfind('\n', 0, m.start()) + 1:m.start()])
+        after = re.sub(r'[*_~]', '', text[m.end():].split('\n', 1)[0])
+        emphasized = re.search(r'[*_~]$', text[:m.start()]) and re.match(r'[*_~]', text[m.end():])
+        if (emphasized or re.search(r'[/\\=`"\':-]$|\b' + NAME_WORDS + r'(?:\s+id)?\s*[:=]?\s+$|\b' + NAME_WORDS + r's?\b[^:.]{0,20}:[^.]*$|^\s*\$ |orch\.py\b|/pepper-orchestrator:', before, re.I)
+                or re.match(r'[/\\=`"\'-]|[.:][A-Za-z0-9_/\\]', after)
+                or before.endswith(': ') and not re.match(r'\s+[\w`"\']', after)   # a value, not the start of a phrase
+                or value.lower() in ('a', 'an') and not re.match(r'\s+[\w`"\'(<]', after)):  # an article needs a word
+            spans.append(m.span())
+    return spans
+
+
+def without_template(text, template):
+    """Issue text without the plugin's own template: only what a program put into it can be private (#67).
+    A filled `label: {{VALUE}}` line keeps its value; any other line stays whole."""
+    fixed, patterns = set(), []
+    for line in template.splitlines():
+        parts = re.split(r'\{\{[A-Z_]+\}\}', line)
+        if len(parts) == 1:
+            fixed.add(line.strip())
+        elif len(parts) == 2 and re.search(r'\w', parts[0]):
+            patterns.append(re.compile(re.escape(parts[0]) + '(.*)' + re.escape(parts[1])))
+    kept = []
+    for line in text.splitlines():
+        if line.strip() in fixed:
+            continue
+        match = next((m for m in (p.fullmatch(line) for p in patterns) if m), None)
+        kept.append(match.group(1) if match else line)
+    return '\n'.join(kept)
+
+
+def anonymize(text, names, terms, secret_patterns, strict=False):
     home = str(Path.home())
     for value, placeholder in names:
-        text = _pattern(value).sub(placeholder, text)
+        for start, end in reversed(_places(value, text, strict)):
+            text = text[:start] + placeholder + text[end:]
     if len(home) > 1:
         text = text.replace(home, '~')
     text = HOME_PATHS.sub('<home>', text)
@@ -222,7 +267,7 @@ def leaks(text, names, terms, secret_patterns):
     """What still looks private in text: the same checks that anonymize applies."""
     found = []
     for value, _ in names:
-        if _pattern(value).search(text):
+        if _places(value, text):
             found.append(f'name from orch.yaml ({len(value)} characters)')
     if HOME_PATHS.search(text):
         found.append('home-directory path')

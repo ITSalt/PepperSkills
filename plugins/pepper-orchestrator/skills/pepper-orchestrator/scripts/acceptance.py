@@ -34,9 +34,31 @@ def criteria_ids(text):
     return found
 
 
+BLANK = re.compile(r'<[^<>]*>|[-—.…\s]+|(TODO|TBD|pending|placeholder)\s*([.…]*|:.*)', re.I | re.S)  # the word alone or with its note
+STUB = re.compile(
+    r'(TODO|TBD|pending|placeholder)(\s+[^\W\d_]+){1,2}[.…]*'   # up to two more words: "pending CI run"
+    r'|(TODO|TBD)\s+(add|fill|write|define|describe|specify|decide|check|clarify|complete|provide|agree|run|test|verify|'
+    r'implement|finish|update|by)\b.*', re.I | re.S)
+UNFILLED = re.compile(r'\s*(pending|placeholder)\b|.*\b(TODO|TBD)\b|.*<[A-Za-z][^<>]*>', re.I | re.S)
+UNFILLED_HINT = ('a cell with TODO, TBD, <field> or a leading "pending" or "placeholder" is not filled in; '
+                 'quote program text in backticks')
+
+
 def concrete(value):
-    value = value.strip().strip('`')
-    return bool(value) and not re.search(r'<|\b(TODO|TBD|pending|placeholder)\b|^[-—]+$', value, re.I)
+    """False for an empty criterion or one that is only a placeholder. Markup, comparisons and status names inside
+    a real sentence are content: '`<select>` element', 'status becomes `pending/0`', 'TODO items are sorted' (#64)."""
+    value = re.sub(r'^\[AC-\d+\]\s*', '', value.strip())
+    span = re.fullmatch(r'`+([^`]*)`+', value)  # Quoted as a whole: only a bare placeholder is one.
+    if span:
+        value = span.group(1).strip()
+        return bool(value) and not BLANK.fullmatch(value)
+    return bool(value) and not BLANK.fullmatch(value) and not STUB.fullmatch(value)
+
+
+def filled(value):
+    """A result cell (expected, actual, evidence) is stricter than a criterion: outside backticks a leading
+    placeholder word ("pending QA"), TODO or TBD anywhere and a `<field>` mean that it is not filled in yet."""
+    return concrete(value) and not UNFILLED.match(re.sub(r'`[^`]+`', '`', value))
 
 
 def live_table(items):
@@ -75,7 +97,8 @@ def load(root, report, wp, env, sha):
 def validate_live(data, text, verdict='PASS'):
     items = data['criteria']
     if not items or not all(concrete(x) for x in items):
-        raise ValueError('WP needs concrete numbered acceptance criteria in section 3; run verify again')
+        raise ValueError('WP needs concrete numbered acceptance criteria in section 3 (a short phrase that starts with TODO, TBD, '
+                         '"pending" or "placeholder" is not one; quote program text in backticks); run verify again')
     if LIVE not in text:
         raise ValueError('report has no live acceptance table')
     rows = []
@@ -88,10 +111,11 @@ def validate_live(data, text, verdict='PASS'):
     for n, (item, cells) in enumerate(zip(items, rows), 1):
         if len(cells) != 6 or cells[0] != str(n) or cells[1] != item or cells[5] not in ('PASS', 'FAIL', 'WAIT'):
             raise ValueError(f'live criterion {n} needs matching text and a verdict')
-        if verdict == 'PASS' and (cells[5] != 'PASS' or not all(concrete(x) for x in cells[2:5])):
-            raise ValueError(f'live criterion {n} needs matching text, expected/actual/evidence and PASS')
-    if verdict == 'FAIL' and not any(c[5] == 'FAIL' and all(concrete(x) for x in c[2:5]) for c in rows):
-        raise ValueError('FAIL needs an observed failed criterion with concrete evidence; use WAIT for unavailable tools')
+        if verdict == 'PASS' and (cells[5] != 'PASS' or not all(filled(x) for x in cells[2:5])):
+            raise ValueError(f'live criterion {n} needs matching text, expected/actual/evidence and PASS ({UNFILLED_HINT})')
+    if verdict == 'FAIL' and not any(c[5] == 'FAIL' and all(filled(x) for x in c[2:5]) for c in rows):
+        raise ValueError('FAIL needs an observed failed criterion with concrete evidence; use WAIT for unavailable tools '
+                         f'({UNFILLED_HINT})')
 
 
 def finalized(root, wp, env, sha):

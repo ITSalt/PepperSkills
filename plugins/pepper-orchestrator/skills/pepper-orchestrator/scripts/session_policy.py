@@ -214,7 +214,7 @@ def next_round(data, wp, run):
     return len(retired) + (2 if run else 1)
 
 
-def resume_advice(ws, data, wp, run, now):
+def resume_advice(ws, data, wp, run, now, same_round=None):
     """resume the previous executor session only while its prompt cache is warm; otherwise a fresh
     session with a compact brief. Review rounds never resume (one review, one new session)."""
     p = policy(ws.config)
@@ -235,7 +235,7 @@ def resume_advice(ws, data, wp, run, now):
         mode, reason = 'resume', f'the previous round ended {minutes} min ago (<= {limit})'
     else:
         reason = f'the previous round ended {minutes} min ago (> {limit}): its cache is cold'
-    round_number = next_round(data, wp, run)
+    round_number = same_round or next_round(data, wp, run)
     advice = {'mode': mode, 'reason': reason, 'round': round_number,
               'brief_command': orch_command(ws, 'brief', wp, '--round', str(round_number))}
     if mode == 'resume':

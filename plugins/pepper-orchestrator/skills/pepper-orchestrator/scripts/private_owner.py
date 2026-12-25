@@ -339,7 +339,7 @@ class PrivateOwner:
                   'reconcile': {'assignment'}, 'prepare': {'assignment'}, 'prepared': {'assignment'}}[op]
         if set(args) != fields | {'operation'} or any(not isinstance(args[k], str) for k in fields):
             raise OwnerError('operation argument mismatch')
-        if 'wp' in fields and not re.fullmatch(r'WP-[A-Z0-9]+-\d+', args['wp']):
+        if 'wp' in fields and not re.fullmatch(streams.WP_ID, args['wp']):
             raise OwnerError('invalid WP')
         for k in fields & {'assignment', 'signal'}:
             if not re.fullmatch(r'[0-9a-f-]{36}', args[k]):

@@ -37,7 +37,8 @@ SATISFIED = ('MERGED', 'TEST-APPLIED', 'DEPLOYED_TEST', 'VERIFYING', 'VERIFIED_T
 # Header labels of the work package table, per template language.
 WP_LABELS = {
     'paths': ('Allowed paths', 'Разрешённые пути'),
-    'shared': ('Shared paths touched', 'Общие пути, которые трогает пакет'),
+    # The ru template says 'Общие пути' (#75); the long form stays for packages renamed by hand.
+    'shared': ('Shared paths touched', 'Общие пути', 'Общие пути, которые трогает пакет'),
     'resources': ('Resources (locks)', 'Ресурсы (замки)'),
     'depends': ('Depends on', 'Зависит от'),
     'branch': ('Work branch', 'Рабочая ветка'),
@@ -365,6 +366,104 @@ def _overlap_one(a, b):
     if pb == b:
         return glob_match(b, a)
     return pa.startswith(pb) or pb.startswith(pa)
+
+
+def _glob_steps(pattern):
+    """Transitions of a brace-free glob, the same language as glob_regex: {state: [(label, next)]}. A label is a
+    character, 'any', 'name' (any character except the slash) or None (no character). The last state accepts."""
+    steps, state, i = {}, 0, 0
+
+    def add(source, label, target):
+        steps.setdefault(source, []).append((label, target))
+    while i < len(pattern):
+        if pattern.startswith('**/', i):
+            add(state, None, state + 2)
+            add(state, None, state + 1)
+            add(state + 1, 'any', state + 1)
+            add(state + 1, '/', state + 2)
+            state, i = state + 2, i + 3
+            continue
+        if pattern.startswith('**', i):
+            add(state, None, state + 1)
+            add(state, 'any', state)
+            i += 2
+        elif pattern[i] == '*':
+            add(state, None, state + 1)
+            add(state, 'name', state)
+            i += 1
+        else:
+            add(state, 'name' if pattern[i] == '?' else pattern[i], state + 1)
+            i += 1
+        state += 1
+    return steps, state
+
+
+def _one_character(a, b):
+    """True when some character fits both labels."""
+    if 'any' in (a, b) or a == b:
+        return True
+    return a == 'name' and b != '/' or b == 'name' and a != '/'
+
+
+def globs_intersect(a, b):
+    """True exactly when some path matches both globs: `src/*.js` and `src/*.py` do not, `src/*` and `src/*.py` do."""
+    for x in expand_braces(a):
+        for y in expand_braces(b):
+            (left, last_x), (right, last_y) = _glob_steps(x), _glob_steps(y)
+            seen, todo = {(0, 0)}, [(0, 0)]
+            while todo:
+                p, q = todo.pop()
+                if (p, q) == (last_x, last_y):
+                    return True
+                found = [(n, q) for label, n in left.get(p, []) if label is None]
+                found += [(p, n) for label, n in right.get(q, []) if label is None]
+                found += [(n, m) for label, n in left.get(p, []) for other, m in right.get(q, [])
+                          if label is not None and other is not None and _one_character(label, other)]
+                for pair in found:
+                    if pair not in seen:
+                        seen.add(pair)
+                        todo.append(pair)
+    return False
+
+
+def glob_covers(outer, inner):
+    """True exactly when every path of the glob `inner` matches `outer`: `lib/*` covers `lib/*.py`, not the reverse."""
+    machines = [_glob_steps(x) for x in expand_braces(outer)]
+    # One character stands for all that neither glob names.
+    alphabet = {c for text in (outer, inner) for c in text} | {'/', '\0'}
+
+    def move(states, char):
+        return {(m, n) for m, s in states for label, n in machines[m][0].get(s, [])
+                if label is not None and _one_character(label, char)}
+
+    def closure(states):
+        found, todo = set(states), list(states)
+        while todo:
+            m, s = todo.pop()
+            for label, n in machines[m][0].get(s, []):
+                if label is None and (m, n) not in found:
+                    found.add((m, n))
+                    todo.append((m, n))
+        return frozenset(found)
+    first = closure({(m, 0) for m in range(len(machines))})
+    for x in expand_braces(inner):
+        steps, last = _glob_steps(x)
+        seen, todo = {(0, first)}, [(0, first)]
+        while todo:
+            p, states = todo.pop()
+            if p == last and not any(s == machines[m][1] for m, s in states):
+                return False
+            found = []
+            for label, n in steps.get(p, []):
+                if label is None:
+                    found.append((n, states))
+                else:
+                    found += [(n, closure(move(states, c))) for c in alphabet if _one_character(label, c)]
+            for pair in found:
+                if pair not in seen:
+                    seen.add(pair)
+                    todo.append(pair)
+    return True
 
 
 def covered(pattern, shared):

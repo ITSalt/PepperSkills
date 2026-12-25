@@ -1,5 +1,16 @@
 # Changelog
 
+## Pepper Orchestrator 0.22.1 — 2026-12-25, public preview
+
+Fixes of reported defects; each has a regression test (`regression_selftest.py`).
+
+- **Launched workers.** A finished `claude -p` worker started by a Claude Code coordinator is read from its result and exit file, so it no longer blocks the next launch of the module (#72). After `answer <WP>`, `next --json` offers `continue_answered` and `autonomy launch --revision-file` continues the worker with exactly that answer; the round does not change (#73). A prepared worktree gets the files listed in `.worktreeinclude` that Git ignores in both places, as with `claude -w`: never over an existing file, never through a symlink, never in a review clone (#76).
+- **Locks.** `lock acquire` removes a package only from the queue places that the lock satisfies; a queue row names the requested path when it differs (`WP-A-02 (src/x.py)`); `--out-of-order --note "<why>"` grants a free lock before its queue (#65). The Russian package row «Общие пути» is read, so its locks are taken at dispatch (#75).
+- **Delivery.** `deploy_test`, `rollback_test`, `backup_prod` and `rollback_prod` get `ORCH_ENV`, `ORCH_SHA` and `ORCH_WP`; for a rollback `ORCH_SHA` is the previous revision (#74).
+- **Cleanup and closing.** `worktrees --prune` and stale review clones use the recorded end of a run; an unobservable process is still kept (#78). `close` accepts a note before the colon of the completion condition and a list after it, and `report --apply` works in a closed program (#77).
+- **Review and reports.** The escalation restart repeats the dispatch flags and the package worktree and changes only the model (#66). A module ID that is an ordinary short word ("an") no longer blocks `report --apply` (#67). Acceptance criteria may contain markup, comparisons and words such as "pending"; only a criterion that is a placeholder as a whole is refused. A result cell stays stricter and `verify finalize` says why it is not filled in (#64).
+- **Routing.** A refused `dispatch` lists the reasons of that package only (#53). The remaining places read complete package IDs such as `WP-AREA-01-01` (#48). `claude_tmux` has direct tests (#44).
+
 ## Pepper Orchestrator 0.22.0 — 2026-12-18, public preview
 
 - **Batch delivery.** `deliver --apply --batch WP1,WP2,... --decision D-n` (`--check --batch` first), only by an owner decision: every package passes its own gates, merges go in the queue order and the first failure stops the batch, G5 does not wait for the previous member's verification inside the batch, the stand is deployed once on the last merge, the composition goes to `release/batch-<date>-<n>.md`, and each package is still verified on its own.

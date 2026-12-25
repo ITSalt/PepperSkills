@@ -83,7 +83,7 @@ repos: []
 #    merge_method: merge              # merge | squash | rebase: the repository's own method (deliver; never --admin)
 #    delete_branch: true              # deliver deletes the merged PR branch
 #    deploy_test_mode: command           # command | workflow | automatic | owner; inferred only when unambiguous
-#    deploy_test: ./scripts/deploy.sh --target test   # non-interactive; only when a merge does not deploy the stand
+#    deploy_test: ./scripts/deploy.sh --target test   # non-interactive; only when a merge does not deploy the stand; env ORCH_ENV, ORCH_SHA, ORCH_WP
 #    rollback_test: "./scripts/deploy.sh --target test --ref {previous_sha}"   # optional; run on a stand failure
 #    run_timeout: 1800                # seconds to wait for a deploy run or promote checks (deliver, release)
 #    promote: pr                      # pr | ff: a PR integration -> prod merged with --merge, or a fast-forward push
@@ -103,7 +103,7 @@ repos: []
 # (alternatives); `[` and `]` are literal.
 # worktree_setup: commands a session runs in its new worktree - dependency installs and code generation
 # only. Never copy .env files, secret/key/cert directories or .claude/ there: list the gitignored files
-# in `.worktreeinclude` in the repository root (Claude Code copies them into every new worktree), and
+# in `.worktreeinclude` in the repository root (Claude Code and `autonomy launch` copy them into every new worktree), and
 # on macOS and Linux `.claude/settings.local.json` is read from the main checkout by every worktree
 # (not on Windows: the session rules always come from the generated --settings file).
 # resources: a name is held by a package from dispatch until merge or verification (mode package);

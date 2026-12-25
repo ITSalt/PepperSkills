@@ -666,7 +666,7 @@ def test_streams_edges(tmp):
     done = run(home, 'merge', 'done', 'WP-ADMIN-UI-01').stdout
     assert 'WP-WEB-01 (waits for mono:backend/migrations/**)' in done, done
     lock = json.loads(run(home, 'lock', 'list', '--json').stdout)[0]
-    assert lock['holder'] == '—' and lock['waiting'] == 'WP-WEB-01', lock
+    assert lock['holder'] == '—' and lock['waiting'] == 'WP-WEB-01 (backend/migrations/0002_fees.sql)', lock
     run(home, 'set', 'WP-ADMIN-UI-01', 'status', 'MERGED', '--evidence', 'merge verified')
     run(home, 'new-wp', 'admin-ui', 'refunds')
     refunds = ws / 'work-packages/WP-ADMIN-UI-02-refunds.md'
@@ -675,7 +675,7 @@ def test_streams_edges(tmp):
     assert 'WP-WEB-01 is first in its queue' in run(home, 'dispatch', 'WP-ADMIN-UI-02', ok=False).stderr
     assert run(home, 'dispatch', 'WP-WEB-01').returncode == 0
     held = {l['lock']: (l['holder'], l['waiting']) for l in json.loads(run(home, 'lock', 'list', '--json').stdout)}
-    assert held == {'mono:backend/migrations/**': ('—', 'WP-ADMIN-UI-02'),
+    assert held == {'mono:backend/migrations/**': ('—', 'WP-ADMIN-UI-02 (backend/migrations/**)'),
                     'mono:backend/migrations/0002_fees.sql': ('WP-WEB-01', '—')}, held
     # WP-WEB-01 left the queue when it got its lock; after its release WP-ADMIN-UI-02 goes next.
     run(home, 'lock', 'release', 'backend/migrations/0002_fees.sql', '--wp', 'WP-WEB-01')
@@ -1041,7 +1041,7 @@ def test_review(tmp):
     third = json.loads(run(home, 'review-start', 'WP-APP-01', '--since', second['sha'], '--round', '3',
                            '--json').stdout)
     esc = [w for w in third['warnings'] if w.startswith('round 3:')]
-    assert esc and f'cd {mono} && claude --resume rv-app --model opus' in esc[0], third['warnings']
+    assert esc and 'claude --resume rv-app --permission-mode auto --settings ' in esc[0] and ' --model opus --name rv-app' in esc[0], third['warnings']
     assert 'if the same REVISE items are still open' in esc[0], esc  # 0.9.1 (#21): conditional before reading
 
     def escalations():
