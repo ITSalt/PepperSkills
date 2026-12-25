@@ -549,10 +549,10 @@ class WorkspaceTests(unittest.TestCase):
         for text in ('{"module": "an"}', 'module: an', "session 'an'"):
             self.assertTrue(plugin_report.leaks(text, names, [], []), text)
         for text in ('Actual module: an, status: failed', 'Run orch.py new-wp an orders', 'the module an stopped', 'модуль an упал',
-                     'modules: an; b', '$ tool an', 'in (module: an)', 'Actual module: an (failed)', '**Module:** an (failed)', '- *module* an stopped', 'Affected modules: **an** and **billing**', 'modules: an and billing', 'the **an** area', 'module id: an failed', 'module: an "failed"', 'Actual: an [x]', 'an, then b', 'stopped at an.'):
+                     'modules: an; b', '$ tool an', 'in (module: an)', 'Actual module: an (failed)', '**Module:** an (failed)', '- *module* an stopped', 'Affected modules: **an** and **billing**', 'modules: an and billing', 'modules: billing, core and an, then', 'the **an** area', 'module id: an failed', 'module: an "failed"', 'Actual: an [x]', 'an, then b', 'stopped at an.'):
             self.assertTrue(plugin_report.leaks(text, names, [], []), text)
             self.assertEqual(plugin_report.leaks(plugin_report.anonymize(text, names, [], []), names, [], []), [], text)
-        for text in ('an error of the module', 'Expected: an explicit answer', 'it is an open question.', 'an `x` value', 'Saving shows an **error** instead.', 'it is an _open_ question', 'Actual: an "x" value'):
+        for text in ('an error of the module', 'Expected: an explicit answer', 'it is an open question.', 'an `x` value', 'Saving shows an **error** instead.', 'it is an _open_ question', 'Module: billing reported an error', 'Actual: an "x" value'):
             self.assertEqual(plugin_report.anonymize(text, names, [], []), text)
         for word in ('ai', 'id', 'go'):  # Not function words: private in prose too.
             self.assertTrue(plugin_report.leaks(f'orch.py new-wp {word} orders', [(word, '<m>')], [], []), word)

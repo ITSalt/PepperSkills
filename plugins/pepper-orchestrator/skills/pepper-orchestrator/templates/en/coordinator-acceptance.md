@@ -1,8 +1,8 @@
 # Coordinator acceptance — {{WP}} (PR {{PR}}, `{{SHA}}` -> `{{BASE}}`) — {{DATE}}
 
-Round {{ROUND}}. Diff: {{STAT}} ({{FILES}} files). Class: {{CLASS}}, allowed by {{DECISION}}.
+Round {{ROUND}} (review {{LIMIT}}). Diff: {{STAT}} ({{FILES}} files). Class: {{CLASS}}, allowed by {{DECISION}}.
 
-**Decision: `<ACCEPTED | REVISE> {{WP}}`** — <one line: why>. REVISE only with a blocker of this PR.
+**Decision: `<ACCEPTED | REVISE> {{WP}}`** — <one line: why>.
 
 ## Commands (exit codes)
 

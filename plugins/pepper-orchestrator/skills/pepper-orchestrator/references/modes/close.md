@@ -35,7 +35,7 @@ or a one-line result.
    those, and the evidence must be concrete: the output of `list_pull_requests head=<branch>
    state=open` from the session's GitHub tools, or PR URLs with their state (closed/merged) from
    the owner. The evidence is written to the journal and the closeout. The check also lists the
-   module sessions the owner can close, the **backlog candidates** (non-blockers of review reports,
+   module sessions the owner can close, the **backlog candidates** (open rows of `review-backlog.md`, non-blockers of older review reports,
    assumptions A-n marked "revisit", open owner revision items; `close --apply` carries them to
    `backlog.md`) and the cleanup candidates (`orch.py worktrees --prune`
    lists the worktrees of merged packages that can go; `--prune --apply` removes them with

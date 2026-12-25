@@ -2,7 +2,7 @@ Read [local continuation](local-continuation.md) first for ordinary local Codex.
 It governs init choices, permission inheritance, automatic executor creation,
 research lifecycle and actionable responses. Private owner is an explicit alternative.
 
-# Codex CLI adapter and common runtime (0.22.1 preview)
+# Codex CLI adapter and common runtime (0.23.0 preview)
 
 For explicit private-STDIO owner launch on Linux/macOS, follow
 [private owner setup and recovery](private-owner.md) ([Русский](private-owner.ru.md)).
@@ -65,8 +65,9 @@ models; native Codex roles keep the model the owner configured in their role fil
   the exact contract/head/base to the chosen independent reviewer. For automatic
   routing use `autonomy review` as documented in [local continuation](local-continuation.md). Use a disposable review clone
   for tests that write; never the implementer's active worktree. Collect evidence
-  in the report. Record ACCEPTED only after verification; REVISE gives concrete
-  findings to the same module session through queue. Review only the revision diff
+  in the report. The reviewer rates findings by [severity.md](severity.md);
+  `review-finish` applies the policy and the round limit and gives ACCEPTED or REVISE.
+  Send the `-revise-rN.md` page to the same module session through queue. Review only the revision diff
   plus unresolved findings on resubmission. After repeated failure ask the owner
   to select a stronger Codex model unless `codex.models.escalate` is explicit.
 - `verify`: `verify WP --env test|prod` verifies deploy/served SHA/commands without
@@ -74,8 +75,9 @@ models; native Codex roles keep the model the owner configured in their role fil
   required browser/MCP/skills. Automatic PASS remains VERIFYING until `verify finalize`; WAIT keeps status; failures create BUG IDs and owner
   items as needed. Acquire stand/port/migration-application locks on demand.
 - `deliver` / `release`: use the shared trusted-delivery CLI and gates, following
-  [delivery safety](delivery-safety.md). Merge/stand/prod/prod_migrations default to owner
-  and require explicit owner decisions. Only the coordinator invokes these commands;
+  [delivery safety](delivery-safety.md). Merge/stand/prod/prod_migrations follow the settings the
+  owner confirmed at init (default: the orchestrator); without a `delivery` block they stay with the owner, and
+  handing one over needs an explicit owner decision. Only the coordinator invokes these commands;
   native roles and module sessions never deliver. A pending live scenario blocks the
   next merge and PROD. Use the explicit launch profile and the delivery commands for every delegated action. A permission refusal becomes an owner item.
 - `resume`: read all state and decisions, lint, inspect registered sessions with

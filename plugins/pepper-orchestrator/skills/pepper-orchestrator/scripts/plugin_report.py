@@ -220,7 +220,7 @@ def _places(value, text, strict=False):
         before = re.sub(r'[*_~]', '', text[text.rfind('\n', 0, m.start()) + 1:m.start()])
         after = re.sub(r'[*_~]', '', text[m.end():].split('\n', 1)[0])
         emphasized = re.search(r'[*_~]$', text[:m.start()]) and re.match(r'[*_~]', text[m.end():])
-        if (emphasized or re.search(r'[/\\=`"\':-]$|\b' + NAME_WORDS + r'(?:\s+id)?\s*[:=]?\s+$|\b' + NAME_WORDS + r's?\b[^:.]{0,20}:[^.]*$|^\s*\$ |orch\.py\b|/pepper-orchestrator:', before, re.I)
+        if (emphasized or re.search(r'[/\\=`"\':-]$|\b' + NAME_WORDS + r'(?:\s+id)?\s*[:=]?\s+$|\b' + NAME_WORDS + r's?\b[^:.]{0,20}:\s*(?:[\w./`-]+(?:\s*[,&]\s*|\s+(?:and|or|и|или)\s+))*$|^\s*\$ |orch\.py\b|/pepper-orchestrator:', before, re.I)
                 or re.match(r'[/\\=`"\'-]|[.:][A-Za-z0-9_/\\]', after)
                 or before.endswith(': ') and not re.match(r'\s+[\w`"\']', after)   # a value, not the start of a phrase
                 or value.lower() in ('a', 'an') and not re.match(r'\s+[\w`"\'(<]', after)):  # an article needs a word

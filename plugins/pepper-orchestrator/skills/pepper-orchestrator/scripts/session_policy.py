@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import time
 
+import review_policy
 import streams
 
 POLICY_DEFAULTS = {
@@ -415,9 +416,12 @@ def brief_text(ws, wp, round_number, head, findings):
              f'- **Branch:** `{meta.get("branch") or "—"}`', f'- **PR:** {row["pr"] or "—"}',
              f'- **Last submitted head:** `{head or "unknown"}`']
     lines += ['', '## Findings to address', '']
-    if findings:
-        lines.append(f'From `{findings}`: fix every finding marked `blocker`; leave `non-blocker` items for the '
-                     'backlog unless the package says otherwise.')
+    if findings and re.search(r'-revise-r\d+\.md$', findings):
+        lines.append(f'From `{findings}`: fix every finding of "Fix these findings"; do not touch the ones of '
+                     '"Not required", they are in the review backlog.')
+    elif findings:
+        lines.append(f'From `{findings}`: fix every finding of the section to fix (older reports: marked `blocker`); '
+                     'leave the others for the backlog.')
     else:
         lines.append('No review report found: ask the coordinator for the findings before changing code.')
     files = changed_files(module, head) if head else None
@@ -447,7 +451,8 @@ def cmd_brief(args):
             found = streams.git(module.repo.local, 'rev-parse', '--verify', 'origin/' + meta['branch'])
             head = found.stdout.strip() if found.returncode == 0 else None
     reports = review_reports(ws, args.wp)
-    findings = args.findings or (str(reports[-1].relative_to(ws.root)) if reports else None)
+    findings = args.findings or review_policy.revision_file(ws, args.wp) or (
+        str(reports[-1].relative_to(ws.root)) if reports else None)
     text = brief_text(ws, args.wp, args.round, head, findings)
     path = ws.root / 'reports' / f'{args.wp.lower()}-brief-r{args.round}.md'
     with state_io.transaction(ws.root):

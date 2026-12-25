@@ -2,13 +2,14 @@
 
 Applies to local Codex CLI and Claude Code. The coordinator alone writes program
 state and invokes delivery. Module sessions and native review/verification roles
-never merge, deploy, change permissions or write to databases. All delivery levels
-default to `owner`. Existing native sandbox/approval policy remains in force; a
+never merge, deploy, change permissions or write to databases. Since 0.23.0 `init`
+gives all four levels to the orchestrator unless the owner keeps some, and records the owner's answer as D-1;
+without a `delivery` block every level stays with the owner. Existing native sandbox/approval policy remains in force; a
 refusal is an owner item, not a reason to bypass the policy. Production MCP stays disabled.
 
 ## Delegation and preflight
 
-Record the owner's actual decision D-n, then use `delivery set merge|stand|prod|prod_migrations
+To hand over another level, record the owner's actual decision D-n, then use `delivery set merge|stand|prod|prod_migrations
 orchestrator --decision D-n`. Changing clients revokes all four levels, journals
 the old configuration and requires fresh explicit delegation. `hold` stops new
 operations. Settings are regenerated for the active client; no running session

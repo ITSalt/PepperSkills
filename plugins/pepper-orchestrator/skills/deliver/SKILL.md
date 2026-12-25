@@ -1,6 +1,6 @@
 ---
 name: deliver
-description: Trusted delivery of an accepted package - gates by facts, merge, stand, verification (only when the owner handed it over)
+description: Trusted delivery of an accepted package - gates by facts, merge, stand, verification (for the levels the orchestrator holds, see delivery show)
 argument-hint: <WP id> | --check <WP id>
 disable-model-invocation: true
 ---

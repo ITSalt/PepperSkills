@@ -94,7 +94,9 @@ def load(root, report, wp, env, sha):
     return data, text
 
 
-def validate_live(data, text, verdict='PASS'):
+def validate_live(data, text, verdict='PASS', deferred=None):
+    """deferred: {F-n: criterion id} of review findings in the backlog; such a criterion may stand as
+    `DEFERRED F-n` in a PASS report (0.23.0): what is left is recorded, not hidden."""
     items = data['criteria']
     if not items or not all(concrete(x) for x in items):
         raise ValueError('WP needs concrete numbered acceptance criteria in section 3 (a short phrase that starts with TODO, TBD, '
@@ -109,8 +111,14 @@ def validate_live(data, text, verdict='PASS'):
     if len(rows) != len(items):
         raise ValueError('record every acceptance criterion exactly once')
     for n, (item, cells) in enumerate(zip(items, rows), 1):
-        if len(cells) != 6 or cells[0] != str(n) or cells[1] != item or cells[5] not in ('PASS', 'FAIL', 'WAIT'):
+        if len(cells) != 6 or cells[0] != str(n) or cells[1] != item or not (
+                cells[5] in ('PASS', 'FAIL', 'WAIT') or re.fullmatch(r'DEFERRED F-\d+', cells[5])):
             raise ValueError(f'live criterion {n} needs matching text and a verdict')
+        if cells[5].startswith('DEFERRED '):
+            name = re.match(r'\[(AC-\d+)\]', item)
+            if (deferred or {}).get(cells[5][9:]) != (name.group(1) if name else f'#{n}'):
+                raise ValueError(f'live criterion {n}: {cells[5][9:]} is not a deferred finding of this criterion')
+            continue
         if verdict == 'PASS' and (cells[5] != 'PASS' or not all(filled(x) for x in cells[2:5])):
             raise ValueError(f'live criterion {n} needs matching text, expected/actual/evidence and PASS ({UNFILLED_HINT})')
     if verdict == 'FAIL' and not any(c[5] == 'FAIL' and all(filled(x) for x in c[2:5]) for c in rows):

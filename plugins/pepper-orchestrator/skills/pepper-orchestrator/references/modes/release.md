@@ -7,11 +7,13 @@ Production by the orchestrator: a batch of packages verified on the stand goes t
 sheet, through gates by facts, only when the owner handed `prod` over by a decision. Arguments:
 `--plan`, `--check [<sheet>]` or `--apply [<sheet>]` (default: the newest sheet not on prod yet).
 
-## Handing production over (once per program)
+## Who releases
 
-By default the owner releases; the sheet (`orch.py release --plan`) is useful to the owner as it is.
-Production needs `merge` and `stand` handed over first (`deliver` mode). Ask with `decide` (P-n,
-owner format), best after two clean batches on the stand:
+`orch.py delivery show` tells it. In a program created since 0.23.0 the orchestrator releases by default,
+database migrations included, as the owner confirmed at init (D-1); do not ask again. In a program without a
+`delivery` block, or where the owner kept `prod`, the owner releases; the sheet (`orch.py release --plan`) is
+useful to them as it is. To hand production over there, `merge` and `stand` come first (`deliver` mode). Ask
+with `decide` (P-n, owner format), best after two clean batches on the stand:
 
 > Should the orchestrator release to production for you? (a) yes, in batches by a release sheet:
 > it promotes the exact SHA that passed the stand, waits for the prod deploy, verifies it and stops
@@ -49,7 +51,9 @@ command), `promote: pr | ff` and for `ff` a clean `release_clone`.
    are compared, so a hand-resolved promote merge or a revert on prod is red with the recovery step:
    revert the same change on the integration branch through a package, or bring prod back); a
    clean `release_clone` for `ff`; P2 every package of the sheet is `VERIFIED_TEST`;
-   P3 no open defect of severity blocker, critical or high in `bugs/`; P4 migrations: with
+   P3 no open defect of severity blocker, critical or high in `bugs/`, and no open critical or high finding
+   in `review-backlog.md` that a package of the sheet caused (fix it: `findings wave`; or the owner lets it
+   stay: `findings set RB-n --waive-prod D-n`); medium and low ones are listed in the sheet; P4 migrations: with
    `prod_migrations: owner` an owner item `R-n` (once) and stop; with `orchestrator` the review
    report of each package says `migrations: safe, reversible` and `backup_prod` is set; P5 inside
    the release window and under the daily limit (releases in the ledger); P6 `prod: orchestrator`

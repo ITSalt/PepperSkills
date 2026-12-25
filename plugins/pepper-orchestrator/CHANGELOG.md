@@ -1,5 +1,16 @@
 # Changelog
 
+## Pepper Orchestrator 0.23.0 — 2026-12-25, public preview
+
+- **Rated findings.** Reviewers rate every finding by impact, likelihood (with its basis: logs or reasoning) and origin (`pr`, `base`, `unrelated`) on the scale of `references/severity.md`, in a ` ```json findings ` block. `review-finish` refuses an incomplete block or a criterion without a result and computes the decision; the reviewer's own verdict is advice. `--reclassify F-1=medium/low --reason "..."` corrects a rating and keeps both.
+- **Review policy.** `review_policy` in `orch.yaml`: critical and high findings of the PR are always fixed, medium and low ones only at likelihood `very_high` (`fix_if_likely`); the others go to the backlog or to the owner (`deferred`). Other values need an owner decision (`review-policy set NAME=VALUE --decision D-n`).
+- **Round limit.** At most `max_rounds` (3) reviews of a package, counted in `orchestration/reviews.json`, not by the agent. `review-start` refuses the next one, `set <WP> status REVISE` from REVIEW is refused and `accept` needs a finished round at that SHA. A crashed reviewer costs no round; a lost ledger, a status set back by hand or an extra commit after a base merge gives none. After the last round the rest goes to the backlog and the package is accepted, or (`on_limit: ask`) waits for `review-decide --fix|--defer`. `review-confirm` accepts a head that only merges the base or regenerates files.
+- **Findings backlog.** `review-backlog.md` with `findings list|set|wave`; `wave` makes a fix package. Gate P3 blocks production while a package of the sheet has an open critical or high finding; `--waive-prod D-n` is the owner's exception. Where a merge deploys production (`base_deploys: prod`), `deliver` checks the same findings and needs the `prod` level; a package with migrations is left to the owner there. A deferred criterion gets `DEFERRED F-n` in `verify finalize`.
+- **Confirmed setup (#47).** `init --show-settings` prints every setting with its default; `init` refuses without `--confirm-setup "<the owner's answer>"` and records decision D-1. `--confirm-setup` now takes the answer as its value; only a plain yes to the final table counts (changes are flags, a condition or a question is asked again), and D-1 grants only the levels it names.
+- **Delivery defaults.** New programs give merge, stand, production and production migrations to the orchestrator after that confirmation (`--delivery LEVEL=owner` keeps a level). Programs without a `delivery` block keep the owner on every level. A missing stand transport is a warning until the first package of the module is accepted.
+- **Windows.** State transactions treat a path with the long-path prefix (`\\?\`) as the same file; two parallel edits could fail with "no transaction".
+- The escalation model is offered before the last rework (it was round 3, which would never be reworked).
+
 ## Pepper Orchestrator 0.22.1 — 2026-12-25, public preview
 
 Fixes of reported defects; each has a regression test (`regression_selftest.py`).

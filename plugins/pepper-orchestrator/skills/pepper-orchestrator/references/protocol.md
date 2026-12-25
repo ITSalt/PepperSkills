@@ -82,7 +82,7 @@ row and writes the journal line in one step.
   --worktree DIR --wp WP` merges the fragments in one commit under the ledger locks held by WP.
 - **Generated files (0.21.0).** Paths in `generated: [{paths, command}]` keep their declarations
   and locks; the review clone regenerates them with the command and requires no difference.
-  Regeneration makes a new head: a new review round and a new `accept`.
+  Regeneration makes a new head: `review-confirm` accepts it when nothing else changed.
 - **Paths (0.21.0).** `orch.py scope add <WP> <path> --decision D-n` widens a package after
   checking active packages that cover the path (a shared path still needs its lock). A
   conditional path may be changed only to fix a test that failed because of the package.

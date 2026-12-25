@@ -15,6 +15,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import orch  # noqa: E402
 import acceptance  # noqa: E402
+import review_policy  # noqa: E402
+import runtime_selftest  # noqa: E402
 import safe_edit  # noqa: E402
 
 ORCH = [sys.executable, str(HERE / 'orch.py')]
@@ -33,7 +35,14 @@ GIT_ENV = {
 def run(cwd, *args, ok=True, extra_env=None):
     env = {**os.environ, **GIT_ENV, 'PYTHONDONTWRITEBYTECODE': '1', **(extra_env or {})}
     env.pop('ORCH_WORKSPACE', None)
+    if args and args[0] == 'init' and '--confirm-setup' not in args:
+        args += ('--confirm-setup', 'Yes', '--delivery', 'all=owner')
+        args += () if '--workspace-push' in args else ('--workspace-push', 'orchestrator' if 'cloud' in args else 'owner')
+        args += () if '--continuation' in args or 'cloud' in args else ('--continuation', 'manual')
     result = subprocess.run([*ORCH, *args], cwd=cwd, env=env, encoding='utf-8', errors='replace', capture_output=True)
+    if args and args[0] == 'init' and result.returncode == 0:
+        root = next(line[11:] for line in result.stdout.splitlines() if line.startswith('workspace: '))
+        runtime_selftest.legacy_program(Path(cwd) / root)
     if args and args[0] == 'new-wp' and result.returncode == 0:
         for wpfile in Path(cwd).glob('features/*/work-packages/WP-*.md'):
             text = wpfile.read_text(encoding='utf-8')
@@ -66,6 +75,17 @@ def run(cwd, *args, ok=True, extra_env=None):
     if not ok and not result.returncode:
         raise AssertionError(f'orch {args} should have failed')
     return result
+
+
+def accept(home, wp, sha, report):
+    """Accept a report written by the fixture: its finished review round is recorded as review-finish does."""
+    ws = orch.Workspace(next(Path(home).glob('**/orch.yaml')).parent)
+    data = review_policy.load(ws)
+    entry = data.setdefault(wp, review_policy.new_entry())
+    entry['rounds'].append({'number': len(entry['rounds']) + 1, 'kind': 'review', 'sha': sha, 'report': report,
+                            'state': 'finished', 'verdict': 'ACCEPTED', 'counted': False})
+    review_policy.save(ws, data)
+    return run(home, 'accept', wp, sha, '--report', report)
 
 
 def git(cwd, *args):
@@ -1017,43 +1037,48 @@ def test_review(tmp):
     (wt / 'apps/app/src/local.tsx').write_text('local only\n', encoding='utf-8')
     git(wt, 'add', '-A')
     git(wt, 'commit', '-qm', 'not pushed')
-    local = json.loads(run(home, 'review-start', 'WP-APP-01', '--round', '9', '--json').stdout)
+    assert 'this is round 1, not 9' in run(home, 'review-start', 'WP-APP-01', '--round', '9', ok=False).stderr
+    local = json.loads(run(home, 'review-start', 'WP-APP-01', '--json').stdout)
+    assert local['report'] == result['report'], 'an unfinished round goes on under its number and report'
     assert local['sha'] == result['sha'] and 'differs from origin/feature/wp-app-01-checkout' in local['warnings'][0]
     git(wt, 'reset', '-q', '--hard', 'HEAD~1')
     # L2: a failing fetch stops the review unless --no-fetch.
     git(mono, 'remote', 'set-url', 'origin', str(tmp / 'review/missing.git'))
-    assert 'git fetch origin failed' in run(home, 'review-start', 'WP-APP-01', '--round', '8', ok=False).stderr
-    assert run(home, 'review-start', 'WP-APP-01', '--round', '8', '--no-fetch').returncode == 0
+    assert 'git fetch origin failed' in run(home, 'review-start', 'WP-APP-01', ok=False).stderr
+    assert run(home, 'review-start', 'WP-APP-01', '--no-fetch').returncode == 0
     git(mono, 'remote', 'set-url', 'origin', str(tmp / 'review/mono.git'))
     # Resubmission: the revision diff command, a second report without clobbering the first.
     old_sha = result['sha']
+    answer = tmp / 'review/result.md'
+
+    def finish(sha, number, status=None):
+        finding = {'id': 'F-1', 'title': 'Totals are wrong', 'file': 'apps/app/src/page.tsx:1', 'severity': 'high',
+                   'scenario': 'two items in the cart, the total shows one', 'likelihood': 'very_high',
+                   'basis': 'reasoning: the ordinary path', 'origin': 'pr', **({'status': status} if status else {})}
+        answer.write_text('REVISE totals are wrong\n\n- AC-1: not checked\n\n```json findings\n' + json.dumps([finding]) + '\n```\n', encoding='utf-8')
+        return run(home, 'review-finish', 'WP-APP-01', '--sha', sha, '--from', str(answer)).stdout
+    assert 'cannot be set' not in run(home, 'set', 'WP-APP-01', 'status', 'REVISE', ok=False).stderr  # only review-finish
+    assert 'round 1 REVISE' in finish(old_sha, 1)
     (wt / 'apps/app/src/page.tsx').write_text('fixed\n', encoding='utf-8')
     git(wt, 'commit', '-qam', 'resubmission 1')
     git(wt, 'push', '-q', 'origin', 'feature/wp-app-01-checkout')
-    run(home, 'review-start', 'WP-APP-01', ok=False)  # same-day report exists: needs --round
-    second = json.loads(run(home, 'review-start', 'WP-APP-01', '--since', old_sha, '--round', '2',
-                            '--json').stdout)
+    second = json.loads(run(home, 'review-start', 'WP-APP-01', '--since', old_sha, '--json').stdout)
     assert second['report'].endswith('-r2.md') and f'diff {old_sha}' in second['revision_diff']
-    # L1: after a rebase the revision diff is a range-diff over base..old and base..new.
-    git(wt, 'fetch', '-q', 'origin')
-    git(wt, 'rebase', '-q', '-X', 'theirs', 'origin/main')
-    git(wt, 'push', '-q', '-f', 'origin', 'feature/wp-app-01-checkout')
-    third = json.loads(run(home, 'review-start', 'WP-APP-01', '--since', second['sha'], '--round', '3',
-                           '--json').stdout)
-    esc = [w for w in third['warnings'] if w.startswith('round 3:')]
-    assert esc and 'claude --resume rv-app --permission-mode auto --settings ' in esc[0] and ' --model opus --name rv-app' in esc[0], third['warnings']
+    esc = [w for w in second['warnings'] if w.startswith('round 2:')]
+    assert esc and 'claude --resume rv-app --permission-mode auto --settings ' in esc[0] and ' --model opus --name rv-app' in esc[0], second['warnings']
     assert 'if the same REVISE items are still open' in esc[0], esc  # 0.9.1 (#21): conditional before reading
 
     def escalations():
         return [q for q in json.loads(run(home, 'queue', '--json').stdout) if 'restart the module session' in q['text']]
     assert escalations() == [], 'no owner item before the round is reviewed'
-    assert 'if the same REVISE items are still open' in Path(third['report']).read_text(encoding='utf-8')
-    run(home, 'set', 'WP-APP-01', 'status', 'REVISE', '--evidence', 'round 3: items 2 and 3 again')
-    assert len(escalations()) == 1 and 'round 3: third or later revision round' in escalations()[0]['text']
-    again = json.loads(run(home, 'review-start', 'WP-APP-01', '--since', third['sha'], '--round', '4', '--json').stdout)
-    assert any(w.startswith('round 4:') for w in again['warnings']), 'the hint is printed every round'
-    run(home, 'set', 'WP-APP-01', 'status', 'REVISE')
-    assert len(escalations()) == 1, escalations()
+    assert 'if the same REVISE items are still open' in Path(second['report']).read_text(encoding='utf-8')
+    assert 'round 2 REVISE' in finish(second['sha'], 2, 'open')
+    assert len(escalations()) == 1 and 'round 2: another revision round' in escalations()[0]['text']
+    # L1: after a rebase the revision diff is a range-diff over base..old and base..new.
+    git(wt, 'fetch', '-q', 'origin')
+    git(wt, 'rebase', '-q', '-X', 'theirs', 'origin/main')
+    git(wt, 'push', '-q', '-f', 'origin', 'feature/wp-app-01-checkout')
+    third = json.loads(run(home, 'review-start', 'WP-APP-01', '--since', second['sha'], '--json').stdout)
     command = third['revision_diff']
     assert f'range-diff origin/main..{second["sha"]} origin/main..{third["sha"]}' in command, command
     rd = subprocess.run(command.split()[:1] + command.split()[1:], capture_output=True, encoding='utf-8', errors='replace')
@@ -2138,7 +2163,7 @@ def test_deliver_batch(tmp):
     (ws / 'reports').mkdir(exist_ok=True)
     for wp in ('WP-APP-01', 'WP-APP-02', 'WP-APP-04'):
         (ws / f'reports/{wp.lower()}-review.md').write_text('# Review\n\nAccepted.\n', encoding='utf-8')
-        run(home, 'accept', wp, head, '--report', f'reports/{wp.lower()}-review.md')
+        accept(home, wp, head, f'reports/{wp.lower()}-review.md')
     for wp in ('WP-APP-01', 'WP-APP-02'):
         run(home, 'merge', 'add', wp)
     run(home, 'decide', 'D', 'The orchestrator merges accepted packages')
@@ -2332,23 +2357,25 @@ def test_review_quality(tmp):
     refused = run(home, 'accept', 'WP-APP-01', head, '--report', str(report), ok=False).stderr
     assert 'is not filled' in refused, refused
     result = tmp / 'quality/result-r1.md'
-    result.write_text('REVISE - the merge with main conflicts\n\n## REVISE items (blockers)\n\n'
-                      '1. `apps/app/x.txt:1` -> conflict with main -> AC-1; blocker class: regression\n', encoding='utf-8')
-    wrong = run(home, 'review-finish', 'WP-APP-01', '--round', '1', '--sha', git(mono, 'rev-parse', 'HEAD').strip(),
+    conflict = {'id': 'F-1', 'title': 'conflict with main', 'file': 'apps/app/x.txt:1', 'severity': 'high',
+                'scenario': 'merging main stops at x.txt', 'likelihood': 'very_high', 'origin': 'pr', 'class': 'regression',
+                'basis': 'reasoning: main has the change already', 'criterion': 'AC-1'}
+
+    def block(*findings):
+        return '\n```json findings\n' + json.dumps(findings) + '\n```\n'
+    result.write_text('REVISE - the merge with main conflicts\n' + block(conflict), encoding='utf-8')
+    wrong = run(home, 'review-finish', 'WP-APP-01', '--sha', git(mono, 'rev-parse', 'HEAD').strip(),
                 '--from', str(result), ok=False).stderr
     assert 'is not the head of origin/' in wrong, wrong
     finished = run(home, 'review-finish', 'WP-APP-01', '--round', '1', '--sha', head, '--from', str(result)).stdout
     assert 'round 1 REVISE' in finished and W().wp_rows()['WP-APP-01']['status'] == 'REVISE', finished
     text = report.read_text(encoding='utf-8')
-    assert '**Decision: `REVISE WP-APP-01`** — the merge with main conflicts.' in text, text
-    assert '1. `apps/app/x.txt:1` -> conflict with main' in text.split('## Reviewer report')[0]
-    assert text.rstrip().endswith('blocker class: regression')
+    assert '**Decision: `REVISE WP-APP-01`** — the merge with main conflicts; review 1 of 3; to fix: F-1.' in text, text
+    assert '1. **F-1** `apps/app/x.txt:1` — conflict with main' in text.split('## Reviewer report')[0], text
+    assert text.rstrip().endswith('```')
     started = json.loads(run(home, 'review-start', 'WP-APP-01', '--round', '2', '--since', head, '--json').stdout)
-    result.write_text('ACCEPTED: conflict accepted as a base-merge note for delivery\n\n## Previous findings\n\n'
-                      '1. conflict -> withdrawn: main is merged at delivery\n\n## REVISE items (blockers)\n\nnone\n\n'
-                      '### Not required\n\nnone\n\n## Owner questions\n\nnone\n\n## Non-blockers (backlog)\n\nnone\n\n'
-                      '## Acceptance criteria\n\n| Criterion | Text | Result | Evidence |\n|---|---|---|---|\n'
-                      '| AC-1 | Orders list loads | met | fixture test |\n', encoding='utf-8')
+    result.write_text('ACCEPTED: conflict accepted as a base-merge note for delivery\n\n## Acceptance criteria\n\n| Criterion | Text | Result | Evidence |\n|---|---|---|---|\n'
+                      '| AC-1 | Orders list loads | met | fixture test |\n' + block({'id': 'F-1', 'status': 'withdrawn'}), encoding='utf-8')
     accepted = run(home, 'review-finish', 'WP-APP-01', '--round', '2', '--sha', head, '--from', str(result)).stdout
     assert f'next: orch.py accept WP-APP-01 {head}' in accepted, accepted
     run(home, 'accept', 'WP-APP-01', head, '--report', started['report'])
@@ -2513,10 +2540,10 @@ def test_deliver(tmp):
     review = ws / 'reports/wp-app-01-review.md'
     review.parent.mkdir(exist_ok=True)
     review.write_text('# Review\n\n**Decision: ACCEPTED**\n', encoding='utf-8')
-    run(home, 'accept', 'WP-APP-01', different, '--report', 'reports/wp-app-01-review.md')
+    accept(home, 'WP-APP-01', different, 'reports/wp-app-01-review.md')
     g2 = run(home, 'deliver', '--check', 'WP-APP-01', extra_env=env, ok=False).stdout
     assert '| G2 | RED |' in g2 and 'new commits need a new review' in g2, g2
-    run(home, 'accept', 'WP-APP-01', head, '--report', 'reports/wp-app-01-review.md')
+    accept(home, 'WP-APP-01', head, 'reports/wp-app-01-review.md')
     assert f'pull/5 (accepted {head[:10]})' in (ws / 'status.md').read_text(encoding='utf-8')
     status_text = (ws / 'status.md').read_text(encoding='utf-8')  # L1: sequential without the queue table
     (ws / 'status.md').write_text(status_text.replace('<!-- orch:merge -->', '<!-- no merge table -->'), encoding='utf-8')
@@ -2555,7 +2582,7 @@ def test_deliver(tmp):
     pr('WP-APP-02', 6)
     review2 = ws / 'reports/wp-app-02-review.md'
     review2.write_text('# Review\n', encoding='utf-8')
-    run(home, 'accept', 'WP-APP-02', head, '--report', 'reports/wp-app-02-review.md')
+    accept(home, 'WP-APP-02', head, 'reports/wp-app-02-review.md')
     run(home, 'merge', 'add', 'WP-APP-02')
     (stub / 'watch_rc.txt').write_text('1', encoding='utf-8')
     failed = run(home, 'deliver', '--apply', 'WP-APP-02', extra_env=env, ok=False).stderr
@@ -2567,7 +2594,7 @@ def test_deliver(tmp):
     pr('WP-APP-03', 7)
     review3 = ws / 'reports/wp-app-03-review.md'
     review3.write_text('# Review\n', encoding='utf-8')
-    run(home, 'accept', 'WP-APP-03', head, '--report', 'reports/wp-app-03-review.md')
+    accept(home, 'WP-APP-03', head, 'reports/wp-app-03-review.md')
     run(home, 'merge', 'add', 'WP-APP-03')
     stopped = run(home, 'deliver', '--apply', 'WP-APP-03', extra_env=env, ok=False)
     assert '| G10 | RED |' in stopped.stdout and 'hold' in stopped.stdout, stopped.stdout
@@ -2608,7 +2635,7 @@ def test_deliver(tmp):
     assert 'merged by orch.py deliver at' in (ws / 'status.md').read_text(encoding='utf-8')
     pr('WP-APP-04', 8)
     (ws / 'reports/wp-app-04-review.md').write_text('# Review\n', encoding='utf-8')
-    run(home, 'accept', 'WP-APP-04', head, '--report', 'reports/wp-app-04-review.md')
+    accept(home, 'WP-APP-04', head, 'reports/wp-app-04-review.md')
     run(home, 'merge', 'add', 'WP-APP-04')
     (stub / 'runs.json').write_text(json.dumps([{'databaseId': 10, 'status': 'in_progress', 'conclusion': None,
                                                  'headBranch': 'main', 'url': 'u10'}]), encoding='utf-8')
@@ -2623,7 +2650,7 @@ def test_deliver(tmp):
     # L4: GitHub has not reported the merge commit: stop before the stand, one ledger row.
     pr('WP-APP-05', 9)
     (ws / 'reports/wp-app-05-review.md').write_text('# Review\n', encoding='utf-8')
-    run(home, 'accept', 'WP-APP-05', head, '--report', 'reports/wp-app-05-review.md')
+    accept(home, 'WP-APP-05', head, 'reports/wp-app-05-review.md')
     run(home, 'merge', 'add', 'WP-APP-05')
     (stub / 'no_merge_commit').write_text('x', encoding='utf-8')
     unknown = run(home, 'deliver', '--apply', 'WP-APP-05', '--after-failure', 'D-1', extra_env={**env, 'ORCH_MERGE_POLLS': '2'},
@@ -2761,7 +2788,7 @@ def stand_package(mono, home, ws, slug, number):
     run(home, 'set', wp, 'status', 'REVIEW')
     (ws / 'reports').mkdir(exist_ok=True)
     (ws / f'reports/{wp.lower()}-review.md').write_text('# Review\n\n**Decision: ACCEPTED**\n', encoding='utf-8')
-    run(home, 'accept', wp, sha, '--report', f'reports/{wp.lower()}-review.md')
+    accept(home, wp, sha, f'reports/{wp.lower()}-review.md')
     run(home, 'set', wp, 'status', 'MERGED')
     env_ = {'ORCH_NO_GH': '', 'GH_STUB_DIR': str(ws.parent.parent.parent / 'stub'),
             'PATH': str(ws.parent.parent.parent / 'stub/bin') + os.pathsep + os.environ['PATH']}
@@ -3202,14 +3229,14 @@ def test_encoding_and_pr_cell(tmp):
     assert orch.pr_url('3 commits behind', module.repo) is None, 'a number must be the whole cell (L1)'
     # M1/I3: a URL with a tail is normalized before anything is written; a bad value writes nothing.
     reports_before = sorted(p.name for p in (ws / 'reports').iterdir())
-    bad = run(clone, 'review-start', 'WP-SHOP-01', '--no-fetch', '--round', '2', '--pr', 'see the PR', ok=False)
+    bad = run(clone, 'review-start', 'WP-SHOP-01', '--no-fetch', '--pr', 'see the PR', ok=False)
     assert 'takes a pull request URL or number' in bad.stderr and \
         sorted(p.name for p in (ws / 'reports').iterdir()) == reports_before, 'no partial state'
-    run(clone, 'review-start', 'WP-SHOP-01', '--no-fetch', '--round', '2',
+    run(clone, 'review-start', 'WP-SHOP-01', '--no-fetch',
         '--pr', 'https://github.com/example/mono/pull/87/files?w=1')
     status_now = (ws / 'status.md').read_text(encoding='utf-8')
     assert '| https://github.com/example/mono/pull/87 |' in status_now and '/files' not in status_now
-    report2 = next((ws / 'reports').glob('wp-shop-01-review-*-r2.md')).read_text(encoding='utf-8')
+    report2 = next((ws / 'reports').glob('wp-shop-01-review-*.md')).read_text(encoding='utf-8')
     assert 'https://github.com/example/mono/pull/87' in report2 and '/files' not in report2
     # L2: merge add validates first.
     run(clone, 'new-wp', 'shop', 'tax')
@@ -3225,7 +3252,7 @@ def test_encoding_and_pr_cell(tmp):
     (ws / 'status.md').write_text(text.replace(row, ' | '.join(cells)), encoding='utf-8')
     run(clone, 'set', 'WP-SHOP-03', 'status', 'REVIEW')
     (ws / 'reports/wp-shop-03-review.md').write_text('# Review\n', encoding='utf-8')
-    run(clone, 'accept', 'WP-SHOP-03', head, '--report', 'reports/wp-shop-03-review.md')
+    accept(clone, 'WP-SHOP-03', head, 'reports/wp-shop-03-review.md')
     after = (ws / 'status.md').read_text(encoding='utf-8')
     assert f'WP-SHOP-03: accepted at {head}' in after, 'journal line written'
     assert f'| https://github.com/example/mono/pull/90 (accepted {head[:10]}) |' in after

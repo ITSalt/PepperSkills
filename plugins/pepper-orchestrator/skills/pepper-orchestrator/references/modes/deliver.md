@@ -7,10 +7,12 @@ Trusted delivery: the orchestrator merges an accepted package and runs the stand
 would, only when the owner handed these levels over by a decision. Argument: `<WP>`, or `--check
 <WP>` for the gates only.
 
-## Handing delivery over (once per program)
+## Who delivers
 
-By default the owner merges and deploys; every workspace before 0.9.0 behaves this way. Ask with
-`decide` (P-n, owner format):
+`orch.py delivery show` tells it. A program created since 0.23.0 has the answer of init: by default the
+orchestrator holds all four levels, confirmed by the owner in D-1; do not ask again. A program without a
+`delivery` block, or with a level the owner kept, leaves that level with the owner. To hand such a level
+over, ask with `decide` (P-n, owner format):
 
 > Should the orchestrator merge accepted packages and run the stand for you? (a) merge and stand:
 > the orchestrator merges each accepted PR with the repository's method, waits for the stand deploy,
@@ -19,8 +21,11 @@ By default the owner merges and deploys; every workspace before 0.9.0 behaves th
 > now. Production is a separate decision later (`release` mode).
 
 Record the answer (`orch.py decide D "..." --closes P-n`), then
-`orch.py delivery set merge orchestrator --decision D-n` (and `stand`). A level goes back with
-`orch.py delivery set <level> owner`. Then `orch.py settings orchestrator` and a restart of the
+`orch.py delivery set merge orchestrator --decision D-n` (and `stand`). D-1 hands over only
+the levels it names. A level goes back with `orch.py delivery set <level> owner`. Where a merge deploys
+production (`base_deploys: prod`), `deliver` also needs the `prod` level and no open critical or high
+deferred finding of the package; a package with migrations is backed up and merged there by the owner,
+because `deliver` makes no backup. Then `orch.py settings orchestrator` and a restart of the
 orchestrator with its start command: the settings follow the levels (run and PR facts, the stand
 commands verbatim); the plugin never edits a running session. `gh pr merge` stays denied in every
 session: a merge happens only inside `orch.py deliver --apply`, never by a direct call.

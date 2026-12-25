@@ -64,6 +64,8 @@ import project_instructions  # noqa: E402
 import codex_adapter  # noqa: E402
 import codex_transport  # noqa: E402
 import runtime_commands  # noqa: E402
+import review_policy  # noqa: E402
+import program_setup  # noqa: E402
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 TEMPLATES = SKILL_DIR / 'templates'
@@ -83,6 +85,8 @@ TABLES = {
     'merge': ('<!-- orch:merge -->', ('n', 'repo', 'wp', 'pr', 'rebase_after', 'status')),
     'backlog': ('<!-- orch:backlog -->', ('id', 'date', 'item', 'origin', 'reason')),
     'revisions': ('<!-- orch:revisions -->', ('id', 'item', 'screen', 'class', 'wp', 'status', 'source')),
+    'findings': ('<!-- orch:findings -->', ('id', 'source', 'finding', 'severity', 'likelihood', 'origin', 'status',
+                                            'wp', 'note')),
     'customer_questions': ('<!-- orch:customer-questions -->',
                            ('id', 'question', 'options', 'default', 'asked', 'answer', 'decision')),
     'deliveries': ('<!-- orch:deliveries -->', ('date', 'wp', 'pr', 'merge_sha', 'stand_run', 'stand_verify',
@@ -489,6 +493,9 @@ def cmd_init(args):
     if not re.fullmatch(r'[a-z0-9][a-z0-9-]*', program):
         raise OrchError('program must match [a-z0-9][a-z0-9-]*')
     lang = args.lang
+    if args.show_settings:
+        print(program_setup.table(args))
+        return 0
     if args.client == 'codex':
         codex_adapter.validate_init(args)
     if not args.sessions:
@@ -513,10 +520,7 @@ def cmd_init(args):
     if args.sessions == 'local' and args.cloud_environment:
         raise OrchError('--cloud-environment is only for --sessions cloud; local sessions use no cloud environment')
     push_mode, push_remote = args.workspace_push, args.workspace_remote
-    if args.confirm_setup and not push_mode:
-        raise OrchError('ask who pushes the workspace and pass --workspace-push owner|orchestrator')
-    if args.confirm_setup and args.client == 'claude' and args.sessions == 'local' and not args.continuation:
-        raise OrchError('ask the owner for --continuation auto or manual')
+    answer = program_setup.require_confirmation(args)
     if push_remote and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/-]*', push_remote):
         raise OrchError('--workspace-remote requires an existing, named Git remote')
     if args.in_repo and push_remote not in (None, 'origin'):
@@ -605,6 +609,7 @@ def cmd_init(args):
             config_text += '\nworkspace_push_remote: ' + json.dumps(push_remote) + '\n'
     if args.client == 'claude' and args.continuation:
         config_text += f'\ncontinuation: {args.continuation}\n'
+    config_text += program_setup.config_text(args)
     with state_io.transaction(root):
         if root.exists() and any(not p.is_dir() for p in root.rglob('*')):
             raise OrchError(f'{root} became nonempty during init; retry')
@@ -631,7 +636,11 @@ def cmd_init(args):
         safe_edit.create(root / '.gitignore', safe_edit.BACKUP_DIR_NAME + '/\n' +
                          session_settings.SETTINGS_DIR + '/*.local.json\n')
         ws = Workspace(root)
+        settings_decision = next_id([], 'D', ws)  # D-1; allocated, so the next decision is D-2.
+        ws.rewrite_table(ws.decisions, 'decisions', lambda body: body + [
+            row([settings_decision, today(), program_setup.decision_text(args, answer), 'the owner at init'])])
         ws.journal(f'workspace created ({lang})', evidence='orch.py init')
+        ws.journal('program settings confirmed by the owner', evidence='D-1')
         ws.journal(f'session kind: {args.sessions}' + (f', environment {args.cloud_environment}' if args.cloud_environment
                                                        else '') + ', confirmed by the owner', evidence='orch.py init')
         if push_mode:
@@ -668,6 +677,9 @@ def cmd_init(args):
             print(f'deploy check: {note}')
     for warning in lint_warnings(ws):
         print(f'warning: {warning}')
+    note = program_setup.production_note(args, [r['id'] for r in repos] + [m['id'] for m in modules])
+    if note:
+        print(f'note: {note}')
     for r in repos:
         if not r['detected']:
             print(f'note: repo {r["id"]}: branch_prefix not found in the repository convention; '
@@ -1062,20 +1074,19 @@ def escalation_restart(ws, module, wp):
 
 
 def review_round(ws, wp):
-    """(round, report) of the most recently written review report of wp (`<wp>-review-<date>[-r<n>].md`)."""
-    reports = sorted((ws.root / 'reports').glob(f'{wp.lower()}-review-*.md'),
-                     key=lambda p: (p.stat().st_mtime_ns, p.name))
-    if not reports:
+    """(rounds used in this cycle, report) of the latest review round of wp (orchestration/reviews.json)."""
+    entry = review_policy.entry_of(ws, wp)
+    if not entry['rounds']:
         return 0, None
-    match = re.search(r'-r(\d+)\.md$', reports[-1].name)
-    return (int(match.group(1)) if match else 1), reports[-1].name
+    return review_policy.position(entry, review_policy.policy(ws.config))[0], Path(entry['rounds'][-1]['report']).name
 
 
 def escalate_on_revise(ws, wp):
-    """REVISE from round 3: a revision count is evidence, repeated identical findings are not inferred."""
+    """REVISE before the last rework (at most round 3): a revision count is evidence, repeated identical
+    findings are not inferred."""
     import autonomy
     number, report = review_round(ws, wp)
-    if number < 3 or (autonomy.local_roles(ws) and ws.config.get('continuation') == 'auto'):
+    if not report or number < max(1, review_policy.escalation_round(review_policy.policy(ws.config))) or (autonomy.local_roles(ws) and ws.config.get('continuation') == 'auto'):
         return
     try:
         _, module, _ = wp_context(ws, wp)
@@ -1086,7 +1097,7 @@ def escalate_on_revise(ws, wp):
         return
     target, how = escalation_restart(ws, module, wp)
     cmd_owner(argparse.Namespace(workspace=str(ws.root), action='add', target='R', where=f'reports/{report}',
-                                 quiet=True, text=f'{wp}: round {number}: third or later revision round - '
+                                 quiet=True, text=f'{wp}: round {number}: another revision round - '
                                                   f'restart the module session on {target}: {how} ; expected: the '
                                                   'session continues on the stronger model with its context'))
     print(f'escalation: {wp} REVISE at round {number}: owner item to restart the session on {target}', file=sys.stderr)
@@ -1166,6 +1177,11 @@ def cmd_set(args):
                 raise OrchError('research acceptance requires an accepted or partial verdict for every frozen criterion')
     columns = TABLES['wp'][1]
     _has_wp(ws, args.wp)
+    if column == 'status':
+        research_wp = (streams.wp_meta(wp_file(ws, args.wp), None).get('execution') == 'research'
+                       if wp_file(ws, args.wp) and wp_file(ws, args.wp).is_file() else False)
+        review_policy.status_changed(ws, args.wp, ws.wp_rows()[args.wp]['status'], value,
+                                     getattr(args, 'internal', False), research_wp)
     found = {}
 
     def transform(body):
@@ -1389,6 +1405,9 @@ def backlog_candidates(ws):
         for r in ws.table(revisions, 'revisions')[2]:
             if r['status'] not in ('done', 'rejected'):
                 found.append((plain_id(r['id']), r['item']))
+    for r in review_policy.backlog_rows(ws):
+        if r['status'] in review_policy.OPEN_ROWS:
+            found.append((plain_id(r['id']), f'[{r["severity"]}/{r["likelihood"]}, {r["source"]}] {r["finding"]}'))
     seen, unique = set(known), []
     for origin, item in found:
         text = ' '.join(item.split())
@@ -1573,12 +1592,19 @@ def lint(ws):
                 errors.append(f'orch.yaml: checkpoint {point!r} must be one of '
                               f'{", ".join(session_settings.CHECKPOINTS)}')
     errors.extend(delivery.errors(config, decision_ids(ws)))
+    errors.extend(review_policy.problems(ws))
+    levels = delivery.settings(config)
+    denied = [level for level in delivery.LEVELS if levels[level] == 'orchestrator' and
+              setup_denies(ws, str(levels['enabled_by']), level)]
+    if denied:
+        errors.append(f'orch.yaml: delivery {", ".join(denied)}: orchestrator, but {levels["enabled_by"]} leaves it with the owner')
     if delivery.settings(config)['stand'] == 'orchestrator':
         for module in ws.streams()[1].values():
             try:
                 delivery.stand_plan(module)
             except delivery.DeliveryError as error:
-                errors.append(f'{module.id}: {error}')
+                if module_delivers(ws, module.id):
+                    errors.append(f'{module.id}: {error}')
     if config.get('bug_reports') not in (None, 'confirm', 'auto'):
         errors.append('orch.yaml: bug_reports must be confirm or auto')
     if config.get('bug_reports') == 'auto':
@@ -1628,6 +1654,8 @@ def lint(ws):
         errors.extend(f'work-packages/{path.name}: {e}'
                       for e in streams.model_errors('header', meta.get('model'), meta.get('effort'), ws.config.get('client', 'claude')))
     linked = ws.wp_files(wp_rows)
+    if 'journal' in tables:
+        errors.extend(review_policy.ledger_errors(ws))
     for path in files:
         if path.resolve() not in linked:
             errors.append(f'work-packages/{path.name}: no row in the status.md WP table')
@@ -1781,10 +1809,23 @@ def launched_models(ws):
             if isinstance(run, dict) and run.get('model')}
 
 
+def module_delivers(ws, module_id):
+    """True when a package of the module waits for its stand: only then a missing stand transport is an error.
+    Before that it is a warning, because the default settings hand the stand over before it is described."""
+    return any(r['module'] == module_id and r['status'] in ('ACCEPTED', 'MERGED', 'DEPLOYED_TEST')
+               for r in ws.wp_rows().values())
+
+
 def lint_warnings(ws):
     """Non-blocking findings: 0.1.0 modules sharing a checkout, workspace in a module's main checkout."""
     warnings = list(ws.stream_warnings())
     _, modules, _ = ws.streams()
+    if delivery.settings(ws.config)['stand'] == 'orchestrator':
+        for module in modules.values():
+            try:
+                delivery.stand_plan(module)
+            except delivery.DeliveryError as error:
+                warnings.append(f'{module.id}: {error} before its first package is accepted')
     problem = in_repo_deploy_problem(ws)
     if problem:
         warnings.append(f'in-repo workspace: {problem}; commit refuses until the owner decides '
@@ -2144,7 +2185,7 @@ def finalize_verify(args):
             if current != data['criteria']:
                 raise ValueError('acceptance criteria changed; run verify again')
             if args.verdict in ('PASS', 'FAIL'):
-                acceptance.validate_live(data, text, args.verdict)
+                acceptance.validate_live(data, text, args.verdict, review_policy.deferred_criteria(ws, args.wp))
             final_path = Path(str(report) + '.final.json')
             final = {'wp': args.wp, 'env': args.env, 'sha': sha, 'verdict': args.verdict,
                      'report_digest': acceptance.digest(text)}
@@ -2900,14 +2941,14 @@ def review_auto(ws, wp, module, meta, ref):
 
 
 REPORT_TEXT = {
-    'en': {'none': 'none found', 'kinds': {'paths': 'paths and locks', 'merge-base': 'merge-base',
+    'en': {'none': 'none found', 'blocks': 'review finding, blocks production (gate P3)', 'kinds': {'paths': 'paths and locks', 'merge-base': 'merge-base',
                                           'check': 'repository check', 'conflict': 'trial merge',
                                           'ledger': 'shared ledger', 'generated': 'generated files'},
            'criteria': ('| Criterion | Text | Result | Evidence |', '<met / not met / not checked>', '<evidence>',
                         'none in the package'),
            'reference': ('\n## Reference / ours\n\n<pairs: reference (screen, file or URL) -> ours, with screenshots '
                          'or paths; a line `deviation: <what differs>` opens an owner item at review-finish>\n')},
-    'ru': {'none': 'не найдено', 'kinds': {'paths': 'пути и замки', 'merge-base': 'merge-base',
+    'ru': {'none': 'не найдено', 'blocks': 'находка ревью, блокирует прод (гейт P3)', 'kinds': {'paths': 'пути и замки', 'merge-base': 'merge-base',
                                           'check': 'проверка репозитория', 'conflict': 'пробное слияние',
                                           'ledger': 'общий реестр', 'generated': 'производные файлы'},
            'criteria': ('| Критерий | Текст | Итог | Доказательство |', '<выполнен / не выполнен / не проверялся>',
@@ -2959,6 +3000,16 @@ def unfilled(text):
             or re.search(r'\{\{[A-Z_]+\}\}', line)]
 
 
+def reviewer_section(text, heading):
+    """A section of the reviewer's result by its title, whatever the level and numbering of the heading."""
+    title = heading.lstrip('# ')
+    found = re.search(r'(?im)^(#{1,5})\s*(?:\d+[.)]\s*)?[*_]*' + re.escape(title) + r'[*_:]*[ \t]*\n', text)
+    if not found:
+        return None
+    rest = re.split(r'(?m)^#{1,' + str(len(found.group(1))) + r'}\s|^```json findings', text[found.end():], maxsplit=1)[0]
+    return rest.strip() or None
+
+
 def report_section(text, heading):
     """Body of a `## heading` section (up to the next heading of the same or a higher level), or None."""
     match = re.search(r'(?ms)^' + re.escape(heading) + r'[ \t]*\n(.*?)(?=^#{1,3} |\Z)', text)
@@ -2996,6 +3047,8 @@ def cmd_review_start(args):
             warnings.append(f'local branch {branch} ({local[:10]}) differs from {ref} ({remote[:10]}); '
                             f'reviewing {ref} - pass --ref <PR head sha> to be explicit')
     sha, files, findings = review_auto(ws, wp, module, meta, ref)
+    plan = review_policy.plan_round(ws, wp, sha, args.round, review_policy.after_acceptance(ws, wp, module, sha))
+    args.round = plan['number']
     base = streams.base_ref(module.repo)
     base_sha = streams.git(module.repo.local, 'rev-parse', base).stdout.strip()
     text = REPORT_TEXT[ws.lang]
@@ -3012,8 +3065,12 @@ def cmd_review_start(args):
     date = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d')
     reports = ws.root / 'reports'
     kind = 'acceptance' if getattr(args, 'coordinator_acceptance', False) else 'review'
-    name = f'{wp.lower()}-{kind}-{date}' + (f'-r{args.round}' if args.round else '') + '.md'
+    name = f'{wp.lower()}-{kind}-{date}' + (f'-r{args.round}' if args.round > 1 else '') + '.md'
+    if plan['resume'] and f'-{kind}-' in plan['resume']:
+        name = Path(plan['resume']).name  # The unfinished round goes on under its number and report.
     path = reports / name
+    if path.exists() and not (plan['resume'] and unfilled(path.read_text(encoding='utf-8'))):
+        raise OrchError(f'reports/{name} exists already')
     template = (TEMPLATES / ws.lang / ('coordinator-acceptance.md' if kind == 'acceptance' else 'review-report.md')
                 ).read_text(encoding='utf-8')
     extra = {'CRITERIA': criteria_table(ws, wp),
@@ -3026,37 +3083,43 @@ def cmd_review_start(args):
         warnings.append(f'generated files changed: the clone command proves them with `{regeneration_test(entry)}`')
     import autonomy
     escalation = None
-    if (args.round or 1) >= 3 and not (autonomy.local_roles(ws) and ws.config.get('continuation') == 'auto'):
+    last_rework = review_policy.escalation_round(review_policy.policy(ws.config))
+    if 1 <= last_rework <= plan['used'] and plan['used'] > 1 and not (autonomy.local_roles(ws) and ws.config.get('continuation') == 'auto'):
         target, how = escalation_restart(ws, module, wp)
-        escalation = (f'round {args.round}: if the same REVISE items are still open after this review, restart the '
+        escalation = (f'round {plan["used"]}: if the same REVISE items are still open after this review, restart the '
                       f'module session on {target}: {how} (setting the package to REVISE opens the owner item)')
         warnings.append(escalation)
     base_label = f'{module.repo.base} @ {base_sha[:10]}'
     if escalation:
         auto += f'\n- **escalation**: {escalation}'
     body = fill(template, {'WP': wp, 'PR': args.pr or r['pr'], 'SHA': sha[:10], 'BASE': base_label, 'DATE': today(),
-                           'ROUND': str(args.round or 1), 'FILES': str(len(files)), 'STAT': stat or '—',
+                           'ROUND': str(args.round), 'LIMIT': f'{plan["used"]} / {plan["limit"]}', 'FILES': str(len(files)), 'STAT': stat or '—',
                            'AUTO': auto, 'REVISION': revision or '—', **extra})
     with state_io.transaction(ws.root):
         if runtime_commands.state_version(ws) != state_version:
             raise OrchError("program state changed during external checks; retry from current files")
-        safe_edit.create(path, body)
+        if path.exists():
+            runtime_commands.save(path, body)
+        else:
+            safe_edit.create(path, body)
+        review_policy.record_start(ws, wp, plan, sha, f'reports/{path.name}', kind)
         repo = module.repo
         for lock in locks(ws):
-            name = lock['lock'].split(':', 1)[-1]
-            if lock['holder'] == wp and lock['repo'] == repo.id and repo.on_demand_path(name):
+            lock_name = lock['lock'].split(':', 1)[-1]
+            if lock['holder'] == wp and lock['repo'] == repo.id and repo.on_demand_path(lock_name):
                 for changed in files:
-                    if streams.matches_any(changed, [name]) and streams.matches_any(changed, meta['shared']):
+                    if streams.matches_any(changed, [lock_name]) and streams.matches_any(changed, meta['shared']):
                         ws.journal(f'on-demand path reviewed {repo.id}:{os.fsencode(changed).hex()}', wp=wp, evidence=sha)
                 release(ws, lock['lock'], wp)
         if args.pr:
             cmd_set(argparse.Namespace(workspace=str(ws.root), wp=wp, column='pr', text=args.pr, quiet=True,
                                        evidence=None))
-        if r['status'] in ('DISPATCHING', 'IN_PROGRESS', 'REVISE'):
+        if r['status'] in ('DISPATCHING', 'IN_PROGRESS', 'REVISE') or r['status'] == 'ACCEPTED' and \
+                not sha.startswith(accepted_revision(ws, wp)[0] or sha):  # A new head after the acceptance.
             cmd_set(argparse.Namespace(workspace=str(ws.root), wp=wp, column='status', text='REVIEW', quiet=True,
-                                       evidence=f'{sha[:10]}; report reports/{name}'))
+                                       evidence=f'{sha[:10]}; report reports/{name}', internal=True))
         else:
-            ws.journal(f'{wp}: review round {args.round or 1} started at {sha[:10]}', wp=wp,
+            ws.journal(f'{wp}: review round {args.round} started at {sha[:10]}', wp=wp,
                        evidence=f'reports/{name}')
     origin = streams.git(module.repo.local, 'config', '--get', 'remote.origin.url').stdout.strip()
     tests = module.tests if isinstance(module.tests, dict) else {'full': module.tests or []}
@@ -3070,7 +3133,9 @@ def cmd_review_start(args):
     for entry, _ in generated_changes(module.repo, files):
         clone += ['--test', regeneration_test(entry)]
     result = {'wp': wp, 'sha': sha, 'base': base_label, 'files': files, 'stat': stat, 'report': str(path),
-              'warnings': warnings,
+              'warnings': warnings, 'round': plan['number'], 'rounds_used': plan['used'], 'round_limit': plan['limit'],
+              'reviewer_context': review_policy.reviewer_context(ws, wp),
+              'severity_scale': str(SKILL_DIR / 'references' / 'severity.md'),
               'findings': [{'kind': k, 'finding': t} for k, t in findings],
               'clone_command': ' '.join(shlex_quote(c) for c in clone), 'revision_diff': revision or None}
     if args.json:
@@ -3080,6 +3145,10 @@ def cmd_review_start(args):
         print(f'warning: {warning}')
     if escalation:
         print(f'escalation: {escalation}')
+    print(f'round {plan["number"]}: review {plan["used"]} of {plan["limit"]}'
+          + ('' if plan['counted'] else ' (base merge after acceptance: uses no round)'))
+    print(result['reviewer_context'])
+    print(f'rate every finding by {result["severity_scale"]}')
     print(f'review {wp} at {sha[:10]} against {base_label}: {stat or "no changes"}')
     print(f'report: {path}')
     for k, t in findings:
@@ -3556,6 +3625,21 @@ def report_status(ws):
     return 0
 
 
+def setup_text(ws, decision):
+    """The text of a decision that records the settings confirmed at init, else None. It grants what it says only."""
+    try:
+        text = next((r['text'] for r in ws.table(ws.decisions, 'decisions')[2] if plain_id(r['id']) == decision), '')
+    except (OrchError, FileNotFoundError):
+        return None
+    # Only the settings: the owner's own words after them may quote anything.
+    return text[len('Program settings: '):].split('. The owner answered: "', 1)[0] if text.startswith('Program settings: ') else None
+
+
+def setup_denies(ws, decision, level):
+    text = setup_text(ws, decision)
+    return text is not None and f'delivery: {level}: orchestrator' not in text.split('; ')
+
+
 def decision_ids(ws):
     try:
         return [plain_id(r['id']) for r in ws.table(ws.decisions, 'decisions')[2]]
@@ -3620,22 +3704,6 @@ def report_problems(ws, wp, text, rel, meta):
             raise OrchError(f'{rel}: a required suite is not marked run (- [x])')
 
 
-def round_report(ws, wp, number, explicit=None):
-    if explicit:
-        path = Path(explicit) if Path(explicit).is_absolute() else ws.root / explicit
-        if not path.is_file():
-            raise OrchError(f'{explicit}: no such report')
-        return path
-    found = []
-    for path in (ws.root / 'reports').glob(f'{wp.lower()}-*.md'):
-        match = re.fullmatch(re.escape(wp.lower()) + r'-(?:review|acceptance)-\d{8}(?:-r(\d+))?\.md', path.name)
-        if match and int(match.group(1) or 1) == number:
-            found.append(path)
-    if not found:
-        raise OrchError(f'{wp}: no report of round {number}; run review-start --round {number} first')
-    return max(found, key=lambda p: (p.stat().st_mtime_ns, p.name))
-
-
 def pr_head(ws, module, r, meta):
     """(full head SHA, source) of the package's PR, or (None, None) when it cannot be established."""
     url, origin = pr_url(r['pr'], module.repo), streams.origin_name(module.repo)
@@ -3652,24 +3720,47 @@ def pr_head(ws, module, r, meta):
     return None, None
 
 
+FINDING_HEADINGS = {  # written by review-finish from the rated findings, in every template version
+    'previous': ('## Previous findings', '## Прошлые находки'),
+    'fix': ('## REVISE items (blockers)', '## Пункты REVISE (блокеры)', '## Findings to fix', '## Исправить сейчас'),
+    'skip': ('### Not required', '### Не требуется'),
+    'legacy': ('## Non-blockers (backlog)', '## Не блокеры (backlog)'),
+}
+
+
+def set_section(text, heading, body):
+    return re.sub(r'(?ms)^(' + re.escape(heading) + r'[ \t]*\n)(.*?)(?=^#{1,3} |\Z)',
+                  lambda m: m.group(1) + '\n' + body + '\n\n', text, count=1)
+
+
 def cmd_review_finish(args):
-    """Close a review round from the reviewer's result (0.21.0): the result belongs to this package, round
-    and full SHA, the SHA is the current PR head; the report gets the decision, the reviewer's sections
-    and the verbatim report; REVISE sets the status. accept stays a separate step."""
+    """Close a review round from the reviewer's result: it belongs to this package, round and full SHA, the SHA
+    is the current PR head, every finding is rated. The review policy, not the reviewer, decides between
+    REVISE, the backlog and a question to the owner (0.23.0). accept stays a separate step."""
     ws = Workspace(find_workspace(args.workspace))
     ws.require_open('review-finish')
     r, module, meta = wp_context(ws, args.wp)
+    wp = args.wp
     if r['status'] != 'REVIEW':
-        raise OrchError(f'{args.wp} is {r["status"]}: review-finish closes a round in REVIEW')
+        raise OrchError(f'{wp} is {r["status"]}: review-finish closes a round in REVIEW')
     if not SHA40.fullmatch(args.sha or ''):
         raise OrchError('review-finish requires --sha <full 40-character SHA> of the reviewed head')
     sha = resolve_commit(module.repo, args.sha)
     head, source = pr_head(ws, module, r, meta)
     if head is None:
-        raise OrchError(f'{args.wp}: cannot establish the PR head (no PR with gh, no origin/<branch>)')
+        raise OrchError(f'{wp}: cannot establish the PR head (no PR with gh, no origin/<branch>)')
     if head != sha:
-        raise OrchError(f'{args.wp}: the reviewed SHA {sha[:10]} is not the head of {source} ({head[:10]}); '
-                        f'review the new head: review-start {args.wp} --since {sha[:10]} --round {args.round + 1}')
+        raise OrchError(f'{wp}: the reviewed SHA {sha[:10]} is not the head of {source} ({head[:10]}); '
+                        f'review the new head: review-start {wp} --since {sha[:10]}')
+    entry = review_policy.entry_of(ws, wp)
+    now = review_policy.current_round(entry)
+    if now is None:
+        raise OrchError(f'{wp}: no open review round: orch.py review-start {wp}')
+    number = now['number']
+    if args.round is not None and args.round != number:
+        raise OrchError(f'{wp}: the open round is {number}, not {args.round}')
+    if not now['sha'] or not sha.startswith(now['sha']):
+        raise OrchError(f'{wp}: round {number} was started for {now["sha"][:10]}; run review-start for {sha[:10]}')
     result = Path(args.from_file)
     if not result.is_file():
         raise OrchError(f'{args.from_file}: no such result file')
@@ -3678,46 +3769,106 @@ def cmd_review_finish(args):
     found = re.match(r'[\s*`#>-]*(ACCEPTED|REVISE)\b[\s*`:.\-—]*(.*)', lines[0] if lines else '')
     if not found:
         raise OrchError(f'{args.from_file}: the first line must be ACCEPTED or REVISE')
-    verdict, why = found.group(1), found.group(2).strip(' *`') or (lines[1].strip() if len(lines) > 1 else '')
-    report = round_report(ws, args.wp, args.round, args.report)
-    rel = os.path.relpath(report.resolve(), ws.root.resolve())
+    advice, why = found.group(1), found.group(2).strip(' *`') or (lines[1].strip() if len(lines) > 1 else '')
+    why = why if why and not why.startswith(('```', '#', '|')) else (
+        'see the reviewer report' if ws.lang == 'en' else 'см. отчёт рецензента')
+    report = ws.root / (args.report or now['report'])
+    if not report.is_file():
+        raise OrchError(f'{workspace_rel(ws, report)}: no such report')
+    rel = workspace_rel(ws, report)
     text = report.read_text(encoding='utf-8')
     if f'`{sha[:10]}`' not in text.split('\n', 1)[0]:
         raise OrchError(f'{rel} was written for another revision; run review-start for {sha[:10]}')
-    why = why or ('see the reviewer report' if ws.lang == 'en' else 'см. отчёт рецензента')
-    text = re.sub(r'(?m)^\*\*(Decision|Решение): `<ACCEPTED \| REVISE> ' + re.escape(args.wp) + r'`\*\* — <[^>\n]*>\.',
-                  lambda m: f'**{m.group(1)}: `{verdict} {args.wp}`** — {why}.', text, count=1)
-    # The reviewer's sections with the same headings replace the template placeholders.
-    placeholders = template_placeholders()
-    for heading in re.findall(r'(?m)^(#{2,3} .+?)[ \t]*$', text):
-        body, given = report_section(text, heading), report_section(verdict_text, heading)
-        if given and body is not None and (not body or body.splitlines()[0].strip() in placeholders or unfilled(body)):
-            text = re.sub(r'(?ms)^(' + re.escape(heading) + r'[ \t]*\n)(.*?)(?=^#{1,3} |\Z)',
-                          lambda m: m.group(1) + '\n' + given + '\n\n', text, count=1)
-    for heading in VERBATIM_HEADINGS:
-        if heading in text:
-            text = text.split(heading, 1)[0] + heading + '\n\n' + verdict_text + '\n'
+    file = wp_file(ws, wp)
+    criteria = [cid for cid, _ in acceptance.criteria_ids(file.read_text(encoding='utf-8'))] if file and file.is_file() else []
+    policy = review_policy.policy(ws.config)
+    bad = review_policy.problems(ws)
+    if bad:
+        raise OrchError('; '.join(bad))
+    findings = review_policy.merge_findings(entry, review_policy.parse_findings(verdict_text), number, criteria, verdict_text)
+    review_policy.reclassify(findings, args.reclassify, args.reason, number)
+    count, top = review_policy.position(entry, policy)
+    verdict, groups = review_policy.settle(findings, policy, number, count, top)
     deviations = [d.strip() for d in re.findall(r'(?im)^\s*[-*]?\s*deviation:\s*(.+)$', verdict_text)]
     with state_io.transaction(ws.root):
+        data = review_policy.load(ws)
+        if review_policy.entry_of(ws, wp, data) != entry or ws.wp_rows()[wp]['status'] != 'REVIEW':
+            raise OrchError(f'{wp}: the review state changed; run review-finish again')
+        entry['findings'] = findings
+        asked = groups['ask'] + (groups['limit'] if policy['on_limit'] == 'ask' else [])
+        rows = review_policy.add_rows(ws, wp, entry, [f for f in groups['defer'] if f not in groups['limit']], 'policy')
+        left = review_policy.add_rows(ws, wp, entry, [f for f in groups['defer'] if f in groups['limit']],
+                                      f'round limit {top}')
+        for finding in findings.values():
+            if finding.get('closed_round') == number and finding.get('backlog'):
+                review_policy.set_row(ws, finding['backlog'], status='done' if finding['status'] == 'fixed' else 'rejected',
+                                      note=f'{finding["status"]} in review round {number} of {wp}')
+        now.update(state='finished', verdict=verdict, reviewer=advice, finished_at=int(time.time()),
+                   findings=[fid for fid, f in findings.items() if f['round'] == number or f.get('closed_round') == number])
+        data[wp] = entry
+        review_policy.save(ws, data)
+        word = verdict  # ASK: nothing is accepted until the owner answers.
+        note = [f'{why.rstrip(".")}', f'review {count} of {top}']
+        note += [f'to fix: {", ".join(groups["fix"])}'] if verdict == 'REVISE' else []
+        note += [f'waits for the owner: {", ".join(asked)}'] if verdict == 'ASK' else []
+        note += [f'to the backlog: {", ".join(rows + left)}'] if rows or left else []
+        note += [f'the reviewer advised {advice}'] if verdict != 'ASK' and advice != word else []
+        text = re.sub(r'(?m)^\*\*(Decision|Решение): `<ACCEPTED \| REVISE> ' + re.escape(wp) + r'`\*\* — <[^>\n]*>\..*$',
+                      lambda m: f'**{m.group(1)}: `{word} {wp}`** — {"; ".join(note)}.', text, count=1)
+        previous, fix, skip = review_policy.sections(entry, verdict, groups, number, ws.lang)
+        none = 'нет' if ws.lang == 'ru' else 'none'
+        written = {'previous': previous, 'fix': fix, 'skip': skip, 'legacy': f'{none}; {review_policy.BACKLOG}'}
+        ours = {h: written[key] for key, headings in FINDING_HEADINGS.items() for h in headings}
+        # The reviewer's sections with the same headings replace the template placeholders.
+        placeholders = template_placeholders()
+        for heading in re.findall(r'(?m)^(#{2,3} .+?)[ \t]*$', text.split(VERBATIM_HEADINGS[0])[0].split(VERBATIM_HEADINGS[1])[0]):
+            body, given = report_section(text, heading), reviewer_section(verdict_text, heading)
+            if heading in ours:
+                text = set_section(text, heading, ours[heading])
+            elif given and body is not None and (not body or body.splitlines()[0].strip() in placeholders or unfilled(body)):
+                text = set_section(text, heading, given)
+            elif heading in ('## Owner questions', '## Вопросы владельцу') and body and unfilled(body):
+                text = set_section(text, heading, none)
+        for heading in VERBATIM_HEADINGS:
+            if heading in text:
+                text = text.split(heading, 1)[0] + heading + '\n\n' + verdict_text + '\n'
         runtime_commands.save(report, text)
-        items = [owner_item(ws, f'{args.wp}: reference deviation: {d}', rel,
-                            dedup=f'{args.wp}: reference deviation: {d[:40]}') for d in deviations
+        items = [owner_item(ws, f'{wp}: reference deviation: {d}', rel,
+                            dedup=f'{wp}: reference deviation: {d[:40]}') for d in deviations
                  if ws.config.get('reference_ui')]
-        if verdict == 'REVISE':
-            cmd_set(argparse.Namespace(workspace=str(ws.root), wp=args.wp, column='status', text='REVISE', quiet=True,
-                                       evidence=f'{sha[:10]}; {rel}'))
-        ws.journal(f'{args.wp}: review round {args.round} finished {verdict} at {sha[:10]}', wp=args.wp,
+        foreign = review_policy.report_foreign(ws, wp, entry, groups['defer'], rel)
+        ws.journal(f'{wp}: review round {number} finished {verdict} at {sha[:10]}', wp=wp,
                    evidence=f'{rel}; result {result.name}')
-    print(f'{args.wp}: round {args.round} {verdict} at {sha[:10]} (report {rel})')
+        revision = question = None
+        if verdict == 'REVISE':
+            revision = review_policy.write_revision(ws, wp, entry, groups['fix'], number, count, top, sha)
+            cmd_set(argparse.Namespace(workspace=str(ws.root), wp=wp, column='status', text='REVISE', quiet=True,
+                                       evidence=f'{sha[:10]}; {rel}', internal=True))
+        elif verdict == 'ASK':
+            question = review_policy.ask_owner(ws, wp, entry, asked, number, bool(groups['limit']) and
+                                               policy['on_limit'] == 'ask', rel)
+    print(f'{wp}: round {number} {verdict} at {sha[:10]} (review {count} of {top}, report {rel})')
+    if advice != ('REVISE' if verdict == 'REVISE' else 'ACCEPTED'):
+        print(f'the reviewer advised {advice}; the review policy decides by the ratings')
+    if rows:
+        print(f'to {review_policy.BACKLOG}: {", ".join(rows)}')
+    if left:
+        print(f'round limit {top}: left findings to {review_policy.BACKLOG}: {", ".join(left)}'
+              + ('; critical and high ones block production until fixed (gate P3)' if any(
+                  findings[f]['severity'] in review_policy.ALWAYS for f in groups['limit']) else ''))
     for item in items:
         print(f'owner item {item}: reference deviation')
-    left = unfilled(text)
-    if left:
-        print('still to fill before accept: ' + '; '.join(line[:60] for line in left[:5]))
+    for item in foreign:
+        print(f'owner item {item}: critical or high defect outside the package')
+    empty = unfilled(text)
+    if empty:
+        print('still to fill before accept: ' + '; '.join(line[:60] for line in empty[:5]))
     if verdict == 'ACCEPTED':
-        print(f'next: orch.py accept {args.wp} {sha} --report {rel}')
+        print(f'next: orch.py accept {wp} {sha} --report {rel}')
+    elif verdict == 'ASK':
+        print(f'next: ask the owner {question}, then orch.py review-decide {wp} --fix <F-n,...> | --defer --decision D-n')
     else:
-        print(f'next: send the REVISE items to the session (autonomy launch --wp {args.wp} --revision-file {rel} ... '
+        print(f'next: send {revision} to the session (autonomy launch --wp {wp} --revision-file {revision} ... '
               'or the module session)')
     return 0
 
@@ -3926,12 +4077,15 @@ def cmd_accept(args):
         raise OrchError(f'{args.sha}: a commit SHA of 7-40 hex characters')
     sha = resolve_commit(module.repo, sha)
     report_problems(ws, args.wp, report.read_text(encoding='utf-8'), rel, wp_context(ws, args.wp)[2])
+    problem = review_policy.accept_problem(ws, args.wp, sha, report.read_text(encoding='utf-8'))
+    if problem:
+        raise OrchError(problem)
     # The PR URL is extracted by search, so an older free-text cell never refuses the acceptance.
     url = pr_url(r['pr'], module.repo)
     note = f'{url} (accepted {sha[:10]})' if url else f'(accepted {sha[:10]})'
     if r['status'] != 'ACCEPTED':
         cmd_set(argparse.Namespace(workspace=str(ws.root), wp=args.wp, column='status', text='ACCEPTED', quiet=True,
-                                   evidence=f'{sha[:10]}; {rel}'))
+                                   evidence=f'{sha[:10]}; {rel}', internal=True))
     ws.journal(f'{args.wp}: accepted at {sha}', wp=args.wp, evidence=f'report {rel}')
     cmd_set(argparse.Namespace(workspace=str(ws.root), wp=args.wp, column='pr', text=note, quiet=True, evidence=None))
     print(f'{args.wp}: ACCEPTED at {sha[:10]} (report {rel})')
@@ -4002,9 +4156,13 @@ def cmd_delivery(args):
                             'the deliver mode, record the answer (orch.py decide D "..."), then pass --decision D-n')
         if args.decision not in decision_ids(ws):
             raise OrchError(f'{args.decision} is not in decisions.md')
+        if setup_denies(ws, args.decision, args.level):
+            raise OrchError(f'{args.decision} records the settings confirmed at init, where {args.level} stays with the '
+                            'owner: ask again and record the new answer with orch.py decide D "..."')
         if args.level == 'prod' and d['merge'] != 'orchestrator':
             raise OrchError('prod: orchestrator needs merge: orchestrator first')
-        delivery.set_key(config, 'enabled_by', args.decision)
+        if setup_text(ws, args.decision) is None or not d['enabled_by']:  # D-1 does not replace a later decision (F-29).
+            delivery.set_key(config, 'enabled_by', args.decision)
     delivery.set_key(config, args.level, args.value)
     ws.journal(f'delivery {args.level}: {args.value}' + (f' by {args.decision}' if args.decision else ''),
                evidence=args.decision or 'orch.py delivery set')
@@ -4286,8 +4444,12 @@ def delivery_gates(ws, wp, args):
     header = streams.wp_header(path.read_text(encoding='utf-8')) if path and path.is_file() else {}
     needed = re.findall(r'\bD-\d+\b', header.get('Decisions', header.get('Решения', '')) or '')
     missing = [d for d in needed if d not in decision_ids(ws)]
-    gates.append(('G7', not blocking and not missing,
-                  '; '.join(filter(None, [f'blocking owner items {", ".join(blocking)}' if blocking else '',
+    # Where a merge into the base deploys production, deliver is a production release.
+    live = str(delivery.repo_setting(module, 'base_deploys')) == 'prod'
+    left = review_policy.release_findings(ws, [wp])[0] if live else []
+    migrates = live and declared_migrations(ws, r)
+    gates.append(('G7', not blocking and not missing and not left,
+                  '; '.join(filter(None, [f'this merge deploys production, deferred findings: {", ".join(left)}' if left else '',f'blocking owner items {", ".join(blocking)}' if blocking else '',
                                           f'decisions not recorded: {", ".join(missing)}' if missing else '']))
                   or 'no blocking owner items; decisions recorded'))
     gates.append(('G8', True, 'checked by GitHub at merge time (a refusal becomes an owner item)'))
@@ -4300,8 +4462,11 @@ def delivery_gates(ws, wp, args):
     reread = Workspace(ws.root)  # re-read orch.yaml before every action
     fresh = delivery.settings(reread.config)
     invalid = delivery.errors(reread.config, decision_ids(reread))
-    g10 = fresh['merge'] == 'orchestrator' and not fresh['hold'] and not invalid
-    gates.append(('G10', g10, f'merge {fresh["merge"]}, hold {fresh["hold"] or "none"}'
+    g10 = fresh['merge'] == 'orchestrator' and not fresh['hold'] and not invalid and not migrates and (
+        not live or fresh['prod'] == 'orchestrator')
+    gates.append(('G10', g10, f'merge {fresh["merge"]}' + (f', prod {fresh["prod"]} (this merge deploys production)' if live else '')
+                  + ('; it runs production migrations and deliver makes no backup: the owner backs up and merges' if migrates else '')
+                  + f', hold {fresh["hold"] or "none"}'
                   + (f'; configuration invalid: {"; ".join(invalid)}' if invalid else '')))
     return gates, {'row': r, 'module': module, 'facts': facts, 'sha': sha, 'name': name, 'pr': pr}
 
@@ -4839,6 +5004,8 @@ def write_sheet(ws, wps, policy):
                                               if rollback else t['rollback_none']))
     defects = [f'- {name} ({severity}, {env}, {status})' for name, severity, env, status in
                prodrelease.open_high_defects(ws.root)]
+    blocking, noted = review_policy.release_findings(ws, [e[0] for e in entries])
+    defects += [f'- {item}: {REPORT_TEXT[ws.lang]["blocks"]}' for item in blocking] + [f'- {item}' for item in noted]
     lines = [f'# {t["title"].format(date=date)}', '',
              t['intro'].format(program=ws.config.get('program'), policy=policy, now=now_utc(), rel=rel), '',
              f'## {t["packages"]}', '', TABLES['release'][0], *table_head(t['packages_head']),
@@ -4985,8 +5152,12 @@ def release_gates(ws, path):
     gates.append(('P2', bool(entries) and not waiting, (f'not VERIFIED_TEST: {", ".join(waiting)}' if waiting else
                   f'{len(entries)} packages VERIFIED_TEST, batch by {rel}') if entries else 'the sheet lists no package'))
     defects = prodrelease.open_high_defects(ws.root)
-    gates.append(('P3', not defects, '; '.join(f'{n} ({s}, {e}, {st})' for n, s, e, st in defects[:5])
-                  or 'no open defect of severity blocker, critical or high'))
+    left, _ = review_policy.release_findings(ws, [e['wp'] for e in entries])
+    open_items = [f'{n} ({s}, {e}, {st})' for n, s, e, st in defects] + left
+    gates.append(('P3', not open_items, '; '.join(open_items[:5])
+                  + ('; fix them (orch.py findings wave), or the owner lets them stay: orch.py findings set RB-n '
+                     '--waive-prod D-n' if left else '')
+                  or 'no open defect or deferred review finding of severity blocker, critical or high'))
     fresh = delivery.settings(Workspace(ws.root).config)  # re-read orch.yaml before every action
     mig = [e for e in entries if e['migrations'] not in ('—', '') or declared_migrations(ws, rows.get(e['wp']))]
     if not mig:
@@ -5934,7 +6105,15 @@ def build_parser():
                    help='required, the owner\'s explicit choice: module sessions run locally (recommended) or in the cloud')
     p.add_argument('--client', choices=('claude', 'codex'), default='claude')
     p.add_argument('--continuation', choices=('auto', 'manual'), help='owner choice after plan approval')
-    p.add_argument('--confirm-setup', action='store_true', help='owner confirmed the applicable setup questions')
+    p.add_argument('--show-settings', action='store_true', help='print every setting with its default, create nothing')
+    p.add_argument('--confirm-setup', metavar='ANSWER', help='required: the owner\'s answer to the shown settings')
+    p.add_argument('--delivery', action='append', metavar='LEVEL=owner|orchestrator',
+                   help='who does merge, stand, prod, prod_migrations (or all); default: the orchestrator')
+    p.add_argument('--max-rounds', type=int, help='review rounds of one package (default 3)')
+    p.add_argument('--fix-if-likely', action='append', metavar='medium|low=LIKELIHOOD|never',
+                   help='fix findings of this impact from this likelihood on (default very_high)')
+    p.add_argument('--deferred', choices=('backlog', 'ask'), help='the other findings (default backlog)')
+    p.add_argument('--on-limit', choices=('backlog', 'ask'), help='findings left after the last round (default backlog)')
     p.add_argument('--workspace-push', choices=('owner', 'orchestrator'), help='who pushes program milestones')
     p.add_argument('--workspace-remote', help='existing Git remote for the program workspace')
     p.add_argument('--yolo', action='store_true', help='explicit owner choice of full access for local Codex and allowed workers')
@@ -6061,11 +6240,15 @@ def build_parser():
     p = sub.add_parser('review-finish', parents=[common],
                        help='close a review round from the reviewer result: decision, sections, status')
     p.add_argument('wp')
-    p.add_argument('--round', type=int, required=True)
+    p.add_argument('--round', type=int, help='checked against the counted round; omit it')
     p.add_argument('--sha', required=True, help='full SHA of the reviewed head (must be the PR head)')
+    p.add_argument('--reclassify', action='append', metavar='F-n=SEVERITY/LIKELIHOOD',
+                   help='correct a rating; needs --reason, the reviewer rating stays recorded')
+    p.add_argument('--reason', help='for --reclassify: the fact the reviewer missed')
     p.add_argument('--from', dest='from_file', required=True, help='the reviewer result (first line ACCEPTED|REVISE)')
     p.add_argument('--report', help='the round report (default: reports/<wp>-review-<date>[-rN].md)')
     p.set_defaults(func=cmd_review_finish)
+    review_policy.add_parsers(sub, common)
 
     p = sub.add_parser('revisions', parents=[common], help='owner revision items: import, set, summary')
     p.add_argument('action', choices=('import', 'set', 'summary'))

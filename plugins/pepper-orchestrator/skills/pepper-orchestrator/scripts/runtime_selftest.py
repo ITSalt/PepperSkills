@@ -2,8 +2,10 @@
 """Real-process local runtime regressions; no paid providers or external writes."""
 import contextlib
 import io
+import hashlib
 import json
 import os
+import re
 os.environ['ORCH_SESSION_CLIENT'] = 'none'  # Hermetic: the client of the shell running the tests is not the program's.
 from pathlib import Path
 import sqlite3
@@ -26,9 +28,28 @@ import streams
 HERE = Path(__file__).resolve().parent
 
 
-CODEX_SETUP = ('--confirm-setup', '--workspace-push', 'owner', '--continuation', 'manual',
+CODEX_SETUP = ('--confirm-setup', 'Yes', '--workspace-push', 'owner', '--continuation', 'manual',
                '--agent-cli', 'codex', '--implement-cli', 'codex', '--review-cli', 'codex',
                '--approval-policy', 'on-request', '--sandbox-mode', 'workspace-write')
+
+
+def legacy_program(root, keep_continuation=False):
+    """Turn a new workspace into a program created before 0.23.0: no confirmed settings, D-1 is free. The older
+    suites run on it, so they also prove that such programs keep their rules."""
+    root = Path(root)
+    config = root / 'orch.yaml'
+    text = config.read_text(encoding='utf-8')
+    text = re.sub(r'(?s)\n# Delivery levels and review policy confirmed.*?\n  decision: D-1\n', '\n', text, count=1)
+    if not keep_continuation:
+        text = re.sub(r'(?m)^continuation: .*\n', '', text)
+    if 'numbering:' in text:  # The next decision is D-1 again.
+        scope = id_allocator.new_scope()
+        questions = re.findall(r'(?m)^\| P-(\d+) \|', (root / 'status.md').read_text(encoding='utf-8'))
+        id_allocator.register(scope, {'P': max(map(int, questions), default=0)})
+        text = re.sub(r'(?m)^  scope: .*$', '  scope: ' + scope, text)
+    config.write_text(text, encoding='utf-8')
+    decisions = root / 'decisions.md'
+    decisions.write_text(re.sub(r'(?m)^\| D-1 \|.*\n', '', decisions.read_text(encoding='utf-8')), encoding='utf-8')
 
 
 class RuntimeTests(unittest.TestCase):
@@ -80,10 +101,12 @@ class RuntimeTests(unittest.TestCase):
         home = self.root / 'home'
         home.mkdir(); self.git(home, 'init', '-b', 'main')
         ws = home / 'features/test'
-        flags = ['--permission-mode', 'default'] if client == 'claude' else CODEX_SETUP
+        flags = (['--permission-mode', 'default', *CODEX_SETUP[:4], '--continuation', 'manual'] if client == 'claude'
+                 else CODEX_SETUP)
         self.cli('init', 'test', '--client', client, '--sessions', 'local', '--lang', 'en',
                  '--dir', ws, '--shell', 'bash', '--repo', 'app=' + str(repo), '--area', 'a=app:a/**',
-                 '--area', 'b=app:b/**', *flags)
+                 '--area', 'b=app:b/**', '--delivery', 'all=owner', *flags)
+        legacy_program(ws, keep_continuation=client == 'codex')
         return repo, ws
 
     def test_reservations_processes_replay_loss_and_corruption(self):
@@ -160,6 +183,11 @@ print(json.dumps(a))'''
         code = "import safe_edit,sys; safe_edit.create(sys.argv[1],sys.argv[2])"
         procs = [self.child(code, ws / 'exclusive.md', str(n)) for n in range(8)]
         self.assertEqual(sum(p.communicate(timeout=20) is not None and p.returncode == 0 for p in procs), 1)
+
+    def test_windows_long_path_prefix_is_the_same_file(self):
+        for name, expected in ((r'\\?\C:\a\b.md', r'C:\a\b.md'), (r'\\?\UNC\host\share\b.md', r'\\host\share\b.md'),
+                               (r'C:\a\b.md', r'C:\a\b.md'), ('/a/b.md', '/a/b.md')):
+            self.assertEqual(state_io.plain(name), expected)
 
     def test_multi_file_recovery_and_foreign_conflict(self):
         ws = self.root / 'ws'; ws.mkdir(); (ws / 'orch.yaml').write_text('program: test\n')
@@ -312,7 +340,7 @@ with state_io.transaction(r):
         basic = ('init', 'explicit', '--client', 'codex', '--lang', 'ru', '--dir', root, '--shell', 'bash')
         self.assertIn('ask the owner', self.cli(*basic, ok=False).stderr)
         self.assertFalse(root.exists())
-        profile = ('--sessions', 'local', '--confirm-setup', '--workspace-push', 'owner', '--continuation', 'auto', '--yolo',
+        profile = ('--sessions', 'local', '--confirm-setup', 'yes', '--workspace-push', 'owner', '--continuation', 'auto', '--yolo',
                    '--agent-cli', 'codex', '--agent-cli', 'claude', '--implement-cli', 'claude',
                    '--review-cli', 'codex')
         self.assertIn('complete access profile', self.cli(*basic, *profile, '--sandbox-mode', 'workspace-write',
@@ -331,10 +359,23 @@ with state_io.transaction(r):
         original = settings.read_text().replace('codex:\n', 'codex:\n  models:\n    implement: fixture\n')
         settings.write_text(original)
         self.cli('--workspace', root, 'autonomy', 'configure-local', '--evidence', 'owner selected standard mode',
-                 *CODEX_SETUP[3:])
+                 *CODEX_SETUP[4:])
         workspace = orch.Workspace(root)
         self.assertEqual(workspace.config['codex']['models'], {'implement': 'fixture'})
         self.assertIn('sandbox_mode = "read-only"', (root / '.codex/agents/pepper_reviewer.toml').read_text())
+
+    def test_a_role_file_of_an_earlier_version_is_replaced_and_a_customized_one_is_not(self):
+        _, root = self.fixture('codex')
+        path = root / '.codex/agents/pepper_reviewer.toml'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        current = (Path(codex_adapter.__file__).resolve().parent.parent / 'references/codex-agents/reviewer.toml').read_text(encoding='utf-8')
+        old = 'name = "pepper_reviewer"\nold = true\n'
+        path.write_text(old, encoding='utf-8')
+        self.assertIn('preserve customized role', self.cli('--workspace', root, 'settings', 'all', ok=False).stderr)
+        self.assertEqual(path.read_text(encoding='utf-8'), old)
+        with patch.object(codex_adapter, 'OLD_ROLES', (hashlib.sha256(old.encode()).hexdigest(),)):
+            codex_adapter.write_settings(orch.Workspace(root), 'all')
+        self.assertEqual(path.read_text(encoding='utf-8'), current)
 
     def test_numeric_package_id_and_implicit_branch_prefix(self):
         repo, root = self.fixture('codex')
@@ -364,7 +405,7 @@ with state_io.transaction(r):
         self.git(parent, 'config', 'user.email', 'fixture@example.invalid')
         root = parent / 'program'
         args = ('init', 'program', '--client', 'codex', '--sessions', 'local', '--lang', 'en',
-                '--shell', 'bash', '--dir', root, '--confirm-setup', *CODEX_SETUP[3:])
+                '--shell', 'bash', '--dir', root, '--confirm-setup', 'yes', *CODEX_SETUP[4:])
         self.assertIn('--workspace-push', self.cli(*args, ok=False).stderr)
         self.assertIn('--workspace-remote', self.cli(*args, '--workspace-push', 'orchestrator', ok=False).stderr)
         self.assertFalse(root.exists())
@@ -400,10 +441,10 @@ with state_io.transaction(r):
         review = ('--workspace', root, 'review-start', 'WP-A-01', '--no-fetch', '--json', '--ref')
         self.assertFalse(json.loads(self.cli(*review, first).stdout)['findings'])
         self.cli('--workspace', root, 'lock', 'acquire', 'docs/**', '--wp', 'WP-B-01')
-        self.assertFalse(json.loads(self.cli(*review, first, '--round', '2').stdout)['findings'])
+        self.assertFalse(json.loads(self.cli(*review, first).stdout)['findings'])
         doc.write_text('updated without lock')
         self.git(writer, 'commit', '-am', 'change shared document')
-        result = json.loads(self.cli(*review, self.git(writer, 'rev-parse', 'HEAD'), '--round', '3').stdout)
+        result = json.loads(self.cli(*review, self.git(writer, 'rev-parse', 'HEAD')).stdout)
         self.assertTrue(any('changed without the lock' in item['finding'] for item in result['findings']))
 
     def test_allocator_copy_preserves_unpublished_reservations(self):

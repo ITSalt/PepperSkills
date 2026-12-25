@@ -39,8 +39,18 @@ an answer. If a workspace already exists, inspect it and resume instead.
    are denied and returned for resolution. The Bash sandbox is enabled in this
    profile on macOS and Linux/WSL. With `--yolo`, selected Claude workers use
    bypass permissions and no Bash sandbox, subject to managed policy.
-6. Read back all answers before creating the workspace. Then run init with
-   `--confirm-setup --client codex --lang LANGUAGE --sessions local`,
+6. Run init with the collected flags and `--show-settings`: it prints every setting
+   with its default and creates nothing. Show the table in the owner's language,
+   name the defaults, and name production separately: by default the orchestrator
+   merges, deploys the stand, releases to production and runs production
+   migrations by the gates. Name the review policy too (3 rounds, critical and
+   high findings always fixed, the others to the backlog). Wait for an explicit
+   answer. Changes: `--delivery LEVEL=owner`, `--max-rounds`, `--fix-if-likely`,
+   `--deferred`, `--on-limit`. After a change show the table again: the confirmation
+   is a plain yes to the final table ("yes", "да, подтверждаю"), without a
+   condition or a question. Quote the owner, never answer for them or shorten
+   their answer to a yes. Then run init with
+   `--confirm-setup "ANSWER" --client codex --lang LANGUAGE --sessions local`,
    `--workspace-push owner|orchestrator`, `--workspace-remote NAME` if selected,
    `--continuation auto|manual`, one `--agent-cli` per allowed CLI, and explicit
    `--implement-cli` and `--review-cli`. Pass either `--yolo` or both

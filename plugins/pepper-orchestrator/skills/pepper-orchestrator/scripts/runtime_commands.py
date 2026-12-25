@@ -32,6 +32,7 @@ def workspace(args):
 
 def state_version(ws):
     paths = [ws.status, ws.decisions, ws.root / 'orch.yaml', ws.root / 'orchestration/sessions.json',
+             ws.root / 'orchestration/reviews.json', ws.root / 'review-backlog.md',
              *sorted(ws.wp_dir.glob('WP-*.md'))]
     return {str(p): state_io.digest(p) for p in paths}
 
@@ -56,7 +57,7 @@ def save(path, text):
 def invoke(args):
     short = {'cmd_new_wp', 'cmd_set', 'cmd_model', 'cmd_cloud_env', 'cmd_journal', 'cmd_owner',
              'cmd_decide', 'cmd_delivery', 'cmd_settings', 'cmd_lock', 'cmd_merge', 'cmd_upgrade', 'cmd_reopen',
-             'cmd_scope', 'cmd_answer', 'cmd_revisions'}
+             'cmd_scope', 'cmd_answer', 'cmd_revisions', 'cmd_review_policy'}
     if (args.func.__name__ in ('cmd_deliver', 'cmd_release') and args.apply or
             args.func.__name__ == 'cmd_client' and args.action == 'switch' or
             args.func.__name__ == 'cmd_delivery' and args.action == 'reconcile'):

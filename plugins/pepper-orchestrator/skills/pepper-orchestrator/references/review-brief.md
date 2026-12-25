@@ -39,21 +39,21 @@ Round <N>. [Round 2 and later: previous findings, each to be marked fixed | stil
   1. <finding of the previous round>
 Review the delta from <previous reviewed sha>; reopen earlier code only for a regression.]
 
-Every finding is a blocker or a non-blocker (definition below). REVISE only with a blocker of this
-PR; a defect that already exists on the base is a non-blocker, reported with the base evidence.
+Rate every finding by <SKILL_DIR>/references/severity.md: impact, likelihood with its basis, origin
+(pr | base | unrelated). Already in the backlog, do not report again: <list from review-start>.
+Do not search for defects outside the package; record the ones you meet.
 
 Acceptance criteria by ID (each: met | not met | not checked, with evidence):
   <AC-n lines from the package; with reference_ui, pairs "reference / ours" and `deviation:` lines>
 
-Use the report's headings so review-finish copies your sections: "## Previous findings",
-"## REVISE items (blockers)", "### Not required", "## Owner questions", "## Non-blockers (backlog)",
-"## Acceptance criteria" (and "## Reference / ours").
-
-Answer in the reviewer report format: verdict on the first line (package, round, full head SHA);
-previous findings with their status; scope item -> where -> status; answers to the risk questions;
-blockers with file:line, failure scenario and the requirement they break; non-blockers one line
-each; deviations; CI, size, tests, mutations; cleanup.
+Answer in the reviewer report format: ACCEPTED or REVISE on the first line (advice: package, round,
+full head SHA); scope item -> where -> status; answers to the risk questions; "## Acceptance
+criteria" (and "## Reference / ours"); deviations; CI, size, tests, mutations; cleanup; last, one
+```json findings block in the format of severity.md ([] when there is nothing).
 ```
+
+`review-start` prints the ready lines for the round, the limit, the previous findings and the backlog:
+copy them into the brief.
 
 ## One round, one new session
 
@@ -64,28 +64,20 @@ and its own earlier conclusions. The input of a later round is this brief with t
 findings and the revision delta, nothing else. `register-run` refuses a review session ID that
 already reviewed the package.
 
-## Blocker or not
+## Rated findings, not blockers
 
-A finding is a **blocker** only when this PR, at this head, does one of these:
+Since 0.23.0 the reviewer does not divide findings into blockers and non-blockers. Each finding gets an
+impact, a likelihood and an origin by [severity.md](severity.md), and `orch.py review-finish` decides by the
+program's `review_policy` what is fixed now and what goes to `review-backlog.md`. The class (regression,
+acceptance, permissions, money, migration, data) stays as a label.
 
-- **regression**: something the base allowed or showed breaks, disappears or behaves differently
-  without the package asking for it (red checks included);
-- **acceptance**: an acceptance criterion of the package is not met or has no test or live check;
-- **permissions**: who may read or change data widens or narrows without the package asking;
-- **money**: amounts, prices, balances or payments can come out wrong;
-- **migration**: a migration is unsafe, irreversible without saying so, or out of order;
-- **data**: data can be lost, corrupted, leaked, or shown from a fixture instead of the server.
-
-Everything else is a **non-blocker**: improvements, style, naming, missing nice-to-have tests,
-defects that exist on the base, risky optional items. Non-blockers go to the report's backlog
-section; they never cause REVISE. A full audit on every round is not a review: a later round checks
-the previous findings and the delta.
+A full audit on every round is not a review: a later round checks the previous findings and the delta.
 
 ## Always ask
 
 - If the package has a Specification or Graph row: did the implementer update the graph (the PR
   report carries the output of the methodology's status command)? Write `graph: checked` in the
-  review report, or a finding; a mismatch between the graph and the package is a REVISE item.
+  review report, or a finding; a mismatch between the graph and the package is a finding of impact `high`.
   `orch.py deliver` refuses a merge without `graph: checked` (gate G9).
 - What did the base allow or show that the change removes? Name each removed branch, state,
   transition, permission, UI action or API field, and whether the package asked for its removal.

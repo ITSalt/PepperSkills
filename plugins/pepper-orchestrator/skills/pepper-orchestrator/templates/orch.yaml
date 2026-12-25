@@ -139,8 +139,18 @@ modules: []
 #    effort: high
 
 # verify_timeout: 300              # seconds per verify command (orch.py verify)
-# Trusted delivery (orch.py deliver): by default the owner merges and deploys. Each level is handed to
-# the orchestrator only by an owner decision: orch.py delivery set <level> orchestrator --decision D-n.
+# Review policy (0.23.0): what is fixed now and how many rounds; written at the end of this file by init (D-1).
+# Impact and likelihood: references/severity.md. Change: orch.py review-policy set NAME=VALUE --decision D-n.
+# review_policy:
+#   max_rounds: 3                   # reviews of one package in all: 3 reviews = at most 2 reworks
+#   fix: [critical, high]           # impact that is always fixed; critical and high cannot be removed
+#   fix_if_likely: {medium: very_high, low: very_high}   # very_high | high | medium | low | never
+#   deferred: backlog               # backlog | ask: the other findings (review-backlog.md)
+#   on_limit: backlog               # backlog | ask: what is left after the last round
+#   decision: D-n                   # required for values other than these defaults
+# Trusted delivery (orch.py deliver, release): init asks the owner to confirm who does each level; the
+# default is the orchestrator. Without this block (programs before 0.23.0) every level is the owner's.
+# Change: orch.py delivery set <level> owner|orchestrator --decision D-n.
 # delivery:
 #   merge: owner                    # owner | orchestrator: merging accepted PRs into the integration branch
 #   stand: owner                    # owner | orchestrator: stand deploy (run or deploy_test) and verification

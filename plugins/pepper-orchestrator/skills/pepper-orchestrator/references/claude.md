@@ -148,7 +148,7 @@ Without a clear mode: if a workspace exists, run `resume`; otherwise propose `in
 (recommended) or in the cloud (with a named cloud environment); a cloud orchestrator works only
 with cloud sessions. Every package carries a recommended implementer model and effort (default
 `sonnet`; `opus` + `high` for risky packages; `review` suggests a restart on the escalation model
-from round 3, and `set <WP> status REVISE` from round 3 opens the owner item). Locally never suggest `/model <name>` with an argument: it becomes the owner's
+before the last rework, and a `REVISE` from that round on opens the owner item). Locally never suggest `/model <name>` with an argument: it becomes the owner's
 default for all new sessions.
 
 **One program, one goal.** `PLAN.md` states the goal and its completion condition. When the
@@ -205,7 +205,12 @@ python3 SKILL_DIR/scripts/orch.py --help
 | `deliver --apply --batch WP,WP --decision D-n` | owner-approved batch: gates per package, merges in order, one stand deploy, record |
 | `revisions import\|set\|summary` | owner revision items: import a document, link items to packages, status summary |
 | `inflight` | what is in flight and waiting, without writing a handoff |
-| `review-finish <WP> --round N --sha <full> --from <result>` | close a review round from the reviewer result at the PR head: decision, sections, verbatim report, REVISE status |
+| `init <program> --lang L --show-settings` | every program setting with its default; `init` refuses without `--confirm-setup "<the owner's answer>"` |
+| `review-policy show\|set NAME=VALUE --decision D-n` | which findings are fixed now, the round limit, what happens with the rest |
+| `review-decide <WP> --fix F-1,F-3\|--defer\|--extra-round --decision D-n` | the owner's answer about findings left after a review; `--extra-round`, and `--fix` after the last round, add exactly one round |
+| `review-confirm <WP> --sha <full>` | accept a new head that only merges the base or regenerates files; uses no round |
+| `findings list\|set\|wave` | review backlog: open rows, change one, make a fix package |
+| `review-finish <WP> --sha <full> --from <result> [--reclassify F-n=impact/likelihood --reason "..."]` | close a review round from the rated findings at the PR head: the policy decides, sections, verbatim report, status, page for the session |
 | `scope add <WP> <path> --decision D-n` | widen a package's allowed paths after checking active packages |
 | `answer <WP> --decision D-n [--text]` | answer an executor question with a file the same session continues from |
 | `ledger apply --repo R --worktree DIR --wp WP` | merge ledger fragments into shared ledgers in one commit under the ledger locks |
@@ -218,7 +223,7 @@ python3 SKILL_DIR/scripts/orch.py --help
 | `owner carry <id> "<reason>"` | move an open owner item to `backlog.md` |
 | `close --check \| --apply [--summary "..."] [--prs-verified "<concrete evidence>"] [--goal-confirmed "..."]` | completion check by facts; closeout report, `state: closed`, archive (a second `--apply` finishes an unfinished close) |
 | `reopen "<reason>"` | `state: active` again, journal line |
-| `review-start <WP> --pr URL --ref <PR head sha> [--since OLD --round N] [--no-fetch]` | automatic review findings, report skeleton, clone command; status `REVIEW` |
+| `review-start <WP> --pr URL --ref <PR head sha> [--since OLD] [--no-fetch]` | counts the round and refuses past the limit; automatic findings, report skeleton, clone command; status `REVIEW` |
 | `handoff [--note-file F]` | `orchestration/handoff.md` for the next coordinator session: in flight, waiting, next step |
 | `brief <WP> --round N [--head SHA] [--findings PATH]` | compact brief of a round for a fresh executor session |
 | `roles [--json]` | model and effort of every subagent role (`orch.yaml` `roles`) |

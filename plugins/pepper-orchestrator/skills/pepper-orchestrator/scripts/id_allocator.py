@@ -115,7 +115,7 @@ def reserve(scope, namespace, request_id, count=1):
         con.close()
 
 
-ID = re.compile(r'(?<![A-Z0-9-])(WP-[A-Z0-9]+(?:-[A-Z0-9]+)*|PLUGIN-BUG|BUG|R|P|D|A|Q|B)-(\d+)\b')
+ID = re.compile(r'(?<![A-Z0-9-])(WP-[A-Z0-9]+(?:-[A-Z0-9]+)*|PLUGIN-BUG|BUG|RB|R|P|D|A|Q|B)-(\d+)\b')
 
 
 def import_seeds(root, branches=True, namespaces=()):
@@ -140,7 +140,7 @@ def import_seeds(root, branches=True, namespaces=()):
             rel = root.relative_to(Path(top.stdout.strip()))
             for ref in refs.stdout.splitlines():
                 result = subprocess.run(['git', '-C', str(root), 'grep', '-E',
-                                         '(WP-|PLUGIN-BUG-|BUG-|[RPDAQB]-' + ''.join('|' + re.escape(n) + '[-_]' for n in namespaces) + ')[A-Z0-9-]*[0-9]',
+                                         '(WP-|PLUGIN-BUG-|BUG-|RB-|[RPDAQB]-' + ''.join('|' + re.escape(n) + '[-_]' for n in namespaces) + ')[A-Z0-9-]*[0-9]',
                                          ref, '--', str(rel) if str(rel) != '.' else '.'],
                                         capture_output=True, text=True, encoding='utf-8')
                 if result.returncode not in (0, 1):

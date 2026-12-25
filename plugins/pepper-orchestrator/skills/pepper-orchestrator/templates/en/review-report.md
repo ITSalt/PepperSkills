@@ -1,8 +1,8 @@
 # Review — {{WP}} (PR {{PR}}, `{{SHA}}` -> `{{BASE}}`) — {{DATE}}
 
-Round {{ROUND}}. Diff: {{STAT}} ({{FILES}} files).
+Round {{ROUND}} (review {{LIMIT}}). Diff: {{STAT}} ({{FILES}} files).
 
-**Decision: `<ACCEPTED | REVISE> {{WP}}`** — <one line: why>. REVISE only with a blocker of this PR.
+**Decision: `<ACCEPTED | REVISE> {{WP}}`** — <one line: why>.
 
 ## Acceptance criteria
 
@@ -10,27 +10,19 @@ Round {{ROUND}}. Diff: {{STAT}} ({{FILES}} files).
 {{REFERENCE}}
 ## Previous findings
 
-<round 2 and later: every finding of the previous round -> fixed | still open | withdrawn, with
-evidence; the new findings below come from the revision delta. Round 1: "none">
+<written by review-finish: every earlier finding -> fixed, still open, withdrawn or in the backlog>
 
-## REVISE items (blockers)
+## Findings to fix
 
-<numbered: `file:line` -> failure scenario -> requirement it breaks; blocker class: regression |
-acceptance | permissions | money | migration | data>
+<written by review-finish: the findings the review policy sends back to the session>
 
 ### Not required
 
-<what the session must not add or change in this round>
+<written by review-finish: findings moved to review-backlog.md; the session must not fix them now>
 
 ## Owner questions
 
-<P-n raised in this review: question, options, recommendation; conditional REVISE items name
-the P-n they depend on>
-
-## Non-blockers (backlog)
-
-<numbered, one line each with `file:line`: improvements, style, defects that already exist on the
-base, accepted deviations. They never cause REVISE; `close` collects them for the backlog>
+<P-n raised in this review: question, options, recommendation>
 
 ## Automatic findings
 

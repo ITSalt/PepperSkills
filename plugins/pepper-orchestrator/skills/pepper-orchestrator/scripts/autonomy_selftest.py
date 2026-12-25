@@ -465,7 +465,8 @@ class AutonomyTests(unittest.TestCase):
              patch.object(a.claude_worker, 'receipt', side_effect=lambda workspace, key: receipts.get(key)):
             a.launch_local(ws, 'WP-A-02', 'coord', 1, 'codex', 'gpt-fixture', 'high', 'initial implementation')
             review('claude', 'sonnet')
-            self.h.cli('--workspace', self.root, 'set', 'WP-A-02', 'status', 'REVISE')
+            orch.cmd_set(argparse.Namespace(workspace=str(self.root), wp='WP-A-02', column='status', text='REVISE',
+                                            quiet=True, evidence=None, internal=True))  # As review-finish does.
             a.launch_local(orch.Workspace(self.root), 'WP-A-02', 'coord', 1,
                            'claude', 'opus', 'high', 'different provider for revision', 'Fix the failing fixture.')
             a.reconcile_launch(ws, 'WP-A-02', 'coord', 1, 'verified durable Claude receipt')
@@ -1014,19 +1015,56 @@ class SessionEconomyTests(unittest.TestCase):
         with self.assertRaisesRegex(a.AutonomyError, 'round 2, not 3'):
             self.autonomy('stop', round=3, evidence='x')
 
+    def open_round(self, number, sha):
+        ws = orch.Workspace(self.root)
+        data = a.review_policy.load(ws)
+        entry = data.setdefault('WP-A-02', a.review_policy.new_entry())
+        for item in entry['rounds']:
+            item.update(state='finished', verdict='REVISE')
+        entry['rounds'].append({'number': number, 'kind': 'review', 'sha': sha, 'report': f'reports/r{number}.md',
+                                'state': 'started', 'verdict': None, 'counted': True})
+        a.review_policy.save(ws, data)
+
     def test_review_round_needs_a_new_session_and_reports_verdict(self):
         self.h.cli('--workspace', self.root, 'set', 'WP-A-02', 'status', 'REVIEW')
         with self.assertRaisesRegex(a.AutonomyError, 'full --head'):
             self.register(self.process(), role='review')
+        with self.assertRaisesRegex(a.AutonomyError, 'no open review round'):
+            self.register(self.process(), role='review', head='b' * 40)
+        self.open_round(1, 'b' * 10)  # As recovered from a report written before 0.23.0.
+        with self.assertRaisesRegex(a.AutonomyError, 'is 1, not 4'):
+            self.register(self.process(), role='review', round=4, head='b' * 40)
         proc = self.process()
         self.register(proc, role='review', head='b' * 40, session_id='rev-1')
         self.assertIn('review run is live', self.kinds()[2][0]['reasons'][0])
         self.finish(proc, 'Решение: REVISE - the migration drops a column used by reports\n')
         action = self.kinds()[1][0]
         self.assertEqual((action['kind'], action['verdict']), ('review_completed', 'REVISE'))
+        with self.assertRaisesRegex(a.AutonomyError, 'has a review result'):
+            self.register(self.process(), role='review', head='b' * 40, session_id='rev-9')
+        self.autonomy('stop', role='review', evidence='another opinion')
+        with self.assertRaisesRegex(a.AutonomyError, 'has a review result'):
+            self.register(self.process(), role='review', head='b' * 40, session_id='rev-9')
+        again = self.process()
+        self.register(again, role='review', head='b' * 40, session_id='rev-1')  # The same reviewer completes its result.
+        self.finish(again, 'REVISE - complete now')
+        self.open_round(2, 'c' * 40)
         with self.assertRaisesRegex(a.AutonomyError, 'new session'):
             self.register(self.process(), role='review', round=2, head='c' * 40, session_id='rev-1')
-        self.register(self.process(), role='review', round=2, head='c' * 40, session_id='rev-2')
+        limited = self.process()
+        self.register(limited, role='review', round=2, head='c' * 40)
+        self.finish(limited, 'BLOCKED: usage limit reached for this model, try again later')
+        self.autonomy('stop', role='review', round=2, evidence='usage limit')
+        done = self.process()
+        self.register(done, role='review', round=2, head='c' * 40, session_id='rev-2')  # A limit is no review.
+        self.finish(done, 'REVISE - totals')
+        self.autonomy('stop', role='review', round=2, evidence='another opinion')
+        ws = orch.Workspace(self.root)
+        data = a.review_policy.load(ws)
+        data['WP-A-02']['rounds'][-1]['started_at'] = int(time.time()) + 60  # review-start again resumes the round.
+        a.review_policy.save(ws, data)
+        with self.assertRaisesRegex(a.AutonomyError, 'has a review result'):
+            self.register(self.process(), role='review', round=2, head='c' * 40, session_id='rev-3')
 
     def test_live_limit_queues_dispatch_review_and_subagents(self):
         self.set_policy('session_policy:\n  max_live: 2')
@@ -1236,6 +1274,40 @@ class ClaudeLaunchTests(unittest.TestCase):
         self.assertIn('review-clones', call['cwd'])
         done = next(x for x in a.next_actions(orch.Workspace(self.root))['actions'] if x.get('wp') == 'WP-A-02')
         self.assertEqual((done['kind'], done['verdict']), ('review_completed', 'REVISE'))
+
+    def test_the_next_round_is_reviewed_after_a_rework_without_a_relaunch(self):
+        """The module session reworked in its own terminal: the finished review of round 1 does not hold round 2 (0.23.0)."""
+        self.configure()
+        self.stub('REVISE defects')
+        store = self.root / a.review_policy.STORE
+        rounds = [{'number': 1, 'sha': self.sha, 'state': 'started', 'kind': 'review', 'report': 'reports/x.md'}]
+
+        def write():
+            store.parent.mkdir(exist_ok=True)
+            store.write_text(json.dumps({'WP-A-02': {'rounds': rounds, 'findings': {}, 'extra_rounds': 0, 'cycle_start': 0}}), encoding='utf-8')
+
+        def review(head):
+            args = argparse.Namespace(wp='WP-A-02', head=head, since=None, coordinator='coord-0001', generation=1, cli='codex',
+                                      model='gpt-fixture', effort='high', reason='fixture')
+            return a.launch_review(orch.Workspace(self.root), args)
+        self.h.cli('--workspace', self.root, 'set', 'WP-A-02', 'status', 'REVIEW')
+        write()
+        review(self.sha)
+        first = a.registry(self.ws)[1]['reviews']['WP-A-02']
+        self.wait_exit(first)
+        (self.repo / 'a').mkdir(exist_ok=True); (self.repo / 'a/rework.txt').write_text('x', encoding='utf-8')
+        self.h.git(self.repo, 'add', '-A'); self.h.git(self.repo, 'commit', '-m', 'rework')
+        head = self.h.git(self.repo, 'rev-parse', 'HEAD')
+        rounds.append({'number': 2, 'sha': head, 'state': 'started', 'kind': 'review', 'report': 'reports/y.md'})
+        write()
+        with self.assertRaisesRegex(a.AutonomyError, 'already reserved'):  # Round 1 is not finished.
+            review(head)
+        rounds[0]['state'] = 'finished'
+        write()
+        review(head)
+        _, data = a.registry(self.ws)
+        self.assertEqual((data['reviews']['WP-A-02']['head'], data['retired_reviews'][-1]['request_id']), (head, first['request_id']))
+        self.wait_exit(data['reviews']['WP-A-02'])
 
     def test_claude_review_reuses_no_session_and_stop_kills_the_wrapper(self):
         self.configure()
