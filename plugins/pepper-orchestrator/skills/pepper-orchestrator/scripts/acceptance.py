@@ -34,8 +34,14 @@ def criteria_ids(text):
     return found
 
 
-STUB = re.compile(r'<[^<>]*>|[-—.…\s]+|(TODO|TBD|pending|placeholder)\s*([.…]*|:.*)', re.I | re.S)
-UNFILLED = re.compile(r'(?i:\s*(TODO|TBD|pending|placeholder)\b)|.*\b(TODO|TBD)\b|.*<[A-Za-z][^<>]*>', re.S)
+STUB = re.compile(
+    r'<[^<>]*>|[-—.…\s]+|(TODO|TBD|pending|placeholder)\s*([.…]*|:.*)'   # the word alone or with its note
+    r'|(TODO|TBD)\s+(add|fill|write|define|describe|specify|decide|check|clarify|complete|provide|agree|by)\b.*'
+    r'|(pending|placeholder)(\s+[^\W\d_]+)?\s+(review|approval|confirmation|evidence|decision|QA|check|verification|text)[.…]*',
+    re.I | re.S)
+UNFILLED = re.compile(r'\s*(pending|placeholder)\b|.*\b(TODO|TBD)\b|.*<[A-Za-z][^<>]*>', re.I | re.S)
+UNFILLED_HINT = ('a cell with TODO, TBD, <field> or a leading "pending" or "placeholder" is not filled in; '
+                 'quote program text in backticks')
 
 
 def concrete(value):
@@ -101,10 +107,10 @@ def validate_live(data, text, verdict='PASS'):
         if len(cells) != 6 or cells[0] != str(n) or cells[1] != item or cells[5] not in ('PASS', 'FAIL', 'WAIT'):
             raise ValueError(f'live criterion {n} needs matching text and a verdict')
         if verdict == 'PASS' and (cells[5] != 'PASS' or not all(filled(x) for x in cells[2:5])):
-            raise ValueError(f'live criterion {n} needs matching text, expected/actual/evidence and PASS (a cell with '
-                             'TODO, TBD, <field> or a leading "pending" is not filled in; quote program text in backticks)')
+            raise ValueError(f'live criterion {n} needs matching text, expected/actual/evidence and PASS ({UNFILLED_HINT})')
     if verdict == 'FAIL' and not any(c[5] == 'FAIL' and all(filled(x) for x in c[2:5]) for c in rows):
-        raise ValueError('FAIL needs an observed failed criterion with concrete evidence; use WAIT for unavailable tools')
+        raise ValueError('FAIL needs an observed failed criterion with concrete evidence; use WAIT for unavailable tools '
+                         f'({UNFILLED_HINT})')
 
 
 def finalized(root, wp, env, sha):

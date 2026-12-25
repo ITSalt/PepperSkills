@@ -342,13 +342,13 @@ class WorkspaceTests(unittest.TestCase):
                      '[AC-1] TODO count <=5', '[AC-1] TODO items are sorted by priority'):
             self.assertTrue(acceptance.concrete(text), text)
         for text in ('', '-', '—', 'TODO', 'TBD.', '`pending`', '<fill in>', '`<expected result>`', 'TODO: fill in',
-                     'placeholder', '...', '[AC-1] TODO', '[AC-1] <verifiable: test, measurement, live scenario, SELECT>'):
+                     'placeholder', '...', '[AC-1] TODO', '[AC-1] pending owner review', '[AC-1] TODO add evidence', 'pending QA', '[AC-1] <verifiable: test, measurement, live scenario, SELECT>'):
             self.assertFalse(acceptance.concrete(text), text)
             self.assertFalse(acceptance.filled(text), text)
 
     def test_64_a_result_cell_is_stricter_than_a_criterion(self):
         for text in ('todo add evidence', 'pending QA', 'pending review', 'Pending owner review', 'TODO add evidence', 'screenshot: TODO',
-                     'see <link>', 'tbd by QA', 'run 5 is TBD'):
+                     'see <link>', 'tbd by QA', 'screenshot: todo', 'link: tbd', 'run 5 is TBD'):
             self.assertFalse(acceptance.filled(text), text)
         for text in ('status is `pending/0`', 'the `<select>` element is shown', '5 rows, latency <200 ms', 'the list shows 3 pending orders',
                      '`TODO` count is 5', '`pending` became `paid`', 'a > b and c < d'):
@@ -356,6 +356,10 @@ class WorkspaceTests(unittest.TestCase):
         item = '[AC-1] TODO items are sorted by priority'
         table = lambda evidence: acceptance.LIVE + f'\n\n| 1 | {item} | sorted | sorted | {evidence} | PASS |\n'
         acceptance.validate_live({'criteria': [item]}, table('screenshot 1.png'))
+        failed = table('screen.png').replace('| sorted | sorted |', '| pending orders | paid orders |').replace('PASS', 'FAIL')
+        with self.assertRaisesRegex(ValueError, 'backticks'):
+            acceptance.validate_live({'criteria': [item]}, failed, 'FAIL')
+        acceptance.validate_live({'criteria': [item]}, failed.replace('pending orders', '`pending` orders'), 'FAIL')
         for evidence in ('pending QA', 'todo add evidence'):
             with self.assertRaisesRegex(ValueError, 'not filled in'):
                 acceptance.validate_live({'criteria': [item]}, table(evidence))
@@ -374,9 +378,9 @@ class WorkspaceTests(unittest.TestCase):
             self.cli('lock', 'release', name, '--wp', 'WP-A-01')
         self.cli('lock', 'acquire', 'models/**', '--wp', 'WP-A-02')
         rows = {r['lock']: r for r in orch.locks(orch.Workspace(self.root))}
-        self.assertEqual((rows['app:models/**']['holder'], rows['app:models/**']['waiting']), ('WP-A-02', 'WP-B-01'))
+        self.assertEqual((rows['app:models/**']['holder'], rows['app:models/**']['waiting']), ('WP-A-02', 'WP-B-01 (models/**)'))
         for name in ('app:urls/**', 'app:migrations/**'):
-            self.assertEqual(rows[name]['waiting'], 'WP-A-02, WP-B-01')
+            self.assertEqual(orch.waiting_of(rows[name]), ['WP-A-02', 'WP-B-01'])
         # WP-B-02 is not in the queue: only an explicit, explained grant lets it pass.
         refused = self.cli('lock', 'acquire', 'urls/**', '--wp', 'WP-B-02', ok=False).stderr
         self.assertIn('--out-of-order', refused)
@@ -384,7 +388,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn('--note', self.cli('lock', 'acquire', 'urls/**', '--wp', 'WP-B-02', '--out-of-order', ok=False).stderr)
         self.cli('lock', 'acquire', 'urls/**', '--wp', 'WP-B-02', '--out-of-order', '--note', 'one line')
         rows = {r['lock']: r for r in orch.locks(orch.Workspace(self.root))}
-        self.assertEqual((rows['app:urls/**']['holder'], rows['app:urls/**']['waiting']), ('WP-B-02', 'WP-A-02, WP-B-01'))
+        self.assertEqual((rows['app:urls/**']['holder'], orch.waiting_of(rows['app:urls/**'])), ('WP-B-02', ['WP-A-02', 'WP-B-01']))
         # A held lock is never taken over, with the flag either.
         self.cli('lock', 'acquire', 'urls/**', '--wp', 'WP-A-02', '--out-of-order', '--note', 'x', ok=False)
 
@@ -399,7 +403,7 @@ class WorkspaceTests(unittest.TestCase):
             self.cli('lock', 'release', name, '--wp', 'WP-A-01')
         self.cli('lock', 'acquire', 'src/*.js', '--wp', 'WP-A-02')
         rows = {r['lock']: r for r in orch.locks(orch.Workspace(self.root))}
-        self.assertEqual(rows['app:src/*.py']['waiting'], 'WP-A-02')
+        self.assertEqual(orch.waiting_of(rows['app:src/*.py']), ['WP-A-02'])
 
     def test_65_a_nested_wildcard_leaves_the_queue_of_its_parent(self):
         self.fixture()
@@ -412,6 +416,47 @@ class WorkspaceTests(unittest.TestCase):
         self.cli('lock', 'acquire', 'src/*.py', '--wp', 'WP-A-02')
         self.cli('lock', 'release', 'src/*.py', '--wp', 'WP-A-02')
         self.cli('lock', 'acquire', 'src/*', '--wp', 'WP-A-03')
+
+    def test_65_glob_covers_exactly(self):
+        for outer, inner, expected in (
+                ('lib/*', 'lib/*.py', True), ('lib/*.py', 'lib/*', False), ('**', 'a/b', True), ('src/*', 'src/a/b.py', False),
+                ('src/**', 'src/*/x.py', True), ('**/x', 'a/**/x', True), ('a/**/x', '**/x', False), ('m/{a,b}.py', 'm/a.py', True),
+                ('m/{a,b}*', 'm/{ab,b,ac}.py', True), ('m/a.py', 'm/{a,b}.py', False), ('src/*_a', 'src/*_?', False),
+                ('src/?', 'src/*', False), ('src/a*', 'src/*b', False), ('{a,b}/**', '{a,b}/*', True), ('src/*.py', 'src/*.py', True)):
+            self.assertEqual(streams.glob_covers(outer, inner), expected, (outer, inner))
+
+    def test_65_requests_of_resources_odd_globs_and_old_queues(self):
+        self.fixture()
+        self.edit('    shared_paths: []', '    shared_paths: ["**"]')
+        self.edit('    resources: []', '    resources: [staging]')
+        for slug in ('one', 'two', 'three'):
+            self.cli('new-wp', 'a', slug)
+        rows = lambda: {r['lock']: r for r in orch.locks(orch.Workspace(self.root))}
+
+        def queue(held, wanted):
+            self.cli('lock', 'acquire', held, '--wp', 'WP-A-01')
+            self.cli('lock', 'acquire', wanted, '--wp', 'WP-A-02', ok=False)
+            return self.cli('lock', 'release', held, '--wp', 'WP-A-01').stdout
+
+        def take(name):
+            self.cli('lock', 'acquire', name, '--wp', 'WP-A-02')
+            self.cli('lock', 'release', name, '--wp', 'WP-A-02')
+        queue('staging', 'staging')
+        take('**')  # A path lock never satisfies a request for a resource.
+        self.assertEqual(rows()['app:staging']['waiting'], 'WP-A-02')
+        take('staging')
+        queue('lib/*', 'lib/*.py')
+        take('lib/*')  # The wider lock satisfies the request.
+        self.assertEqual(rows(), {})
+        self.assertIn('next in queue: WP-A-02\n', queue('mod/*', 'mod/{prod, test}.py'))
+        take('mod/{prod, test}.py')
+        self.assertEqual(rows(), {})
+        # An entry written before 0.22.1 has no path: the lock it waited for clears it.
+        queue('src/*.py', 'src/prod.py')
+        status = self.root / 'status.md'
+        status.write_text(status.read_text(encoding='utf-8').replace('WP-A-02 (src/prod.py)', 'WP-A-02'), encoding='utf-8')
+        take('src/prod.py')
+        self.assertEqual(rows(), {})
 
     def test_65_a_queue_remembers_the_requested_path(self):
         self.fixture()
@@ -497,10 +542,10 @@ class WorkspaceTests(unittest.TestCase):
         for text in ('{"module": "an"}', 'module: an', "session 'an'"):
             self.assertTrue(plugin_report.leaks(text, names, [], []), text)
         for text in ('Actual module: an, status: failed', 'Run orch.py new-wp an orders', 'the module an stopped', 'модуль an упал',
-                     'modules: an; b', '$ tool an', 'in (module: an)'):
+                     'modules: an; b', '$ tool an', 'in (module: an)', 'Actual module: an (failed)', 'module id: an failed', 'module: an "failed"', 'Actual: an [x]', 'an, then b', 'stopped at an.'):
             self.assertTrue(plugin_report.leaks(text, names, [], []), text)
             self.assertEqual(plugin_report.leaks(plugin_report.anonymize(text, names, [], []), names, [], []), [], text)
-        for text in ('an error of the module', 'Expected: an explicit answer', 'it is an open question.'):
+        for text in ('an error of the module', 'Expected: an explicit answer', 'it is an open question.', 'an `x` value', 'Actual: an "x" value'):
             self.assertEqual(plugin_report.anonymize(text, names, [], []), text)
         for word in ('ai', 'id', 'go'):  # Not function words: private in prose too.
             self.assertTrue(plugin_report.leaks(f'orch.py new-wp {word} orders', [(word, '<m>')], [], []), word)

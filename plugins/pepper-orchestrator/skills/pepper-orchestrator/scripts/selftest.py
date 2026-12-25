@@ -675,7 +675,7 @@ def test_streams_edges(tmp):
     assert 'WP-WEB-01 is first in its queue' in run(home, 'dispatch', 'WP-ADMIN-UI-02', ok=False).stderr
     assert run(home, 'dispatch', 'WP-WEB-01').returncode == 0
     held = {l['lock']: (l['holder'], l['waiting']) for l in json.loads(run(home, 'lock', 'list', '--json').stdout)}
-    assert held == {'mono:backend/migrations/**': ('—', 'WP-ADMIN-UI-02'),
+    assert held == {'mono:backend/migrations/**': ('—', 'WP-ADMIN-UI-02 (backend/migrations/**)'),
                     'mono:backend/migrations/0002_fees.sql': ('WP-WEB-01', '—')}, held
     # WP-WEB-01 left the queue when it got its lock; after its release WP-ADMIN-UI-02 goes next.
     run(home, 'lock', 'release', 'backend/migrations/0002_fees.sql', '--wp', 'WP-WEB-01')

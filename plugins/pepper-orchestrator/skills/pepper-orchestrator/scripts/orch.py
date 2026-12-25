@@ -2188,8 +2188,8 @@ def finalize_verify(args):
 
 
 def wait_entries(lock):
-    """The queue of a lock row: `WP`, or `WP (path)` when it waits for another path that this row blocks."""
-    return [w for w in lock['waiting'].split(', ') if w and w != FREE]
+    """The queue of a lock row: `WP`, or `WP (path)` with the requested path when it can differ from the row."""
+    return [w for w in re.split(r', (?=' + streams.WP_ID + r'(?: \(|, |$))', lock['waiting']) if w and w != FREE]
 
 
 def waiting_of(lock):
@@ -2271,8 +2271,9 @@ def update_lock(ws, key, change=None, remove=False):
 
 
 def queue_wp(ws, lock, wp, name):
-    """Queue wp for the lock `name` in the row that blocks it; a request for another path keeps its own name."""
-    entry = wp if lock['lock'].split(':', 1)[-1] == name else f'{wp} ({name})'
+    """Queue wp for the lock `name` in the row that blocks it. The path is left out only when the row is that lock
+    and no glob; a bare entry of a glob row comes from a version before 0.22.1, its path is unknown."""
+    entry = wp if lock['lock'].split(':', 1)[-1] == name and not re.search(r'[*?{]', name) else f'{wp} ({name})'
     entries = wait_entries(next(r for r in locks(ws) if r['lock'] == lock['lock']))
     if entry not in entries:
         update_lock(ws, lock['lock'], {'waiting': ', '.join(entries + [entry])})
@@ -2283,13 +2284,17 @@ def leave_queues(ws, repo, wp, name):
     for lock in locks(ws):
         if lock['repo'] != repo.id:
             continue
-        entries = wait_entries(lock)
-        rest = []
-        for entry in entries:
+        row_name, entries = lock['lock'].split(':', 1)[-1], wait_entries(lock)
+        paths = row_name not in repo.resources and lock_kind(repo, name) == 'path'
+
+        def satisfied(entry):
             who, _, request = entry.partition(' (')
-            request = request[:-1] or lock['lock'].split(':', 1)[-1]
-            if who != wp or request != name and not (lock_kind(repo, name) == 'path' and streams.covered(request, [name])):
-                rest.append(entry)
+            if who != wp:
+                return False
+            if not request:
+                return row_name == name or paths and streams.globs_intersect(row_name, name)
+            return request[:-1] == name or paths and streams.glob_covers(name, request[:-1])
+        rest = [entry for entry in entries if not satisfied(entry)]
         if rest == entries:
             continue
         if lock['holder'] == FREE and not rest:

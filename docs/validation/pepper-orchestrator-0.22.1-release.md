@@ -38,7 +38,7 @@ Offline, on Linux (Python 3.12):
 
 | Suite | Result |
 |---|---|
-| `regression_selftest.py` (new) | 30 tests OK. On the 0.22.0 code 27 of them fail; the other three are the `claude_tmux` test, the refusal to relaunch before an answer and the queue of a nested wildcard |
+| `regression_selftest.py` (new) | 32 tests OK. On the 0.22.0 code 29 of them fail; the other three are the `claude_tmux` test, the refusal to relaunch before an answer and the queue of a nested wildcard |
 | `selftest.py`, `runtime_selftest.py`, `reliability_selftest.py`, `autonomy_selftest.py`, `continuation_selftest.py`, `research_selftest.py`, `owner_selftest.py` | pass |
 
 CI on the pull request covers Linux, macOS and Windows.
@@ -52,7 +52,8 @@ scale planned for 0.23.0 (impact, likelihood, origin). At most three rounds.
   them critical or high; they were fixed with tests.
 - Round 3, the last one: 6 of the 8 confirmed as fixed, two still open and two new, all critical or high but
   uncommon. By the rules planned for 0.23.0 they went to the backlog and blocked the publication, so a separate
-  fix package closed them before the release.
+  fix package closed them before the release. Its own review found eight more cases in the new code; they are
+  fixed, and path globs are now compared exactly instead of by prefix.
 - One finding existed before this release and stays open: a review that runs through the Codex App Server
   for more than 24 hours has no process ID, so `worktrees --prune` may offer its clone for removal
   (impact high, likelihood low).

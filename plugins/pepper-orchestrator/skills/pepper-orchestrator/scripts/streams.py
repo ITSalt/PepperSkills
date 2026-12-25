@@ -426,6 +426,46 @@ def globs_intersect(a, b):
     return False
 
 
+def glob_covers(outer, inner):
+    """True exactly when every path of the glob `inner` matches `outer`: `lib/*` covers `lib/*.py`, not the reverse."""
+    machines = [_glob_steps(x) for x in expand_braces(outer)]
+    # One character stands for all that neither glob names.
+    alphabet = {c for text in (outer, inner) for c in text} | {'/', '\0'}
+
+    def move(states, char):
+        return {(m, n) for m, s in states for label, n in machines[m][0].get(s, [])
+                if label is not None and _one_character(label, char)}
+
+    def closure(states):
+        found, todo = set(states), list(states)
+        while todo:
+            m, s = todo.pop()
+            for label, n in machines[m][0].get(s, []):
+                if label is None and (m, n) not in found:
+                    found.add((m, n))
+                    todo.append((m, n))
+        return frozenset(found)
+    first = closure({(m, 0) for m in range(len(machines))})
+    for x in expand_braces(inner):
+        steps, last = _glob_steps(x)
+        seen, todo = {(0, first)}, [(0, first)]
+        while todo:
+            p, states = todo.pop()
+            if p == last and not any(s == machines[m][1] for m, s in states):
+                return False
+            found = []
+            for label, n in steps.get(p, []):
+                if label is None:
+                    found.append((n, states))
+                else:
+                    found += [(n, closure(move(states, c))) for c in alphabet if _one_character(label, c)]
+            for pair in found:
+                if pair not in seen:
+                    seen.add(pair)
+                    todo.append(pair)
+    return True
+
+
 def covered(pattern, shared):
     """True when every path the pattern can match lies inside the shared patterns."""
     expanded = [s2 for s in shared for s2 in expand_braces(s)]
