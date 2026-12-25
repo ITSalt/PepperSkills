@@ -342,7 +342,7 @@ class WorkspaceTests(unittest.TestCase):
                      '[AC-1] TODO count <=5', '[AC-1] `todo add milk` creates one task', '`Pending QA`', '`placeholder text` is shown', '[AC-1] TODO items are sorted by priority'):
             self.assertTrue(acceptance.concrete(text), text)
         for text in ('', '-', '—', 'TODO', 'TBD.', '`pending`', '<fill in>', '`<expected result>`', 'TODO: fill in',
-                     'placeholder', '...', '[AC-1] TODO', '[AC-1] pending owner review', '[AC-1] TODO add evidence', 'pending QA', '[AC-1] TODO run tests', '[AC-1] pending tests', '`TODO`', '`...`', '[AC-1] <verifiable: test, measurement, live scenario, SELECT>'):
+                     'placeholder', '...', '[AC-1] TODO', '[AC-1] pending owner review', '[AC-1] TODO add evidence', 'pending QA', '[AC-1] TODO run tests', '[AC-1] pending tests', '[AC-1] pending CI run', '[AC-1] pending test run', '``TODO``', '``<evidence>``', '`TODO`', '`...`', '[AC-1] <verifiable: test, measurement, live scenario, SELECT>'):
             self.assertFalse(acceptance.concrete(text), text)
             self.assertFalse(acceptance.filled(text), text)
 
@@ -454,6 +454,10 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn('next in queue: WP-A-02\n', queue('reports/*', 'reports/{WP-A-01, WP-A-03, WP-A-04}.md'))
         take('reports/{WP-A-01, WP-A-03, WP-A-04}.md')
         self.assertEqual(rows(), {})
+        for name in ('reports/April 1, 2026.md', 'reports/a%20b, c%25.md'):
+            self.assertIn('next in queue: WP-A-02\n', queue('reports/*', name))
+            take(name)
+            self.assertEqual(rows(), {})
         # An entry written before 0.22.1 has no path: the lock it waited for clears it.
         queue('src/*.py', 'src/prod.py')
         status = self.root / 'status.md'
@@ -545,7 +549,7 @@ class WorkspaceTests(unittest.TestCase):
         for text in ('{"module": "an"}', 'module: an', "session 'an'"):
             self.assertTrue(plugin_report.leaks(text, names, [], []), text)
         for text in ('Actual module: an, status: failed', 'Run orch.py new-wp an orders', 'the module an stopped', 'модуль an упал',
-                     'modules: an; b', '$ tool an', 'in (module: an)', 'Actual module: an (failed)', '**Module:** an (failed)', '- *module* an stopped', 'module id: an failed', 'module: an "failed"', 'Actual: an [x]', 'an, then b', 'stopped at an.'):
+                     'modules: an; b', '$ tool an', 'in (module: an)', 'Actual module: an (failed)', '**Module:** an (failed)', '- *module* an stopped', 'Affected modules: **an** and **billing**', 'modules: an and billing', 'the **an** area', 'module id: an failed', 'module: an "failed"', 'Actual: an [x]', 'an, then b', 'stopped at an.'):
             self.assertTrue(plugin_report.leaks(text, names, [], []), text)
             self.assertEqual(plugin_report.leaks(plugin_report.anonymize(text, names, [], []), names, [], []), [], text)
         for text in ('an error of the module', 'Expected: an explicit answer', 'it is an open question.', 'an `x` value', 'Saving shows an **error** instead.', 'it is an _open_ question', 'Actual: an "x" value'):

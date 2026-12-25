@@ -2188,14 +2188,9 @@ def finalize_verify(args):
 
 
 def wait_entries(lock):
-    """The queue of a lock row: `WP`, or `WP (path)` with the requested path when it can differ from the row."""
-    entries, depth, start, text = [], 0, 0, lock['waiting']
-    for n, char in enumerate(text):
-        depth += (char == '{') - (char == '}')
-        if not depth and text.startswith(', ', n):  # Not inside the braces of a requested glob.
-            entries.append(text[start:n])
-            start = n + 2
-    return [w for w in (*entries, text[start:]) if w and w != FREE]
+    """The queue of a lock row: `WP`, or `WP (path)` with the requested path when it can differ from the row.
+    ', ' separates entries only: queue_wp writes one inside a path as ',%20'."""
+    return [w for w in lock['waiting'].split(', ') if w and w != FREE]
 
 
 def waiting_of(lock):
@@ -2276,10 +2271,18 @@ def update_lock(ws, key, change=None, remove=False):
     ws.rewrite_table(ws.status, 'locks', transform)
 
 
+def queued_path(name):
+    return name.replace('%', '%25').replace(', ', ',%20')
+
+
+def requested_path(text):
+    return text.replace(',%20', ', ').replace('%25', '%')
+
+
 def queue_wp(ws, lock, wp, name):
     """Queue wp for the lock `name` in the row that blocks it. The path is left out only when the row is that lock
     and no glob; a bare entry of a glob row comes from a version before 0.22.1, its path is unknown."""
-    entry = wp if lock['lock'].split(':', 1)[-1] == name and not re.search(r'[*?{]', name) else f'{wp} ({name})'
+    entry = wp if lock['lock'].split(':', 1)[-1] == name and not re.search(r'[*?{]', name) else f'{wp} ({queued_path(name)})'
     entries = wait_entries(next(r for r in locks(ws) if r['lock'] == lock['lock']))
     if entry not in entries:
         update_lock(ws, lock['lock'], {'waiting': ', '.join(entries + [entry])})
@@ -2299,7 +2302,8 @@ def leave_queues(ws, repo, wp, name):
                 return False
             if not request:
                 return row_name == name or paths and streams.globs_intersect(row_name, name)
-            return request[:-1] == name or paths and streams.glob_covers(name, request[:-1])
+            wanted = requested_path(request[:-1])
+            return wanted == name or paths and streams.glob_covers(name, wanted)
         rest = [entry for entry in entries if not satisfied(entry)]
         if rest == entries:
             continue

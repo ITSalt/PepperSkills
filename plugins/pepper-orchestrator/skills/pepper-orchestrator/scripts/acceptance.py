@@ -36,10 +36,9 @@ def criteria_ids(text):
 
 BLANK = re.compile(r'<[^<>]*>|[-—.…\s]+|(TODO|TBD|pending|placeholder)\s*([.…]*|:.*)', re.I | re.S)  # the word alone or with its note
 STUB = re.compile(
-    r'(TODO|TBD)\s+(add|fill|write|define|describe|specify|decide|check|clarify|complete|provide|agree|run|test|verify|'
-    r'implement|finish|update|by)\b.*'
-    r'|(pending|placeholder)(\s+[^\W\d_]+)?\s+(review|approval|confirmation|evidence|decision|QA|tests?|check|verification|text)[.…]*',
-    re.I | re.S)
+    r'(TODO|TBD|pending|placeholder)(\s+[^\W\d_]+){1,2}[.…]*'   # up to two more words: "pending CI run"
+    r'|(TODO|TBD)\s+(add|fill|write|define|describe|specify|decide|check|clarify|complete|provide|agree|run|test|verify|'
+    r'implement|finish|update|by)\b.*', re.I | re.S)
 UNFILLED = re.compile(r'\s*(pending|placeholder)\b|.*\b(TODO|TBD)\b|.*<[A-Za-z][^<>]*>', re.I | re.S)
 UNFILLED_HINT = ('a cell with TODO, TBD, <field> or a leading "pending" or "placeholder" is not filled in; '
                  'quote program text in backticks')
@@ -49,7 +48,7 @@ def concrete(value):
     """False for an empty criterion or one that is only a placeholder. Markup, comparisons and status names inside
     a real sentence are content: '`<select>` element', 'status becomes `pending/0`', 'TODO items are sorted' (#64)."""
     value = re.sub(r'^\[AC-\d+\]\s*', '', value.strip())
-    span = re.fullmatch(r'`([^`]*)`', value)  # Quoted as a whole: only a bare placeholder is one.
+    span = re.fullmatch(r'`+([^`]*)`+', value)  # Quoted as a whole: only a bare placeholder is one.
     if span:
         value = span.group(1).strip()
         return bool(value) and not BLANK.fullmatch(value)
@@ -98,7 +97,8 @@ def load(root, report, wp, env, sha):
 def validate_live(data, text, verdict='PASS'):
     items = data['criteria']
     if not items or not all(concrete(x) for x in items):
-        raise ValueError('WP needs concrete numbered acceptance criteria in section 3; run verify again')
+        raise ValueError('WP needs concrete numbered acceptance criteria in section 3 (a short phrase that starts with TODO, TBD, '
+                         '"pending" or "placeholder" is not one; quote program text in backticks); run verify again')
     if LIVE not in text:
         raise ValueError('report has no live acceptance table')
     rows = []
