@@ -2100,7 +2100,7 @@ def cancel_wait(ws, key, wp):
     lock = next((r for r in locks(ws) if r['lock'] == key), None)
     if lock is None or wp not in waiting_of(lock):
         raise OrchError(f'{wp} has no waiting request for {key}; holder is never released by cancel')
-    rest = [w for w in waiting_of(lock) if w != wp]
+    rest = [w for w in wait_entries(lock) if w.partition(' (')[0] != wp]
     update_lock(ws, key, {'waiting': ', '.join(rest) or FREE}, remove=lock['holder'] == FREE and not rest)
     ws.journal(f'{wp}: waiting request for {key} cancelled; holder preserved', wp=wp, evidence='orch.py lock cancel')
     print(f'{wp}: waiting request cancelled for {key}')
@@ -2187,8 +2187,14 @@ def finalize_verify(args):
     return 0 if args.verdict == 'PASS' else 2 if args.verdict == 'WAIT' else 1
 
 
-def waiting_of(lock):
+def wait_entries(lock):
+    """The queue of a lock row: `WP`, or `WP (path)` when it waits for another path that this row blocks."""
     return [w for w in lock['waiting'].split(', ') if w and w != FREE]
+
+
+def waiting_of(lock):
+    """Packages in the queue of a lock row, in order, each once."""
+    return list(dict.fromkeys(w.partition(' (')[0] for w in wait_entries(lock)))
 
 
 def lock_kind(repo, name):
@@ -2264,19 +2270,28 @@ def update_lock(ws, key, change=None, remove=False):
     ws.rewrite_table(ws.status, 'locks', transform)
 
 
-def queue_wp(ws, lock, wp):
-    waiting = waiting_of(lock)
-    if wp not in waiting:
-        update_lock(ws, lock['lock'], {'waiting': ', '.join(waiting + [wp])})
+def queue_wp(ws, lock, wp, name):
+    """Queue wp for the lock `name` in the row that blocks it; a request for another path keeps its own name."""
+    entry = wp if lock['lock'].split(':', 1)[-1] == name else f'{wp} ({name})'
+    entries = wait_entries(next(r for r in locks(ws) if r['lock'] == lock['lock']))
+    if entry not in entries:
+        update_lock(ws, lock['lock'], {'waiting': ', '.join(entries + [entry])})
 
 
 def leave_queues(ws, repo, wp, name):
-    """wp got the lock `name`: drop it from the queues of the locks that `name` collides with, the same rule that
-    put it there. Its places in every other queue stay (#65)."""
+    """wp got the lock `name`: drop the requests that it satisfies. Every other place in a queue stays (#65)."""
     for lock in locks(ws):
-        if lock['repo'] != repo.id or wp not in waiting_of(lock) or not lock_collides(repo, lock, name):
+        if lock['repo'] != repo.id:
             continue
-        rest = [w for w in waiting_of(lock) if w != wp]
+        entries = wait_entries(lock)
+        rest = []
+        for entry in entries:
+            who, _, request = entry.partition(' (')
+            request = request[:-1] or lock['lock'].split(':', 1)[-1]
+            if who != wp or request != name and not (lock_kind(repo, name) == 'path' and streams.covered(request, [name])):
+                rest.append(entry)
+        if rest == entries:
+            continue
         if lock['holder'] == FREE and not rest:
             update_lock(ws, lock['lock'], remove=True)
         else:
@@ -2290,7 +2305,7 @@ def acquire(ws, repo, name, wp, note='—', out_of_order=False):
     busy = lock_conflicts(ws, repo, name, wp)
     if busy:
         for lock in busy:
-            queue_wp(ws, lock, wp)
+            queue_wp(ws, lock, wp, name)
         return sorted({lock['holder'] for lock in busy})
     exact = [lock for lock in locks(ws) if lock['lock'] == key]
     if exact and exact[0]['holder'] == wp:
@@ -2298,10 +2313,9 @@ def acquire(ws, repo, name, wp, note='—', out_of_order=False):
     if exact:  # a free row that keeps its queue
         waiting = waiting_of(exact[0])
         if waiting and wp not in waiting and not out_of_order:
-            queue_wp(ws, exact[0], wp)
+            queue_wp(ws, exact[0], wp, name)
             return [f'queue ({waiting[0]} first)']
-        update_lock(ws, key, {'holder': wp, 'since': now_utc(), 'note': note,
-                              'waiting': ', '.join(w for w in waiting if w != wp) or FREE})
+        update_lock(ws, key, {'holder': wp, 'since': now_utc(), 'note': note})
         leave_queues(ws, repo, wp, name)
         return []
     line = row([key, repo.id, wp, now_utc(), FREE, note])
@@ -2589,7 +2603,9 @@ def cmd_dispatch(args):
             print(f'dispatch refused: {problem}', file=sys.stderr)
         if not args.dry_run:
             for lock in busy.values():
-                queue_wp(ws, lock, wp)
+                for name in wanted:
+                    if name == lock['lock'].split(':', 1)[-1] or lock['holder'] != FREE and lock_collides(module.repo, lock, name):
+                        queue_wp(ws, lock, wp, name)
             ws.journal(f'dispatch of {wp} refused: ' + '; '.join(problems), wp=wp,
                        evidence='orch.py dispatch')
             if busy:

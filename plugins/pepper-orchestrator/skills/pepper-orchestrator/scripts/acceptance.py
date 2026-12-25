@@ -34,18 +34,21 @@ def criteria_ids(text):
     return found
 
 
-STUB = re.compile(
-    r'<[^<>]*>|[-—.…\s]+|(TODO|TBD|pending|placeholder)\s*([.…]*|:.*)'   # the word alone or with its note
-    r'|(?-i:TODO|TBD)\s.*'                                               # "TODO add evidence"
-    r'|(pending|placeholder)(\s+[^\W\d_]+)?\s+(review|approval|confirmation|evidence|tests?|check|verification|run|text)[.…]*',
-    re.I | re.S)
+STUB = re.compile(r'<[^<>]*>|[-—.…\s]+|(TODO|TBD|pending|placeholder)\s*([.…]*|:.*)', re.I | re.S)
+UNFILLED = re.compile(r'(?i:\s*(TODO|TBD|pending|placeholder)\b)|.*\b(TODO|TBD)\b|.*<[A-Za-z][^<>]*>', re.S)
 
 
 def concrete(value):
-    """False for an empty cell or one that is only a placeholder. Markup, comparisons and status names inside
-    a real sentence are content: '`<select>` element', 'status becomes `pending/0`' (#64)."""
+    """False for an empty criterion or one that is only a placeholder. Markup, comparisons and status names inside
+    a real sentence are content: '`<select>` element', 'status becomes `pending/0`', 'TODO items are sorted' (#64)."""
     value = re.sub(r'^\[AC-\d+\]\s*', '', value.strip()).strip('`').strip()
     return bool(value) and not STUB.fullmatch(value)
+
+
+def filled(value):
+    """A result cell (expected, actual, evidence) is stricter than a criterion: outside backticks a leading
+    placeholder word ("pending QA"), TODO or TBD anywhere and a `<field>` mean that it is not filled in yet."""
+    return concrete(value) and not UNFILLED.match(re.sub(r'`[^`]+`', '`', value))
 
 
 def live_table(items):
@@ -97,9 +100,10 @@ def validate_live(data, text, verdict='PASS'):
     for n, (item, cells) in enumerate(zip(items, rows), 1):
         if len(cells) != 6 or cells[0] != str(n) or cells[1] != item or cells[5] not in ('PASS', 'FAIL', 'WAIT'):
             raise ValueError(f'live criterion {n} needs matching text and a verdict')
-        if verdict == 'PASS' and (cells[5] != 'PASS' or not all(concrete(x) for x in cells[2:5])):
-            raise ValueError(f'live criterion {n} needs matching text, expected/actual/evidence and PASS')
-    if verdict == 'FAIL' and not any(c[5] == 'FAIL' and all(concrete(x) for x in c[2:5]) for c in rows):
+        if verdict == 'PASS' and (cells[5] != 'PASS' or not all(filled(x) for x in cells[2:5])):
+            raise ValueError(f'live criterion {n} needs matching text, expected/actual/evidence and PASS (a cell with '
+                             'TODO, TBD, <field> or a leading "pending" is not filled in; quote program text in backticks)')
+    if verdict == 'FAIL' and not any(c[5] == 'FAIL' and all(filled(x) for x in c[2:5]) for c in rows):
         raise ValueError('FAIL needs an observed failed criterion with concrete evidence; use WAIT for unavailable tools')
 
 

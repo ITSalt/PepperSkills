@@ -204,16 +204,25 @@ def private_names(config, repos, modules, workspace_root, home_repo=None):
 WORDS = set('a an as at be by do he i if in is it me my no of on or so to we'.split())
 
 
-def _pattern(value, strict=False):
-    """Where value is a private name: everywhere, except that a function word ("an") counts in prose only inside
-    an identifier, in quotes or backticks, or as the value of a `label:` (#67). In commands and logs (strict)
-    every word is program data, so it counts there too."""
-    name = re.escape(value)
+NAME_WORDS = r'(?:module|stream|area|domain|repo|repository|session|package|модул[ьея]|поток[ае]?|репозитори[йяи])'
+
+
+def _places(value, text, strict=False):
+    """Spans of text where value is a private name: everywhere, except that a function word ("an") counts in prose
+    only as an identifier: joined to one, quoted, after a `label:` or a word such as "module", or in a command
+    (#67). In commands and logs (strict) every word is program data, so it counts there too."""
+    found = re.compile(r'(?<![A-Za-z0-9_])' + re.escape(value) + r'(?![A-Za-z0-9_])', re.I).finditer(text)
     if strict or value.lower() not in WORDS:
-        return re.compile(r'(?<![A-Za-z0-9_])' + name + r'(?![A-Za-z0-9_])', re.I)
-    return re.compile(r'(?<=[/\\=`"\'-])' + name + r'(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])' + name
-                      + r'(?=[/\\=`"\'-]|[.:][A-Za-z0-9_/\\])|(?<=:)' + name + r'(?![A-Za-z0-9_])|(?<=: )' + name
-                      + r'(?=[\s,;}]*$)', re.I | re.M)
+        return [m.span() for m in found]
+    spans = []
+    for m in found:
+        before = text[text.rfind('\n', 0, m.start()) + 1:m.start()]
+        after = text[m.end():].split('\n', 1)[0]
+        if (re.search(r'[/\\=`"\':-]$|\b' + NAME_WORDS + r'\s+$|^\s*\$ |orch\.py\b|/pepper-orchestrator:', before, re.I)
+                or re.match(r'[/\\=`"\'-]|[.:][A-Za-z0-9_/\\]', after)
+                or before.endswith(': ') and re.match(r'\s*([,;.)}\]]|$)', after)):
+            spans.append(m.span())
+    return spans
 
 
 def without_template(text, template):
@@ -238,7 +247,8 @@ def without_template(text, template):
 def anonymize(text, names, terms, secret_patterns, strict=False):
     home = str(Path.home())
     for value, placeholder in names:
-        text = _pattern(value, strict).sub(placeholder, text)
+        for start, end in reversed(_places(value, text, strict)):
+            text = text[:start] + placeholder + text[end:]
     if len(home) > 1:
         text = text.replace(home, '~')
     text = HOME_PATHS.sub('<home>', text)
@@ -254,7 +264,7 @@ def leaks(text, names, terms, secret_patterns):
     """What still looks private in text: the same checks that anonymize applies."""
     found = []
     for value, _ in names:
-        if _pattern(value).search(text):
+        if _places(value, text):
             found.append(f'name from orch.yaml ({len(value)} characters)')
     if HOME_PATHS.search(text):
         found.append('home-directory path')

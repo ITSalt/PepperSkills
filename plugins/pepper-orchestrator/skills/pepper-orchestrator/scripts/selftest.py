@@ -666,7 +666,7 @@ def test_streams_edges(tmp):
     done = run(home, 'merge', 'done', 'WP-ADMIN-UI-01').stdout
     assert 'WP-WEB-01 (waits for mono:backend/migrations/**)' in done, done
     lock = json.loads(run(home, 'lock', 'list', '--json').stdout)[0]
-    assert lock['holder'] == '—' and lock['waiting'] == 'WP-WEB-01', lock
+    assert lock['holder'] == '—' and lock['waiting'] == 'WP-WEB-01 (backend/migrations/0002_fees.sql)', lock
     run(home, 'set', 'WP-ADMIN-UI-01', 'status', 'MERGED', '--evidence', 'merge verified')
     run(home, 'new-wp', 'admin-ui', 'refunds')
     refunds = ws / 'work-packages/WP-ADMIN-UI-02-refunds.md'
