@@ -2237,7 +2237,7 @@ def lock_collides(repo, lock, name):
     kind = lock_kind(repo, name)
     other = lock['lock'].split(':', 1)[-1]
     other_kind = 'resource' if other in repo.resources else 'path'
-    return kind == other_kind and (other == name or (kind == 'path' and streams.patterns_overlap(other, name)))
+    return kind == other_kind and (other == name or (kind == 'path' and streams.globs_intersect(other, name)))
 
 
 def lock_conflicts(ws, repo, name, wp):
@@ -2271,14 +2271,10 @@ def queue_wp(ws, lock, wp):
 
 
 def leave_queues(ws, repo, wp, name):
-    """wp got the lock `name`: drop it from the queue of that lock and of path locks nested with it.
-    Its places in every other queue stay (#65)."""
-    kind = lock_kind(repo, name)
+    """wp got the lock `name`: drop it from the queues of the locks that `name` collides with, the same rule that
+    put it there. Its places in every other queue stay (#65)."""
     for lock in locks(ws):
-        other = lock['lock'].split(':', 1)[-1]
-        if lock['repo'] != repo.id or wp not in waiting_of(lock) or not (
-                other == name or kind == 'path' and other not in repo.resources and
-                (streams.covered(other, [name]) or streams.covered(name, [other]))):
+        if lock['repo'] != repo.id or wp not in waiting_of(lock) or not lock_collides(repo, lock, name):
             continue
         rest = [w for w in waiting_of(lock) if w != wp]
         if lock['holder'] == FREE and not rest:
@@ -3394,7 +3390,7 @@ def report_check(ws, args, repos, modules, names, terms):
     def clean(text):
         return plugin_report.anonymize(text, names, terms, SECRET_PATTERNS)
 
-    output = clean('\n'.join(lines)) or '—'
+    output = plugin_report.anonymize('\n'.join(lines), names, terms, SECRET_PATTERNS, strict=True) or '—'
     # The journal is context, not the error: without --log the fingerprint comes from the title.
     error = plugin_report.first_error_line(output.split('\n')) if args.log else ''
     title = clean(' '.join((args.title or error or 'plugin defect').split()))[:100]
@@ -3409,7 +3405,7 @@ def report_check(ws, args, repos, modules, names, terms):
         values = {'ID': rid, 'TITLE': title, 'DATE': today(), 'PLUGIN': facts['plugin'], 'VERSION': facts['version'],
                   'CLAUDE': clean(facts['claude']), 'OS': clean(facts['os']), 'PYTHON': clean(facts['python']), 'SHELL': clean(facts['shell']),
                   'SHAPE': clean(plugin_report.workspace_shape(ws.config, repos, modules)), 'FINGERPRINT': clean(fp),
-                  'COMMAND': plugin_report.anonymize(args.command or '—', names, terms, SECRET_PATTERNS, command=True), 'OUTPUT': output, 'EXPECTED_ACTUAL': expected_actual,
+                  'COMMAND': plugin_report.anonymize(args.command or '—', names, terms, SECRET_PATTERNS, strict=True), 'OUTPUT': output, 'EXPECTED_ACTUAL': expected_actual,
                   'WORKAROUND': workaround, 'ISSUE_FILE': issue_rel}
         record = fill((TEMPLATES / ws.lang / 'plugin-bug.md').read_text(encoding='utf-8'), values)
         issue = fill((TEMPLATES / 'issue-body.md').read_text(encoding='utf-8'), values)
@@ -3817,7 +3813,7 @@ def cmd_answer(args):
         with state_io.transaction(ws.root):
             _, data = autonomy.registry(ws)
             data['handled'][run['request_id']] = {'digest': result['digest'], 'status': r['status'], 'answer': rel,
-                                                  'answer_digest': acceptance.digest(path.read_text(encoding='utf-8')),
+                                                  'answer_digest': acceptance.digest(path.read_text(encoding='utf-8').strip()),
                                                   'evidence': f'answered in {rel}', 'at': time.time(), 'wp': args.wp}
             autonomy.persist(ws, data)
         print(f'next: orch.py autonomy launch --wp {args.wp} --revision-file {rel} --coordinator <id> --generation <g> '
@@ -5383,6 +5379,8 @@ def recorded_run_state(ws, run):
     if run.get('state') not in LIVE_RUN_STATES or not run.get('process') or autonomy.run_finished(ws, run):
         return None
     state = autonomy.process_observation(run['process'])['state']
+    if state == 'exited' and run.get('launched_by') == 'autonomy' and autonomy.group_alive(run['process']['pid']):
+        return 'live'  # The wrapper is gone, the CLI it started still works in the directory.
     return None if state == 'exited' else state
 
 

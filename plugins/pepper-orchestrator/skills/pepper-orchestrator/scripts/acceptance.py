@@ -34,7 +34,11 @@ def criteria_ids(text):
     return found
 
 
-STUB = re.compile(r'<[^<>]*>|(TODO|TBD|pending|placeholder)(\s+\S+)?\s*([.…]*|:.*)|[-—.…\s]+', re.I | re.S)
+STUB = re.compile(
+    r'<[^<>]*>|[-—.…\s]+|(TODO|TBD|pending|placeholder)\s*([.…]*|:.*)'   # the word alone or with its note
+    r'|(?-i:TODO|TBD)\s.*'                                               # "TODO add evidence"
+    r'|(pending|placeholder)(\s+[^\W\d_]+)?\s+(review|approval|confirmation|evidence|tests?|check|verification|run|text)[.…]*',
+    re.I | re.S)
 
 
 def concrete(value):

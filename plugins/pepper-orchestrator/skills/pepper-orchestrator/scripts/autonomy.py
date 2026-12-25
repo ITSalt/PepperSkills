@@ -1843,7 +1843,7 @@ def launch_local(ws, wp, coordinator, generation, cli=None, model=None, effort=N
     if not action:
         raise AutonomyError('launch blocked; inspect next --json and reconcile existing launches')
     answered = action['kind'] == 'continue_answered'
-    if answered and runtime.api().acceptance.digest(revision) != action['answer_digest']:
+    if answered and runtime.api().acceptance.digest(revision.strip()) != action['answer_digest']:
         raise AutonomyError(f'the worker waits for the recorded answer: pass --revision-file {action["answer"]} '
                             'unchanged, or record another one with orch.py answer')
     row, module, meta = runtime.api().wp_context(ws, wp)

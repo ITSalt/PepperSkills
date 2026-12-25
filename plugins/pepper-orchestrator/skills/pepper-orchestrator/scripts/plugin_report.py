@@ -199,19 +199,21 @@ def private_names(config, repos, modules, workspace_root, home_repo=None):
     return unique
 
 
-# Module and program ids of one or two letters that are also ordinary words of the report languages.
-WORDS = set('a i ad ai am an as at be by do go he hi id if in is it me my no of ok on or os so to up us vs we '
-            'а в и к о с у я бы во да до же за из ко ли мы на не ни но ну об он от по со та те то ту ты'.split())
+# Function words that may also be a module id. Only these are left alone in prose; any other id ("ai", "qx") is
+# private everywhere.
+WORDS = set('a an as at be by do he i if in is it me my no of on or so to we'.split())
 
 
-def _pattern(value, command=False):
-    """Where value is a private name. An ordinary short word ("an") is a name only inside an identifier: next to
-    `/`, `-`, `:`, `=`, `.` + a letter, or alone in backticks (#67). Every other name counts everywhere."""
+def _pattern(value, strict=False):
+    """Where value is a private name: everywhere, except that a function word ("an") counts in prose only inside
+    an identifier, in quotes or backticks, or as the value of a `label:` (#67). In commands and logs (strict)
+    every word is program data, so it counts there too."""
     name = re.escape(value)
-    if command or value.lower() not in WORDS:
+    if strict or value.lower() not in WORDS:
         return re.compile(r'(?<![A-Za-z0-9_])' + name + r'(?![A-Za-z0-9_])', re.I)
-    return re.compile(r'(?<=[/\\:=`-])' + name + r'(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])' + name
-                      + r'(?=[/\\=`-]|[.:][A-Za-z0-9_/\\])', re.I)
+    return re.compile(r'(?<=[/\\=`"\'-])' + name + r'(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])' + name
+                      + r'(?=[/\\=`"\'-]|[.:][A-Za-z0-9_/\\])|(?<=:)' + name + r'(?![A-Za-z0-9_])|(?<=: )' + name
+                      + r'(?=[\s,;}]*$)', re.I | re.M)
 
 
 def without_template(text, template):
@@ -233,11 +235,10 @@ def without_template(text, template):
     return '\n'.join(kept)
 
 
-def anonymize(text, names, terms, secret_patterns, command=False):
-    """In a command every token is an argument, so a short word counts as a name there too."""
+def anonymize(text, names, terms, secret_patterns, strict=False):
     home = str(Path.home())
     for value, placeholder in names:
-        text = _pattern(value, command).sub(placeholder, text)
+        text = _pattern(value, strict).sub(placeholder, text)
     if len(home) > 1:
         text = text.replace(home, '~')
     text = HOME_PATHS.sub('<home>', text)

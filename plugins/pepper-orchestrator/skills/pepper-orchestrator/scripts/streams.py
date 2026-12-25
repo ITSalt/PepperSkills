@@ -368,6 +368,64 @@ def _overlap_one(a, b):
     return pa.startswith(pb) or pb.startswith(pa)
 
 
+def _glob_steps(pattern):
+    """Transitions of a brace-free glob, the same language as glob_regex: {state: [(label, next)]}. A label is a
+    character, 'any', 'name' (any character except the slash) or None (no character). The last state accepts."""
+    steps, state, i = {}, 0, 0
+
+    def add(source, label, target):
+        steps.setdefault(source, []).append((label, target))
+    while i < len(pattern):
+        if pattern.startswith('**/', i):
+            add(state, None, state + 2)
+            add(state, None, state + 1)
+            add(state + 1, 'any', state + 1)
+            add(state + 1, '/', state + 2)
+            state, i = state + 2, i + 3
+            continue
+        if pattern.startswith('**', i):
+            add(state, None, state + 1)
+            add(state, 'any', state)
+            i += 2
+        elif pattern[i] == '*':
+            add(state, None, state + 1)
+            add(state, 'name', state)
+            i += 1
+        else:
+            add(state, 'name' if pattern[i] == '?' else pattern[i], state + 1)
+            i += 1
+        state += 1
+    return steps, state
+
+
+def _one_character(a, b):
+    """True when some character fits both labels."""
+    if 'any' in (a, b) or a == b:
+        return True
+    return a == 'name' and b != '/' or b == 'name' and a != '/'
+
+
+def globs_intersect(a, b):
+    """True exactly when some path matches both globs: `src/*.js` and `src/*.py` do not, `src/*` and `src/*.py` do."""
+    for x in expand_braces(a):
+        for y in expand_braces(b):
+            (left, last_x), (right, last_y) = _glob_steps(x), _glob_steps(y)
+            seen, todo = {(0, 0)}, [(0, 0)]
+            while todo:
+                p, q = todo.pop()
+                if (p, q) == (last_x, last_y):
+                    return True
+                found = [(n, q) for label, n in left.get(p, []) if label is None]
+                found += [(p, n) for label, n in right.get(q, []) if label is None]
+                found += [(n, m) for label, n in left.get(p, []) for other, m in right.get(q, [])
+                          if label is not None and other is not None and _one_character(label, other)]
+                for pair in found:
+                    if pair not in seen:
+                        seen.add(pair)
+                        todo.append(pair)
+    return False
+
+
 def covered(pattern, shared):
     """True when every path the pattern can match lies inside the shared patterns."""
     expanded = [s2 for s in shared for s2 in expand_braces(s)]

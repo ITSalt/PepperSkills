@@ -322,17 +322,23 @@ def copy_included(source, directory):
     listed = git(source, 'ls-files', '-z', '--others', '--ignored', '--exclude-from=' + str(include))
     if listed.returncode:
         raise streams.StreamError('.worktreeinclude: ' + listed.stderr.decode('utf-8', 'replace').strip())
-    names = set(listed.stdout.split(b'\0')) - {b''}
-    for where in (source, directory):  # A file the new branch does not ignore could be committed there.
-        if names:
-            names &= set(git(where, 'check-ignore', '-z', '--stdin', stdin=b'\0'.join(names)).stdout.split(b'\0'))
-    copied = []
-    for name in sorted(os.fsdecode(n) for n in names):
+
+    def usable(raw):
+        name = os.fsdecode(raw)
         parts = Path(name).parts
         inside = [root.joinpath(*parts[:n]) for root in (source, directory) for n in range(1, len(parts) + 1)]
-        if parts[0] in ('.git', '.codex', '.pepper-worktrees') or any(p.is_symlink() for p in inside) or \
-                not (source / name).is_file():
-            continue
+        # An ignore file would change what Git ignores in the worktree.
+        return parts[0] not in ('.git', '.codex', '.pepper-worktrees') and parts[-1] != '.gitignore' and \
+            not any(p.is_symlink() for p in inside) and (source / name).is_file()
+    names = {raw for raw in listed.stdout.split(b'\0') if raw and usable(raw)}
+    for where in (source, directory):  # A file the new branch does not ignore could be committed there.
+        if names:
+            ignored = git(where, 'check-ignore', '-z', '--stdin', stdin=b'\0'.join(names))
+            if ignored.returncode not in (0, 1):
+                raise streams.StreamError('.worktreeinclude: ' + ignored.stderr.decode('utf-8', 'replace').strip())
+            names &= set(ignored.stdout.split(b'\0'))
+    copied = []
+    for name in sorted(os.fsdecode(n) for n in names):
         target = directory / name
         target.parent.mkdir(parents=True, exist_ok=True)
         try:

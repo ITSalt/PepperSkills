@@ -8,6 +8,7 @@ import os
 os.environ['ORCH_SESSION_CLIENT'] = 'none'
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -96,8 +97,10 @@ class LaunchedWorkerTests(unittest.TestCase):
         run = {**run, 'process': {**run['process'], 'pid': child.pid}}
         with patch.object(a, 'process_observation', return_value={'state': 'exited'}):
             self.assertIsNone(a.external_result(run))
+            self.assertEqual(orch.recorded_run_state(self.fresh(), run), 'live')
             child.kill(); child.wait()
             self.assertEqual(a.external_result(run)['verdict'], 'QUESTION')
+            self.assertIsNone(orch.recorded_run_state(self.fresh(), run))
 
     def test_73_answer_relaunches_the_worker_after_a_question(self):
         self.configure()
@@ -118,8 +121,16 @@ class LaunchedWorkerTests(unittest.TestCase):
             a.launch_local(self.fresh(), 'WP-A-02', 'coord-0001', 1, 'codex', 'gpt-fixture', 'high', 'x',
                            revision=path.read_text(encoding='utf-8'))
         path.write_text(text, encoding='utf-8')
-        second = self.launch('READY https://github.com/example/repo/pull/2 ' + self.sha, cli='codex',
-                             model='gpt-fixture', revision=text)
+        # The printed command itself, with the coordinator filled in, not a call of launch_local.
+        printed = re.search(r'autonomy launch (.*)', out).group(1)
+        self.stub('READY https://github.com/example/repo/pull/2 ' + self.sha)
+        argv = shlex.split(printed.replace('<id>', 'coord-0001').replace('<g>', '1'))
+        argv[argv.index('--revision-file') + 1] = str(path)
+        parsed = orch.build_parser().parse_args(['--workspace', str(self.root), 'autonomy', 'launch', *argv])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(parsed.func(parsed), 0)
+        second = a.registry(self.fresh())[1]['launches']['WP-A-02']
+        self.wait_exit(second)
         self.assertNotEqual(first['request_id'], second['request_id'])
         call = json.loads(self.log.read_text(encoding='utf-8').splitlines()[-1])
         self.assertIn('Use orders', call['prompt'])
@@ -189,9 +200,15 @@ class LaunchedWorkerTests(unittest.TestCase):
         tree = self.h.root / 'tree'
         self.h.git(self.repo, 'worktree', 'add', '-b', 'other', tree, 'main')
         self.assertEqual(codex_adapter.copy_included(self.repo, tree), [])
-        (tree / '.gitignore').write_text('.env\n', encoding='utf-8')
+        (tree / '.gitignore').write_text('.env\nconfig/.*\n', encoding='utf-8')
+        (self.repo / '.gitignore').write_text('.env\nconfig/\n', encoding='utf-8')
+        (self.repo / '.worktreeinclude').write_text('.env\nconfig/\n', encoding='utf-8')
+        (self.repo / 'config').mkdir()
+        (self.repo / 'config/.env').write_text('B=1\n', encoding='utf-8')
+        (self.repo / 'config/.gitignore').write_text('!.env\n', encoding='utf-8')  # Would expose the copy.
         with patch.object(codex_adapter.shutil, 'copymode'):
-            self.assertEqual(codex_adapter.copy_included(self.repo, tree), ['.env'])
+            self.assertEqual(codex_adapter.copy_included(self.repo, tree), ['.env', 'config/.env'])
+        self.assertNotIn('.env', streams.git(tree, 'status', '--porcelain', '-uall').stdout)
         (tree / '.env').write_text('own\n', encoding='utf-8')
         with patch.object(Path, 'exists', return_value=False):  # Created between a check and the copy.
             self.assertEqual(codex_adapter.copy_included(self.repo, tree), [])
@@ -223,6 +240,18 @@ class LaunchedWorkerTests(unittest.TestCase):
         target.mkdir()
         self.assertEqual(codex_adapter.copy_included(self.repo, target), [])
         self.assertEqual(list(target.iterdir()), [])
+        # A symlink in the new worktree only drops the files below it.
+        tree = self.h.root / 'tree'
+        self.h.git(self.repo, 'worktree', 'add', '-b', 'other', tree, 'main')
+        for folder in (self.repo, tree):
+            (folder / '.gitignore').write_text('*.local\n', encoding='utf-8')
+        (self.repo / '.worktreeinclude').write_text('*.local\n', encoding='utf-8')
+        (self.repo / 'config').mkdir()
+        for name in ('config/x.local', *(f'{n}.local' for n in range(10))):
+            (self.repo / name).write_text('x', encoding='utf-8')
+        (tree / 'config').symlink_to(outside)
+        self.assertEqual(codex_adapter.copy_included(self.repo, tree), [f'{n}.local' for n in range(10)])
+        self.assertEqual([p.name for p in outside.iterdir()], ['secret'])
         # The list itself may not lead out of the checkout either.
         (self.repo / '.worktreeinclude').unlink()
         (outside / 'list').write_text('plain.env\n', encoding='utf-8')
@@ -308,10 +337,11 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_64_concrete_criteria_may_quote_markup_and_statuses(self):
         for text in ('the form uses a plain `<select>` element', 'status becomes `pending/0`',
-                     'the old placeholder text is removed', 'a TODO list item is shown', 'latency < 200 ms'):
+                     'the old placeholder text is removed', 'a TODO list item is shown', 'latency < 200 ms',
+                     '[AC-1] pending <10', 'pending <=5', 'pending orders are listed', 'Placeholder color is grey', '`TODO`-list opens'):
             self.assertTrue(acceptance.concrete(text), text)
         for text in ('', '-', '—', 'TODO', 'TBD.', '`pending`', '<fill in>', '`<expected result>`', 'TODO: fill in',
-                     'placeholder', '...', 'pending review', '[AC-1] TODO',
+                     'placeholder', '...', 'pending review', 'pending owner review', 'TODO add evidence', '[AC-1] TODO',
                      '[AC-1] <verifiable: test, measurement, live scenario, SELECT>'):
             self.assertFalse(acceptance.concrete(text), text)
 
@@ -356,9 +386,31 @@ class WorkspaceTests(unittest.TestCase):
         rows = {r['lock']: r for r in orch.locks(orch.Workspace(self.root))}
         self.assertEqual(rows['app:src/*.py']['waiting'], 'WP-A-02')
 
+    def test_65_a_nested_wildcard_leaves_the_queue_of_its_parent(self):
+        self.fixture()
+        self.edit('    shared_paths: []', '    shared_paths: ["src/*", "src/*.py"]')
+        for slug in ('one', 'two', 'three'):
+            self.cli('new-wp', 'a', slug)
+        self.cli('lock', 'acquire', 'src/*', '--wp', 'WP-A-01')
+        self.cli('lock', 'acquire', 'src/*.py', '--wp', 'WP-A-02', ok=False)
+        self.cli('lock', 'release', 'src/*', '--wp', 'WP-A-01')
+        self.cli('lock', 'acquire', 'src/*.py', '--wp', 'WP-A-02')
+        self.cli('lock', 'release', 'src/*.py', '--wp', 'WP-A-02')
+        self.cli('lock', 'acquire', 'src/*', '--wp', 'WP-A-03')
+
+    def test_65_globs_intersect_exactly_when_a_path_matches_both(self):
+        for left, right, expected in (
+                ('src/*.js', 'src/*.py', False), ('src/*', 'src/*.py', True), ('src/**', 'src/a/b.py', True),
+                ('src/*', 'src/a/b.py', False), ('**/package.json', 'apps/**', True), ('**/package.json', 'package.json', True),
+                ('a/**/x', 'a/x', True), ('a/**/x', 'b/**', False), ('a/?.py', 'a/bb.py', False), ('a/{b,c}/*', 'a/c/d', True),
+                ('a/[x]/*', 'a/x/y', False), ('*.lock', 'pnpm-lock.yaml', False), ('src/a*', 'src/*b', True)):
+            self.assertEqual(streams.globs_intersect(left, right), expected, (left, right))
+            self.assertEqual(streams.globs_intersect(right, left), expected, (right, left))
+            if not re.search(r'[*?{]', right):
+                self.assertEqual(streams.glob_match(right, left), expected, (left, right))
+
     @unittest.skipIf(os.name == 'nt', 'these directory names are POSIX')
     def test_66_restart_directory_with_shell_characters(self):
-        import shlex
         self.fixture()
         self.cli('new-wp', 'a', 'one')
         ws = orch.Workspace(self.root)
@@ -400,7 +452,11 @@ class WorkspaceTests(unittest.TestCase):
         short = [('qx', '<module-1>')]
         for text in ('orch.py new-wp qx orders', '{"module": "qx"}', 'module: qx'):
             self.assertTrue(plugin_report.leaks(text, short, [], []), text)
-        self.assertEqual(plugin_report.anonymize('orch.py new-wp an orders', names, [], [], command=True),
+        for text in ('{"module": "an"}', 'module: an', "session 'an'"):
+            self.assertTrue(plugin_report.leaks(text, names, [], []), text)
+        for word in ('ai', 'id', 'go'):  # Not function words: private in prose too.
+            self.assertTrue(plugin_report.leaks(f'orch.py new-wp {word} orders', [(word, '<m>')], [], []), word)
+        self.assertEqual(plugin_report.anonymize('orch.py new-wp an orders', names, [], [], strict=True),
                          'orch.py new-wp <module-7> orders')
 
     def test_67_template_text_of_the_issue_is_not_a_leak(self):
