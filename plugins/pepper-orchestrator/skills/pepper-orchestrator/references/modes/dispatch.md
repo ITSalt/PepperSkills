@@ -99,7 +99,9 @@ a `TASK` line for a live session), status `DISPATCHING`. Argument: the WP id.
 6. **LOCK and UNLOCK.** On `[TAG] LOCK <WP> :: <resource>` run
    `orch.py lock acquire <resource> --wp <WP> --note "LOCK message"`: held -> answer `ACK`; busy ->
    the package waits in the queue, answer `HOLD`. On `UNLOCK` run `orch.py lock release <resource>
-   --wp <WP>` and dispatch or `ACK` the next package in the queue. READY (status `REVIEW` through
+   --wp <WP>` and dispatch or `ACK` the next package in the queue. A package keeps its places in the queues
+   of other locks. To give a free lock to a package outside its queue, add `--out-of-order --note
+   "<why>"`; a held lock is never taken over. READY (status `REVIEW` through
    `review-start` or `set`) releases the package's on-demand locks by itself.
 7. **Denied permissions.** A `QUESTION` with a refusal text is answered on the facts: a missing
    narrow rule goes into `orch.yaml` (for example a test command) and `orch.py settings <module>`;

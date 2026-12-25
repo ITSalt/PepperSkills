@@ -126,7 +126,10 @@ refused (one review round, one new session). `next --json` then reports per run:
 (the process exited, the file is empty), `review_result`, `revise` with the session advice, or
 `review_completed` with the verdict; `stalled` covers registered runs even with autonomy paused.
 `autonomy ack --wp WP --role R --evidence TEXT` marks the current result handled: it is not raised
-again until the file changes or the package status changes, across restarts. `autonomy stop`
+again until the file changes or the package status changes, across restarts. A question is answered
+with `orch.py answer <WP> --decision D-n --text "..."`: `next --json` then offers `continue_answered`,
+and `autonomy launch --wp WP --revision-file reports/<wp>-answer-r<n>.md` continues the worker with
+exactly that answer. The package keeps its status and its round. `autonomy stop`
 stops a run by identity ([runtime](runtime.md#processes)).
 
 ## Fallback models (0.22.0)
@@ -153,7 +156,9 @@ This writes the `claude:` block of `orch.yaml` (`agent_cli`, `implement_cli`, `r
 `sandbox_mode` of `codex exec`, `claude_permission_mode` of `claude -p`, `yolo`). Then `next --json`
 offers `launch` for READY packages and `autonomy launch` / `autonomy review` work as for a Codex
 coordinator: the same reservation, locks, prepared worktree (or disposable review clone), journal
-and status. The worker runs as `codex exec` (reviews `--sandbox read-only`) or `claude -p`
+and status. The prepared worktree gets the gitignored files listed in `.worktreeinclude` of the main
+checkout, as with `claude -w` (never over an existing file, never through a symlink); review clones
+never get them. The worker runs as `codex exec` (reviews `--sandbox read-only`) or `claude -p`
 (reviews without edit tools) in its own process group under a small wrapper that records the end
 (`exit.json`); the final message goes to a result file whose first line carries READY, QUESTION,
 BLOCKED, ACCEPTED or REVISE. The run is then an external run: `next --json` resolves it,

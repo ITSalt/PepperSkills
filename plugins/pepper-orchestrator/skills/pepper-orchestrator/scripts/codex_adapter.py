@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import os
 import sys
@@ -307,6 +308,35 @@ def prepare_reuse(ws, wp, directory):
     return runtime_commands.reuse_setup(ws, wp, directory, rules)
 
 
+def copy_included(source, directory):
+    """Copy the files `.worktreeinclude` lists from the main checkout into a new worktree, as `claude -w`
+    does (#76): only files Git ignores, never over an existing file, never through a symlink. Returns the
+    copied paths; contents are never read into output or state."""
+    include = Path(source) / '.worktreeinclude'
+    if not include.is_file():
+        return []
+    listed = streams.git(source, 'ls-files', '-z', '--others', '--ignored', '--exclude-from=' + str(include))
+    if listed.returncode:
+        raise streams.StreamError(f'.worktreeinclude: {listed.stderr.strip()}')
+    names = [n for n in listed.stdout.split('\0') if n]
+    ignored = subprocess.run(['git', '-C', str(source), 'check-ignore', '-z', '--stdin'], input='\0'.join(names),
+                             capture_output=True, encoding='utf-8', errors='replace') if names else None
+    allowed = set(ignored.stdout.split('\0')) if ignored else set()
+    copied = []
+    for name in names:
+        origin, target = Path(source) / name, Path(directory) / name
+        parents = [Path(source, *Path(name).parts[:n]) for n in range(1, len(Path(name).parts) + 1)]
+        into = [Path(directory, *Path(name).parts[:n]) for n in range(1, len(Path(name).parts) + 1)]
+        if name not in allowed or not origin.is_file() or any(p.is_symlink() for p in (*parents, *into)) or target.exists():
+            continue
+        if Path(name).parts[0] in ('.git', '.codex', '.pepper-worktrees'):
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(origin, target)
+        copied.append(name)
+    return copied
+
+
 def prepare(ws, wp):
     r = ws.wp_rows().get(wp)
     if not r:
@@ -331,6 +361,7 @@ def prepare(ws, wp):
     marker = directory / '.codex/pepper-setup.json'
     setup = json.dumps({'branch': branch, 'commands': module.repo.worktree_setup})
     if not marker.exists() or marker.read_text(encoding='utf-8') != setup:
+        copy_included(module.repo.local, directory)
         for command in module.repo.worktree_setup:
             subprocess.run(command, cwd=directory, shell=True, check=True)
         state_io.atomic(marker, setup.encode())

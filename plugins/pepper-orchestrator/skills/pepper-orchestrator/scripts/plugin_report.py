@@ -200,7 +200,32 @@ def private_names(config, repos, modules, workspace_root, home_repo=None):
 
 
 def _pattern(value):
-    return re.compile(r'(?<![A-Za-z0-9_])' + re.escape(value) + r'(?![A-Za-z0-9_])', re.I)
+    """Where value is a private name. A name of one or two characters may be an ordinary word ("an"), so it
+    counts only inside an identifier: next to `/`, `-`, `:`, `=`, `.` + a letter, or alone in backticks (#67)."""
+    name = re.escape(value)
+    if len(value) > 2:
+        return re.compile(r'(?<![A-Za-z0-9_])' + name + r'(?![A-Za-z0-9_])', re.I)
+    return re.compile(r'(?<=[/\\:=`-])' + name + r'(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])' + name
+                      + r'(?=[/\\=`-]|[.:][A-Za-z0-9_/\\])', re.I)
+
+
+def without_template(text, template):
+    """Issue text without the plugin's own template: only what a program put into it can be private (#67).
+    A line that is not exactly a template line keeps everything outside the template's fixed fragments."""
+    fixed, patterns = set(), []
+    for line in template.splitlines():
+        parts = re.split(r'\{\{[A-Z_]+\}\}', line)
+        if len(parts) == 1:
+            fixed.add(line.strip())
+        else:
+            patterns.append(re.compile('(.*)'.join(re.escape(p) for p in parts)))
+    kept = []
+    for line in text.splitlines():
+        if line.strip() in fixed:
+            continue
+        match = next((m for m in (p.fullmatch(line) for p in patterns if p.pattern != '(.*)') if m), None)
+        kept.append('\n'.join(match.groups()) if match else line)
+    return '\n'.join(kept)
 
 
 def anonymize(text, names, terms, secret_patterns):

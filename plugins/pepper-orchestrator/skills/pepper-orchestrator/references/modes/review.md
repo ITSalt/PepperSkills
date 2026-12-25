@@ -55,8 +55,9 @@ merge (for example `mcp__github__merge_pull_request`): never call them.
 3a. **Escalation.** From round 3 `review-start` prints and writes into the report a conditional
    restart on the `models.escalate` model (default `opus`), since the resubmission is not read yet;
    setting the package to `REVISE` again from round 3 (the same items came back) opens the owner
-   item, once. The restart: locally `cd <repo> && claude --resume <session> --model <escalate> [--effort
-   <e>]` (works for sessions started with `claude -w`, from the repository root or the worktree);
+   item, once. The restart: locally the printed `claude --resume <session>` command, which
+   repeats the dispatch flags (`--permission-mode`, `--settings`, `--name`, the package worktree) and
+   changes only the model and effort;
    in the cloud, in the same session, choose the model in the list or send `/model <escalate>`.
    The orchestrator never changes a module session's model itself and never asks the session to.
 4. **Resubmission: yourself.** Read the revision diff and CI; they are usually a few lines. Check

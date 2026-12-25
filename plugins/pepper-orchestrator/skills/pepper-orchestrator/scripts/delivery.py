@@ -416,7 +416,12 @@ def wait_run(repo_name, workflow, sha, branch_name, timeout, interval):
     return True, f'{workflow}: run {run.get("url") or run["databaseId"]} succeeded'
 
 
-def run_command(command, cwd, timeout, shell='bash'):
+def command_env(env, wp, sha):
+    """Environment of a deploy, rollback or backup command: the same variables verify commands get (#74)."""
+    return {**os.environ, 'ORCH_ENV': env, 'ORCH_WP': wp or '', 'ORCH_SHA': sha or ''}
+
+
+def run_command(command, cwd, timeout, shell='bash', env=None):
     """(ok, detail) of a configured command (deploy_test, rollback_test); stdin is closed, so a script that
     asks for a TTY confirmation fails instead of waiting."""
     try:
@@ -424,7 +429,7 @@ def run_command(command, cwd, timeout, shell='bash'):
         argv = ([executable, '-NoProfile', '-NonInteractive', '-Command',
                  "$ErrorActionPreference='Stop'; " + command + '; if ($LASTEXITCODE) { exit $LASTEXITCODE }']
                 if shell == 'powershell' else [executable, '-c', command])
-        result = subprocess.run(argv, cwd=cwd, encoding='utf-8', errors='replace',
+        result = subprocess.run(argv, cwd=cwd, encoding='utf-8', errors='replace', env=env,
                                 capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return False, f'`{command}` timed out after {timeout} s'

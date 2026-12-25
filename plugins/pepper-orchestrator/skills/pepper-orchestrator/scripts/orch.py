@@ -1031,8 +1031,9 @@ OLD_SETTINGS_NOTES = (
 )
 
 
-def escalation_restart(ws, module):
-    """(model, how): the restart of a module session on the escalation model."""
+def escalation_restart(ws, module, wp):
+    """(model, how): the restart of a module session on the escalation model. A local restart repeats the
+    flags of the dispatch command (name, permission mode, settings, worktree) and changes only the model (#66)."""
     if ws.config.get('client') == 'codex':
         models = streams.active_models(ws.config) or {}
         target = models.get('escalate')
@@ -1042,12 +1043,23 @@ def escalation_restart(ws, module):
     models = ws.config.get('models') if isinstance(ws.config.get('models'), dict) else {}
     target = str(models.get('escalate') or 'opus')
     target_effort = models.get('escalate_effort')
-    flags = f'--model {target}' + (f' --effort {target_effort}' if target_effort else '')
     if module.cloud:
         return target, (f'in the same cloud session choose {target} in the model list (or send `/model {target}`'
                         + (f' and `/effort {target_effort}`' if target_effort else '') + ')')
-    where = module.repo.path if module.repo.path.startswith(('/', '~')) else str(module.repo.local)
-    return target, f'cd {where} && claude --resume {module.session} {flags}'
+    branch = wp_context(ws, wp)[2].get('branch')
+    trees = [e for e in streams.worktrees(module.repo) if branch and e.get('branch') == branch
+             and streams.is_linked_worktree(e['path'])] if module.repo.local.is_dir() else []
+    where = (shlex_quote(session_settings.command_path(trees[0]['path'])) if trees else module.repo.path
+             if module.repo.path.startswith(('/', '~')) and ' ' not in module.repo.path
+             else shlex_quote(session_settings.command_path(module.repo.local)))
+    command = streams.apply_model_flags(f'cd {where} && claude --resume {module.session} --name {module.session}',
+                                        target, target_effort)
+    settings = session_settings.settings_path(ws.root, module.id)
+    if settings.is_file():
+        command = session_settings.apply_flags(command, settings.resolve(), ws.config.get('permission_mode'))
+    elif ws.config.get('permission_mode'):
+        command = command.replace(' --model ', f' --permission-mode {ws.config["permission_mode"]} --model ', 1)
+    return target, session_settings.shell_command(command, ws.config.get('shell'))
 
 
 def review_round(ws, wp):
@@ -1073,7 +1085,7 @@ def escalate_on_revise(ws, wp):
     if any(item['text'].startswith(f'{wp}: round ') and 'restart the module session' in item['text']
            for item in open_owner_items(ws)):
         return
-    target, how = escalation_restart(ws, module)
+    target, how = escalation_restart(ws, module, wp)
     cmd_owner(argparse.Namespace(workspace=str(ws.root), action='add', target='R', where=f'reports/{report}',
                                  quiet=True, text=f'{wp}: round {number}: third or later revision round - '
                                                   f'restart the module session on {target}: {how} ; expected: the '
@@ -1785,10 +1797,10 @@ def lint_warnings(ws):
                 warnings.append(f'work-packages/{path.name}: Effort without Model has no effect on the start command')
         launched = launched_models(ws)
         graph = ws.config.get('spec_graph', 'none')
+        ids = ws.wp_files(ws.wp_rows().values())  # A slug may start with a digit: the name alone is ambiguous.
         for path in sorted(ws.wp_dir.glob('WP-*.md')):
-            wp_id = re.match(r'(WP-[A-Z0-9]+-\d+)', path.name)
             meta = streams.wp_meta(path, None)
-            wp_id = wp_id.group(1) if wp_id else None
+            wp_id = ids.get(path.resolve())
             if wp_id in launched and meta.get('model') and launched[wp_id] != meta.get('model'):
                 warnings.append(f'work-packages/{path.name}: Model {meta["model"]} differs from the recorded launch '
                                 f'({launched[wp_id]}): orch.py model {wp_id} {launched[wp_id]} --reason "<why>"')
@@ -2221,18 +2233,19 @@ def dispatch_lock_names(module, meta):
     return names
 
 
+def lock_collides(repo, lock, name):
+    """True when a row of the lock table is the lock `name` or a path lock overlapping it."""
+    kind = lock_kind(repo, name)
+    other = lock['lock'].split(':', 1)[-1]
+    other_kind = 'resource' if other in repo.resources else 'path'
+    return kind == other_kind and (other == name or (kind == 'path' and streams.patterns_overlap(other, name)))
+
+
 def lock_conflicts(ws, repo, name, wp):
     """Locks of the same repository held by others that collide with name (paths by glob)."""
-    kind = lock_kind(repo, name)
-    found = []
-    for lock in locks(ws):
-        if lock['repo'] != repo.id or lock['holder'] in (wp, FREE):
-            continue
-        other = lock['lock'].split(':', 1)[-1]
-        other_kind = 'resource' if other in repo.resources else 'path'
-        if kind == other_kind and (other == name or (kind == 'path' and streams.patterns_overlap(other, name))):
-            found.append(lock)
-    return found
+    lock_kind(repo, name)  # An unknown name is refused even while nothing is locked.
+    return [lock for lock in locks(ws) if lock['repo'] == repo.id and lock['holder'] not in (wp, FREE)
+            and lock_collides(repo, lock, name)]
 
 
 def update_lock(ws, key, change=None, remove=False):
@@ -2258,10 +2271,11 @@ def queue_wp(ws, lock, wp):
         update_lock(ws, lock['lock'], {'waiting': ', '.join(waiting + [wp])})
 
 
-def leave_queues(ws, repo, wp):
-    """wp got what it waited for: drop it from every queue of the repository."""
+def leave_queues(ws, repo, wp, name):
+    """wp got the lock `name`: drop it from the queues of that lock and of overlapping path locks. Its places
+    in the queues of other locks stay (#65)."""
     for lock in locks(ws):
-        if lock['repo'] != repo.id or wp not in waiting_of(lock):
+        if lock['repo'] != repo.id or wp not in waiting_of(lock) or not lock_collides(repo, lock, name):
             continue
         rest = [w for w in waiting_of(lock) if w != wp]
         if lock['holder'] == FREE and not rest:
@@ -2270,8 +2284,9 @@ def leave_queues(ws, repo, wp):
             update_lock(ws, lock['lock'], {'waiting': ', '.join(rest) or FREE})
 
 
-def acquire(ws, repo, name, wp, note='—'):
-    """Take a lock; when it (or an overlapping one) is busy, queue wp and return the holders."""
+def acquire(ws, repo, name, wp, note='—', out_of_order=False):
+    """Take a lock; when it (or an overlapping one) is busy, queue wp and return the holders. A free lock
+    with a queue goes to a queued package; out_of_order grants it to another one, the queue stays."""
     key = lock_key(repo, name)
     busy = lock_conflicts(ws, repo, name, wp)
     if busy:
@@ -2283,16 +2298,16 @@ def acquire(ws, repo, name, wp, note='—'):
         return []
     if exact:  # a free row that keeps its queue
         waiting = waiting_of(exact[0])
-        if waiting and wp not in waiting:
+        if waiting and wp not in waiting and not out_of_order:
             queue_wp(ws, exact[0], wp)
             return [f'queue ({waiting[0]} first)']
         update_lock(ws, key, {'holder': wp, 'since': now_utc(), 'note': note,
                               'waiting': ', '.join(w for w in waiting if w != wp) or FREE})
-        leave_queues(ws, repo, wp)
+        leave_queues(ws, repo, wp, name)
         return []
     line = row([key, repo.id, wp, now_utc(), FREE, note])
     ws.rewrite_table(ws.status, 'locks', lambda body: body + [line])
-    leave_queues(ws, repo, wp)
+    leave_queues(ws, repo, wp, name)
     return []
 
 
@@ -2360,13 +2375,18 @@ def cmd_lock(args):
             _, _, meta = wp_context(ws, args.wp)
             if not streams.covered(name, meta['shared']):
                 raise OrchError(f'declare {name} in the package Shared paths before taking the lock')
-        holders = acquire(ws, repo, name, args.wp, args.note or '—')
+        if args.out_of_order and not args.note:
+            raise OrchError('--out-of-order needs --note "<why this package goes before the queue>"')
+        holders = acquire(ws, repo, name, args.wp, args.note or '—', args.out_of_order)
         if holders:
             ws.journal(f'{args.wp} waits for lock {key} ({", ".join(holders)})', wp=args.wp,
                        evidence='orch.py lock acquire')
-            print(f'lock {key}: busy ({", ".join(holders)}); {args.wp} queued', file=sys.stderr)
+            hint = ('; the lock is free: --out-of-order --note "<why>" grants it before the queue'
+                    if holders[0].startswith('queue (') else '')
+            print(f'lock {key}: busy ({", ".join(holders)}); {args.wp} queued{hint}', file=sys.stderr)
             return 1
-        ws.journal(f'lock {key} acquired', wp=args.wp, evidence=args.note or 'orch.py lock')
+        ws.journal(f'lock {key} acquired' + (' out of the queue order' if args.out_of_order else ''), wp=args.wp,
+                   evidence=args.note or 'orch.py lock')
         print(f'lock {key}: held by {args.wp}')
         return 0
     if args.action == 'cancel':
@@ -2382,8 +2402,10 @@ def dispatch_problems(ws, wp, revision=False):
     """Reasons that forbid dispatching wp now, and the locks it would take."""
     r, module, meta = wp_context(ws, wp)
     problems = []
-    if r['status'] != ('REVISE' if revision else 'READY'):
-        problems.append(f'{wp} is {r["status"]}, not READY')
+    # 'answer': the worker stopped with a question and continues in the status it had (#73).
+    expected = ('IN_PROGRESS', 'REVISE') if revision == 'answer' else ('REVISE',) if revision else ('READY',)
+    if r['status'] not in expected:
+        problems.append(f'{wp} is {r["status"]}, not {" or ".join(expected)}')
     rows = ws.wp_rows()
     for dep in meta['depends']:
         status = rows.get(dep, {}).get('status')
@@ -2975,7 +2997,7 @@ def cmd_review_start(args):
     import autonomy
     escalation = None
     if (args.round or 1) >= 3 and not (autonomy.local_roles(ws) and ws.config.get('continuation') == 'auto'):
-        target, how = escalation_restart(ws, module)
+        target, how = escalation_restart(ws, module, wp)
         escalation = (f'round {args.round}: if the same REVISE items are still open after this review, restart the '
                       f'module session on {target}: {how} (setting the package to REVISE opens the owner item)')
         warnings.append(escalation)
@@ -3434,7 +3456,9 @@ def report_apply(ws, args, names, terms):
     title = head.split(' — ', 1)[1].strip() if ' — ' in head else rid
     plugin, version = plugin_report.plugin_version(SKILL_DIR)
     full_title = f'[{plugin} {version}] {title}'
-    problems = plugin_report.leaks(full_title + '\n' + issue, names, terms, SECRET_PATTERNS)
+    template = (TEMPLATES / 'issue-body.md').read_text(encoding='utf-8')
+    problems = plugin_report.leaks(title + '\n' + plugin_report.without_template(issue, template), names, terms,
+                                   SECRET_PATTERNS)
     if problems:
         raise OrchError(f'{issue_path.name} or its title looks private (' + ', '.join(sorted(set(problems)))
                         + '): nothing sent')
@@ -3470,9 +3494,10 @@ def report_apply(ws, args, names, terms):
         raise OrchError(f'gh failed: {error}; nothing recorded')
     safe_edit.replace_once(path, '| Issue | — |', f'| Issue | {cell(url)} |')
     ws.journal(f'{rid} sent to {plugin_report.REPOSITORY}: {what}', evidence=url)
-    cmd_owner(argparse.Namespace(workspace=str(ws.root), action='add', target='R', where=str(path.relative_to(ws.root)),
-                                 quiet=True, text=f'FYI, no action needed: plugin defect {rid} reported ({what}): {url} ; '
-                                                  'close this item when read'))
+    if not ws.closed:  # A closed program takes no new owner items; the record and the journal line are enough (#77).
+        cmd_owner(argparse.Namespace(workspace=str(ws.root), action='add', target='R', where=str(path.relative_to(ws.root)),
+                                     quiet=True, text=f'FYI, no action needed: plugin defect {rid} reported ({what}): {url} ; '
+                                                      'close this item when read'))
     print(f'{rid}: {what}: {url}')
     if missing:
         print(f'note: labels from-agent/needs-triage are missing in {plugin_report.REPOSITORY}; the maintainer creates '
@@ -3785,8 +3810,13 @@ def cmd_answer(args):
     ws.journal(f'{args.wp}: answered by {args.decision}', wp=args.wp, evidence=rel)
     print(f'{args.wp}: answer {rel}')
     if question is not None:
-        print(f'next: orch.py autonomy ack --wp {args.wp} --evidence "answered in {rel}" --coordinator <id> '
-              f'--generation <g>, then orch.py autonomy launch --wp {args.wp} --revision-file {rel} '
+        # The launch accepts this answer for exactly this result of the run (#73).
+        with state_io.transaction(ws.root):
+            _, data = autonomy.registry(ws)
+            data['handled'][run['request_id']] = {'digest': result['digest'], 'status': r['status'], 'answer': rel,
+                                                  'evidence': f'answered in {rel}', 'at': time.time(), 'wp': args.wp}
+            autonomy.persist(ws, data)
+        print(f'next: orch.py autonomy launch --wp {args.wp} --revision-file {rel} --coordinator <id> --generation <g> '
               f'--cli {run.get("client") or run.get("cli")} --model {run.get("model")} --reason "answer {args.decision}"')
     else:
         print('next: send this file to the module session (it continues the same thread)')
@@ -4539,7 +4569,8 @@ def cmd_deliver(args):
                 break
     elif mode == 'command':
         ok, detail = delivery.run_command(command, repo.local, delivery.run_timeout(module),
-                                          fresh.config.get('shell', 'bash'))
+                                          fresh.config.get('shell', 'bash'),
+                                          env=delivery.command_env('test', args.wp, merge_sha))
     else:
         ok, detail = True, 'automatic stand deployment declared; served SHA still needs verification'
     if ok and mode != 'workflow' and workflows:
@@ -4595,7 +4626,8 @@ def delivery_failure(ws, wp, module, pr, sha, detail, stand_run='—', verified=
         else:
             fresh = delivery_authority(ws, 'stand', compensating=True)
             ok, out = delivery.run_command(rollback.replace('{previous_sha}', previous or ''), module.repo.local,
-                                           delivery.run_timeout(module), fresh.config.get('shell', 'bash'))
+                                           delivery.run_timeout(module), fresh.config.get('shell', 'bash'),
+                                           env=delivery.command_env('test', wp, previous))
             note = f'rollback_test: {out}'
     elif rollback:
         note = 'rollback not started: deployment did not complete or its outcome is unknown; owner reconciles facts'
@@ -5051,7 +5083,9 @@ def release_apply(ws, path, ctx):
         has_migrations = any(e['wp'] in ctx['migrations'] for e in entries)
         if has_migrations:  # P4 green: prod_migrations orchestrator, reviewed, backup_prod configured
             delivery_authority(ws, 'prod_migrations')
-            ok, out = delivery.run_command(delivery.repo_setting(module, 'backup_prod'), repo.local, timeout, ws.config.get('shell', 'bash'))
+            ok, out = delivery.run_command(delivery.repo_setting(module, 'backup_prod'), repo.local, timeout,
+                                           ws.config.get('shell', 'bash'),
+                                           env=delivery.command_env('prod', ' '.join(e['wp'] for e in entries), sha))
             release_row(ws, sheet, repo_id, backup=out)
             ws.journal(f'release {sheet}: {repo_id} backup_prod: {out}', evidence='release/deliveries.md')
             if not ok:
@@ -5220,7 +5254,8 @@ def release_failure(ws, sheet, info, entries, prod_sha, detail, has_migrations, 
     command = rollback.replace('{previous_sha}', prev) if rollback else None
     if command and not has_migrations and not deploy:
         delivery_authority(ws, 'prod', compensating=True)
-        ok, out = delivery.run_command(command, repo.local, delivery.run_timeout(module), ws.config.get('shell', 'bash'))
+        ok, out = delivery.run_command(command, repo.local, delivery.run_timeout(module), ws.config.get('shell', 'bash'),
+                                       env=delivery.command_env('prod', ' '.join(wps), prev))
         note = f'rollback_prod: {out}'
         if not ok:
             owner_item(ws, f'Release {sheet}: production failed at {prod_sha[:10]} ({detail}) and rollback_prod '
@@ -5336,6 +5371,16 @@ FINAL_STATUSES = ('MERGED', 'VERIFYING', 'VERIFIED_TEST', 'PROD', 'DONE', 'CANCE
 LIVE_RUN_STATES = ('preparing', 'sending', 'started')
 
 
+def recorded_run_state(ws, run):
+    """None when a recorded run has ended by fact, else 'live' or 'unavailable' (never taken for an end). The
+    registry keeps state `started` after the end, so the exit file and the process identity decide (#78)."""
+    import autonomy
+    if run.get('state') not in LIVE_RUN_STATES or not run.get('process') or autonomy.run_finished(ws, run):
+        return None
+    state = autonomy.process_observation(run['process'])['state']
+    return None if state == 'exited' else state
+
+
 def prune_candidates(ws, report):
     """(remove, keep): worktrees of this program's packages that can go, and the ones kept with the reason.
     A worktree goes only when its package is merged or closed, no recorded run of it is live, it has no
@@ -5345,7 +5390,6 @@ def prune_candidates(ws, report):
         data = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
     except (OSError, ValueError):
         data = {}
-    import autonomy
     rows = ws.wp_rows()
     repos = repos_by_id(ws)
     remove, keep = [], []
@@ -5361,13 +5405,10 @@ def prune_candidates(ws, report):
         if not reason:
             for collection in ('launches', 'reviews'):
                 run = (data.get(collection) or {}).get(wp) or {}
-                if run.get('state') in LIVE_RUN_STATES and run.get('process'):
-                    try:
-                        live = autonomy.process_observation(run['process'])[0] == 'live'
-                    except Exception:  # noqa: BLE001 - unobservable is never "gone"
-                        live = True
-                    if live:
-                        reason = f'a recorded {collection[:-1]} process of {wp} is live'
+                state = recorded_run_state(ws, run)
+                if state:
+                    reason = f'a recorded {collection.removesuffix("es") if collection == "launches" else "review"} process of {wp} ' + (
+                        'is live' if state == 'live' else 'cannot be observed: check it, then autonomy stop')
         if not reason and entry.get('dirty') is not False:
             reason = 'uncommitted changes' if entry.get('dirty') else 'status unknown'
         if not reason:
@@ -5396,7 +5437,7 @@ def stale_review_clones(ws, hours=24):
             run = ours.get(clone.name)
             if run is None or (time.time() - clone.stat().st_mtime) < hours * 3600:
                 continue
-            if run.get('state') in LIVE_RUN_STATES and run.get('process'):
+            if recorded_run_state(ws, run):
                 continue
             found.append(clone)
     return found
@@ -5544,8 +5585,10 @@ def completion_condition(ws):
     """(goal section, condition text or None when missing or still a template placeholder)."""
     plan = (ws.root / 'PLAN.md').read_text(encoding='utf-8') if (ws.root / 'PLAN.md').is_file() else ''
     goal = section(plan, ('Goal and completion condition', 'Цель и условие завершения', 'Goal', 'Цель'))
-    match = re.search(r'(?:Completion condition|Условие завершения):\s*(.+)', goal)
-    condition = match.group(1).strip() if match else None
+    # A note may stand before the colon, and the facts may follow as a list (#77).
+    match = re.search(r'(?:Completion condition|Условие завершения)[^:\n]*:[*_]*[ \t]*(.*)', goal)
+    condition = (match.group(1).strip() or goal[match.end():].strip().split('\n\n', 1)[0].strip()) if match else None
+    condition = condition or None
     if condition and condition.startswith('<'):
         condition = None
     return goal, condition
@@ -6078,6 +6121,8 @@ def build_parser():
     p.add_argument('--wp', help='holder work package')
     p.add_argument('--repo', help='repository id when --wp does not identify it')
     p.add_argument('--note')
+    p.add_argument('--out-of-order', action='store_true',
+                   help='acquire: grant a free lock before its queue (needs --note); a held lock is never taken')
     p.add_argument('--json', action='store_true')
     p.set_defaults(func=cmd_lock)
 

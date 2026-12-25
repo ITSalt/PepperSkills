@@ -34,9 +34,14 @@ def criteria_ids(text):
     return found
 
 
+STUB = re.compile(r'<[^<>]*>|(TODO|TBD|pending|placeholder)\s*([.…]*|:.*)|[-—.…\s]+', re.I | re.S)
+
+
 def concrete(value):
-    value = value.strip().strip('`')
-    return bool(value) and not re.search(r'<|\b(TODO|TBD|pending|placeholder)\b|^[-—]+$', value, re.I)
+    """False for an empty cell or one that is only a placeholder. Markup, comparisons and status names inside
+    a real sentence are content: '`<select>` element', 'status becomes `pending/0`' (#64)."""
+    value = value.strip().strip('`').strip()
+    return bool(value) and not STUB.fullmatch(value)
 
 
 def live_table(items):

@@ -89,7 +89,8 @@ row and writes the journal line in one step.
 - **Forks (0.21.0).** A session that meets a fork the package does not settle chooses what is
   closest to the reference or the package, records it as an assumption in its report and goes on;
   it asks (QUESTION) only when the choice changes scope, data or money. The coordinator answers with
-  `orch.py answer <WP> --decision D-n [--text]`; the file goes to the same session.
+  `orch.py answer <WP> --decision D-n [--text]`; the file goes to the same session, or to `autonomy
+  launch --revision-file` when the coordinator started the worker.
 
 A repository can declare an on-demand shared path with a YAML list entry
 containing `path: docs/**` and `mode: on-demand`. String entries still take

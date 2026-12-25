@@ -1,5 +1,9 @@
 # Changelog
 
+## Pepper Orchestrator 0.22.1 — 2026-12-25, public preview
+
+- Fixes of eleven reported defects (#64–#67, #72–#78) and the rest of three earlier ones (#44, #48, #53): workers a Claude Code coordinator starts no longer block the next launch and continue after an answered question, launched worktrees get the `.worktreeinclude` files, Russian packages take their shared-path locks, lock queues survive an acquire, and `worktrees --prune`, `close`, `report`, `verify` and deploy commands read their inputs correctly. See the [release report](docs/validation/pepper-orchestrator-0.22.1-release.md) and the [plugin changelog](plugins/pepper-orchestrator/CHANGELOG.md).
+
 ## Pepper Orchestrator 0.22.0 — 2026-12-18, public preview
 
 - Closing and ergonomics: owner-approved batch delivery with one stand deploy and per-package verification, owner revision documents as tracked items with a status summary, backlog candidates collected at close, `inflight`, fallback models after limits and refusals, analysts plus a critic in planning, customer questions closed by decisions, `decide --file`, `HOLD` status and clearer `lock` and `new-wp` errors. See [the plugin changelog](plugins/pepper-orchestrator/CHANGELOG.md).

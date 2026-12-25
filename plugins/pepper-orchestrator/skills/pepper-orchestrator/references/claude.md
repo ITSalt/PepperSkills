@@ -199,7 +199,7 @@ python3 SKILL_DIR/scripts/orch.py --help
 | `commit "<message>"` | lint, commit only the workspace, push if configured |
 | `dispatch <WP> [--live] [--dry-run]` | checks READY, dependencies, writers, overlaps, locks; takes locks; prints the start command |
 | `overlap [--planned] [--no-checks]` | declared and actual path overlaps, undeclared or unlocked shared paths (git reads only); also runs the repository's `checks` commands unless `--no-checks` |
-| `lock acquire\|release\|list <name> --wp <WP>` | locks on shared paths (colliding by glob) and resources (only names from `resources`); busy -> queued; a released lock with a queue stays as a free row |
+| `lock acquire\|release\|list <name> --wp <WP>` | locks on shared paths (colliding by glob) and resources (only names from `resources`); busy -> queued; a released lock with a queue stays as a free row; `acquire --out-of-order --note "<why>"` grants a free lock before its queue |
 | `merge add\|done\|drop\|list <WP>` | merge queue per repository; `done` releases path locks |
 | `worktrees` | worktrees of every repository: branch, dirty, ahead/behind, package (read-only) |
 | `deliver --apply --batch WP,WP --decision D-n` | owner-approved batch: gates per package, merges in order, one stand deploy, record |

@@ -37,7 +37,8 @@ SATISFIED = ('MERGED', 'TEST-APPLIED', 'DEPLOYED_TEST', 'VERIFYING', 'VERIFIED_T
 # Header labels of the work package table, per template language.
 WP_LABELS = {
     'paths': ('Allowed paths', 'Разрешённые пути'),
-    'shared': ('Shared paths touched', 'Общие пути, которые трогает пакет'),
+    # The ru template says 'Общие пути' (#75); the long form stays for packages renamed by hand.
+    'shared': ('Shared paths touched', 'Общие пути', 'Общие пути, которые трогает пакет'),
     'resources': ('Resources (locks)', 'Ресурсы (замки)'),
     'depends': ('Depends on', 'Зависит от'),
     'branch': ('Work branch', 'Рабочая ветка'),
