@@ -20,9 +20,11 @@ Created {{DATE}}. Tag in messages and PR titles: `[{{TAG}}]`.
 ## Rules in one paragraph
 
 Only the orchestrator session (`{{COORDINATOR}}`) writes here. Module sessions write
-code in their own repositories and report through PRs. Irreversible actions (merge,
-deploy, production, database writes, permissions) are done only by the owner, from
-ready one-line commands in the owner queue of `status.md`.
+code in their own repositories and report through PRs. Merge, stand
+deploy, production and its migrations are done by the side named in `delivery` of
+`orch.yaml` (confirmed by the owner, D-1; without that block: the owner), always
+through the gates. Permission changes are the owner's. Owner actions are ready
+one-line commands in the owner queue of `status.md`.
 
 
 If process observation is denied or a PID is hidden, retain assignments/outbox/slots/locks and request owner recovery. Do not infer exit, relax sandbox/approvals, expose raw App Server RPC or install an unverified MCP host bridge.

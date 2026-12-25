@@ -8,7 +8,7 @@
 
 > Переиспользование сессий и автоматический dispatch включаются явно. Обычный CLI/manual и Claude Code workflow сохранены; Windows имеет только core/native smoke-покрытие. См. [CHANGELOG](CHANGELOG.md).
 
-> **Preview (0.22.1).** Режимы `init`, `plan`, `dispatch`, `review`, `verify`, `deliver`, `release`, `resume`, `owner`, `decide`,
+> **Preview (0.23.0).** Режимы `init`, `plan`, `dispatch`, `review`, `verify`, `deliver`, `release`, `resume`, `owner`, `decide`,
 > `close`, `reopen`, `report`;
 > потоки в одном репозитории с worktree и замками; облачные сессии; сгенерированные настройки сессий.
 > Форматы и команды могут измениться до 1.0.0.
@@ -28,13 +28,13 @@ PROD и запись в БД остаются за владельцем — в �
 
 ## Codex private owner на Linux/macOS
 
-Скачайте [релиз 0.22.1 preview](https://github.com/ITSalt/PepperSkills/releases/tag/pepper-orchestrator-v0.22.1) и сверьте ZIP с `SHA256SUMS`. Живая приёмка private owner записана для 0.14.0; инструкция private owner описывает этот отдельный режим. По [инструкции private owner](skills/pepper-orchestrator/references/private-owner.ru.md) установите skill вне module worktree, объявите фиксированные coordinator/modules и выполните zero-model preflight перед запуском. Launcher явно запускает собственный App Server; к существующему desktop-чату он не подключается.
+Скачайте [релиз 0.23.0 preview](https://github.com/ITSalt/PepperSkills/releases/tag/pepper-orchestrator-v0.23.0) и сверьте ZIP с `SHA256SUMS`. Живая приёмка private owner записана для 0.14.0; инструкция private owner описывает этот отдельный режим. По [инструкции private owner](skills/pepper-orchestrator/references/private-owner.ru.md) установите skill вне module worktree, объявите фиксированные coordinator/modules и выполните zero-model preflight перед запуском. Launcher явно запускает собственный App Server; к существующему desktop-чату он не подключается.
 
 Git preparation остаётся внутри sandbox модуля. Владелец разрешает точный native запрос через консоль owner; права действуют в пределах turn. Review, merge, deploy и production остаются за владельцем. Перед обновлением работающего owner его нужно остановить и явно мигрировать; `--resume` требует неизменных code/config.
 
 ## Codex CLI в Windows
 
-[Релиз 0.22.1 preview](https://github.com/ITSalt/PepperSkills/releases/tag/pepper-orchestrator-v0.22.1).
+[Релиз 0.23.0 preview](https://github.com/ITSalt/PepperSkills/releases/tag/pepper-orchestrator-v0.23.0).
 Нужны Python 3.12+, Git, GitHub CLI (`gh`) и Codex CLI (проверена версия 0.154.0).
 Установка из PowerShell:
 
@@ -52,7 +52,7 @@ codex plugin list --json
 
 Для обновления: `codex plugin marketplace upgrade pepperskills`, затем
 `codex plugin add pepper-orchestrator@pepperskills`. Перезапустите Codex и проверьте
-версию 0.22.1. Пользовательские настройки сохраняйте. Установка из ZIP и сценарий
+версию 0.23.0. Пользовательские настройки сохраняйте. Установка из ZIP и сценарий
 проверки на вашей машине описаны в [Windows guide](WINDOWS.md).
 
 ## Использование
@@ -65,8 +65,8 @@ codex plugin list --json
 | `/pepper-orchestrator:plan <задача>` | факты → план → пакеты работ → вопросы владельцу |
 | `/pepper-orchestrator:dispatch <WP>` | проверка пересечений и замков, команда запуска |
 | `/pepper-orchestrator:review <WP> [PR]` | автоматические находки, агент-рецензент, вердикт, отчёт |
-| `/pepper-orchestrator:deliver <WP>` | доверенная доставка (по вашему решению): ворота, merge, стенд, проверка |
-| `/pepper-orchestrator:release --plan\|--check\|--apply` | прод по листу выкатки (по вашему решению): ворота P1–P7, promote, проверка прода |
+| `/pepper-orchestrator:deliver <WP>` | доверенная доставка (подтверждается при init): ворота, merge, стенд, проверка |
+| `/pepper-orchestrator:release --plan\|--check\|--apply` | прод по листу выкатки (подтверждается при init): ворота P1–P7, promote, проверка прода |
 | `/pepper-orchestrator:verify <WP> --env test\|prod` | run деплоя, отдаваемая версия, команды проверки, живой сценарий |
 | `/pepper-orchestrator:resume` | чтение состояния, сверка с реальностью, следующий шаг |
 | `/pepper-orchestrator:owner` | очередь владельца с командами; «готово» → сверка и закрытие |
@@ -75,7 +75,7 @@ codex plugin list --json
 | `/pepper-orchestrator:report [что]` | сообщить о дефекте плагина: обезличенная запись, Issue после вашего «да» |
 | `/pepper-orchestrator:decide <текст>` | решение D-n / допущение A-n / вопрос Q-n или вопрос владельцу P-n |
 
-Версия 0.22.1 — preview (этапы 2a–2e, 3a, 3b, 3e, 3c, 3d). Модуль — весь репозиторий либо раздел или домен одного
+Версия 0.23.0 — preview (этапы 2a–2e, 3a, 3b, 3e, 3c, 3d). Модуль — весь репозиторий либо раздел или домен одного
 репозитория: каждый поток работает в своём worktree (`claude -w`), общие пути и ресурсы держатся
 замками, слияния в один репозиторий идут очередью. `review` на первой сдаче запускает агента-рецензента
 (только чтение, одноразовый клон), на пересдачах читает дифф ревизии. `verify` проверяет стенд и прод по
@@ -90,7 +90,7 @@ codex plugin list --json
 1. **Новая программа, отдельный домашний репозиторий.** `init <program>` (ответ на вопрос о виде сессий) -> `plan <задача>` -> ответы
    на вопросы владельцу через `decide` -> `dispatch <WP>` -> владелец запускает сессию модуля по
    выданной команде или промпту -> сессия открывает PR -> `resume` находит его -> `review <WP>` ->
-   владелец мержит -> «R-n готово» в `owner` -> оркестратор сверяет по факту и закрывает.
+   оркестратор мержит через ворота (или вы, если оставили уровень себе: «R-n готово» в `owner`).
 2. **Новая программа в облаке, один репозиторий.** Облачная сессия на базовой ветке:
    `/pepper-orchestrator init <program> --in-repo <repo-id>` — создаёт и пушит ветку
    `orch/<program>`. Дальше **каждая** облачная сессия оркестратора стартует на `orch/<program>`
@@ -130,18 +130,19 @@ codex plugin list --json
     затем сессия перезапускается той же командой (или вы отвечаете на запрос в её окне); действие
     только владельца (merge, деплой, прод) — пункт владельцу. «Классификатор недоступен» — не
     вердикт: сессия повторяет позже.
-13. **Доверенная доставка.** По умолчанию мержите и деплоите вы. Если вы так решите (`decide`, затем
-    `orch.py delivery set merge orchestrator --decision D-n` и `stand`), оркестратор доставляет каждый принятый
-    пакет: `orch.py accept <WP> <sha> --report <отчёт>` фиксирует проверенную ревизию, `deliver --check` показывает
+13. **Доверенная доставка.** Кто мержит и деплоит, вы подтверждаете при `init`; по умолчанию — оркестратор
+    (изменить: `decide`, затем `orch.py delivery set <уровень> owner|orchestrator --decision D-n`; в программах до
+    0.23.0 без блока `delivery` — вы). Оркестратор доставляет каждый принятый пакет: `orch.py accept <WP> <sha> --report <отчёт>` фиксирует проверенную ревизию, `deliver --check` показывает
     ворота G1–G10 по фактам (принятая ревизия, head PR, проверки, mergeable, очередь слияний и замки, проверки
     репозитория, блокирующие пункты владельца, граф, режим включён и нет стопа), `deliver --apply` сливает штатным
     методом репозитория (никогда `--admin`), ждёт run выкладки стенда, проверяет его и ставит `VERIFIED_TEST`. Сбой
     ставит доставку на стоп с дефектом и текстом REVISE; `orch.py hold "<причина>"` или `delivery.<уровень>: owner`
     останавливает её в любой момент. Каждая доставка — строка в `release/deliveries.md` (на вашем языке, с колонками
     прода и отката).
-14. **Доверенный релиз.** Прод остаётся вашим, пока вы не решите иначе, — лучше после двух чистых партий на стенде
-    (`decide`, затем `orch.py delivery set prod orchestrator --decision D-n`; миграции остаются вашими, если не передать
-    и `prod_migrations`). `orch.py release --plan` пишет `release/release-sheet-<дата>.md` (пакеты `VERIFIED_TEST`,
+14. **Доверенный релиз.** Прод и миграции на проде вы тоже подтверждаете при `init`; по умолчанию — оркестратор,
+    `--delivery prod=owner` оставляет и то и другое вам. В программе без блока `delivery` прод остаётся вашим, пока вы его
+    не передадите, — лучше после двух чистых партий на стенде (`decide`, затем `orch.py delivery set prod orchestrator
+    --decision D-n`, а `prod_migrations` — отдельно). `orch.py release --plan` пишет `release/release-sheet-<дата>.md` (пакеты `VERIFIED_TEST`,
     SHA, на которой каждый прошёл стенд, миграции, открытые дефекты, шаги, которые можно выполнить и вручную);
     `release --check` показывает ворота P1–P7 по фактам (та же SHA, что на стенде, и ничего, чего стенд не видел, все
     пакеты `VERIFIED_TEST`, нет открытых дефектов высокого уровня, миграции проверены и с бэкапом или ваш пункт, окно
@@ -234,6 +235,16 @@ codex plugin list --json
 - **Роли субагентов.** `roles` в `orch.yaml` задаёт модель и усилие каждой роли: `scout`, `analyst` и
   `verifier` по умолчанию на `sonnet`, `reviewer` и `critic` — на `opus` + `high` (таблица —
   `orch.py roles`). Оркестратор передаёт их при каждом вызове, и субагент не наследует молча его модель.
+- **Правила ревью (0.23.0).** Рецензент оценивает каждую находку по
+  [единой шкале](skills/pepper-orchestrator/references/severity.md): влияние (critical, high, medium, low),
+  вероятность в реальной работе (по логам или рассуждением) и происхождение. Critical и high из этого PR исправляются
+  всегда, более слабые — только если возникают почти всегда; остальные уходят в `review-backlog.md` и исправляются
+  отдельной волной (`orch.py findings wave`). На пакет не более 3 раундов ревью, их считает скрипт. Остаток уходит в
+  бэклог, и программа идёт дальше либо ждёт вас. Отложенные critical и high блокируют прод, пока не исправлены или не
+  сняты вашим решением. Всё это — `review_policy` в `orch.yaml`.
+- **Подтверждение настроек (0.23.0).** `init` показывает все настройки с умолчаниями и ничего не создаёт без вашего
+  ответа. По умолчанию оркестратор сам мержит, выкатывает стенд, выпускает на прод и выполняет миграции на проде через
+  ворота; оставить уровень себе — `--delivery prod=owner`. Настройки существующих программ не меняются.
 - **Исправления (0.22.1).** Запущенные исполнители не блокируют следующий запуск и продолжают работу
   после ответа на вопрос; их worktree получают файлы из `.worktreeinclude`; очереди замков
   сохраняются при захвате; команды выкатки и отката получают `ORCH_SHA`, `ORCH_WP` и `ORCH_ENV`.

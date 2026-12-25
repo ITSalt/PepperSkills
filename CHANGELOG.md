@@ -1,5 +1,9 @@
 # Changelog
 
+## Pepper Orchestrator 0.23.0 — 2026-12-25, public preview
+
+- Review with priorities: findings rated by impact, likelihood and origin on one scale, a policy that decides what is fixed now and what goes to the findings backlog, at most three review rounds counted by the script, and a production gate for deferred critical and high findings. `init` shows every setting and needs the owner's answer; new programs hand delivery to the orchestrator by default (#47).
+
 ## Pepper Orchestrator 0.22.1 — 2026-12-25, public preview
 
 - Fixes of eleven reported defects (#64–#67, #72–#78) and the rest of three earlier ones (#44, #48, #53): workers a Claude Code coordinator starts no longer block the next launch and continue after an answered question, launched worktrees get the `.worktreeinclude` files, Russian packages take their shared-path locks, lock queues survive an acquire, and `worktrees --prune`, `close`, `report`, `verify` and deploy commands read their inputs correctly. See the [release report](docs/validation/pepper-orchestrator-0.22.1-release.md) and the [plugin changelog](plugins/pepper-orchestrator/CHANGELOG.md).

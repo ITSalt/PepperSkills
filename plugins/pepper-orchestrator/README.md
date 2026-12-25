@@ -8,7 +8,7 @@
 
 > Local session reuse and autonomous dispatch remain opt-in. Existing CLI/manual and Claude Code workflows are retained; Windows has core/native smoke coverage only. See the [changelog](CHANGELOG.md).
 
-> **Preview (0.22.1).** Modes `init`, `plan`, `dispatch`, `review`, `verify`, `deliver`, `release`, `resume`, `owner`, `decide`,
+> **Preview (0.23.0).** Modes `init`, `plan`, `dispatch`, `review`, `verify`, `deliver`, `release`, `resume`, `owner`, `decide`,
 > `close`, `reopen`, `report`;
 > streams in one repository with worktrees and locks; cloud sessions; generated session settings.
 > Formats and commands may change before 1.0.0.
@@ -28,13 +28,13 @@ Installation and update models: [English guide](../../docs/installation-and-upda
 
 ## Codex private owner on Linux/macOS
 
-Download the [0.22.1 preview release](https://github.com/ITSalt/PepperSkills/releases/tag/pepper-orchestrator-v0.22.1) and verify the ZIP against `SHA256SUMS`. Live private-owner acceptance was recorded for 0.14.0; the private-owner guide describes that separate runtime. Follow the [private-owner guide](skills/pepper-orchestrator/references/private-owner.md) to install outside module worktrees, declare the fixed coordinator/modules and run a zero-model preflight before launch. This explicitly starts its own App Server; it does not attach to an existing desktop chat.
+Download the [0.23.0 preview release](https://github.com/ITSalt/PepperSkills/releases/tag/pepper-orchestrator-v0.23.0) and verify the ZIP against `SHA256SUMS`. Live private-owner acceptance was recorded for 0.14.0; the private-owner guide describes that separate runtime. Follow the [private-owner guide](skills/pepper-orchestrator/references/private-owner.md) to install outside module worktrees, declare the fixed coordinator/modules and run a zero-model preflight before launch. This explicitly starts its own App Server; it does not attach to an existing desktop chat.
 
 Git preparation stays inside each module sandbox. The owner grants each exact native permission request through the owner console; permissions are scoped to the turn. Merge, deployment and production decisions remain with the owner. Upgrading a running owner requires stopping it and an explicit migration; `--resume` requires unchanged code/configuration.
 
 ## Codex CLI on Windows
 
-[Download 0.22.1 preview](https://github.com/ITSalt/PepperSkills/releases/tag/pepper-orchestrator-v0.22.1).
+[Download 0.23.0 preview](https://github.com/ITSalt/PepperSkills/releases/tag/pepper-orchestrator-v0.23.0).
 Use Python 3.12+, Git, GitHub CLI (`gh`) and Codex CLI (tested: 0.154.0).
 In PowerShell, install the native plugin:
 
@@ -52,7 +52,7 @@ Claude permission settings described below belong to Claude Code.
 
 To update an existing installation, run `codex plugin marketplace upgrade pepperskills`
 and `codex plugin add pepper-orchestrator@pepperskills`, then restart Codex and check
-version 0.22.1. Preserve customized files. A manual ZIP installation and a Windows
+version 0.23.0. Preserve customized files. A manual ZIP installation and a Windows
 acceptance checklist are in the [Windows guide](WINDOWS.md).
 
 ## Use
@@ -65,7 +65,7 @@ Say "plan X by the single-orchestrator concept", or use the short commands:
 | `/pepper-orchestrator:plan <task>` | facts -> plan -> work packages -> owner questions |
 | `/pepper-orchestrator:dispatch <WP>` | checks overlaps and locks, prints the start command |
 | `/pepper-orchestrator:review <WP> [PR]` | automatic findings, reviewer agent, verdict, report |
-| `/pepper-orchestrator:deliver <WP>` | trusted delivery (by your decision): gates, merge, stand, verification |
+| `/pepper-orchestrator:deliver <WP>` | trusted delivery (confirmed at init): gates, merge, stand, verification |
 | `/pepper-orchestrator:release --plan\|--check\|--apply` | production by a release sheet (by your decision): gates P1-P7, promote, prod verification |
 | `/pepper-orchestrator:verify <WP> --env test\|prod` | deploy run, served version, verify commands, live scenario |
 | `/pepper-orchestrator:resume` | read state, reconcile with reality, next step |
@@ -75,7 +75,7 @@ Say "plan X by the single-orchestrator concept", or use the short commands:
 | `/pepper-orchestrator:reopen <reason>` | reopen a closed program whose goal is not reached |
 | `/pepper-orchestrator:report [what]` | report a defect of the plugin: anonymized record, Issue after your yes |
 
-Version 0.22.1 is a preview (stages 2a-2e, 3a, 3b, 3e, 3c, 3d). Modules can be whole repositories or areas and
+Version 0.23.0 is a preview (stages 2a-2e, 3a, 3b, 3e, 3c, 3d). Modules can be whole repositories or areas and
 domains of one repository: each stream runs in its own worktree (`claude -w`), shared paths and
 resources are held by locks, merges into one repository go through a queue. `review` runs a
 read-only reviewer agent with a disposable clone on the first submission and reads the revision diff
@@ -88,10 +88,10 @@ instructions.
 Locally use the short commands (`/pepper-orchestrator:plan ...`); in a cloud session, where plugin
 commands are not installed, call `/pepper-orchestrator <mode> ...` or use a phrase.
 
-1. **New program, separate home repository.** `init <program>` (answer the session-kind question) -> `plan <task>` -> answer the
+1. **New program, separate home repository.** `init <program>` (confirm the shown settings) -> `plan <task>` -> answer the
    owner questions with `decide` -> `dispatch <WP>` -> the owner starts the module session with the
    printed command or prompt -> the session opens a PR -> `resume` finds it -> `review <WP>` ->
-   the owner merges -> "R-n done" to `owner` -> the orchestrator verifies the fact and closes it.
+   the orchestrator merges by the gates (or you do, when you kept that level: "R-n done" to `owner`).
 2. **New program in the cloud, one repository.** Start a cloud session on the base branch and run
    `/pepper-orchestrator init <program> --in-repo <repo-id>`: it creates and pushes branch
    `orch/<program>`. From then on **every** orchestrator cloud session starts on
@@ -132,9 +132,9 @@ commands are not installed, call `/pepper-orchestrator <mode> ...` or use a phra
     `orch.py settings <module>`, then the session is restarted with the same command (or you answer
     the prompt in its window); an action only the owner does (merge, deploy, production) becomes an
     owner item. "Classifier unavailable" is not a verdict: the session retries later.
-13. **Trusted delivery.** By default you merge and deploy. If you decide so (`decide`, then
-    `orch.py delivery set merge orchestrator --decision D-n`, and `stand`), the orchestrator delivers each
-    accepted package: `orch.py accept <WP> <sha> --report <review>` pins the reviewed revision,
+13. **Trusted delivery.** You confirm at `init` who merges and deploys; the default is the orchestrator
+    (change: `decide`, then `orch.py delivery set <level> owner|orchestrator --decision D-n`; programs
+    created before 0.23.0 without a `delivery` block keep you). The orchestrator delivers each accepted package: `orch.py accept <WP> <sha> --report <review>` pins the reviewed revision,
     `deliver --check` shows gates G1-G10 by facts (accepted revision, PR head, checks, mergeable, merge
     queue and locks, repository checks, blocking owner items, graph check, still enabled and no hold),
     `deliver --apply` merges with the repository's own method (never `--admin`), waits for the stand
@@ -142,9 +142,10 @@ commands are not installed, call `/pepper-orchestrator <mode> ...` or use a phra
     the REVISE text; `orch.py hold "<reason>"` or `delivery.<level>: owner` stops it at any time.
     Every delivery is a row in `release/deliveries.md` (in your language, with prod and rollback
     columns).
-14. **Trusted release.** Production stays yours until you decide otherwise, best after two clean
-    batches on the stand (`decide`, then `orch.py delivery set prod orchestrator --decision D-n`;
-    migrations stay yours unless you also hand over `prod_migrations`). `orch.py release --plan`
+14. **Trusted release.** You confirm production and production migrations at `init` too; the default is the
+    orchestrator, `--delivery prod=owner` keeps both with you. In a program without a `delivery` block
+    production stays yours until you hand it over, best after two clean batches on the stand (`decide`, then
+    `orch.py delivery set prod orchestrator --decision D-n`, and `prod_migrations` separately). `orch.py release --plan`
     writes `release/release-sheet-<date>.md` (the `VERIFIED_TEST` packages, the SHA each passed the
     stand at, migrations, open defects, steps you could also run yourself); `release --check` shows
     gates P1-P7 by facts (the same SHA as the stand and nothing the stand never saw, all packages
@@ -230,7 +231,7 @@ commands are not installed, call `/pepper-orchestrator <mode> ...` or use a phra
   `orch.yaml` (`models.implement`, module `model`/`effort`); the orchestrator recommends `opus` +
   `high` for risky packages (`orch.py model <WP> opus --effort high --reason "..."`). Local start
   commands carry `--model`/`--effort`; cloud packages come with a block naming the environment,
-  model and effort and a claude.ai/code prefill link. From review round 3 the orchestrator
+  model and effort and a claude.ai/code prefill link. Before the last rework the orchestrator
   suggests a restart on `models.escalate`.
 - **Do not** type `/model <name>` with an argument in a local session to switch a module: it
   becomes your default for every new session. Use the start flags or the `/model` picker with `s`.
@@ -240,6 +241,16 @@ commands are not installed, call `/pepper-orchestrator <mode> ...` or use a phra
   `scout`, `analyst` and `verifier` default to `sonnet`, `reviewer` and `critic` to `opus` + `high`
   (`orch.py roles` prints the table). The orchestrator passes them on every call, so a subagent
   never silently inherits the orchestrator's model.
+- **Review policy (0.23.0).** The reviewer rates every finding by impact (critical, high, medium, low),
+  real-life likelihood (from logs or reasoning) and origin on [one scale](skills/pepper-orchestrator/references/severity.md).
+  Critical and high findings of the PR are always fixed; weaker ones only when they happen almost always, otherwise
+  they go to `review-backlog.md` and become a separate fix wave (`orch.py findings wave`). A package gets at most
+  3 review rounds, counted by the script. What is left then goes to the backlog and the program moves on, or waits
+  for you. Deferred critical and high findings block production until fixed or waived by your decision. All of it
+  is `review_policy` in `orch.yaml`.
+- **Confirmed setup (0.23.0).** `init` shows every setting with its default and creates nothing without your
+  answer. By default the orchestrator merges, deploys the stand, releases to production and runs production
+  migrations through the gates; keep any level with `--delivery prod=owner`. Existing programs keep their settings.
 - **Fixes (0.22.1).** Launched workers no longer block the next launch and continue after an answered
   question; launched worktrees get the `.worktreeinclude` files; lock queues survive an acquire;
   deploy and rollback commands get `ORCH_SHA`, `ORCH_WP` and `ORCH_ENV`.

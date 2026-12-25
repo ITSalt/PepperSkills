@@ -41,6 +41,10 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python plugins/pepper-orchestrator/skills/pepper-orchestrator/scripts/regression_selftest.py
+      - name: Review policy, round limit, findings backlog and confirmed setup
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python plugins/pepper-orchestrator/skills/pepper-orchestrator/scripts/review_selftest.py
       - name: Private owner routing, sandbox approvals and safe Git observations
         env:
           PYTHONDONTWRITEBYTECODE: '1'

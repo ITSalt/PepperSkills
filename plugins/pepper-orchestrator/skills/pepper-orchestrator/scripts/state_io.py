@@ -28,8 +28,21 @@ def runtime_dir():
     return Path(os.environ.get('ORCH_RUNTIME_DIR', '~/.pepper-orchestrator/runtime')).expanduser().resolve()
 
 
-def root_for(path):
+def plain(name):
+    """A path without the Windows prefix for long names. resolve() keeps the prefix when another process replaces
+    the file at that moment, and the same file then looks like one outside the open transaction."""
+    if name.startswith('\\\\?\\UNC\\'):
+        return '\\\\' + name[8:]
+    return name[4:] if name.startswith('\\\\?\\') else name
+
+
+def resolved(path):
     path = Path(path).resolve()
+    return Path(plain(str(path))) if os.name == 'nt' else path
+
+
+def root_for(path):
+    path = resolved(path)
     # Explicit transactions also cover creation of orch.yaml and its sibling files.
     active = getattr(_local, 'active', {})
     owned = [Path(root) for root in active if path == Path(root) or Path(root) in path.parents]
@@ -123,7 +136,7 @@ def _rollback(journal):
 
 @contextmanager
 def transaction(root, timeout=10):
-    root = os.path.normcase(str(Path(root).resolve()))
+    root = os.path.normcase(str(resolved(root)))
     active = getattr(_local, 'active', {})
     if root in active:
         yield
@@ -186,7 +199,7 @@ def transaction(root, timeout=10):
 
 def record(path, after):
     """Write-ahead undo record. Caller must hold the path's transaction lock."""
-    path = Path(os.path.normcase(str(Path(path).resolve())))
+    path = Path(os.path.normcase(str(resolved(path))))
     active = getattr(_local, 'active', {})
     tx = active.get(os.path.normcase(str(root_for(path))))
     if tx is None:

@@ -121,7 +121,8 @@ python3 scripts/orch.py --workspace /absolute/program autonomy register-run \
 It needs a claimed coordinator, not enabled autonomy. The record holds the PID and its start
 identity, CLI, model, effort, round and result file; a still-running previous run of the same
 role refuses a second writer, and a review session ID that already reviewed the package is
-refused (one review round, one new session). `next --json` then reports per run: live (waiting),
+refused (one review round, one new session). `autonomy review` needs an open round: run
+`review-start` first; past the round limit both refuse. `next --json` then reports per run: live (waiting),
 `answer_question` (the first non-empty result line contains `QUESTION`), `dead_without_result`
 (the process exited, the file is empty), `review_result`, `revise` with the session advice, or
 `review_completed` with the verdict; `stalled` covers registered runs even with autonomy paused.

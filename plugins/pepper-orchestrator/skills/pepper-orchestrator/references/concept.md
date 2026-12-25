@@ -35,11 +35,12 @@ single-orchestrator concept, reconcile the state with reality and continue from 
 2. Code is written by **module sessions**, each started in the directory of its own repository. Only
    this way does it pick up that repository's `CLAUDE.md` (or equivalent), rules, MCP servers and
    skills.
-3. The orchestrator **does nothing irreversible itself and never asks sessions to**: merge, deploy,
-   production, database writes, permission changes are done only by the owner, from a ready
-   one-line command. By an explicit owner decision (D-n) the orchestrator may carry out delivery by
-   the rules - merge of accepted packages and the stand, through gates by facts, a ledger and a stop
-   at the first failure; asking another session to merge or deploy stays forbidden.
+3. **Delivery belongs to whom the owner confirmed at init.** By default the orchestrator merges accepted
+   packages, deploys the stand, releases to production and runs production migrations, only by the
+   rules: gates by facts, a ledger and a stop at the first failure. The owner keeps any level they
+   want; there they act from a ready one-line command. Without the recorded confirmation (D-n), and in
+   programs created before 0.23.0 without a `delivery` block, every level is the owner's. Permission
+   changes are always the owner's; asking another session to merge or deploy stays forbidden.
 4. All state lives in files (`status.md`, `decisions.md`, work packages, reports), not in session
    memory. Any orchestrator session can be lost and restored from the files plus reconciliation with
    reality.
@@ -50,8 +51,8 @@ single-orchestrator concept, reconcile the state with reality and continue from 
 
 | Role | Who | Does | Never does |
 |------|-----|------|------------|
-| **Owner** | human | product and risk decisions; starts module sessions; merges PRs; deploys TEST (where manual) and every PROD; changes permissions, keys, infrastructure; works in store consoles and external systems | does not keep state in their head: everything is visible in `status.md` |
-| **Orchestrator** (hub) | agent session in the program's "home" repository | plan, work packages, dispatch, PR review, live checks on TEST, release sheets, owner queue, journal | does not write module code; does not merge, deploy or write to databases (except trusted delivery the owner handed over by a decision: merge and stand through `orch.py deliver`, gates, ledger, hold); does not edit other repositories |
+| **Owner** | human | product and risk decisions; starts module sessions; delivers the levels they kept (merge, TEST, PROD, PROD migrations); changes permissions, keys, infrastructure; works in store consoles and external systems | does not keep state in their head: everything is visible in `status.md` |
+| **Orchestrator** (hub) | agent session in the program's "home" repository | plan, work packages, dispatch, PR review, live checks on TEST, release sheets, owner queue, journal | does not write module code; does not merge, deploy or write to databases (except the delivery levels confirmed at init, through `orch.py deliver` and `release`: gates, ledger, hold); does not edit other repositories |
 | **Module session** (spoke) | agent session started by the owner in the module directory with its own settings file | implements the package: branch, code, tests, PR, report in the PR body, READY message; deploys TEST only if that is a standard part of its methodology and the owner confirms in its window | does not merge, does not deploy PROD, does not write to the orchestrator repository |
 | **Orchestrator subagents** | one-off agents inside the orchestrator session | read-only research across many files, PR review, test runs in a disposable clone, live E2E, documentation checks | do not edit repositories; their report is also a claim the orchestrator verifies |
 
@@ -191,7 +192,7 @@ Rules:
   in the cloud works only with cloud sessions. Every package carries a recommended implementer
   model and effort: the latest Sonnet for a clear package inside one module, Opus with high effort
   for contracts, data migrations, money and permissions, concurrency, bug hunts without a
-  hypothesis and large refactorings, a stronger model after a second failed REVISE round. The
+  hypothesis and large refactorings, a stronger model before the last rework. The
   model goes into the start command as a flag; `/model <name>` with an argument in a local session
   would make it the owner's default for every new session.
 - **Stream start.** The session of a stream starts in its own worktree (`claude -w <wp-slug>` in
@@ -224,10 +225,15 @@ CI: usually only a few lines.
 
 **Verdict:**
 
-- `ACCEPTED`: everything in scope, findings only low/info (they go to the backlog or the report).
-- `REVISE`: a regression against the base, a violated criterion, a PROD risk. **While the PR is not
-  merged and the session is alive, one REVISE round beats a follow-up:** a follow-up costs the owner
-  another merge and deploy.
+- The reviewer rates every finding by impact, likelihood and origin on one scale
+  ([severity.md](severity.md)); the code decides by the program's `review_policy`.
+- `REVISE`: a finding of this PR with critical or high impact, or a weaker one that happens almost always.
+- `ACCEPTED`: nothing of that kind is left. The other findings go to the review backlog and are fixed as a
+  separate wave.
+- **Rounds are limited** (3 by default) and counted by the code. What is left after the last round goes to
+  the backlog and the program moves on, or waits for the owner when they chose that at init. Deferred
+  critical and high findings block production, not the stand. Endless polishing of one package is a
+  failure of the process.
 - The review report (the orchestrator's decision + the reviewer's verbatim report) goes to
   `reports/<wp>-review-<date>.md`.
 
@@ -236,7 +242,7 @@ CI: usually only a few lines.
 - **TEST:** the orchestrator (through a subagent) runs a live scenario: create an order, walk the
   route, count posts in the channel, compare a checkpoint in the database: whatever checks the
   package criterion "in reality". The report goes to `reports/`.
-- **PROD:** only the owner deploys. The orchestrator verifies: the deploy run and its steps, the
+- **PROD:** released by the owner or, when confirmed at init, by the orchestrator (`orch.py release`). The orchestrator verifies: the deploy run and its steps, the
   version of the served bundle, the migration journal, the function/view definition in PROD
   (`pg_get_functiondef`, `pg_get_viewdef`): **the live object, not the migration file**, and the
   first live case (or asks the owner for a log line).
@@ -317,7 +323,7 @@ Discrepancies go to the `status.md` journal first, then action.
   happen only through migrations and the standard script.
 - Secrets are never written to program files, messages or reports; reference where they are
   stored.
-- **Trusted delivery.** By an explicit owner decision the orchestrator carries out delivery by the
+- **Trusted delivery.** For the levels the owner confirmed (D-n) the orchestrator carries out delivery by the
   rules (gates G1-G10 by facts, merge with the repository's own method and never around branch
   protection, stand deploy and verification, a ledger in `release/deliveries.md`, a hold at the first
   failure, re-reading the configuration before every action). It never bypasses a TTY confirmation

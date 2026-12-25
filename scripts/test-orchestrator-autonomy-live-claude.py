@@ -114,7 +114,8 @@ def main():
         git(repo, 'push', 'acceptance', 'main')
         run([sys.executable, script, 'init', 'test', '--client', 'claude', '--sessions', 'local', '--lang', 'en',
              '--shell', 'bash', '--dir', program, '--repo', 'app=' + str(repo), '--area', 'a=app:a/**', '--area', 'b=app:b/**',
-             '--permission-mode', args.permission_mode])
+             '--permission-mode', args.permission_mode, '--continuation', 'manual', '--workspace-push', 'owner',
+             '--confirm-setup', 'Yes', '--delivery', 'all=owner'])
         ws = orch.Workspace(program)
 
         def accept_merge(wp, worktree):

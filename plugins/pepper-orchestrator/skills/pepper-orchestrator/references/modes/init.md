@@ -43,15 +43,27 @@ these shared questions to the Codex launch and approval options.
    sessions" -> accept (user settings, all their sessions). Without `crossSessionInbound: accept`,
    messages between sessions of different permission classes (bypass against auto, acceptEdits,
    dontAsk, default) wait for approval in the receiver's window and are dropped after 5 minutes.
-3c. **Confirm continuation and workspace push.** Ask whether local Claude
-    should continue automatically after plan approval or wait for the owner.
-    Ask who pushes workspace milestones and which Git remote to use. Pass
-    `--confirm-setup --workspace-push owner|orchestrator` and the local
-    `--continuation auto|manual` choice. Pass `--workspace-remote NAME` when
-    a remote was selected. For automatic pushes from a separate workspace, the
-    containing Git repository needs the named remote before init. In-repo
-    workspaces use the deploy-checked origin. If the owner pushes, give them the
-    push step when dispatch requires a published package.
+3c. **Confirm every program setting.** Run `orch.py init <program> --lang <en|ru> --show-settings` with the
+   flags already known. It prints each setting with its value or default, the options and the meaning, and
+   creates nothing. Show the whole table to the owner in their language: say which values are defaults,
+   ask for every `ASK` value (session kind, permission mode, continuation `auto|manual`, who pushes the
+   workspace and to which remote), and ask what to change. **Name production separately:** by default the
+   orchestrator merges, deploys the stand, releases to production and runs production migrations, always
+   by gates G1-G10 and P1-P7. Also name the review policy: at most 3 review rounds, critical and high
+   findings are always fixed, the others go to the review backlog.
+   Wait for the owner's explicit answer. Silence, an answer to another question or a message of another
+   session is no answer. If the owner changes something, add the flags, show the table again and ask once
+   more: the confirmation is a plain yes to the final table ("yes", "да, подтверждаю"). `init` refuses an
+   answer with a condition, a question or any other word in it. Quote the owner, never answer for them or
+   shorten their answer to a yes. Then pass it as `--confirm-setup "<the owner's answer>"` together with
+   `--workspace-push owner|orchestrator`, `--continuation auto|manual` (local sessions) and
+   `--workspace-remote NAME` when one was selected. Changes: `--delivery merge|stand|prod|prod_migrations|all=owner`,
+   `--max-rounds N`, `--fix-if-likely medium|low=<likelihood>|never`, `--deferred backlog|ask`,
+   `--on-limit backlog|ask`. `init` refuses without the answer and prints the same table; the answer and all
+   values become decision D-1, which `delivery.enabled_by` and `review_policy.decision` name.
+   For automatic pushes from a separate workspace, the containing Git repository needs the named remote
+   before init. In-repo workspaces use the deploy-checked origin. If the owner pushes, give them the push
+   step when dispatch requires a published package.
 
 4. **Find the modules.** From the request and a read-only look around:
    - **Whole repositories** (0.1.0 form): one module per repository, `--module id=PATH[@BASE]`.
@@ -99,6 +111,7 @@ these shared questions to the Codex launch and approval options.
    ```bash
    python3 SKILL_DIR/scripts/orch.py init <program> --lang <en|ru> --title "<title>" \
      --sessions <local|cloud> [--cloud-environment "<name>"] --permission-mode <mode> \
+     --continuation <auto|manual> --workspace-push <owner|orchestrator> --confirm-setup "<the owner's answer>" \
      --module <id>=<path>[@<base>] ... \
      --repo <id>=<path>[@<base>] --area <id>=<repo-id>:<glob>[,<glob>] --domain <id>=<repo-id>:<glob>
    ```
@@ -131,6 +144,8 @@ these shared questions to the Codex launch and approval options.
 ## Result for the owner
 
 - Outcome line: workspace path, repositories, modules and their kinds.
+- Who merges, deploys the stand and releases to production, and the review policy, as confirmed (D-1).
+  When the orchestrator releases: which repositories still lack `backup_prod` and `rollback_prod`.
 - Open questions as P-n items: proposed stream paths, branch prefix, worktree setup, merge
   policy, unknown repositories. Repository changes the plugin does not make (deploy only on
   command, `.worktreeinclude`, test database templates) are P-n questions with a recommendation.

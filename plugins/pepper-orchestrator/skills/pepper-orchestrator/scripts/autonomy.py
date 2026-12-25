@@ -24,6 +24,7 @@ import exec_worker
 import codex_adapter
 import codex_transport
 import research
+import review_policy
 import session_policy
 import stall
 import runtime_commands as runtime
@@ -1605,6 +1606,17 @@ def run_summary(run):
         {'pid': run['process']['pid']} if run.get('process') else {})
 
 
+def review_result(ws, run):
+    """True when this review run left a verdict or rated findings, whether it was stopped afterwards or not.
+    Any other ending (a usage limit, BLOCKED, a question) is no review: another reviewer may take the round."""
+    try:
+        text = (local_result(ws, run) or {}).get('text') or ''
+    except (OSError, ValueError, codex_transport.TransportError, AutonomyError):
+        return False
+    first = VERDICT.search(next((line for line in text.splitlines() if line.strip()), '').upper())
+    return bool(first and first.group(1) in ('ACCEPT', 'ACCEPTED', 'REVISE') or review_policy.BLOCK.search(text))
+
+
 def register_run(ws, args):
     """Record a run the coordinator started outside the plugin (0.19.0). The plugin then observes it
     like its own launches: question, death without a result, completion, stall and stop."""
@@ -1626,6 +1638,19 @@ def register_run(ws, args):
                             + ' or '.join(allowed) + (' (run review-start first)' if role == 'review' else ''))
     if role == 'review' and not re.fullmatch(r'[0-9a-f]{40}', args.head or ''):
         raise AutonomyError('a review run needs the full --head SHA it reviews')
+    if role == 'review':
+        now = review_policy.current_round(review_policy.entry_of(ws, args.wp))
+        if not now or not args.head.startswith(now['sha']):
+            raise AutonomyError(f'no open review round of {args.wp} at this head: run orch.py review-start {args.wp} first')
+        if now['number'] != args.round:
+            raise AutonomyError(f'the open review round of {args.wp} is {now["number"]}, not {args.round}')
+        _, known = registry(ws)
+        done = [run for run in [known['reviews'].get(args.wp), *known.get('retired_reviews', [])]
+                if run and run.get('wp') == args.wp and run.get('head') == args.head
+                and run.get('round') == args.round and review_result(ws, run)]
+        if done and (not args.session_id or args.session_id not in [run.get('session_id') for run in done]):
+            raise AutonomyError(f'round {args.round} of {args.wp} has a review result: close it with orch.py review-finish. An '
+                                'incomplete result goes back to the same reviewer session (--session-id), not to another one')
     process = process_identity(args.pid)
     result_file = Path(args.result_file).expanduser().resolve()
     collection = 'reviews' if role == 'review' else 'launches'
@@ -1636,7 +1661,7 @@ def register_run(ws, args):
                             'or reconcile it before registering another writer')
     if role == 'review' and args.session_id:
         used = {r.get('session_id') for r in [previous, *before.get('retired_reviews', [])] if r and r.get('wp') == args.wp}
-        if args.session_id in used:
+        if args.session_id in used and not done:
             raise AutonomyError('a review round runs in a new session: this session already reviewed '
                                 f'{args.wp}; start a fresh one with the delta and the previous findings')
     request = str(uuid.uuid4())
@@ -2033,6 +2058,10 @@ def launch_review(ws, args):
     row, module, _ = runtime.api().wp_context(ws, wp)
     if row['status'] != 'REVIEW' or not args.head or not re.fullmatch(r'[0-9a-f]{40}', args.head):
         raise AutonomyError('review requires REVIEW and the full --head SHA from review-start')
+    entry = review_policy.entry_of(ws, wp)
+    now = review_policy.current_round(entry)
+    if entry['rounds'] and (not now or not args.head.startswith(now['sha'])):  # Before 0.23.0 reports kept 10 characters.
+        raise AutonomyError(f'no open review round of {wp} at this head: run orch.py review-start {wp} first')
     url = pr_url(row)
     if url and pr_observation(url).get('headRefOid') != args.head:
         raise AutonomyError('review head differs from current PR head')
@@ -2050,7 +2079,12 @@ def launch_review(ws, args):
         if not existing or existing['status'] not in ('failed', 'interrupted'):
             raise AutonomyError('review retry requires a failed or interrupted run at the same head')
     elif prior:
-        raise AutonomyError('review already reserved; inspect the recorded review')
+        # A reviewer of an earlier round is done with when its round is finished and this is another head.
+        rounds = [r for r in entry['rounds'] if r['sha'] and str(prior.get('head')).startswith(r['sha'])]
+        done = prior.get('head') != args.head and rounds and rounds[-1]['state'] == 'finished' and \
+            prior.get('state') == 'started' and local_result(ws, prior)
+        if not done:
+            raise AutonomyError('review already reserved; inspect the recorded review')
     with state_io.transaction(ws.root):
         fresh = runtime.api().Workspace(ws.root)
         _, data = registry(fresh); owner(data, args.coordinator, args.generation); require_enabled(fresh, data)
@@ -2078,10 +2112,11 @@ def launch_review(ws, args):
     prompt = (f'Assignment {request}. Independent review of {wp} at exact head {args.head}. {scope} '
               f'Read {ws.wp_path(row["wp"])}, prior findings for {wp} under {ws.root / "reports"}, and both project instruction files. '
               'This is a disposable clone. Return actionable findings and ACCEPTED or REVISE advice with evidence. '
-              + ('Start your final message with ACCEPTED or REVISE on its own first line; REVISE only for a blocker '
-                 'of this PR (regression, unmet acceptance criterion, permissions, money, migration, data). '
-                 if is_claude(ws) else '') +
-              'Report checks you could not run. Do not edit module code or program state. Do not push, merge or deploy.')
+              + ('Start your final message with ACCEPTED or REVISE on its own first line (advice; the program decides '
+                 'by the ratings). ' if is_claude(ws) else '') +
+              'Report checks you could not run. Do not edit module code or program state. Do not push, merge or deploy.\n\n'
+              + review_policy.reviewer_context(ws, wp) + '\n\n'
+              + (Path(__file__).resolve().parent.parent / 'references/severity.md').read_text(encoding='utf-8'))
     return spawn_run(ws, wp, module, run, request, directory, prompt, args.coordinator, args.generation)
 
 
@@ -2136,7 +2171,6 @@ def configure_local(ws, args):
     if not args.evidence:
         raise AutonomyError('configure-local requires evidence of the owner-confirmed setup')
     args.sessions = 'local'
-    args.confirm_setup = True
     codex_adapter.validate_init(args)
     proposal = runtime.api().parse_yaml(codex_adapter.init_config(args))
     path = ws.root / 'orch.yaml'

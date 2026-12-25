@@ -1,6 +1,6 @@
 ---
 name: release
-description: Production release by a release sheet - gates P1-P7 by facts, promote, prod deploy, verification (only when the owner handed prod over)
+description: Production release by a release sheet - gates P1-P7 by facts, promote, prod deploy, verification (when the orchestrator holds the prod level, see delivery show)
 argument-hint: --plan | --check [<sheet>] | --apply [<sheet>]
 disable-model-invocation: true
 ---
