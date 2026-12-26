@@ -44,17 +44,41 @@ class DependencyPolicy(unittest.TestCase):
             dependencies.check(self.metadata)
         lookup.assert_called_once_with("demo", "1.0.0")
 
+    @patch("dependencies.advisories", return_value=[])
+    def test_workspace_license(self, lookup):
+        self.metadata["workspace_members"] = ["demo"]
+        with self.assertRaisesRegex(ValueError, "GPL-3.0-only"):
+            dependencies.check(self.metadata)
+        self.package.update(license="GPL-3.0-only", source=None)
+        dependencies.check(self.metadata)
+        lookup.assert_not_called()
+
+    @patch("dependencies.advisories", return_value=[])
+    def test_source(self, lookup):
+        self.package["source"] = None
+        with self.assertRaisesRegex(ValueError, "non-registry"):
+            dependencies.check(self.metadata)
+
     @patch("dependencies.advisories")
     def test_informational(self, lookup):
-        lookup.return_value = [{"id": "TEST-2", "affected": [
-            {"package": {"name": "demo", "ecosystem": "crates.io"},
-             "database_specific": {"informational": "unmaintained"}}]}]
-        with patch("sys.stdout", new_callable=io.StringIO) as output:
-            dependencies.check(self.metadata)
-        self.assertIn("TEST-2", output.getvalue())
+        affected = {"package": {"name": "demo", "ecosystem": "crates.io"}}
+        lookup.return_value = [{"id": "TEST-1", "affected": [affected]}]
+        for kind in ("notice", "unmaintained"):
+            affected["database_specific"] = {"informational": kind}
+            with self.subTest(kind=kind), patch("sys.stdout", new_callable=io.StringIO) as output:
+                dependencies.check(self.metadata)
+                self.assertIn("TEST-1 (informational)", output.getvalue())
         self.exceptions(self.entry)
-        with self.assertRaisesRegex(ValueError, "TEST-1"):
+        with self.assertRaisesRegex(ValueError, "Unused advisory exception"):
             dependencies.check(self.metadata)
+        for kind in ("unsound", "unknown"):
+            with self.subTest(kind=kind):
+                affected["database_specific"] = {"informational": kind}
+                self.exceptions()
+                with self.assertRaisesRegex(ValueError, "advisory TEST-1"):
+                    dependencies.check(self.metadata)
+                self.exceptions(self.entry)
+                dependencies.check(self.metadata)
 
     @patch("dependencies.advisories", return_value=[{"id": "TEST-1"}])
     def test_exceptions(self, lookup):
