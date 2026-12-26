@@ -29,3 +29,7 @@ services/ru-audit-gateway/*.sqlite*
 
 # Local list of private terms read by scripts/check-private-traces.py (never committed)
 .private-terms.local
+
+# Agent session worktrees created inside the main checkout
+.claude/worktrees/
+.pepper-worktrees/
