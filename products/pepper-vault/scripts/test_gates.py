@@ -1,6 +1,8 @@
 import base64
 import io
 import json
+import os
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -32,6 +34,23 @@ class Pipeline(unittest.TestCase):
                     self.assertTrue(all(j["platform"] == "linux" for j in jobs))
                 if storage in paths:
                     self.assertTrue(all(j["stream"] == "storage" for j in jobs))
+
+    def test_workflow_only(self):
+        jobs = ci.plan([".github/workflows/pepper-vault.yml"], True)
+        self.assertEqual({(j["stream"], j["platform"]) for j in jobs},
+                         {(s, p) for s in ci.STREAMS for p in ci.RUNNERS})
+
+    def test_push_plan(self):
+        with TemporaryDirectory() as folder:
+            event, output = Path(folder) / "event", Path(folder) / "output"
+            event.write_text(json.dumps({"before": "a" * 40, "after": "b" * 40}))
+            with patch.dict(os.environ, GITHUB_EVENT_PATH=str(event), GITHUB_OUTPUT=str(output)), \
+                    patch.object(sys, "argv", ["ci.py", "plan"]), \
+                    patch("subprocess.check_output", return_value=b"products/pepper-vault/scripts/ci.py\0"):
+                runpy.run_path(ci.__file__, run_name="__main__")
+            jobs = json.loads(output.read_text().removeprefix("jobs="))
+            self.assertEqual([(j["stream"], j["platform"]) for j in jobs],
+                             [(s, "linux") for s in sorted(ci.STREAMS)])
 
     def test_missing_script(self):
         with TemporaryDirectory() as folder:

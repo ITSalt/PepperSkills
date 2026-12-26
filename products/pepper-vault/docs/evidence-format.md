@@ -44,6 +44,9 @@ the dependency changes or the advisory no longer applies.
 | Only repository Vault specifications | Contracts | Contracts |
 | Only unrelated files | No Vault run | No Vault run |
 
+New commits on a PR supersede earlier runs for that PR. Each push to main
+has its own concurrency group because its plan covers only that push.
+
 All Vault runs check the specification examples. Each stream lists one platform
 per line in `ci/platforms`. Linux is mandatory. Each entry requires a matching
 Bash script under `ci/`, run from the workspace root. The final job recomputes
