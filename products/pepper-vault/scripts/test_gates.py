@@ -127,7 +127,13 @@ class Evidence(unittest.TestCase):
     def test_complete(self):
         rows = [self.record | dict(test=test, platform=platform)
                 for test, platform in evidence.required()]
-        evidence.check(rows, complete=True)
+        self.assertTrue(evidence.check(rows, complete=True))
+        for platform in ("macos-arm64", "windows11-x64"):
+            for test in ("storage-device/S5", "isolation/launcher-codex",
+                         "isolation/launcher-claude-code"):
+                remaining = [r for r in rows if (r["test"], r["platform"]) != (test, platform)]
+                with self.subTest(test=test, platform=platform), self.assertRaises(evidence.Incomplete):
+                    evidence.check(remaining, complete=True)
         with self.assertRaisesRegex(ValueError, "Missing"):
             evidence.check(rows[1:] + rows[1:2], complete=True)
 

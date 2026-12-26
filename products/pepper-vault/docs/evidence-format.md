@@ -90,9 +90,16 @@ Exit code 0 means a single PASS or a complete bundle. Code 1 means a valid
 single FAIL, BLOCKED or SKIPPED, or a bundle missing a required latest PASS.
 Code 2 means invalid or unreadable input, including a contradictory PASS.
 
-The registry covers prototype milestones. Record OS versions, providers and
-device details in the run conditions. Hosted runners cannot establish device
-compatibility. The deferred iPhone check remains required for release.
+M0 requires all registered checks on the listed platforms. Use the current
+supported OS edition for `macos-arm64` and `windows11-x64`. Each desktop
+needs separate `isolation/launcher-codex` and `isolation/launcher-claude-code`
+results. Record `storage-device/S5` with Google Drive on both desktops and
+`android-google-drive`. Include OS versions, providers and device details in
+the conditions. Hosted runners cannot establish device compatibility.
+
+Record previous supported editions under distinct platform names such as
+`macos-arm64-previous` and `windows11-x64-previous`. These and `iphone` runs
+do not gate M0. The deferred iPhone check remains required for release.
 
 ## Checking synthetic markers
 
