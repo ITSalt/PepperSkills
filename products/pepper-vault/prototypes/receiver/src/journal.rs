@@ -1,0 +1,79 @@
+//! One stable lock per private journal directory. The snapshot itself changes
+//! inodes on commit, so locking the snapshot would race another SSH process.
+use crate::{Error, Result};
+use serde::{Serialize, de::DeserializeOwned};
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, ErrorKind, Write};
+use std::path::Path;
+
+pub(crate) struct Journal<'a> {
+    dir: &'a Path,
+    _guard: File,
+}
+
+impl<'a> Journal<'a> {
+    pub fn lock(dir: &'a Path) -> Result<Self> {
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("lock"))?;
+        file.lock()?;
+        // Complete a rename left visible by a process that died before fsync.
+        sync_directory(dir)?;
+        Ok(Self { dir, _guard: file })
+    }
+
+    pub fn load<T: DeserializeOwned>(&self) -> Result<T> {
+        let file = File::open(self.dir.join("journal")).map_err(|error| match error.kind() {
+            ErrorKind::NotFound => Error::MissingJournal,
+            _ => Error::Unavailable,
+        })?;
+        serde_json::from_reader(BufReader::new(file)).map_err(|_| Error::Unavailable)
+    }
+
+    pub fn initialize(&self, value: &impl Serialize, step: &str) -> Result<()> {
+        if self.dir.join("journal").try_exists()? {
+            return Err(Error::Conflict);
+        }
+        self.commit(value, step)
+    }
+
+    pub fn commit(&self, value: &impl Serialize, step: &str) -> Result<()> {
+        let staging = self.dir.join("staging");
+        let mut file = BufWriter::new(File::create(&staging)?);
+        serde_json::to_writer(&mut file, value).map_err(|_| Error::Unavailable)?;
+        file.flush()?;
+        file.get_ref().sync_all()?;
+        drop(file);
+        #[cfg(test)]
+        checkpoint(&format!("{step}-staged"));
+        fs::rename(staging, self.dir.join("journal"))?;
+        #[cfg(test)]
+        checkpoint(&format!("{step}-renamed"));
+        sync_directory(self.dir)?;
+        checkpoint(step);
+        Ok(())
+    }
+}
+
+fn sync_directory(dir: &Path) -> Result<()> {
+    // The receiver runs on Linux. On Windows the portable test client
+    // exercises process restart only. std has no directory fsync there.
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn checkpoint(step: &str) {
+    if std::env::var("RECEIVER_TEST_CUT").as_deref() == Ok(step) {
+        std::process::exit(77);
+    }
+}
+
+#[cfg(not(test))]
+pub(crate) fn checkpoint(_: &str) {}
