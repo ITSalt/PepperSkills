@@ -53,9 +53,22 @@ streams and ElementTree nodes. The other uses offsets and DOM traversal.
 The JSON object has schema 1, header (numeric version and hex ID 12) and
 KeePassFile. Other transport details such as salt, compression, end marker
 and KDF costs are outside the semantic comparison. Check manifest metrics
-separately. XML children use tag names with zero-based indices on Entry and
-Group. Other repeated tags acquire an index after their first occurrence.
-String and Binary use bracketed keys. field-order tracks String order.
+separately.
+
+String, Binary and CustomData items use bracketed keys, for example
+Item[marker-meta-key]. Live entries, groups, custom icons and deleted
+objects use bracketed UUIDs within their parent. Reordering these objects
+does not change their identities. A new UUID replaces a subtree, so the
+report shows a removal and an addition. For duplicate identities, sort
+the projected siblings by JSON with sorted keys and append #1, #2, etc.
+after the first copy. Even identical copies count separately.
+
+field-order preserves String order. History uses Entry[0], Entry[1], etc.
+because revisions share a UUID and their sequence matters. Auto-type
+associations retain rule order because window patterns can overlap and
+repeat. As with other unkeyed XML siblings, the first is Association and
+subsequent ones are Association[1], Association[2], etc.
+
 Attributes use an @ prefix. text holds decoded values, preserving protection
 attributes and Unicode. Binary references resolve to content with flags and
 a SHA-256 digest of the referenced bytes. Unreferenced binary pool entries

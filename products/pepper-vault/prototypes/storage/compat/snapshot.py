@@ -8,8 +8,10 @@ ALLOWED = json.loads(Path(__file__).with_name("allowed.json").read_text())
 def category(path):
     if any(key.startswith("Binary[") for key in path):
         return "history-attachment" if "History" in path else "attachment"
-    if path.count("Group[0]") == 2:
+    if sum(key.startswith("Group[") for key in path) == 2:
         return "recycle"
+    if path[-1].startswith("Entry[") and "History" not in path:
+        return "uuid"
     for key, label in [
         ("UUID", "uuid"), ("History", "history"), ("DeletedObjects", "deleted"),
         ("RecycleBinUUID", "recycle"),

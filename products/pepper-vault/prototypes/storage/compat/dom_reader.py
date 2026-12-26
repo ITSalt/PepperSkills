@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import hmac
+import json
 import struct
 from xml.dom import minidom
 import zlib
@@ -120,20 +121,38 @@ def read(data, password, keyfile=None):
             obj["text"] = text
         order = []
         names = []
+        keyed = {}
         for child in children:
             tag = child.tagName
             index = names.count(tag)
             names.append(tag)
             child_data = project(child)
-            if tag in {"Binary", "String"}:
-                label = child_data["Key"].get("text", "") if "Key" in child_data else None
+            parent = element.tagName
+            identity = None
+            if tag in {"Binary", "String"} or (tag == "Item" and parent == "CustomData"):
+                identity = "Key"
+            elif ((tag == "Entry" and parent == "Group")
+                  or (tag == "Group" and parent in {"Group", "Root"})
+                  or (tag == "Icon" and parent == "CustomIcons")
+                  or (tag == "DeletedObject" and parent == "DeletedObjects")):
+                identity = "UUID"
+            if identity:
+                label = child_data[identity].get("text", "") if identity in child_data else None
                 if tag == "String":
                     order.append(label)
-                tag = f"{tag}[{label}]"
-            elif index > 0 or tag in {"Group", "Entry"}:
+                keyed.setdefault(f"{tag}[{label}]", []).append(child_data)
+                continue
+            if index > 0 or tag in {"Group", "Entry"}:
                 tag = f"{tag}[{index}]"
             require(tag not in obj, "duplicate key")
             obj[tag] = child_data
+        # Only siblings sharing an identity need a deterministic tie-break.
+        for name, values in keyed.items():
+            if len(values) > 1:
+                values = sorted(values, key=lambda value: json.dumps(value, sort_keys=True))
+            obj[name] = values[0]
+            for number, value in enumerate(values[1:], 1):
+                obj[f"{name}#{number}"] = value
         if order:
             obj["field-order"] = order
         return obj

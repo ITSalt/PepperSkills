@@ -1,6 +1,7 @@
 """Streaming field reader and ElementTree snapshot for trusted test files."""
 from base64 import b64decode
 import gzip
+import json
 from hashlib import sha256, sha512
 import hmac
 from io import BytesIO
@@ -110,20 +111,32 @@ def read(data, password, keyfile=None, *, metrics=None):
         if el.text and (not len(el) or el.text.strip()):
             result["text"] = el.text
         counts = {}
+        identified = {}
         for child in el:
             name = child.tag
             index = counts.get(name, 0)
             counts[name] = index + 1
-            if name in ("String", "Binary"):
+            if name in ("String", "Binary") or (el.tag == "CustomData" and name == "Item"):
                 key = child.findtext("Key")
                 if name == "String":
                     result.setdefault("field-order", []).append(key)
-                name += f"[{key}]"
-            elif name in ("Entry", "Group") or index:
+                identified.setdefault(f"{name}[{key}]", []).append(visit(child))
+                continue
+            if (el.tag, name) in {("CustomIcons", "Icon"), ("DeletedObjects", "DeletedObject"),
+                                  ("Root", "Group"), ("Group", "Group"), ("Group", "Entry")}:
+                uid = child.findtext("UUID")
+                identified.setdefault(f"{name}[{uid}]", []).append(visit(child))
+                continue
+            if name in ("Entry", "Group") or index:
                 name += f"[{index}]"
             if name in result:
                 raise ValueError("duplicate key")
             result[name] = visit(child)
+        for label, copies in identified.items():
+            if len(copies) > 1:
+                copies.sort(key=lambda item: json.dumps(item, sort_keys=True))
+            for index, item in enumerate(copies):
+                result[label if not index else f"{label}#{index}"] = item
         return result
 
     return {"schema": 1, "header": {"version": version, "public": header.get(12, b'').hex()},

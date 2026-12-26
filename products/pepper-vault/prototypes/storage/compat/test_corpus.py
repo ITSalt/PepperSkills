@@ -3,20 +3,71 @@ from hashlib import sha256
 from pathlib import Path
 import tempfile
 import unittest
+from xml.etree import ElementTree as ET
 from unittest.mock import patch
 
 import corpus
 from snapshot import compare
 
 
+ROOT = "Group[SBNJTRN+FjG7owHVrKtuew==]"
+LIVE = "Entry[JHYQ9N7dSrckfQfb2hnIHA==]"
+TRASH = "Group[4G2jBDS5BKBjoTQT344vFA==]"
+DISCARDED = "Entry[H8xLNxQcEr29Jt3ps4J00w==]"
+ICON = "Icon[wtS0RqRM5U+rjgEVDiTdJA==]"
+
+
 class Fixtures(unittest.TestCase):
+    def test_repeated_children(self):
+        original = corpus.generate.payload
+
+        def snapshot(items, reverse=False):
+            def modified(*args):
+                prefix, binaries, xml = original(*args)
+                tree = ET.fromstring(xml)
+                for custom in tree.iter("CustomData"):
+                    for key, value in items:
+                        item = ET.SubElement(custom, "Item")
+                        ET.SubElement(item, "Key").text = key
+                        ET.SubElement(item, "Value").text = value
+                    if reverse:
+                        custom[:] = reversed(list(custom))
+                for path in ("Meta/CustomIcons/Icon", "Root/DeletedObjects/DeletedObject",
+                             "Root/Group/Group", "Root/Group/Entry"):
+                    parent = tree.find(path + "/..")
+                    sibling = ET.Element(path.split("/")[-1])
+                    ET.SubElement(sibling, "UUID").text = "AQEBAQEBAQEBAQEBAQEBAQ=="
+                    parent.insert(0 if reverse else len(parent), sibling)
+                return prefix, binaries, ET.tostring(tree)
+
+            with patch.object(corpus.generate, "payload", modified):
+                data = corpus.generate.create("rich", b"synthetic")
+            return corpus.agree(data, b"synthetic", None)
+
+        extra = [("extra", "first")]
+        baseline = snapshot(extra)
+        self.assertEqual(compare(baseline, snapshot(extra, True)), [])
+        duplicate = snapshot(extra * 2)
+        distinct = extra + [("extra", "second")]
+        self.assertEqual(compare(snapshot(distinct), snapshot(distinct, True)), [])
+        for before, after, suffix, change in (
+            (baseline, snapshot([]), "Item[extra]", "removed"),
+            (baseline, snapshot([("extra", "changed")]), "Item[extra]/Value/text", "changed"),
+            (duplicate, baseline, "Item[extra]#1", "removed"),
+        ):
+            changes = compare(before, after)
+            self.assertEqual(len(changes), 3)
+            for diff in changes:
+                self.assertTrue(diff["path"].endswith("/CustomData/" + suffix), diff)
+                self.assertEqual(diff["change"], change)
+
     def test_standard_metadata(self):
         for case in ("rich", "v40", "v41"):
             password = b"synthetic-test"
             data = corpus.generate.create(case, password)
             db = corpus.agree(data, password, None)["KeePassFile"]
-            group = db["Root"]["Group[0]"]
-            entry = group["Entry[0]"]
+            group = db["Root"][ROOT]
+            entry = group[LIVE]
             dates = set()
             for item in (entry, group):
                 times = item["Times"]
@@ -26,11 +77,11 @@ class Fixtures(unittest.TestCase):
                     dates.add(times[tag]["text"])
             self.assertEqual(len(dates), 10)
             for item, label in ((db["Meta"], "meta"), (group, "group"), (entry, "entry")):
-                custom = item["CustomData"]["Item"]
+                custom = item["CustomData"][f"Item[marker-{label}-key]"]
                 self.assertEqual(custom["Value"]["text"], "marker-" + label + "-value")
                 self.assertEqual("LastModificationTime" in custom, case != "v40")
             self.assertEqual("Tags" in group, case != "v40")
-            icon = db["Meta"]["CustomIcons"]["Icon"]
+            icon = db["Meta"]["CustomIcons"][ICON]
             self.assertEqual("LastModificationTime" in icon, case != "v40")
             self.assertEqual(entry["String[PlainLines]"]["Value"],
                              {"text": "marker-line-one\r\nmarker-line-two\nmarker-line-three"})
@@ -41,8 +92,8 @@ class Fixtures(unittest.TestCase):
     def test_empty_values(self):
         data = Path(__file__).with_name("empty-values.kdbx").read_bytes()
         group = corpus.agree(data, b"synthetic-marker-passphrase-empty-values", None)[
-            "KeePassFile"]["Root"]["Group[0]"]
-        entry = group["Entry[0]"]
+            "KeePassFile"]["Root"][ROOT]
+        entry = group[LIVE]
         self.assertEqual(entry["String[]"]["Value"]["text"], "marker-empty-name")
         self.assertEqual(entry["Binary[]"]["Value"]["content"],
                          {"flags": 1, "sha256": sha256(b"").hexdigest()})
@@ -50,7 +101,7 @@ class Fixtures(unittest.TestCase):
         self.assertNotIn("Value", entry["String[AbsentValue]"])
         self.assertEqual(entry["String[BeforePassword]"]["Value"], {"@Protected": "True"})
         self.assertEqual(entry["String[Password]"]["Value"]["text"], "marker-password")
-        discarded = group["Group[0]"]["Entry[0]"]
+        discarded = group[TRASH][DISCARDED]
         self.assertEqual(discarded["String[Password]"]["Value"], {"@Protected": "True"})
 
     def test_corpus(self):
@@ -77,10 +128,10 @@ class Fixtures(unittest.TestCase):
                               "empty-protected", "plain-newlines"})
             for name, record in manifest.items():
                 if record["status"] == "loss":
-                    self.assertEqual(len(record["differences"]), 4 if name == "uuid" else 1, name)
+                    self.assertEqual(len(record["differences"]), 3 if name == "uuid" else 1, name)
             for name, suffix in (("empty-plain", "String[Empty]/Value"),
                                  ("empty-protected", "String[EmptyProtected]/Value"),
-                                 ("icon-modified", "CustomIcons/Icon/LastModificationTime")):
+                                 ("icon-modified", f"CustomIcons/{ICON}/LastModificationTime")):
                 loss, = manifest[name]["differences"]
                 self.assertEqual(loss["change"], "removed")
                 self.assertTrue(loss["path"].endswith(suffix))
@@ -100,7 +151,7 @@ class Fixtures(unittest.TestCase):
             self.assertTrue(snapshot("public")["header"]["public"])
             for equivalent in ("empty", "keyfile", "M", "I", "P"):
                 self.assertEqual(compare(snapshot("v41"), snapshot(equivalent)), [])
-            entry = snapshot("rich")["KeePassFile"]["Root"]["Group[0]"]["Entry[0]"]
+            entry = snapshot("rich")["KeePassFile"]["Root"][ROOT][LIVE]
             self.assertEqual(entry["String[Multiline]"]["Value"]["text"],
                              "marker-first\r\nmarker-second\nmarker-third")
             self.assertEqual(entry["String[Notes]"]["Value"]["text"], "marker-notes 雪🫑e\u0301")
