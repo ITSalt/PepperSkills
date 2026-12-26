@@ -48,7 +48,8 @@ Report Vault vulnerabilities privately to the same maintainer through the
 [channels above](#reporting-a-vulnerability) at any stage.
 
 - **Prototypes** are for synthetic data only. Never store real secrets in them.
-- **Early use** may begin only after milestone M1 is complete and data integrity
+- **Early use** may begin only after [the M1 personal vault milestone](./docs/pepper-vault/07-acceptance.ru.md)
+  is complete and data integrity
   and recovery checks have passed. Only the owner and trusted testers may then
   store real passwords in unsigned early builds. They must keep a backup and
   accept the risk of data loss or exposure.

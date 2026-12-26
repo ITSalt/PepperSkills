@@ -1,0 +1,122 @@
+import base64
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from jsonschema import ValidationError
+
+import ci
+import dependencies
+import evidence
+import markers
+import test_results
+
+
+class Pipeline(unittest.TestCase):
+    def test_events(self):
+        storage = "products/pepper-vault/prototypes/storage/src/lib.rs"
+        shared = "products/pepper-vault/scripts/check.sh"
+        docs = "docs/pepper-vault/examples/test.json"
+        for event, paths, expected in [
+                ("draft", [storage], 1), ("ready", [storage, docs], 3),
+                ("push", [shared], 3), ("ready", [shared], 9),
+                ("ready", [docs], 0), ("draft", ["plugins/example/file"], 0)]:
+            with self.subTest(event=event, paths=paths):
+                jobs = ci.plan(paths, event == "ready")
+                self.assertEqual(len(jobs), expected)
+                if event != "ready":
+                    self.assertTrue(all(j["platform"] == "linux" for j in jobs))
+                if storage in paths:
+                    self.assertTrue(all(j["stream"] == "storage" for j in jobs))
+
+    def test_missing_script(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            scripts = root / "storage/ci"
+            scripts.mkdir(parents=True)
+            (scripts / "platforms").write_text("linux windows")
+            (scripts / "linux").write_text("exit 0")
+            with self.assertRaisesRegex(ValueError, "windows"):
+                ci.plan(["products/pepper-vault/prototypes/storage/a"], True, root)
+
+    def test_missing_job(self):
+        jobs = ci.plan(["products/pepper-vault/scripts/check.sh"], True)
+        outputs = {f"{j['stream']}_{j['platform']}": "passed" for j in jobs}
+        ci.verify(jobs, "success", outputs)
+        ci.verify([], "skipped", {})
+        with self.assertRaises(ValueError):
+            ci.verify(jobs, "failure", outputs)
+        del outputs["receiver_macos"]
+        with self.assertRaisesRegex(ValueError, "receiver_macos"):
+            ci.verify(jobs, "success", outputs)
+
+    def test_no_tests(self):
+        with self.assertRaisesRegex(ValueError, "No Rust tests"):
+            test_results.check(["test result: ok. 0 passed; 0 failed; 1 ignored\n"])
+
+    @patch("dependencies.advisories", return_value=[{"id": "synthetic"}])
+    def test_advisory(self, lookup):
+        package = dict(id="demo", name="demo", version="1.0.0", license="MIT",
+                       source="registry+https://github.com/rust-lang/crates.io-index")
+        with self.assertRaisesRegex(ValueError, "advisory"):
+            dependencies.check(dict(packages=[package], workspace_members=[]))
+        lookup.assert_called_once_with("demo", "1.0.0")
+
+
+class Evidence(unittest.TestCase):
+    def setUp(self):
+        self.record = dict(test="example", versions={"app": "test"}, platform="linux",
+                           conditions="synthetic", expected="denied", observed="denied",
+                           effects=0, expected_effects=0, sanitized_log="logs/demo.txt",
+                           notes="", decision="PASS")
+
+    def test_required(self):
+        evidence.check([self.record])
+        for field in self.record:
+            with self.subTest(field=field), self.assertRaises(ValidationError):
+                evidence.check([{k: v for k, v in self.record.items() if k != field}])
+
+    def test_invalid_pass(self):
+        for change in (dict(observed=" "), dict(effects=None), dict(effects=True),
+                       dict(observed="allowed"), dict(effects=1)):
+            with self.subTest(change=change), self.assertRaises((ValidationError, ValueError)):
+                evidence.check([self.record | change])
+
+    def test_unsuccessful(self):
+        for decision in ("FAIL", "BLOCKED", "SKIPPED"):
+            with self.subTest(decision=decision), self.assertRaisesRegex(ValueError, decision):
+                evidence.check([self.record | dict(decision=decision)])
+
+    def test_complete(self):
+        rows = [self.record | dict(test=test, platform=platform)
+                for test, platform in evidence.required()]
+        evidence.check(rows, complete=True)
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            evidence.check(rows[1:] + rows[1:2], complete=True)
+
+
+class Captures(unittest.TestCase):
+    def test_controls(self):
+        marker = "synthetic-Ж-42"
+        raw = marker.encode()
+        samples = {"utf8": raw, "utf16le": marker.encode("utf-16le"),
+                   "utf16be": marker.encode("utf-16be"), "base64": base64.b64encode(raw),
+                   "hex": raw.hex().encode(), "HEX": raw.hex().upper().encode()}
+        with TemporaryDirectory() as folder:
+            captures = {area: Path(folder) / area for area in markers.AREAS}
+            for label, data in samples.items():
+                for path in captures.values():
+                    path.write_bytes(b"prefix" + data + b"suffix")
+                for area, result in markers.scan(captures, marker).items():
+                    with self.subTest(area=area, encoding=label):
+                        self.assertEqual(result, {"checked": True, "hits": [label]})
+
+    def test_unchecked(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "clean"
+            path.write_bytes(b"unrelated")
+            result = markers.scan({"logs": folder, "temp": str(path) + ".missing"}, "demo")
+            self.assertEqual(result["logs"], {"checked": True, "hits": []})
+            self.assertFalse(result["temp"]["checked"])
+            self.assertFalse(result["traffic"]["checked"])

@@ -52,10 +52,10 @@ configuration, not in the plugin.
 Native products live in `products/<name>/`. Each has its own version, distribution
 and license file. [Pepper Vault](./products/pepper-vault/README.md) runs independently
 of the plugins. We will revisit whether to move it to a separate repository at the
-end of milestone M0.
+end of [M0, the feasibility milestone](./docs/pepper-vault/07-acceptance.ru.md).
 
 All contributions under `products/pepper-vault/**` are licensed under the
-[GNU GPL version 3](./products/pepper-vault/LICENSE). Check dependencies for GPL-3.0
+[GNU GPL version 3 (GPL-3.0-only)](./products/pepper-vault/LICENSE). Check dependencies for GPL-3.0
 compatibility before including them in a Vault build. Contributions everywhere else
 remain under the [MIT License](./LICENSE), including plugins and the Pepper Orchestrator
 adapter. Do not copy Vault code into plugins. Plugins and the adapter communicate with

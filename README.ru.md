@@ -75,3 +75,4 @@
 ## Лицензия
 
 [MIT](./LICENSE) © ITSalt.
+Продукт [Pepper Vault](./products/pepper-vault/) распространяется под лицензией [GPL-3.0-only](./products/pepper-vault/LICENSE).
