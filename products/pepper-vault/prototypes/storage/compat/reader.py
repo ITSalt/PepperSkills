@@ -98,7 +98,7 @@ def read(data, password, keyfile=None, *, metrics=None):
         raise ValueError("doctype")
     root = ET.fromstring(xml)
     protected = [el for el in root.iter() if el.get("Protected") == "True"]
-    chunks = [b64decode(el.text) for el in protected]
+    chunks = [b64decode(el.text or "") for el in protected]
     plain = BytesIO(cipher(b''.join(chunks), digest[:32], bytes(4)+digest[32:44], stream=True))
     for el, chunk in zip(protected, chunks):
         el.text = take(plain, len(chunk)).decode()

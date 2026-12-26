@@ -86,6 +86,11 @@ def payload(case, minor, stream_key):
     pairs = [("Title", "marker-title"), ("UserName", "marker-user")]
     for key, value in (reversed(pairs) if case == "order" else pairs):
         string(entry, key, value)
+    if case == "empty-values":
+        string(entry, "", "marker-empty-name")
+        string(entry, "BeforePassword", "", True)
+        string(entry, "EmptyPlain", "")
+        node(node(entry, "String"), "Key", "AbsentValue")
     string(entry, "Password", "marker-password", case != "protection")
     string(entry, "URL", "urn:marker:url")
     string(entry, "Notes", "marker-notes" + ("" if case == "unicode" else " 雪🫑e\u0301"))
@@ -100,6 +105,9 @@ def payload(case, minor, stream_key):
         node(item, "Value", Ref=str(len(binaries)))
         binaries.append(b"\x01\0\xff" + name.encode())
 
+    if case == "empty-values":
+        attach(entry, "")
+        binaries[-1] = b"\x01"  # flags only
     if case != "attachment":
         attach(entry, "marker-current.bin")
     history = node(entry, "History")
@@ -118,6 +126,8 @@ def payload(case, minor, stream_key):
         discarded = node(trash, "Entry")
         node(discarded, "UUID", uid("discarded"))
         string(discarded, "Title", "marker-discarded")
+        if case == "empty-values":
+            string(discarded, "Password", "", True)
     deleted = node(root, "DeletedObjects")
     if case != "deleted":
         obj = node(deleted, "DeletedObject")
@@ -125,7 +135,7 @@ def payload(case, minor, stream_key):
         node(obj, "DeletionTime", b64(pack("<Q", 63840000000)))
 
     protected = [v for v in document.iter("Value") if v.get("Protected")]
-    chunks = [v.text.encode() for v in protected]
+    chunks = [(v.text or "").encode() for v in protected]
     digest = sha512(stream_key).digest()
     encrypted = cipher(b''.join(chunks), digest[:32], bytes(4) + digest[32:44], stream=True)
     for value, chunk in zip(protected, chunks):
@@ -160,7 +170,7 @@ def create(case, password):
     prefix, binaries, xml = payload(case, minor, stream)
     prefix += b"".join(field(3, blob) for blob in binaries[:-1])
     last = binaries[-1]
-    trailer = field(0, b"") + xml
+    trailer = field(0, b"\r\n\r\n" if case == "empty-values" else b"") + xml
     size = len(prefix) + 5 + len(last) + len(trailer)
     extra = int(case.endswith("-over"))
     if not compressed:

@@ -67,3 +67,9 @@ Each contains an escaped JSON Pointer path, class and change (added,
 removed or changed). Classes describe the fixture field at that path.
 The only exceptions are exact report records listed in allowed.json.
 Reader agreement always ignores exceptions.
+
+empty-values.kdbx is a small checked-in copy of the empty-values case.
+It exercises a discarded entry with a self-closing protected Password,
+a zero-byte attachment, empty keys, absent versus empty values and an
+inner end field with data. An empty element retains its attributes and
+has no text member. An absent element has no member at all.

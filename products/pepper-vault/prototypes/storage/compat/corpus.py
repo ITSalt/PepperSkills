@@ -8,7 +8,7 @@ import generate
 import reader
 from snapshot import compare
 
-GOOD = ("rich", "v40", "v41", "empty", "keyfile", "public", "file", "inflated", "M", "I", "P")
+GOOD = ("rich", "v40", "v41", "empty", "empty-values", "keyfile", "public", "file", "inflated", "M", "I", "P")
 OVER = ("file-over", "inflated-over", "M-over", "I-over", "P-over")
 BAD = {"corrupt": "authentication", "truncated": "truncated", "wrong-key": "authentication",
        "unknown-kdf": "profile", "unknown-cipher": "profile", "dtd": "doctype",

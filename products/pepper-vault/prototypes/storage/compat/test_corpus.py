@@ -10,6 +10,21 @@ from snapshot import compare
 
 
 class Fixtures(unittest.TestCase):
+    def test_empty_values(self):
+        data = Path(__file__).with_name("empty-values.kdbx").read_bytes()
+        group = corpus.agree(data, b"synthetic-marker-passphrase-empty-values", None)[
+            "KeePassFile"]["Root"]["Group[0]"]
+        entry = group["Entry[0]"]
+        self.assertEqual(entry["String[]"]["Value"]["text"], "marker-empty-name")
+        self.assertEqual(entry["Binary[]"]["Value"]["content"],
+                         {"flags": 1, "sha256": sha256(b"").hexdigest()})
+        self.assertEqual(entry["String[EmptyPlain]"]["Value"], {})
+        self.assertNotIn("Value", entry["String[AbsentValue]"])
+        self.assertEqual(entry["String[BeforePassword]"]["Value"], {"@Protected": "True"})
+        self.assertEqual(entry["String[Password]"]["Value"]["text"], "marker-password")
+        discarded = group["Group[0]"]["Entry[0]"]
+        self.assertEqual(discarded["String[Password]"]["Value"], {"@Protected": "True"})
+
     def test_corpus(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -18,7 +33,7 @@ class Fixtures(unittest.TestCase):
             def snapshot(case):
                 return json.loads((root / f"{case}.json").read_text(encoding="utf-8"))
 
-            self.assertEqual(len(manifest), 38)
+            self.assertEqual(len(manifest), 39)
             self.assertEqual({k for k, v in manifest.items() if v["status"] == "loss"},
                              {"uuid", "protection", "unicode", "newlines", "history",
                               "attachment", "metadata", "tags", "recycle", "deleted",

@@ -9,6 +9,11 @@ import zlib
 from primitives import cipher, derive
 
 
+def text_content(element):
+    return "".join(c.data for c in element.childNodes
+                   if c.nodeType in (c.TEXT_NODE, c.CDATA_SECTION_NODE))
+
+
 def read(data, password, keyfile=None):
     def number(buf, offset):
         return struct.unpack_from("<I", buf, offset)[0]
@@ -44,7 +49,7 @@ def read(data, password, keyfile=None):
     if keyfile:
         doc = minidom.parseString(keyfile)
         item = doc.getElementsByTagName("Data")[0]
-        component = base64.b16decode(item.firstChild.data)
+        component = bytes.fromhex(text_content(item))
         require(bytes.fromhex(item.getAttribute("Hash")) ==
                 hashlib.sha256(component).digest()[:4], "keyfile")
         composite.update(component)
@@ -76,9 +81,12 @@ def read(data, password, keyfile=None):
         body = zlib.decompress(body, 31)
     pos = 0
     blobs = {}
-    while body[pos]:
+    while True:
         tag = body[pos]
         end = pos + 5 + number(body, pos+1)
+        require(end <= len(body), "truncated")
+        if tag == 0:
+            break
         if tag == 2:
             stream = hashlib.sha512(body[pos+5:end]).digest()
         elif tag == 3:
@@ -86,16 +94,17 @@ def read(data, password, keyfile=None):
             blobs[str(len(blobs))] = {"sha256": hashlib.sha256(content).hexdigest(),
                                       "flags": body[pos+5]}
         pos = end
-    xml = body[pos+5:]
+    xml = body[end:]
     require(b'<!DOCTYPE' not in xml, "doctype")
     tree = minidom.parseString(xml).documentElement
     # Consume the protected values in document order, including history.
     values = [v for v in tree.getElementsByTagName("*") if v.getAttribute("Protected") == "True"]
-    encrypted = [base64.b64decode(v.firstChild.data) for v in values]
+    encrypted = [base64.b64decode(text_content(v)) for v in values]
     plaintext = cipher(b"".join(encrypted), stream[:32], bytes(4) + stream[32:44], stream=True)
+    decoded = {}
     offset = 0
     for element, raw in zip(values, encrypted):
-        element.firstChild.data = plaintext[offset:offset+len(raw)].decode()
+        decoded[element] = plaintext[offset:offset+len(raw)].decode()
         offset += len(raw)
 
     def project(element):
@@ -106,7 +115,7 @@ def read(data, password, keyfile=None):
             else:
                 obj["@" + attr] = value
         children = [child for child in element.childNodes if child.nodeType == child.ELEMENT_NODE]
-        text = ''.join(c.data for c in element.childNodes if c.nodeType == c.TEXT_NODE)
+        text = decoded[element] if element in decoded else text_content(element)
         if text and (not children or text.strip()):
             obj["text"] = text
         order = []
@@ -117,7 +126,7 @@ def read(data, password, keyfile=None):
             names.append(tag)
             child_data = project(child)
             if tag in {"Binary", "String"}:
-                label = child_data["Key"]["text"]
+                label = child_data["Key"].get("text", "") if "Key" in child_data else None
                 if tag == "String":
                     order.append(label)
                 tag = f"{tag}[{label}]"
