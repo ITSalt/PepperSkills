@@ -15,8 +15,9 @@ It checks every external package version against OSV before compilation.
 Unavailable advisory data and unsupported sources fail the check.
 Workspace packages require GPL-3.0-only.
 
-The gate prints advisory IDs. RustSec informational notices are reported
-without blocking. Every other advisory fails unless the stream includes a
+The gate prints advisory IDs. Only RustSec `unmaintained` and `notice` entries
+are nonblocking for the affected crate. Every other advisory, including
+`unsound` and unknown kinds, fails unless the stream includes a
 reviewed exception in `prototypes/<stream>/advisory-exceptions.json`.
 Use a JSON array with one entry per exact OSV ID, crate name and version.
 Give a nonblank reason explaining the exception. For example, a synthetic
