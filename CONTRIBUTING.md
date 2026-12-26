@@ -47,6 +47,28 @@ client adapters**:
 Project-specific details (repositories, trackers, environments) belong in the user's workspace
 configuration, not in the plugin.
 
+### Native products
+
+Native products live in `products/<name>/`. Each has its own version, distribution
+and license file. [Pepper Vault](./products/pepper-vault/README.md) runs independently
+of the plugins. We will revisit whether to move it to a separate repository at the
+end of milestone M0.
+
+All contributions under `products/pepper-vault/**` are licensed under the
+[GNU GPL version 3](./products/pepper-vault/LICENSE). Check dependencies for GPL-3.0
+compatibility before including them in a Vault build. Contributions everywhere else
+remain under the [MIT License](./LICENSE), including plugins and the Pepper Orchestrator
+adapter. Do not copy Vault code into plugins. Plugins and the adapter communicate with
+Vault as a separate program through its CLI or the Model Context Protocol (MCP).
+
+Use only synthetic data in tests. Never use real secrets. Vault CI will run separately
+in `.github/workflows/pepper-vault.yml`, only for Vault changes. Limit builds to affected
+components and run only contract checks for specification-only changes.
+
+Prototypes and early builds are unsigned. The maintainer will arrange code signing
+after testing functionality and usability with trusted testers. The 1.0 release must
+be signed. See the [security policy](./SECURITY.md#pepper-vault) for early use and support.
+
 ## Plugin folder layout
 
 Every skill is a self-contained folder named `<namespace>-<slug>`:
@@ -119,6 +141,8 @@ reviews and merges.
   model behavior and clutter the source.
 - **English is canonical.** Russian translations are welcome but optional and
   must not be the only version of any document.
+  As an exception, the [Pepper Vault design specifications](./docs/pepper-vault/README.md)
+  may remain Russian-only until Vault 1.0.
 - **Line length:** soft-wrap at ~80–100 columns in long-form prose; do not
   hard-wrap code blocks or YAML frontmatter.
 - **Links** between files must be relative (`./foo.md`, `../bar/baz.md`).
@@ -144,6 +168,9 @@ the names themselves never enter the public tree.
 Do not open a public issue for security problems. See [SECURITY.md](./SECURITY.md).
 
 ## License
+
+The following rule applies outside `products/pepper-vault/**`. For contributions
+inside that directory, see [Native products](#native-products).
 
 By contributing, you agree that your contributions will be licensed under the
 [MIT License](./LICENSE).
