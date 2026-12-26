@@ -1,3 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Only hosted runs exercise the second OS user, systemd and Docker.
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+    export RECEIVER_LOADER_REPORT="$RUNNER_TEMP/receiver-loaders"
+fi
 bash ../../scripts/check.sh "receiver"
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+    test "$(wc -l < "$RECEIVER_LOADER_REPORT")" -eq 4
+    cat "$RECEIVER_LOADER_REPORT"
+fi

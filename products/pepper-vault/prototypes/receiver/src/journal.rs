@@ -45,7 +45,7 @@ impl<'a> Journal<'a> {
         let mut file = BufWriter::new(File::create(&staging)?);
         serde_json::to_writer(&mut file, value).map_err(|_| Error::Unavailable)?;
         file.flush()?;
-        file.get_ref().sync_all()?;
+        sync(file.get_ref(), "journal-file")?;
         drop(file);
         #[cfg(test)]
         checkpoint(&format!("{step}-staged"));
@@ -62,7 +62,7 @@ fn sync_directory(dir: &Path) -> Result<()> {
     // The receiver runs on Linux. On Windows the portable test client
     // exercises process restart only. std has no directory fsync there.
     #[cfg(unix)]
-    File::open(dir)?.sync_all()?;
+    sync(&File::open(dir)?, "journal-directory")?;
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
@@ -77,3 +77,15 @@ pub(crate) fn checkpoint(step: &str) {
 
 #[cfg(not(test))]
 pub(crate) fn checkpoint(_: &str) {}
+
+pub(crate) fn sync(file: &File, _kind: &'static str) -> Result<()> {
+    file.sync_all()?;
+    #[cfg(test)]
+    SYNCS.with_borrow_mut(|calls| calls.push(_kind));
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SYNCS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
