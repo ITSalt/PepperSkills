@@ -111,9 +111,33 @@ Use paths relative to the working directory. The scanner reads supplied
 captures only. It never collects live process arguments or network traffic.
 
 Set `VAULT_TEST_MARKER` and run `python3 scripts/markers.py --control control.json`
-on separate positive captures first. Include UTF-8, both UTF-16 byte orders,
-standard padded base64 and both hex cases in every supplied area. Then run
+on separate positive captures first. Include every byte sample returned by
+`markers.controls(marker)` in each area. For example, from the product root
+create a separate control file for the manifest with this command.
+
+```bash
+python3 - <<'PYTHON'
+import os
+from pathlib import Path
+from scripts.markers import controls
+
+samples = controls(os.environ["VAULT_TEST_MARKER"])
+Path("positive.bin").write_bytes(b"\0".join(samples.values()))
+PYTHON
+```
+
+Use a marker containing Cyrillic so the ASCII JSON control differs from
+UTF-8. The controls include both UTF-16 byte orders, both hex cases and
+line-wrapped base64 and base64url samples at each byte offset. Then run
 `python3 scripts/markers.py captures.json` on the same areas from the test.
 Archive both reports with the evidence. Missing controls, unreadable supplied
 areas and unexpected matches fail. Omitted areas appear as unchecked.
 Record these gaps in notes. A clean scan cannot exclude other channels.
+
+The scanner reports either base64 alphabet as `base64`. It matches all
+marker bits inside a larger UTF-8 payload, ignoring spaces, tabs and line
+breaks in the encoding. It accepts JSON string content as produced by
+`json.dumps(..., ensure_ascii=True)` with either hex case. Mixed literal
+and escaped non-ASCII text, other escape conventions, multiple encoding
+layers, compression and fragments split across files may evade detection.
+Short markers can match unrelated bytes. Use long, distinct markers.
