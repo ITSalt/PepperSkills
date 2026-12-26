@@ -7,7 +7,8 @@ mod tests;
 
 use self::files::Directory;
 use crate::{
-    Error, Frame, Journal, Outcome, Plan, Receipt, Receiver, Registration, Result, Sender, Values,
+    Error, Frame, Journal, Outcome, Plan, Receipt, Receiver, Registration, Result, Sender, Ticket,
+    Values,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -29,6 +30,9 @@ struct Stamp {
     names: BTreeSet<String>,
     digest: [u8; 32],
 }
+
+/// Local owner observation of one revision, inode, inventory and file contents.
+pub struct FileObservation(Stamp);
 
 impl Stamp {
     fn inventory(&self, names: &[&str]) -> Result<()> {
@@ -161,6 +165,40 @@ impl Binding {
             dir.remove(&dir.stage)?;
         }
         Ok(false)
+    }
+
+    // The owner can confirm a live file which matches neither candidate.
+    // Identify the old live inode by its slot, independently of the new live
+    // contents. Both rotation and removal can be interrupted before commit.
+    fn reconcile_slots(&mut self, dir: &Directory) -> Result<()> {
+        let Some(next) = self.pending.take() else {
+            // Prepared before staging finished, or maintenance already ran.
+            self.recover(dir, true)?;
+            return Ok(());
+        };
+        let staged = dir.exists(&dir.stage)?;
+        let exchanged = if staged {
+            dir.read(&dir.stage, self.revision())?.0 == self.current
+        } else {
+            dir.exists(&dir.previous)?
+                && dir.read(&dir.previous, self.revision())?.0 == self.current
+        };
+        if exchanged {
+            if staged {
+                dir.rotate(self)?;
+            }
+            self.previous = Some(Version {
+                stamp: self.current.clone(),
+                since: next.since,
+            });
+        } else {
+            dir.check_previous(self)?;
+            if staged {
+                dir.checked(&dir.stage, &next.stamp)?;
+                dir.remove(&dir.stage)?;
+            }
+        }
+        Ok(())
     }
 
     fn expire(&mut self, dir: &Directory, now: u64) -> Result<bool> {
@@ -353,8 +391,74 @@ impl Receiver {
         Ok(())
     }
 
+    /// Owner only. Capture the file state to confirm after inspecting the
+    /// inventory. Keep other writers stopped through reconciliation.
+    pub fn observe_file(
+        &self,
+        alias: &str,
+        expected_revision: u64,
+        names: &[&str],
+    ) -> Result<FileObservation> {
+        let (_, mut state) = self.open()?;
+        let (path, target) = state.resolve(alias)?;
+        if target.revision != expected_revision {
+            return Err(Error::Conflict);
+        }
+        let file = target.file.as_ref().ok_or(Error::Invalid)?;
+        let actual = Directory::verified(path, file)?.current(expected_revision)?;
+        actual.inventory(names)?;
+        Ok(FileObservation(actual))
+    }
+
+    /// Owner only. Close this exact prepared intent without asserting an
+    /// outcome. Adopt the confirmed file in the same durable transition.
+    pub fn close_and_reconcile_file(
+        &self,
+        sender: Sender,
+        ticket: &Ticket,
+        observed: &FileObservation,
+    ) -> Result<Receipt> {
+        let alias = &ticket.target_id;
+        let _guard = self.guard_for(alias, std::time::Duration::ZERO)?;
+        let (_, mut state) = self.open()?;
+        let (path, target) = state.resolve(alias)?;
+        let record = target.records.last().ok_or(Error::NotFound)?;
+        if !record.intent.matches(sender, ticket) {
+            return Err(Error::NotFound);
+        }
+        if record.phase != crate::Phase::Prepared || target.revision != observed.0.revision {
+            return Err(Error::Conflict);
+        }
+        let sequence = target.next()?;
+        let receipt = record.intent.result(Outcome::OwnerClosedUnknown)?;
+        let mut file = target.file.take().ok_or(Error::Invalid)?;
+        let dir = Directory::verified(path, &file)?;
+        if dir.current(target.revision)? != observed.0 {
+            return Err(Error::Conflict);
+        }
+        dir.sync_live()?;
+        file.reconcile_slots(&dir)?;
+        file.current = Directory::verified(path, &file)?.current(target.revision)?;
+        if file.current != observed.0 {
+            return Err(Error::Conflict);
+        }
+        file.current.revision = receipt.revision;
+
+        let (journal, mut latest) = self.open()?;
+        let (_, target) = latest.resolve(alias)?;
+        let record = target.lookup(sender, ticket)?;
+        record.phase = crate::Phase::Closed(receipt.outcome);
+        target.sequence = sequence;
+        target.revision = receipt.revision;
+        target.file = Some(file);
+        target.plans.clear();
+        journal.commit(&latest, "reconciled")?;
+        Ok(receipt)
+    }
+
     /// Owner only, after independently inspecting an out-of-band change.
-    /// Resolve a blocked delivery with close/ACK first.
+    /// For a prepared delivery use close_and_reconcile_file. For a known
+    /// receipt, close or acknowledge it first.
     pub fn reconcile_file(
         &self,
         alias: &str,

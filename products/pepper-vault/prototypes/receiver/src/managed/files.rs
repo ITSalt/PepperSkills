@@ -160,13 +160,18 @@ impl<'a> Directory<'a> {
         Ok(())
     }
 
-    pub fn rotate(&self, binding: &Binding) -> Result<()> {
-        self.checked(&self.stage, &binding.current)?;
+    pub fn check_previous(&self, binding: &Binding) -> Result<()> {
         if let Some(prior) = &binding.previous {
             self.checked(&self.previous, &prior.stamp)?;
         } else if self.exists(&self.previous)? {
             return Err(Error::Conflict);
         }
+        Ok(())
+    }
+
+    pub fn rotate(&self, binding: &Binding) -> Result<()> {
+        self.checked(&self.stage, &binding.current)?;
+        self.check_previous(binding)?;
         fs::renameat(
             &self.dir,
             self.stage.as_str(),
@@ -185,6 +190,12 @@ impl<'a> Directory<'a> {
             fs::unlinkat(&self.dir, name, AtFlags::empty())?;
             checkpoint("file-unlinked");
         }
+        self.sync()
+    }
+
+    pub fn sync_live(&self) -> Result<()> {
+        let file = self.file(self.live)?.ok_or(Error::NotFound)?;
+        crate::journal::sync(&file, "service-file")?;
         self.sync()
     }
 

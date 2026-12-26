@@ -124,10 +124,14 @@ impl Fixture {
         r.ack(USER, &p.ticket).unwrap();
     }
     fn cut(&self, step: &str) {
+        self.cut_with_plan(step, None);
+    }
+    fn cut_with_plan(&self, step: &str, plan: Option<&Plan>) {
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "managed::tests::file_child", "--nocapture"])
             .env("FILE_TEST_ROOT", &self.0)
             .env("RECEIVER_TEST_CUT", step)
+            .env("FILE_TEST_PLAN", serde_json::to_string(&plan).unwrap())
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(77), "{step}");
@@ -151,11 +155,24 @@ impl Drop for Fixture {
 fn file_child() {
     if let Some(root) = std::env::var_os("FILE_TEST_ROOT") {
         let r = receiver(Path::new(&root));
-        if std::env::var("RECEIVER_TEST_CUT").unwrap() == "file-unlinked" {
+        let step = std::env::var("RECEIVER_TEST_CUT").unwrap();
+        if step == "file-unlinked" {
             expire(r).maintain().unwrap();
+        } else if let Some(plan) =
+            serde_json::from_str::<Option<Plan>>(&std::env::var("FILE_TEST_PLAN").unwrap()).unwrap()
+        {
+            if step.starts_with("reconciled") {
+                let seen = r.observe_file("app", 8, &["LOCAL"]).unwrap();
+                r.close_and_reconcile_file(USER, &plan.ticket, &seen)
+                    .unwrap();
+            } else {
+                r.restore(USER, &plan, 7, NAMES).unwrap();
+            }
         } else {
             let p = r.plan(USER, "app", NEXT, NAMES).unwrap();
-            r.apply_file(USER, frame(&p, INITIAL)).unwrap();
+            Client::new(Path::new(&root).join("client"))
+                .send_file(&r, USER, frame(&p, INITIAL))
+                .unwrap();
         }
         panic!("missing checkpoint");
     }
@@ -190,28 +207,29 @@ fn second_crash_after_overdue_rotation_preserves_evidence_for_owner_closure() {
     assert_eq!(read(&f.live()), b"KEEP=same\nZ=old\n");
 }
 
+const PERSISTED_INTENT_CUTS: &[&str] = &[
+    "prepared-renamed",
+    "prepared",
+    "file-created",
+    "file-written",
+    "file-synced",
+    "stage-synced",
+    "file-intent-staged",
+    "file-intent-renamed",
+    "file-intent",
+    "file-exchanged",
+    "exchange-synced",
+    "previous-renamed",
+    "previous-synced",
+    "effect",
+    "receipt-staged",
+    "receipt-renamed",
+    "receipt",
+];
+
 #[test]
 fn exits_across_second_delivery_preserve_whole_live_file_and_recover_one_backup() {
-    for step in [
-        "prepared-staged",
-        "prepared-renamed",
-        "prepared",
-        "file-created",
-        "file-written",
-        "file-synced",
-        "stage-synced",
-        "file-intent-staged",
-        "file-intent-renamed",
-        "file-intent",
-        "file-exchanged",
-        "exchange-synced",
-        "previous-renamed",
-        "previous-synced",
-        "effect",
-        "receipt-staged",
-        "receipt-renamed",
-        "receipt",
-    ] {
+    for step in std::iter::once("prepared-staged").chain(PERSISTED_INTENT_CUTS.iter().copied()) {
         let f = Fixture::new();
         f.apply();
         let r = f.receiver();
@@ -585,4 +603,241 @@ fn replaced_previous_file_cannot_be_restored_or_rotated_over() {
     );
     assert_eq!(read(&f.live()), NEW);
     assert_eq!(read(&f.previous()), foreign);
+}
+
+#[test]
+fn owner_closes_interrupted_delivery_against_the_observed_file() {
+    for &step in PERSISTED_INTENT_CUTS {
+        for edit in ["in-place", "replace", "unchanged"] {
+            let f = Fixture::new();
+            f.apply();
+            let r = f.receiver();
+            let p = r.plan(USER, "app", NEXT, NAMES).unwrap();
+            f.cut(step);
+            let exchanged = read(&f.live()) != NEW;
+            let edited = b"LOCAL=manual\n";
+            let names = match edit {
+                "in-place" => {
+                    fs::write(f.live(), edited).unwrap();
+                    &["LOCAL"][..]
+                }
+                "replace" => {
+                    let temp = f.0.join("replacement");
+                    create(&temp, edited);
+                    fs::rename(temp, f.live()).unwrap();
+                    &["LOCAL"][..]
+                }
+                _ if exchanged => NAMES,
+                _ => FRESH,
+            };
+            let live = read(&f.live());
+            let ino = f.live().metadata().unwrap().ino();
+            let known = matches!(step, "receipt-renamed" | "receipt");
+            let seen = r
+                .observe_file("alias", if known { 9 } else { 8 }, names)
+                .unwrap();
+            let client = Client::new(f.0.join("client"));
+            if known {
+                // Durable results cannot be overwritten, even after a manual edit.
+                assert!(r.close_and_reconcile_file(USER, &p.ticket, &seen).is_err());
+                assert_eq!(client.resume(&r, USER).unwrap().outcome, Applied);
+                r.reconcile_file("app", 9, names).unwrap();
+            } else {
+                assert_eq!(client.resume(&r, USER), Err(Error::Unknown));
+                let receipt = Receipt {
+                    outcome: OwnerClosedUnknown,
+                    revision: 10,
+                };
+                assert_eq!(
+                    r.close_and_reconcile_file(USER, &p.ticket, &seen),
+                    Ok(receipt),
+                    "{step} {edit}"
+                );
+                let r = f.receiver();
+                assert_eq!(r.receipt(USER, &p.ticket), Ok(receipt));
+                assert_eq!(client.resume(&r, USER), Ok(receipt));
+                assert_eq!(client.result(), Ok(Some(receipt)));
+                assert_eq!(r.apply_file(USER, frame(&p, INITIAL)), Ok(receipt));
+            }
+            assert_eq!(read(&f.live()), live, "{step} {edit}");
+            assert_eq!(f.live().metadata().unwrap().ino(), ino);
+            assert_eq!(read(&f.previous()), if exchanged { NEW } else { INITIAL });
+            assert_eq!(fs::read_dir(f.0.join("files")).unwrap().count(), 3);
+            let fresh = r.plan(USER, "app", OTHER, FRESH).unwrap();
+            assert_eq!(fresh.expected_revision, 10);
+            assert_ne!(fresh.ticket.generation, p.ticket.generation);
+            expire(f.receiver()).maintain().unwrap();
+            assert!(!f.previous().exists());
+            assert_eq!(
+                r.apply_file(USER, frame(&fresh, NEW)).unwrap().outcome,
+                Applied
+            );
+            assert_eq!(read(&f.previous()), live);
+        }
+    }
+}
+
+#[test]
+fn reconciliation_checks_identity_and_snapshot_and_preserves_other_targets() {
+    let f = Fixture::empty();
+    let third = f.0.join("files/third");
+    create(&third, INITIAL);
+    let r = f.receiver();
+    r.register_files(&[
+        registration(&f.live(), &["app", "alias"]),
+        registration(&f.0.join("files/other"), &["other"]),
+        registration(&third, &["third"]),
+    ])
+    .unwrap();
+    let blocked = r.plan(USER, "other", ID, FRESH).unwrap();
+    let receipt = r.apply_file(USER, frame(&blocked, NEW)).unwrap();
+    let planned = r.plan(USER, "third", ID, FRESH).unwrap();
+    let others = || {
+        let (_, mut state) = r.open().unwrap();
+        state.targets.remove(f.live().to_str().unwrap());
+        serde_json::to_vec(&state).unwrap()
+    };
+    let before = others();
+    let p = r.plan(USER, "app", NEXT, NAMES).unwrap();
+    f.cut("file-intent");
+    fs::write(f.live(), b"LOCAL=one\n").unwrap();
+    assert!(r.observe_file("app", 8, &["LOCAL"]).is_err());
+    assert!(r.observe_file("app", 7, NAMES).is_err());
+    let seen = r.observe_file("alias", 7, &["LOCAL"]).unwrap();
+    let close = |ticket, seen| r.close_and_reconcile_file(USER, ticket, seen);
+    assert_eq!(
+        r.close_and_reconcile_file(Sender(6), &p.ticket, &seen),
+        Err(Error::NotFound)
+    );
+    let mut wrong = p.ticket.clone();
+    wrong.generation.push('0');
+    assert_eq!(close(&wrong, &seen), Err(Error::NotFound));
+    assert_eq!(
+        r.close(
+            USER,
+            &p.ticket,
+            Evidence {
+                outcome: OwnerClosedUnknown,
+                observed_revision: 7
+            }
+        ),
+        Err(Error::Invalid)
+    );
+    fs::write(f.live(), b"LOCAL=two\n").unwrap();
+    assert_eq!(close(&p.ticket, &seen), Err(Error::Conflict));
+    let seen = r.observe_file("app", 7, &["LOCAL"]).unwrap();
+    let temp = f.0.join("new");
+    create(&temp, b"LOCAL=two\n");
+    fs::rename(temp, f.live()).unwrap();
+    assert_eq!(close(&p.ticket, &seen), Err(Error::Conflict));
+    assert_eq!(r.maintain(), Err(Error::Conflict));
+    assert_eq!(r.receipt(USER, &p.ticket), Err(Error::Unknown));
+    let seen = r.observe_file("app", 7, &["LOCAL"]).unwrap();
+    close(&p.ticket, &seen).unwrap();
+    assert!(close(&p.ticket, &seen).is_err());
+    assert_eq!(others(), before);
+    assert_eq!(fs::read_dir(f.0.join("files")).unwrap().count(), 4);
+    assert!(!f.previous().exists());
+    assert_eq!(r.receipt(USER, &blocked.ticket), Ok(receipt));
+    assert_eq!(r.plan(USER, "other", NEXT, FRESH), Err(Error::Busy));
+    assert_eq!(
+        r.apply_file(USER, frame(&planned, NEW)).unwrap().outcome,
+        Applied
+    );
+    let next = r.plan(USER, "app", OTHER, FRESH).unwrap();
+    r.apply_file(USER, frame(&next, NEW)).unwrap();
+    r.ack(USER, &p.ticket).unwrap();
+    assert_eq!(r.plan(USER, "alias", ID, FRESH), Err(Error::Busy));
+}
+
+#[test]
+fn owner_cannot_pass_a_timed_out_worker_even_through_an_alias() {
+    let f = Fixture::new();
+    let mut r = f.receiver();
+    let p = plan(&r);
+    let (release, wait) = std::sync::mpsc::channel();
+    r.effect_limit = Duration::from_millis(50);
+    assert_eq!(
+        r.execute(USER, frame(&p, NEW), None, true, move |_, path, _| {
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            fs::write(path, NEW)?;
+            Ok(Applied)
+        }),
+        Err(Error::Unknown)
+    );
+    let mut ticket = p.ticket.clone();
+    ticket.target_id = "alias".into();
+    let seen = r.observe_file("app", 7, NAMES).unwrap();
+    assert_eq!(
+        r.close_and_reconcile_file(USER, &ticket, &seen),
+        Err(Error::Busy)
+    );
+    release.send(()).unwrap();
+    drop(f.receiver().guard("app").unwrap());
+    assert_eq!(
+        r.close_and_reconcile_file(USER, &ticket, &seen),
+        Err(Error::Conflict)
+    );
+    let seen = r.observe_file("app", 7, FRESH).unwrap();
+    assert_eq!(
+        r.close_and_reconcile_file(USER, &ticket, &seen)
+            .unwrap()
+            .outcome,
+        OwnerClosedUnknown
+    );
+    assert_eq!(read(&f.live()), NEW);
+}
+
+#[test]
+fn owner_can_resume_after_interrupted_reconciliation_or_prior_maintenance() {
+    for step in ["file-intent", "file-exchanged"] {
+        for cut in ["reconciled-staged", "reconciled-renamed", "maintained"] {
+            let f = Fixture::new();
+            f.apply();
+            let r = f.receiver();
+            let p = r.plan(USER, "app", NEXT, NAMES).unwrap();
+            f.cut(step);
+            if cut == "maintained" {
+                r.maintain().unwrap();
+            }
+            fs::write(f.live(), b"LOCAL=manual\n").unwrap();
+            if cut != "maintained" {
+                f.cut_with_plan(cut, Some(&p));
+            }
+            let r = f.receiver();
+            if cut != "reconciled-renamed" {
+                assert_eq!(r.receipt(USER, &p.ticket), Err(Error::Unknown));
+                let seen = r.observe_file("app", 8, &["LOCAL"]).unwrap();
+                r.close_and_reconcile_file(USER, &p.ticket, &seen).unwrap();
+            }
+            assert_eq!(
+                r.receipt(USER, &p.ticket).unwrap().outcome,
+                OwnerClosedUnknown
+            );
+            assert_eq!(
+                read(&f.previous()),
+                if step == "file-intent" { INITIAL } else { NEW }
+            );
+            expire(f.receiver()).maintain().unwrap();
+            assert_eq!(fs::read_dir(f.0.join("files")).unwrap().count(), 2);
+        }
+    }
+}
+
+#[test]
+fn interrupted_restore_uses_the_same_owner_closure_without_replaying_values() {
+    let f = Fixture::new();
+    f.apply();
+    let r = f.receiver();
+    let p = r.plan_restore(USER, "app", NEXT, 7, NAMES).unwrap();
+    f.cut_with_plan("file-exchanged", Some(&p));
+    fs::write(f.live(), b"LOCAL=manual\n").unwrap();
+    let seen = r.observe_file("app", 8, &["LOCAL"]).unwrap();
+    let receipt = r.close_and_reconcile_file(USER, &p.ticket, &seen).unwrap();
+    assert_eq!(receipt.outcome, OwnerClosedUnknown);
+    assert_eq!(r.restore(USER, &p, 7, NAMES), Ok(receipt));
+    assert_eq!(read(&f.live()), b"LOCAL=manual\n");
+    assert_eq!(read(&f.previous()), NEW);
+    expire(f.receiver()).maintain().unwrap();
+    assert_eq!(fs::read_dir(f.0.join("files")).unwrap().count(), 2);
 }
