@@ -16,7 +16,9 @@ Read manifest.json after a successful exit. Each stem selects <stem>.kdbx,
 its UTF-8 password and optional XML key file. The wrong-key case intentionally
 lists an incorrect password. Reader disagreement fails the command and leaves
 the case quarantined. Only "reference" files are baselines. Compare "loss"
-files against rich.json. "reject" files test input handling. The two fixture
+files against rich.json. "reject" files test input handling. The "malformed"
+case missing-value contains a String with no Value child. Clients may reject
+it or omit the field. Exclude it from reference success counts. The two fixture
 readers verify integrity and syntax for this corpus. The adapter under test
 must enforce resource limits before expensive work.
 
@@ -83,7 +85,7 @@ Reader agreement always ignores exceptions.
 
 empty-values.kdbx is a small checked-in copy of the empty-values case.
 It exercises a discarded entry with a self-closing protected Password,
-a zero-byte attachment, empty keys, absent versus empty values and an
+a zero-byte attachment, empty keys, empty plain and protected values and an
 inner end field with data. An empty element retains its attributes and
 has no text member. An absent element has no member at all.
 

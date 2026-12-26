@@ -42,7 +42,7 @@ def build(directory):
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "marker.keyx").write_bytes(generate.KEYFILE)
     manifest = {}
-    for case in (*GOOD, *generate.LOSSES, *OVER, *BAD):
+    for case in (*GOOD, "missing-value", *generate.LOSSES, *OVER, *BAD):
         password = f"synthetic-marker-passphrase-{case}"
         keyfile = generate.KEYFILE if case == "keyfile" else None
         data = generate.create(case, b"alternate-marker" if case == "wrong-key" else password.encode())
@@ -62,7 +62,9 @@ def build(directory):
         else:
             if case == "rich":
                 baseline = result
-            if case in generate.LOSSES:
+            if case == "missing-value":
+                record.update(status="malformed", reason="String without Value")
+            elif case in generate.LOSSES:
                 changes = compare(baseline, result)
                 if {d["class"] for d in changes} != {generate.LOSS_CLASSES[case]}:
                     raise ValueError(f"{case}: {changes}")

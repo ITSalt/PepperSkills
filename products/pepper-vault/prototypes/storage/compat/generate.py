@@ -183,6 +183,7 @@ def payload(case, minor, stream_key):
         string(entry, "", "marker-empty-name")
         string(entry, "BeforePassword", "", True)
         string(entry, "EmptyPlain", "")
+    if case == "missing-value":
         node(node(entry, "String"), "Key", "AbsentValue")
     string(entry, "Password", "marker-password", case != "protection")
     string(entry, "URL", "urn:marker:url")

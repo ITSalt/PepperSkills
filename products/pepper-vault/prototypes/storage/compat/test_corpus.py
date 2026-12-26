@@ -61,6 +61,11 @@ class Fixtures(unittest.TestCase):
                 self.assertTrue(diff["path"].endswith("/CustomData/" + suffix), diff)
                 self.assertEqual(diff["change"], change)
 
+    def test_reference_strings(self):
+        data = corpus.generate.create("empty-values", b"synthetic")
+        db = corpus.agree(data, b"synthetic", None)
+        self.assertNotIn("String[AbsentValue]", db["KeePassFile"]["Root"][ROOT][LIVE])
+
     def test_standard_metadata(self):
         for case in ("rich", "v40", "v41"):
             password = b"synthetic-test"
@@ -98,7 +103,7 @@ class Fixtures(unittest.TestCase):
         self.assertEqual(entry["Binary[]"]["Value"]["content"],
                          {"flags": 1, "sha256": sha256(b"").hexdigest()})
         self.assertEqual(entry["String[EmptyPlain]"]["Value"], {})
-        self.assertNotIn("Value", entry["String[AbsentValue]"])
+        self.assertNotIn("String[AbsentValue]", entry)
         self.assertEqual(entry["String[BeforePassword]"]["Value"], {"@Protected": "True"})
         self.assertEqual(entry["String[Password]"]["Value"]["text"], "marker-password")
         discarded = group[TRASH][DISCARDED]
@@ -112,7 +117,11 @@ class Fixtures(unittest.TestCase):
             def snapshot(case):
                 return json.loads((root / f"{case}.json").read_text(encoding="utf-8"))
 
-            self.assertEqual(len(manifest), 60)
+            self.assertEqual(len(manifest), 61)
+            self.assertEqual(manifest["missing-value"]["status"], "malformed")
+            malformed = snapshot("missing-value")["KeePassFile"]["Root"][ROOT][LIVE]
+            self.assertNotIn("Value", malformed["String[AbsentValue]"])
+            self.assertEqual(manifest["empty-values"]["status"], "reference")
             pinned = Path(__file__).with_name("empty-values.kdbx").read_bytes()
             self.assertEqual(snapshot("empty-values"), corpus.agree(
                 pinned, manifest["empty-values"]["password"].encode(), None))
