@@ -1,0 +1,90 @@
+name: Pepper Vault
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+    paths:
+      - 'docs/pepper-vault/**'
+      - 'products/pepper-vault/**'
+      - '.github/workflows/pepper-vault.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'docs/pepper-vault/**'
+      - 'products/pepper-vault/**'
+      - '.github/workflows/pepper-vault.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pepper-vault-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.12'
+      - run: python -m pip install jsonschema==4.25.1
+      - run: python docs/pepper-vault/examples/check_contracts.py
+      - id: plan
+        run: python products/pepper-vault/scripts/ci.py plan
+      - if: steps.plan.outputs.jobs != '[]'
+        run: python -m unittest discover -s products/pepper-vault/scripts -p 'test_*.py'
+
+  prototype:
+    needs: contracts
+    if: needs.contracts.outputs.jobs != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.contracts.outputs.jobs) }}
+    runs-on: ${{ matrix.runner }}
+    outputs:
+      storage_linux: ${{ steps.done.outputs.storage_linux }}
+      storage_macos: ${{ steps.done.outputs.storage_macos }}
+      storage_windows: ${{ steps.done.outputs.storage_windows }}
+      isolation_linux: ${{ steps.done.outputs.isolation_linux }}
+      isolation_macos: ${{ steps.done.outputs.isolation_macos }}
+      isolation_windows: ${{ steps.done.outputs.isolation_windows }}
+      receiver_linux: ${{ steps.done.outputs.receiver_linux }}
+      receiver_macos: ${{ steps.done.outputs.receiver_macos }}
+      receiver_windows: ${{ steps.done.outputs.receiver_windows }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.12'
+      - id: done
+        shell: bash
+        working-directory: products/pepper-vault/prototypes/${{ matrix.stream }}
+        run: |
+          PYTHON=python bash ci/${{ matrix.platform }}
+          echo "${{ matrix.stream }}_${{ matrix.platform }}=passed" >> "$GITHUB_OUTPUT"
+
+  vault:
+    if: always()
+    needs: [contracts, prototype]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - env:
+          CONTRACTS: ${{ needs.contracts.result }}
+          RESULT: ${{ needs.prototype.result }}
+          OUTPUTS: ${{ toJSON(needs.prototype.outputs) }}
+        run: |
+          test "$CONTRACTS" = success
+          python3 products/pepper-vault/scripts/ci.py verify

@@ -1,0 +1,18 @@
+{
+  "storage": {
+    "platforms": ["macos-arm64", "windows11-x64"],
+    "tests": ["fixtures", "kdbx", "durable-write", "keepassxc-roundtrip", "hostile-input", "save-chain"]
+  },
+  "storage-device": {
+    "platforms": ["android-google-drive"],
+    "tests": ["S5"]
+  },
+  "isolation": {
+    "platforms": ["macos-arm64", "windows11-x64"],
+    "tests": ["boundary", "desktop", "launcher", "component-rights"]
+  },
+  "receiver": {
+    "platforms": ["clean-linux-vps"],
+    "tests": ["protocol", "sshd-faults", "file-layer", "recovery"]
+  }
+}

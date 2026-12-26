@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Pepper Vault run",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["test", "versions", "platform", "conditions", "expected", "observed",
+               "effects", "expected_effects", "sanitized_log", "notes", "decision"],
+  "$defs": {
+    "text": {"type": "string", "pattern": "\\S"},
+    "count": {"type": "integer", "minimum": 0}
+  },
+  "properties": {
+    "test": {"$ref": "#/$defs/text"},
+    "versions": {
+      "type": "object", "minProperties": 1,
+      "propertyNames": {"$ref": "#/$defs/text"},
+      "additionalProperties": {"$ref": "#/$defs/text"}
+    },
+    "platform": {"$ref": "#/$defs/text"},
+    "conditions": {"$ref": "#/$defs/text"},
+    "expected": {"$ref": "#/$defs/text"},
+    "observed": {"$ref": "#/$defs/text"},
+    "expected_effects": {"$ref": "#/$defs/count"},
+    "effects": {"$ref": "#/$defs/count"},
+    "sanitized_log": {"$ref": "#/$defs/text"},
+    "notes": {"type": "string"},
+    "decision": {"enum": ["PASS", "FAIL", "BLOCKED", "SKIPPED"]}
+  }
+}

@@ -85,3 +85,4 @@ Conduct: [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md).
 ## License
 
 [MIT](./LICENSE) © ITSalt.
+The [Pepper Vault product](./products/pepper-vault/) is licensed under [GPL-3.0-only](./products/pepper-vault/LICENSE).
