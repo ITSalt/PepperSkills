@@ -154,6 +154,53 @@ class Captures(unittest.TestCase):
                     with self.subTest(area=area, encoding=label):
                         self.assertEqual(result, {"checked": True, "hits": [label]})
 
+    def test_embedded(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "capture"
+
+            def hits(data):
+                path.write_bytes(data)
+                return markers.scan({"logs": path}, marker)["logs"]["hits"]
+
+            for extra in range(3):
+                marker = "synthetic-Я-42???>>>" + "x" * extra
+                raw = marker.encode()
+                self.assertEqual(hits(json.dumps({"value": marker}).encode()), ["json"])
+                for offset in range(3):
+                    for encode in (base64.b64encode, base64.urlsafe_b64encode):
+                        with self.subTest(length=len(raw), offset=offset, encoder=encode.__name__):
+                            block = b"\xff" * offset + raw + b"\xfb\xff"
+                            data = encode(block)
+                            self.assertEqual(hits(data), ["base64"])
+                            wrapped = b"\r\n".join(data[i:i+5] for i in range(0, len(data), 5))
+                            self.assertEqual(hits(wrapped), ["base64"])
+                            for pos in (offset, offset + len(raw) - 1):
+                                changed = bytearray(block)
+                                changed[pos] ^= 1
+                                self.assertEqual(hits(encode(changed)), [])
+
+    def test_marker_cli(self):
+        marker = "synthetic-Я-42x"
+        with TemporaryDirectory() as folder:
+            path, manifest = Path(folder) / "log", Path(folder) / "manifest"
+            manifest.write_text(json.dumps({"logs": str(path)}))
+
+            def check(data, status, *options):
+                path.write_bytes(data)
+                result = subprocess.run([sys.executable, markers.__file__, manifest, *options],
+                                        env=dict(os.environ, VAULT_TEST_MARKER=marker),
+                                        capture_output=True)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertNotIn(marker.encode(), result.stdout)
+
+            check(b"clean", 0)
+            check(marker.encode(), 1)
+            samples = markers.controls(marker)
+            check(b"\0".join(samples.values()), 0, "--control")
+            for missing in samples:
+                with self.subTest(missing=missing):
+                    check(b"\0".join(v for k, v in samples.items() if k != missing), 1, "--control")
+
     def test_unchecked(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "clean"
