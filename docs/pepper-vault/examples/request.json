@@ -1,0 +1,10 @@
+{
+  "version": "1",
+  "task_id": "WP-APP-01",
+  "attempt_id": "f83e37d8-66d4-4fd7-8cb4-aab4dac13b98",
+  "request_id": "dcc74e70-ab20-4191-9694-a2c7d7a11ede",
+  "project": "demo",
+  "environment": "stage",
+  "operation": "run.profile",
+  "profile": "smoke"
+}

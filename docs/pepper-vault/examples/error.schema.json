@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "version": {
+      "const": "1"
+    },
+    "error": {
+      "enum": [
+        "INVALID",
+        "UNSUPPORTED",
+        "FORBIDDEN",
+        "NOT_FOUND",
+        "LOCKED",
+        "BUSY",
+        "UNAVAILABLE",
+        "CONFLICT",
+        "STALE"
+      ]
+    }
+  },
+  "required": [
+    "version",
+    "error"
+  ],
+  "additionalProperties": false
+}

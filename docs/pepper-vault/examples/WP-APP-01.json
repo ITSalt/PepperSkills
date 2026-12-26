@@ -1,0 +1,11 @@
+{
+  "version": "1",
+  "requests": [
+    {
+      "project": "demo",
+      "environment": "stage",
+      "operation": "run.profile",
+      "profile": "smoke"
+    }
+  ]
+}
