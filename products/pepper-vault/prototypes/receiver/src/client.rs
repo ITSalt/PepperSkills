@@ -24,7 +24,37 @@ impl Client {
         receiver: &Receiver,
         sender: Sender,
         frame: Frame,
-        effect: impl FnOnce(&str, u64, &Values) -> Option<Outcome>,
+        effect: impl FnOnce(&str, u64, &Values) -> Option<Outcome> + Send + 'static,
+    ) -> Result<Receipt> {
+        self.dispatch(
+            receiver,
+            sender,
+            frame,
+            std::time::Duration::from_secs(60),
+            move |receiver, frame| receiver.apply(sender, frame, effect),
+        )
+    }
+
+    /// Timeout drops only the response channel. Resume reads the receipt
+    /// for the durable ticket without sending the frame a second time.
+    #[cfg(target_os = "linux")]
+    pub fn send_file(&self, receiver: &Receiver, sender: Sender, frame: Frame) -> Result<Receipt> {
+        self.dispatch(
+            receiver,
+            sender,
+            frame,
+            std::time::Duration::from_secs(60),
+            move |receiver, frame| receiver.apply_file(sender, frame),
+        )
+    }
+
+    pub(crate) fn dispatch(
+        &self,
+        receiver: &Receiver,
+        sender: Sender,
+        frame: Frame,
+        timeout: std::time::Duration,
+        deliver: impl FnOnce(Receiver, Frame) -> Result<Receipt> + Send + 'static,
     ) -> Result<Receipt> {
         let journal = Journal::lock(&self.0)?;
         let mut attempt = Attempt {
@@ -34,7 +64,12 @@ impl Client {
             acknowledged: false,
         };
         journal.initialize(&attempt, "pending")?;
-        let receipt = receiver.apply(sender, frame, effect)?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let remote = receiver.clone();
+        std::thread::Builder::new().spawn(move || {
+            let _ = tx.send(deliver(remote, frame));
+        })?;
+        let receipt = rx.recv_timeout(timeout).map_err(|_| Error::Unknown)??;
         checkpoint("response");
         attempt.finish(journal, receiver, receipt)
     }

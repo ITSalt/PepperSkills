@@ -160,20 +160,25 @@ fn delivery_child() {
             .unwrap();
         panic!("closure checkpoint did not fire");
     }
-    let response = client.send(&receiver, FIRST, frame(&plan), |path, revision, values| {
-        assert_eq!((path, revision), (PATH, 7));
-        assert!(values["NAME"] == MARKER);
-        if mode == "reject" {
-            return Some(Outcome::Rejected);
-        }
-        let mut counter = File::options()
-            .append(true)
-            .open(root.join("effects"))
-            .unwrap();
-        counter.write_all(b"+").unwrap();
-        counter.sync_all().unwrap();
-        Some(Outcome::Applied)
-    });
+    let response = client.send(
+        &receiver,
+        FIRST,
+        frame(&plan),
+        move |path, revision, values| {
+            assert_eq!((path, revision), (PATH, 7));
+            assert!(values["NAME"] == MARKER);
+            if mode == "reject" {
+                return Some(Outcome::Rejected);
+            }
+            let mut counter = File::options()
+                .append(true)
+                .open(root.join("effects"))
+                .unwrap();
+            counter.write_all(b"+").unwrap();
+            counter.sync_all().unwrap();
+            Some(Outcome::Applied)
+        },
+    );
     println!("{response:?}");
     let invalid = wire(&plan).replace(r#""version":"1""#, r#""version":"2""#);
     println!("{:?}", Frame::read(invalid.as_bytes()).err().unwrap());
@@ -383,23 +388,26 @@ fn ten_simultaneous_copies_run_one_effect() {
     let sandbox = Sandbox::new();
     let plan = plan(&sandbox.receiver());
     let gate = Barrier::new(10);
-    let count = AtomicUsize::new(0);
+    let count = std::sync::Arc::new(AtomicUsize::new(0));
     std::thread::scope(|scope| {
         for _ in 0..10 {
             scope.spawn(|| {
                 let receiver = sandbox.receiver();
                 gate.wait();
                 assert_eq!(
-                    receiver.apply(FIRST, frame(&plan), |_, _, _| {
-                        count.fetch_add(1, Ordering::SeqCst);
-                        Some(Outcome::Applied)
+                    receiver.apply(FIRST, frame(&plan), {
+                        let count = count.clone();
+                        move |_, _, _| {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            Some(Outcome::Applied)
+                        }
                     }),
                     Ok(APPLIED)
                 );
             });
         }
     });
-    assert_eq!(count.into_inner(), 1);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
     assert_eq!(sandbox.target().records.len(), 1);
 }
 
@@ -410,7 +418,7 @@ fn clock_skew_cannot_expire_prepared_or_completed_barriers() {
         let receiver = sandbox.receiver();
         let first = plan(&receiver);
         let next = receiver.plan(SECOND, "alias", NEXT, &["NAME"]).unwrap();
-        let result = receiver.apply(FIRST, frame(&first), |_, _, _| outcome);
+        let result = receiver.apply(FIRST, frame(&first), move |_, _, _| outcome);
         // Use another target to witness each clock jump in the same journal.
         // Its own acknowledgements must not release the original barrier.
         const YEAR: u64 = 365 * 24 * 3600;
@@ -706,4 +714,123 @@ fn losing_the_retrieved_receipt_still_cannot_ack_or_resend_values() {
     assert_eq!(client.resume(&receiver, FIRST), Ok(APPLIED));
     assert!(!sandbox.target().blocked());
     assert_eq!(sandbox.effects(), 1);
+}
+
+#[test]
+fn repeated_ticket_checks_revision_and_names_and_reports_first_frame() {
+    let sandbox = Sandbox::new();
+    let receiver = sandbox.receiver();
+    let planned = plan(&receiver);
+    receiver
+        .apply(FIRST, frame(&planned), |_, _, _| Some(Outcome::Applied))
+        .unwrap();
+    let mut stale = frame(&planned);
+    stale.expected_revision += 1;
+    assert_eq!(
+        receiver.apply(FIRST, stale, forbidden),
+        Err(Error::Conflict)
+    );
+    let mut changed = frame(&planned);
+    changed.values.clear();
+    assert_eq!(
+        receiver.apply(FIRST, changed, forbidden),
+        Err(Error::Conflict)
+    );
+    let mut different = frame(&planned);
+    different.values.insert("NAME".into(), "SECOND".into());
+    assert_eq!(receiver.apply(FIRST, different, forbidden), Ok(APPLIED));
+}
+
+#[test]
+fn stalled_effect_keeps_only_its_target_blocked_even_after_returning_late() {
+    let sandbox = Sandbox::new();
+    let mut receiver = sandbox.receiver();
+    receiver.effect_limit = Duration::from_millis(150);
+    let planned = plan(&receiver);
+    let (release, wait) = std::sync::mpsc::channel();
+    let (started, ready) = std::sync::mpsc::channel();
+    let (done, stopped) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let handler = scope.spawn(|| {
+            receiver.apply(FIRST, frame(&planned), move |_, _, _| {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                done.send(()).unwrap();
+                Some(Outcome::Applied)
+            })
+        });
+        ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        let start = Instant::now();
+        assert_eq!(
+            receiver.receipt(FIRST, &planned.ticket),
+            Err(Error::Unknown)
+        );
+        let other = receiver.plan(SECOND, "other", NEXT, &["NAME"]).unwrap();
+        assert!(start.elapsed() < receiver.effect_limit);
+        assert_eq!(handler.join().unwrap(), Err(Error::Unknown));
+        assert_eq!(receiver.plan(SECOND, "alias", NEXT, &[]), Err(Error::Busy));
+        assert_eq!(
+            receiver.close(
+                FIRST,
+                &planned.ticket,
+                Evidence {
+                    outcome: Outcome::Applied,
+                    observed_revision: 8
+                }
+            ),
+            Err(Error::Busy)
+        );
+        receiver
+            .apply(SECOND, frame(&other), |_, _, _| Some(Outcome::Applied))
+            .unwrap();
+        release.send(()).unwrap();
+        stopped.recv().unwrap();
+    });
+    assert_eq!(
+        receiver.receipt(FIRST, &planned.ticket),
+        Err(Error::Unknown)
+    );
+    assert!(sandbox.target().blocked());
+}
+
+#[test]
+fn pending_plans_are_bounded_and_old_generations_do_not_revive_after_eviction() {
+    let sandbox = Sandbox::new();
+    let receiver = sandbox.receiver();
+    let first = plan(&receiver);
+    let id = |n| format!("00000000-0000-4000-8000-{n:012}");
+    for n in 2..=PLAN_LIMIT {
+        receiver.plan(FIRST, "service", &id(n), &["NAME"]).unwrap();
+    }
+    assert_eq!(
+        receiver.plan(FIRST, "alias", &id(100), &[]),
+        Err(Error::Busy)
+    );
+    assert_eq!(plan(&receiver), first);
+    for n in 1..=HISTORY + 1 {
+        let next = receiver.plan(FIRST, "service", &id(n), &["NAME"]).unwrap();
+        receiver
+            .apply(FIRST, frame(&next), |_, _, _| Some(Outcome::Rejected))
+            .unwrap();
+        receiver.ack(FIRST, &next.ticket).unwrap();
+    }
+    assert_eq!(sandbox.target().records.len(), HISTORY);
+    assert_eq!(receiver.receipt(FIRST, &first.ticket), Err(Error::NotFound));
+    let fresh = plan(&receiver);
+    assert_ne!(first.ticket.generation, fresh.ticket.generation);
+    assert_eq!(
+        receiver.apply(FIRST, frame(&first), forbidden),
+        Err(Error::Conflict)
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn journal_syncs_file_before_directory() {
+    let sandbox = Sandbox::new();
+    let journal = Journal::lock(&sandbox.0).unwrap();
+    let state: State = journal.load().unwrap();
+    journal::SYNCS.with_borrow_mut(Vec::clear);
+    journal.commit(&state, "test").unwrap();
+    journal::SYNCS.with_borrow(|calls| assert_eq!(calls, &["journal-file", "journal-directory"]));
 }
