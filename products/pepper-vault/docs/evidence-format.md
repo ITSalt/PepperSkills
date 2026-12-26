@@ -7,10 +7,34 @@ From this product directory run `bash scripts/check.sh storage`, substituting
 Run `python3 -m unittest discover -s scripts` to exercise the gates.
 
 Each workspace pins Rust and commits a separate lockfile. The dependency
-gate accepts only exact license expressions in [dependencies.py](../scripts/dependencies.py).
+gate evaluates SPDX expressions against the exact identifiers and permitted
+`WITH` pairs in [dependencies.py](../scripts/dependencies.py). All terms of
+`AND` must pass. One alternative suffices for `OR` or legacy `/`. Parentheses
+override precedence. Missing and malformed expressions fail.
 It checks every external package version against OSV before compilation.
 Unavailable advisory data and unsupported sources fail the check.
 Workspace packages require GPL-3.0-only.
+
+The gate prints advisory IDs. RustSec informational notices are reported
+without blocking. Every other advisory fails unless the stream includes a
+reviewed exception in `prototypes/<stream>/advisory-exceptions.json`.
+Use a JSON array with one entry per exact OSV ID, crate name and version.
+Give a nonblank reason explaining the exception. For example, a synthetic
+test fixture could use the following entry.
+
+```json
+[
+  {
+    "id": "TEST-1",
+    "package": "demo",
+    "version": "1.0.0",
+    "reason": "Only the disabled export feature is affected."
+  }
+]
+```
+
+Duplicate, malformed and unused entries fail. Remove an exception when
+the dependency changes or the advisory no longer applies.
 
 | Change | Draft or push to main | Ready PR |
 | --- | --- | --- |
@@ -53,7 +77,15 @@ Use `python3 scripts/evidence.py run.json` for one run and
 `python3 scripts/evidence.py --complete runs.json` for a JSON array.
 The [M0 registry](required.json) expands each group into every combination
 of `group/test` and platform. Additional records cannot replace missing pairs.
-FAIL, BLOCKED and SKIPPED must be recorded and all return nonzero.
+List runs oldest first. Each registered pair needs a PASS as its last result.
+The validator prints counts for all recorded decisions, including retries and
+unregistered runs such as a deferred iPhone check. These extra runs do not
+determine bundle success. FAIL, BLOCKED and SKIPPED never count as PASS.
+
+Exit code 0 means a single PASS or a complete bundle. Code 1 means a valid
+single FAIL, BLOCKED or SKIPPED, or a bundle missing a required latest PASS.
+Code 2 means invalid or unreadable input, including a contradictory PASS.
+
 The registry covers prototype milestones. Record OS versions, providers and
 device details in the run conditions. Hosted runners cannot establish device
 compatibility. The deferred iPhone check remains required for release.

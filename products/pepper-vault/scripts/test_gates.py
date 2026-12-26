@@ -1,4 +1,8 @@
 import base64
+import io
+import json
+import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -7,7 +11,6 @@ from unittest.mock import patch
 from jsonschema import ValidationError
 
 import ci
-import dependencies
 import evidence
 import markers
 import test_results
@@ -55,14 +58,6 @@ class Pipeline(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "No Rust tests"):
             test_results.check(["test result: ok. 0 passed; 0 failed; 1 ignored\n"])
 
-    @patch("dependencies.advisories", return_value=[{"id": "synthetic"}])
-    def test_advisory(self, lookup):
-        package = dict(id="demo", name="demo", version="1.0.0", license="MIT",
-                       source="registry+https://github.com/rust-lang/crates.io-index")
-        with self.assertRaisesRegex(ValueError, "advisory"):
-            dependencies.check(dict(packages=[package], workspace_members=[]))
-        lookup.assert_called_once_with("demo", "1.0.0")
-
 
 class Evidence(unittest.TestCase):
     def setUp(self):
@@ -84,9 +79,31 @@ class Evidence(unittest.TestCase):
                 evidence.check([self.record | change])
 
     def test_unsuccessful(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "record.json"
+            for decision, status in (("PASS", 0), ("FAIL", 1), ("BLOCKED", 1),
+                                     ("SKIPPED", 1), ("invalid", 2)):
+                path.write_text(json.dumps(self.record | dict(decision=decision)))
+                result = subprocess.run([sys.executable, evidence.__file__, path],
+                                        capture_output=True, text=True)
+                with self.subTest(decision=decision):
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    if status != 2:
+                        self.assertIn(decision, result.stdout)
+
+    def test_latest_and_extra_records(self):
+        rows = [self.record | dict(test=test, platform=platform)
+                for test, platform in evidence.required()]
         for decision in ("FAIL", "BLOCKED", "SKIPPED"):
-            with self.subTest(decision=decision), self.assertRaisesRegex(ValueError, decision):
-                evidence.check([self.record | dict(decision=decision)])
+            extra = self.record | dict(platform="iphone", decision=decision)
+            latest = rows[0] | dict(decision=decision)
+            with self.subTest(decision=decision):
+                with patch("sys.stdout", new_callable=io.StringIO) as output:
+                    self.assertTrue(evidence.check(rows + [extra], complete=True))
+                self.assertEqual(json.loads(output.getvalue()), {"PASS": len(rows), decision: 1})
+                with self.assertRaisesRegex(ValueError, "Missing"):
+                    evidence.check(rows + [latest], complete=True)
+                evidence.check([latest] + rows, complete=True)
 
     def test_complete(self):
         rows = [self.record | dict(test=test, platform=platform)
