@@ -16,9 +16,40 @@ KEY = sha256(b"fixture-key-component").digest()
 KEYFILE = (f'<KeyFile><Meta><Version>2.0</Version></Meta><Key><Data '
            f'Hash="{sha256(KEY).hexdigest()[:8].upper()}">{KEY.hex().upper()}'
            '</Data></Key></KeyFile>').encode()
-LOSSES = ("uuid", "protection", "unicode", "newlines", "history", "attachment",
-          "metadata", "tags", "recycle", "deleted", "history-attachment",
-          "unknown-entry", "unknown-meta", "order", "icon")
+BASE_LOSSES = ("uuid", "protection", "unicode", "newlines", "history", "attachment",
+               "metadata", "tags", "recycle", "deleted", "history-attachment",
+               "unknown-entry", "unknown-meta", "order", "icon")
+
+
+# Remove one subtree at a time, after constructing the full reference.
+# Selectors are relative to the live objects, never historical copies.
+REMOVALS = {
+    "entry-times": ("entry", "Times"),
+    "group-times": ("group", "Times"),
+    "entry-expiry": ("entry", "Times/ExpiryTime"),
+    "group-expiry": ("group", "Times/ExpiryTime"),
+    "entry-expires": ("entry", "Times/Expires"),
+    "group-expires": ("group", "Times/Expires"),
+    "meta-custom": ("meta", "CustomData"),
+    "group-custom": ("group", "CustomData"),
+    "entry-custom": ("entry", "CustomData"),
+    "auto-type": ("entry", "AutoType"),
+    "association": ("entry", "AutoType/Association"),
+    "foreground": ("entry", "ForegroundColor"),
+    "background": ("entry", "BackgroundColor"),
+    "override": ("entry", "OverrideURL"),
+    "group-notes": ("group", "Notes"),
+    "group-tags": ("group", "Tags"),
+    "icon-name": ("icon", "Name"),
+    "icon-modified": ("icon", "LastModificationTime"),
+    "empty-plain": ("entry", "String[Key='Empty']/Value"),
+    "empty-protected": ("entry", "String[Key='EmptyProtected']/Value"),
+}
+LOSS_CLASSES = {case: case for case in BASE_LOSSES}
+LOSS_CLASSES.update(dict.fromkeys(REMOVALS, "metadata"))
+LOSS_CLASSES.update({"group-tags": "tags", "plain-newlines": "newlines",
+                     "empty-plain": "xml", "empty-protected": "xml"})
+LOSSES = tuple(LOSS_CLASSES)
 
 
 def b64(data):
@@ -48,6 +79,25 @@ def payload(case, minor, stream_key):
         element.text = text
         return element
 
+    def timestamp(offset):
+        return b64(pack("<Q", 63840000000 + offset))
+
+    def custom(parent, label, offset):
+        item = node(node(parent, "CustomData"), "Item")
+        node(item, "Key", f"marker-{label}-key")
+        node(item, "Value", f"marker-{label}-value")
+        if minor:
+            node(item, "LastModificationTime", timestamp(offset))
+
+    def times(parent, offset):
+        item = node(parent, "Times")
+        for index, tag in enumerate(("CreationTime", "LastModificationTime",
+                                     "LastAccessTime", "LocationChanged")):
+            node(item, tag, timestamp(offset + index))
+        node(item, "ExpiryTime", timestamp(offset + 500000000))
+        node(item, "Expires", "True")
+        node(item, "UsageCount", str(offset))
+
     document = ET.Element("KeePassFile")
     meta = node(document, "Meta")
     node(meta, "Generator", "SyntheticFixture")
@@ -55,26 +105,69 @@ def payload(case, minor, stream_key):
         node(meta, "DatabaseName", "marker-database")
     node(meta, "RecycleBinEnabled", "True")
     node(meta, "RecycleBinUUID", uid("trash"))
+    for index, tag in enumerate(("SettingsChanged", "DatabaseNameChanged",
+                                 "DatabaseDescriptionChanged", "DefaultUserNameChanged",
+                                 "MasterKeyChanged", "RecycleBinChanged",
+                                 "EntryTemplatesGroupChanged"), 1):
+        node(meta, tag, timestamp(index))
+    for tag, value in {
+        "DatabaseDescription": "marker-description", "DefaultUserName": "marker-default",
+        "MaintenanceHistoryDays": "123", "Color": "#123456",
+        "MasterKeyChangeRec": "365", "MasterKeyChangeForce": "730",
+        "MasterKeyChangeForceOnce": "False", "HistoryMaxItems": "23",
+        "HistoryMaxSize": "8388608", "EntryTemplatesGroup": uid("root"),
+        "LastSelectedGroup": uid("trash"), "LastTopVisibleGroup": uid("root"),
+    }.items():
+        node(meta, tag, value)
+    protection = node(meta, "MemoryProtection")
+    for key in ("Title", "UserName", "Password", "URL", "Notes"):
+        node(protection, "Protect" + key, str(key == "Password"))
+    custom(meta, "meta", 8)
     icon = node(node(meta, "CustomIcons"), "Icon")
     node(icon, "UUID", uid("icon"))
     node(icon, "Data", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
     if minor:
         node(icon, "Name", "marker-icon")
+        node(icon, "LastModificationTime", timestamp(9))
     if case != "unknown-meta" and (case == "rich" or case in LOSSES):
         node(node(meta, "FutureMeta", flag="marker-attribute"), "Child", "marker-meta")
     root = node(document, "Root")
     group = node(root, "Group")
     node(group, "UUID", uid("root"))
     node(group, "Name", "marker-root")
+    node(group, "Notes", "marker-group-notes")
+    node(group, "IconID", "48")
+    node(group, "IsExpanded", "True")
+    node(group, "DefaultAutoTypeSequence", "{USERNAME}{TAB}{PASSWORD}")
+    node(group, "EnableAutoType", "True")
+    node(group, "EnableSearching", "False")
+    node(group, "LastTopVisibleEntry", uid("replacement" if case == "uuid" else "live"))
+    if minor:
+        node(group, "Tags", "marker-group-alpha;marker-group-beta")
+    times(group, 10)
+    custom(group, "group", 14)
     entry = node(group, "Entry")
     node(entry, "UUID", uid("replacement" if case == "uuid" else "live"))
     if case != "icon":
         node(entry, "IconID", "17")
     node(entry, "CustomIconUUID", uid("icon"))
+    times(entry, 20)
+    custom(entry, "entry", 24)
+    node(entry, "ForegroundColor", "#112233")
+    node(entry, "BackgroundColor", "#DDEEFF")
+    node(entry, "OverrideURL", "urn:marker:override")
+    auto = node(entry, "AutoType")
+    node(auto, "Enabled", "True")
+    node(auto, "DataTransferObfuscation", "1")
+    node(auto, "DefaultSequence", "{PASSWORD}{ENTER}")
+    association = node(auto, "Association")
+    node(association, "Window", "marker-window")
+    node(association, "KeystrokeSequence", "{USERNAME}{ENTER}")
     if case != "tags":
         node(entry, "Tags", "marker-alpha;marker-beta")
     if minor:
         node(entry, "QualityCheck", "False")
+        node(entry, "PreviousParentGroup", uid("trash"))
     if case != "unknown-entry" and (case == "rich" or case in LOSSES):
         node(entry, "FutureEntry", "marker-entry")
 
@@ -96,6 +189,11 @@ def payload(case, minor, stream_key):
     string(entry, "Notes", "marker-notes" + ("" if case == "unicode" else " 雪🫑e\u0301"))
     string(entry, "Multiline", "marker-first" + ("" if case == "newlines" else "\r\n") +
            "marker-second\nmarker-third", True)
+
+    string(entry, "Empty", "")
+    string(entry, "EmptyProtected", "", True)
+    string(entry, "PlainLines", "marker-line-one" +
+           ("" if case == "plain-newlines" else "\r\n") + "marker-line-two\nmarker-line-three")
 
     binaries = []
 
@@ -122,6 +220,8 @@ def payload(case, minor, stream_key):
     trash = node(group, "Group")
     node(trash, "UUID", uid("trash"))
     node(trash, "Name", "marker-trash")
+    if minor:
+        node(trash, "PreviousParentGroup", uid("root"))
     if case != "recycle":
         discarded = node(trash, "Entry")
         node(discarded, "UUID", uid("discarded"))
@@ -134,6 +234,14 @@ def payload(case, minor, stream_key):
         node(obj, "UUID", uid("deleted"))
         node(obj, "DeletionTime", b64(pack("<Q", 63840000000)))
 
+    if case in REMOVALS:
+        scope, selector = REMOVALS[case]
+        parent = {"entry": entry, "group": group, "meta": meta, "icon": icon}[scope]
+        path, _, tag = selector.rpartition("/")
+        if path:
+            parent = parent.find(path)
+        parent.remove(parent.find(tag))
+
     protected = [v for v in document.iter("Value") if v.get("Protected")]
     chunks = [(v.text or "").encode() for v in protected]
     digest = sha512(stream_key).digest()
@@ -142,6 +250,8 @@ def payload(case, minor, stream_key):
         value.text = b64(encrypted[:len(chunk)])
         encrypted = encrypted[len(chunk):]
     xml = ET.tostring(document, encoding="utf-8")
+    # Literal CR is normalized to LF by XML parsers.
+    xml = xml.replace(b"\r", b"&#13;")
     if case == "dtd":
         xml = b'<!DOCTYPE KeePassFile>' + xml
     if case == "external":

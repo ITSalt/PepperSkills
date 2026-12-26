@@ -10,6 +10,34 @@ from snapshot import compare
 
 
 class Fixtures(unittest.TestCase):
+    def test_standard_metadata(self):
+        for case in ("rich", "v40", "v41"):
+            password = b"synthetic-test"
+            data = corpus.generate.create(case, password)
+            db = corpus.agree(data, password, None)["KeePassFile"]
+            group = db["Root"]["Group[0]"]
+            entry = group["Entry[0]"]
+            dates = set()
+            for item in (entry, group):
+                times = item["Times"]
+                self.assertEqual(times["Expires"]["text"], "True")
+                for tag in ("CreationTime", "LastModificationTime", "LastAccessTime",
+                            "ExpiryTime", "LocationChanged"):
+                    dates.add(times[tag]["text"])
+            self.assertEqual(len(dates), 10)
+            for item, label in ((db["Meta"], "meta"), (group, "group"), (entry, "entry")):
+                custom = item["CustomData"]["Item"]
+                self.assertEqual(custom["Value"]["text"], "marker-" + label + "-value")
+                self.assertEqual("LastModificationTime" in custom, case != "v40")
+            self.assertEqual("Tags" in group, case != "v40")
+            icon = db["Meta"]["CustomIcons"]["Icon"]
+            self.assertEqual("LastModificationTime" in icon, case != "v40")
+            self.assertEqual(entry["String[PlainLines]"]["Value"],
+                             {"text": "marker-line-one\r\nmarker-line-two\nmarker-line-three"})
+            self.assertEqual(entry["String[Empty]"]["Value"], {})
+            self.assertEqual(entry["String[EmptyProtected]"]["Value"], {"@Protected": "True"})
+            self.assertEqual(entry["AutoType"]["Association"]["Window"]["text"], "marker-window")
+
     def test_empty_values(self):
         data = Path(__file__).with_name("empty-values.kdbx").read_bytes()
         group = corpus.agree(data, b"synthetic-marker-passphrase-empty-values", None)[
@@ -33,12 +61,29 @@ class Fixtures(unittest.TestCase):
             def snapshot(case):
                 return json.loads((root / f"{case}.json").read_text(encoding="utf-8"))
 
-            self.assertEqual(len(manifest), 39)
+            self.assertEqual(len(manifest), 60)
+            pinned = Path(__file__).with_name("empty-values.kdbx").read_bytes()
+            self.assertEqual(snapshot("empty-values"), corpus.agree(
+                pinned, manifest["empty-values"]["password"].encode(), None))
             self.assertEqual({k for k, v in manifest.items() if v["status"] == "loss"},
                              {"uuid", "protection", "unicode", "newlines", "history",
                               "attachment", "metadata", "tags", "recycle", "deleted",
                               "history-attachment", "unknown-meta", "unknown-entry",
-                              "order", "icon"})
+                              "order", "icon", "entry-times", "group-times", "entry-expiry",
+                              "group-expiry", "entry-expires", "group-expires", "meta-custom",
+                              "group-custom", "entry-custom", "auto-type", "association",
+                              "foreground", "background", "override", "group-notes",
+                              "group-tags", "icon-name", "icon-modified", "empty-plain",
+                              "empty-protected", "plain-newlines"})
+            for name, record in manifest.items():
+                if record["status"] == "loss":
+                    self.assertEqual(len(record["differences"]), 4 if name == "uuid" else 1, name)
+            for name, suffix in (("empty-plain", "String[Empty]/Value"),
+                                 ("empty-protected", "String[EmptyProtected]/Value"),
+                                 ("icon-modified", "CustomIcons/Icon/LastModificationTime")):
+                loss, = manifest[name]["differences"]
+                self.assertEqual(loss["change"], "removed")
+                self.assertTrue(loss["path"].endswith(suffix))
             for name, limit in [("file", 64 << 20), ("inflated", 256 << 20),
                                 ("M", 512 << 20), ("I", 10), ("P", 8)]:
                 for suffix, delta in [("", 0), ("-over", 1)]:

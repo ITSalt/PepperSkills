@@ -73,3 +73,10 @@ It exercises a discarded entry with a self-closing protected Password,
 a zero-byte attachment, empty keys, absent versus empty values and an
 inner end field with data. An empty element retains its attributes and
 has no text member. An absent element has no member at all.
+
+The 4.0 and 4.1 references include separate entry and group timestamps,
+expiry settings, custom data, auto-type settings, colours and multiline
+plain text. Group tags, previous parents, quality checks, custom icon
+names and modification times for icons and custom data appear only in
+4.1. Loss case names identify the mutation. Several cases can share a
+report class, for example entry-times and group-times both test metadata.

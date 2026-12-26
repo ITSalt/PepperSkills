@@ -16,11 +16,15 @@ def category(path):
         ("RecycleBinEnabled", "recycle"),
         ("IconID", "icon"), ("Tags", "tags"), ("@Protected", "protection"),
         ("String[Notes]", "unicode"), ("String[Multiline]", "newlines"),
+        ("String[PlainLines]", "newlines"), ("LastTopVisibleEntry", "uuid"),
         ("FutureEntry", "unknown-entry"), ("FutureMeta", "unknown-meta"),
         ("field-order", "order"), ("Meta", "metadata"), ("header", "header")
     ]:
         if key in path:
             return label
+    if any(key in path for key in ("Times", "CustomData", "AutoType", "ForegroundColor",
+                                   "BackgroundColor", "OverrideURL", "Notes")):
+        return "metadata"
     return "xml"
 
 

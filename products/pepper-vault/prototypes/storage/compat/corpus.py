@@ -64,7 +64,7 @@ def build(directory):
                 baseline = result
             if case in generate.LOSSES:
                 changes = compare(baseline, result)
-                if {d["class"] for d in changes} != {case}:
+                if {d["class"] for d in changes} != {generate.LOSS_CLASSES[case]}:
                     raise ValueError(f"{case}: {changes}")
                 record.update(status="loss", differences=changes)
             else:
