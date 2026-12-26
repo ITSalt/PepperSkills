@@ -24,6 +24,14 @@
 //! lookup and their generations cannot be reused. File work gets 30 seconds.
 //! Client response timeout is 60 seconds. Recover via receipt and ACK only.
 //!
+//! If the owner cannot prove a prepared delivery or restore, stop external
+//! writers and inspect the live file. Use observe_file with the planned
+//! revision and independently checked names, then close_and_reconcile_file
+//! with that observation and the original sender and ticket. This local
+//! action refuses a running worker or changed file, skips the possible write
+//! revision and starts a new generation. Client::resume records and ACKs
+//! OwnerClosedUnknown without resending values. Use close for proven outcomes.
+//!
 //! Run receiver-maintain with the absolute journal directory at boot before
 //! serving requests and on a persistent service-manager timer as the same UID.
 //! Request-driven cleanup alone misses idle hosts. At 24 hours restoration
@@ -56,7 +64,7 @@ mod journal;
 #[cfg(target_os = "linux")]
 mod managed;
 #[cfg(target_os = "linux")]
-pub use managed::FileRegistration;
+pub use managed::{FileObservation, FileRegistration};
 #[cfg(test)]
 mod tests;
 
@@ -128,6 +136,9 @@ pub struct Plan {
 pub enum Outcome {
     Applied,
     Rejected,
+    /// The owner adopted the observed file. The original effect remains unknown.
+    /// The receipt revision identifies the adoption, not the interrupted write.
+    OwnerClosedUnknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,12 +182,20 @@ impl Intent {
             && self.generation == ticket.generation
     }
 
-    fn result(&self, outcome: Outcome) -> Receipt {
-        Receipt {
+    fn result(&self, outcome: Outcome) -> Result<Receipt> {
+        let advance = match outcome {
+            Outcome::Rejected => 0,
+            Outcome::Applied => 1,
+            // Never reuse the revision the interrupted write might have installed.
+            Outcome::OwnerClosedUnknown => 2,
+        };
+        Ok(Receipt {
             outcome,
-            // Plans reserve headroom before accepting an intent.
-            revision: self.expected_revision + u64::from(outcome == Outcome::Applied),
-        }
+            revision: self
+                .expected_revision
+                .checked_add(advance)
+                .ok_or(Error::Conflict)?,
+        })
     }
 }
 
@@ -200,7 +219,7 @@ impl Record {
             Phase::Rejected => Outcome::Rejected,
             Phase::Acknowledged(o) | Phase::Closed(o) => o,
         };
-        Ok(self.intent.result(outcome))
+        self.intent.result(outcome)
     }
 }
 
@@ -426,6 +445,10 @@ impl Receiver {
     // Lock files use the first registered alias, shared by all aliases of
     // this path. Never wait for a file worker while holding the journal lock.
     fn guard(&self, alias: &str) -> Result<File> {
+        self.guard_for(alias, self.effect_limit)
+    }
+
+    fn guard_for(&self, alias: &str, limit: Duration) -> Result<File> {
         let (_, state) = self.open()?;
         let path = state.aliases.get(alias).ok_or(Error::NotFound)?;
         let key = state
@@ -444,7 +467,7 @@ impl Receiver {
         loop {
             match lock.try_lock() {
                 Ok(()) => return Ok(lock),
-                Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < self.effect_limit => {
+                Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < limit => {
                     std::thread::sleep(Duration::from_millis(2))
                 }
                 Err(std::fs::TryLockError::WouldBlock) => return Err(Error::Busy),
@@ -558,6 +581,7 @@ impl Receiver {
         record.phase = match outcome {
             Outcome::Applied => Phase::Applied,
             Outcome::Rejected => Phase::Rejected,
+            Outcome::OwnerClosedUnknown => return Err(Error::Unknown),
         };
         let receipt = record.receipt()?;
         target.revision = receipt.revision;
@@ -591,6 +615,9 @@ impl Receiver {
     /// Owner-only reconciliation. Bind evidence to the outstanding intent,
     /// preserve its receipt, and advance past its generation without a retry.
     pub fn close(&self, sender: Sender, ticket: &Ticket, evidence: Evidence) -> Result<()> {
+        if evidence.outcome == Outcome::OwnerClosedUnknown {
+            return Err(Error::Invalid);
+        }
         let _guard = self.guard(&ticket.target_id)?;
         #[cfg(target_os = "linux")]
         self.maintain_locked(&ticket.target_id)?;
@@ -609,7 +636,7 @@ impl Receiver {
         if !record.intent.matches(sender, ticket) || !record.blocked() {
             return Err(Error::NotFound);
         }
-        let result = record.intent.result(evidence.outcome);
+        let result = record.intent.result(evidence.outcome)?;
         if result.revision != evidence.observed_revision
             || record.receipt().is_ok_and(|r| r != result)
         {
