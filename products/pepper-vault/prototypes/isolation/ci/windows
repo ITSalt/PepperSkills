@@ -1,3 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
 bash ../../scripts/check.sh "isolation"
+"${PYTHON:-python3}" -B -m unittest test_marker_control
