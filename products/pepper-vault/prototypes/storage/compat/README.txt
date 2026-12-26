@@ -1,0 +1,69 @@
+Synthetic KDBX compatibility corpus
+===================================
+
+From the storage workspace on Linux with Python 3.10+, libcrypto.so.3 and
+libargon2.so.1, run
+
+    python3 compat/corpus.py artifacts/compat
+
+Use an output directory dedicated to generated files. The command replaces
+files of the same name. Budget 150 MiB of disk and 2 GiB of RAM. Fresh seeds,
+salts and IVs change the ciphertext on each run. All semantic values and key
+components are synthetic. Never use the fixture readers on untrusted files.
+They intentionally process even the over-limit cases to verify the corpus.
+
+Read manifest.json after a successful exit. Each stem selects <stem>.kdbx,
+its UTF-8 password and optional XML key file. The wrong-key case intentionally
+lists an incorrect password. Reader disagreement fails the command and leaves
+the case quarantined. Only "reference" files are baselines. Compare "loss"
+files against rich.json. "reject" files test input handling. The two fixture
+readers verify integrity and syntax for this corpus. The adapter under test
+must enforce resource limits before expensive work.
+
+v40 and v41 use the recommended end marker. empty has a zero-length end
+field. public includes nonempty public custom data and must block automatic
+copy and write. rich adds unknown XML to v41. file uses uncompressed data
+and a header comment for byte alignment. inflated counts the entire GZip
+output including the inner header. M, I and P measure Argon2id memory in
+bytes, iterations and lanes respectively. The -over cases add one unit.
+M-over encodes the extra byte in the header. Argon2 takes whole KiB, so
+the adapter must check the byte limit before conversion.
+
+Snapshot v1
+-----------
+
+Run Python from compat/ to compare a candidate save with a generated snapshot.
+
+    import json
+    from pathlib import Path
+    from corpus import agree
+    from snapshot import compare
+
+    root = Path("../artifacts/compat")
+    case = json.loads((root / "manifest.json").read_text())["v41"]
+    expected = json.loads((root / "v41.json").read_text())
+    actual = agree(Path("saved.kdbx").read_bytes(), case["password"].encode(), None)
+    print(compare(expected, actual))
+
+Pass XML key file bytes as the third argument when required. The readers
+target the fixture subset of KDBX 4.x with AES-CBC, Argon2id v1.3 and an
+inner ChaCha20 stream. They share primitive bindings. One reads framed
+streams and ElementTree nodes. The other uses offsets and DOM traversal.
+
+The JSON object has schema 1, header (numeric version and hex ID 12) and
+KeePassFile. Other transport details such as salt, compression, end marker
+and KDF costs are outside the semantic comparison. Check manifest metrics
+separately. XML children use tag names with zero-based indices on Entry and
+Group. Other repeated tags acquire an index after their first occurrence.
+String and Binary use bracketed keys. field-order tracks String order.
+Attributes use an @ prefix. text holds decoded values, preserving protection
+attributes and Unicode. Binary references resolve to content with flags and
+a SHA-256 digest of the referenced bytes. Unreferenced binary pool entries
+and XML formatting are outside this contract. Extensions in this corpus
+use element-only or text-only content without namespaces.
+
+compare returns one record per changed leaf or added/removed subtree.
+Each contains an escaped JSON Pointer path, class and change (added,
+removed or changed). Classes describe the fixture field at that path.
+The only exceptions are exact report records listed in allowed.json.
+Reader agreement always ignores exceptions.
