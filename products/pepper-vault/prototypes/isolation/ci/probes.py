@@ -111,14 +111,20 @@ def execute(root, expected, user, prefix, private):
 
 
 def scene(expected, decisions, user=None, prefix=(), private=False):
-    with TemporaryDirectory(prefix="pv-") as temporary:
+    # The per-user temporary directory of macOS is closed to other accounts.
+    with TemporaryDirectory(prefix="pv-", dir="/tmp" if prefix else None) as temporary:
         root = Path(temporary).resolve()
         if prefix:
             root.chmod(0o755)
         # Another account may be unable to enter the checkout.
         shutil.copytree(STREAM / "access", root / "code" / "access",
                         ignore=shutil.ignore_patterns("__pycache__"))
-        actual = execute(root, expected, user or common.user_name(), prefix, private)
+        try:
+            actual = execute(root, expected, user or common.user_name(), prefix, private)
+        finally:
+            if prefix:  # Only the other account can delete the directory it created.
+                subprocess.run([*prefix, "rm", "-rf", str(root / "shared" / "results")],
+                               cwd=root, check=True)
     wrong = {name: value for name, value in actual.items()
              if value != decisions.get(name, "PASS")}
     if wrong:
