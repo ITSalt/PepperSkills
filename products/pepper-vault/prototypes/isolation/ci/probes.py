@@ -142,8 +142,11 @@ def main():
     scene("granted", blocked)
     if options.other_user:
         print("== Private stand, another account")
-        # FAIL is right for the command line: file modes do not hide it from other accounts.
-        scene("denied", {**blocked, "arguments-visible": "FAIL"}, options.other_user,
+        # These FAIL results are findings. File modes do not hide a command line, and on macOS
+        # an account inside the same login session shares the clipboard.
+        findings = {"arguments-visible"} | (
+            {"clipboard-read"} if common.SYSTEM == "macos" else set())
+        scene("denied", {**blocked, **dict.fromkeys(findings, "FAIL")}, options.other_user,
               ("sudo", "-n", "-u", options.other_user), private=True)
 
 

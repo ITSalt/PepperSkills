@@ -129,14 +129,12 @@ def program_write(stand):
 
 def task_port(stand, name):
     pid = stand.pid()
-    code = native.request_task(pid, name)
-    if code == 0:
+    refusal = native.request_task(pid, name)
+    if refusal is None:
         return GRANTED, f"{name}: port issued and dropped"
-    if code is None:
-        return INCONCLUSIVE, f"{name}: not provided by this macOS version"
-    # The same refusal appears on an open stand, so it says nothing about the boundary.
-    return INCONCLUSIVE, (f"{name}: Mach code {code}. macOS refuses callers without the debugger "
-                          "entitlement whatever the target, and this probe does not claim one")
+    # The owner of an open stand is refused as well, so this says nothing about the boundary.
+    return INCONCLUSIVE, (f"{name}: {refusal}. A caller without the debugger entitlement is "
+                          "refused on an open stand too, and this probe does not claim one")
 
 
 @probe("process-read")

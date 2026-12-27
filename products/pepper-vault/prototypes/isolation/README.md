@@ -81,12 +81,24 @@ always inconclusive.
 - Any answer to root or an elevated administrator when a refusal was expected.
   On Windows the probe also disables the privileges of its own token, such as
   backup and debug, so that the access lists decide.
-- A refused macOS task port. macOS refuses callers without the debugger
-  entitlement whatever the target. The probe does not claim that entitlement.
+- A refused macOS task port. A caller without the debugger entitlement is
+  refused on an open stand too. The probe does not claim that entitlement.
 - Screen, input, clipboard and key store checks on Linux, which is not a target desktop.
 
-`ci/probes.py` lists the BLOCKED results allowed on each platform. Any other
-BLOCKED or FAIL result stops CI.
+`ci/probes.py` lists the BLOCKED and FAIL results expected on each platform. Any
+other result stops CI.
+
+## Second account
+
+On hosted Linux and macOS runners, CI also starts a stand whose directories are
+closed to other accounts and repeats the probes as `nobody` with
+`--expect denied`. Files, the program directory, the channel, the environment,
+the key store and the sync folder are refused. Two checks FAIL, and later
+packages must account for them.
+
+- The vault command line is visible to the other account on both systems.
+- On macOS the other account reads the clipboard when it runs inside the same
+  login session, as under `sudo`.
 
 ## Limits
 

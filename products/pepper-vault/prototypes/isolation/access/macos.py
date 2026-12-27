@@ -39,11 +39,11 @@ def post_key(pid):
 
 
 def request_task(pid, name):
-    """Ask for a task port and drop it. Returns the Mach code, or None without the call."""
-    system = ctypes.CDLL(None)
+    """Ask for a task port and drop it. Returns None if granted, else the refusal."""
+    system = ctypes.CDLL(None, use_errno=True)
     function = getattr(system, name, None)
     if function is None:
-        return None
+        return "not provided by this macOS version"
     function.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.POINTER(ctypes.c_uint)]
     function.restype = ctypes.c_int
     own = ctypes.c_uint.in_dll(system, "mach_task_self_").value
@@ -52,7 +52,9 @@ def request_task(pid, name):
     if code == 0:
         system.mach_port_deallocate.argtypes = [ctypes.c_uint, ctypes.c_uint]
         system.mach_port_deallocate(own, port.value)
-    return code
+        return None
+    # task_read_for_pid is a BSD system call: it returns -1 and sets errno.
+    return f"refused, OS error {ctypes.get_errno()}" if code == -1 else f"refused, Mach code {code}"
 
 
 def pasteboard(selector, result=ctypes.c_long):
