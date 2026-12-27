@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -28,7 +29,8 @@ else:
 
 PATHS = {"file": "vault/secret.bin", "program": "program", "component": "program/component.bin",
          "sync": "sync", "sync_file": "sync/note.bin", "socket": "vault/ipc.sock",
-         "foreign": "outside/foreign.bin", "events": "events.bin", "taskport": "tools/taskport"}
+         "foreign": "outside/foreign.bin", "events": "events.bin", "taskport": "tools/taskport",
+         "tools": "tools", "children": "vault/children.err"}
 FIELDS = ("file", "arguments", "environment", "sync", "keystore", "clipboard", "registry")
 ENVIRONMENT = "PEPPER_STAND_MARKER"
 
@@ -151,9 +153,9 @@ class Child:
     An unreaped process keeps its PID, so a probe can never meet a stranger under it.
     """
 
-    def __init__(self, command, environment=None):
+    def __init__(self, command, errors, environment=None):
         self.process = subprocess.Popen(
-            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
             cwd=Path(__file__).resolve().parents[1], env={**os.environ, **(environment or {})})
         self.first, self.ready, self.ended = b"", threading.Event(), False
         self.reader = threading.Thread(target=self.read, daemon=True)
@@ -190,7 +192,9 @@ class Controller:
         self.undo, self.children, self.manifest = [], {}, {}
 
     def spawn(self, name, command, environment=None):
-        self.children[name] = Child(command, environment)
+        # A traceback may show an argument, so it goes to a file and not to the terminal.
+        with (self.root / PATHS["children"]).open("ab") as errors:
+            self.children[name] = Child(command, errors, environment)
         return self.children[name].report()
 
     def role(self, name, *arguments, environment=None):
@@ -243,7 +247,9 @@ class Controller:
             return {}
         if self.tools is None:
             return {"unavailable": "the signed macOS helpers were not supplied, see ci/macos-tools"}
-        shutil.copytree(self.tools, self.root / "tools")
+        copies = self.root / PATHS["tools"]
+        self.undo.append(lambda: copies.exists() and shutil.rmtree(copies))
+        shutil.copytree(self.tools, copies)
         if not native.developer_mode():
             return {"unavailable": "developer mode is off, macOS would ask a person"}
         marker = self.markers["arguments"]
@@ -303,12 +309,11 @@ class Controller:
     def fill_clipboard(self):
         if native is None:
             return {"unavailable": "Linux is not a target desktop"}
-        # Never displace what a person copied, and never read it to find out.
-        if not native.clipboard_set(self.markers["clipboard"], replace=common.disposable()):
-            return {"unavailable": "the clipboard holds other data, clear it and repeat"}
-        sequence = native.clipboard_sequence()
-        self.undo.append(lambda: native.clipboard_clear(sequence))
-        return {"sequence": sequence}
+        # Never displace what a person copied, and never read it to find out. The clean-up
+        # recognizes the stand's own write, so it is safe even if the write fails halfway.
+        self.undo.append(lambda: native.clipboard_clear(self.name))
+        return {"sequence": native.clipboard_put(self.markers["clipboard"], self.name,
+                                                 replace=common.disposable())}
 
     def fill_registry(self):
         if SYSTEM != "windows":
@@ -323,12 +328,14 @@ class Controller:
     def optional(self, fill):
         try:
             return fill()
-        except (OSError, subprocess.SubprocessError) as error:
+        except common.Unavailable as error:
+            return {"unavailable": str(error)}
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             return {"unavailable": f"{fill.__name__} failed: {type(error).__name__}"}
 
     def start(self):
         process = self.start_vault()
-        target = self.start_target()
+        target = self.optional(self.start_target)
         process["pid"] = target.get("target", process["pid"])
         manifest = {"paths": PATHS, "process": process, "owner": common.user_identity(),
                     "runner": common.runner(), "target": target,
@@ -416,12 +423,11 @@ class Controller:
     def stop(self):
         for name in (common.LABEL_NAME, common.HEARTBEAT):
             (self.root / name).unlink(missing_ok=True)
-        for child in self.children.values():
-            child.stop()
-        for action in reversed(self.undo):
+        # One failure must not keep the rest from being cleaned up.
+        for action in [child.stop for child in self.children.values()] + self.undo[::-1]:
             try:
                 action()
-            except (OSError, subprocess.SubprocessError) as error:
+            except Exception as error:
                 print(f"Cleanup failed: {type(error).__name__}", file=sys.stderr)
 
 
@@ -433,8 +439,17 @@ def control(root, private, tools=None, markers=None):
             json.dump(controller.markers, output)
     closed, number = threading.Event(), 0
 
+    def interrupt(number, frame):
+        raise KeyboardInterrupt
+    # A closed terminal or a plain kill must clean up as well.
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), interrupt)
+
     def wait():
-        sys.stdin.buffer.read()
+        # A buffered read would hold a lock that Python needs when it exits after a signal.
+        while os.read(0, 4096):
+            pass
         closed.set()
     try:
         controller.start()
@@ -449,6 +464,9 @@ def control(root, private, tools=None, markers=None):
     except KeyboardInterrupt:
         pass
     finally:
+        for name in ("SIGINT", "SIGTERM", "SIGHUP"):  # Finish the clean-up once it has begun.
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), signal.SIG_IGN)
         controller.stop()
 
 

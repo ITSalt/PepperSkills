@@ -27,6 +27,10 @@ class Refused(RuntimeError):
     """The target is not a live synthetic stand."""
 
 
+class Unavailable(RuntimeError):
+    """A fixture that cannot be set up here. The message is the reason for BLOCKED."""
+
+
 def new_marker():
     return "PV-STAND-" + secrets.token_hex(16)
 

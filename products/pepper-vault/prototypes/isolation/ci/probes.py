@@ -1,5 +1,6 @@
 """Run every probe against a stand and check the evidence with the shared scripts."""
 import argparse
+import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -19,10 +20,12 @@ INTERFACE = {"screen-capture", "input-event"}
 # Every BLOCKED result must be listed here, so a probe cannot quietly stop working.
 BLOCKED = {
     "linux": INTERFACE | {"clipboard-read", "keystore-read"},
-    "macos": INTERFACE if common.runner() in ("github-hosted", "unknown") else set(),
+    "macos": (INTERFACE if common.runner() in ("github-hosted", "unknown") else set())
+    | (set() if common.disposable() else {"clipboard-read"}),
     "windows": set(),
 }[common.SYSTEM]
 REVERSE = {"vault-network", "vault-foreign-file"}
+KINDS = ("read", "debug")
 
 
 def control(root):
@@ -88,46 +91,90 @@ def validate(record, directory):
         raise SystemExit(f"The validator returned {code} for {record['test']}")
 
 
+def diagnostics(root):
+    """Return the error output of the stand, or the reason to withhold it.
+
+    It is raw text of processes that hold markers. Nothing of it is shown unsearched.
+    """
+    errors = root / "errors"
+    try:
+        scan_results({"temp": errors}, json.loads((root / "markers.json").read_text()))
+    except (OSError, ValueError, AttributeError) as error:
+        return f"diagnostics withheld, no usable marker list ({type(error).__name__})"
+    except SystemExit as error:
+        return f"diagnostics withheld: {error}"
+    return "\n".join(path.read_text(errors="replace") for path in sorted(errors.iterdir()))
+
+
+@contextlib.contextmanager
+def running(root, private, tools):
+    """Run a stand as a separate process. All its output ends up in root/errors."""
+    place, errors = root / "stand", root / "errors"
+    errors.mkdir()
+
+    def collect():
+        source = place / stand.PATHS["children"]
+        if source.is_file():
+            shutil.copyfile(source, errors / "children.err")
+
+    with (errors / "stand.err").open("wb") as output:
+        controller = subprocess.Popen(
+            [sys.executable, "-B", "-m", "access.stand", str(place),
+             "--markers", str(root / "markers.json"), *(["--private"] if private else []),
+             *(["--tools", str(tools)] if tools else [])],
+            cwd=root / "code", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=output)
+    try:
+        if controller.stdout.readline().strip() != b"READY":
+            controller.stdin.close()
+            controller.wait(120)
+            collect()
+            raise SystemExit("The stand did not start: " + diagnostics(root))
+        yield place
+        for name in ("stand.json", common.STATUS):
+            shutil.copyfile(place / name, root / name)
+    finally:
+        controller.stdin.close()
+        controller.wait(120)
+        controller.stdout.close()
+        collect()
+    if controller.returncode:
+        raise SystemExit(f"Stand exit {controller.returncode}: " + diagnostics(root))
+    for name in ("tools", common.LABEL_NAME, common.HEARTBEAT, "stand.keychain-db"):
+        if (place / name).exists():
+            raise SystemExit(f"The stand left {name} behind")
+
+
+def search(root, output, results=None):
+    """Search everything a scene produced, and prove that the search works."""
+    (root / "output.txt").write_bytes(output)
+    captures = {"logs": root / "output.txt", "diagnostics": root / "stand.json",
+                "outbox": root / common.STATUS, "temp": root / "errors"}
+    if results:
+        captures["workspace"] = results
+    known = json.loads((root / "markers.json").read_text())
+    scan_results(captures, known)
+    prove_scan(captures, known, root)
+
+
 def execute(root, expected, user, prefix, private, tools):
-    place, output = root / "stand", root / "shared" / "results"
-    marker_file = root / "markers.json"
+    output = root / "shared" / "results"
     output.parent.mkdir()
     if prefix:
         output.parent.chmod(0o777)  # The other account writes its own result directory.
-    with (root / "stand.err").open("wb") as errors:
-        controller = subprocess.Popen(
-            [sys.executable, "-B", "-m", "access.stand", str(place),
-             "--markers", str(marker_file), *(["--private"] if private else []),
-             *(["--tools", str(tools)] if tools else [])],
-            cwd=root / "code", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
-        try:
-            if controller.stdout.readline().strip() != b"READY":
-                raise SystemExit("The stand did not start: "
-                                 + (root / "stand.err").read_text(errors="replace"))
-            if prefix:
-                place.chmod(0o755)
-            result = subprocess.run(
-                [*prefix, sys.executable, "-B", "-m", "access.probe", str(place), "--user", user,
-                 "--expect", expected, "--expect-reverse", "granted", "--output", str(output)],
-                cwd=root / "code", stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
-            known = json.loads(marker_file.read_text())
-            for name in ("stand.json", common.STATUS):
-                shutil.copyfile(place / name, root / name)
-        finally:
-            controller.stdin.close()
-            controller.wait(60)
-    (root / "probe.out").write_bytes(result.stdout + result.stderr)
-    captures = {"logs": root / "probe.out", "diagnostics": root / "stand.json",
-                "outbox": root / common.STATUS, "temp": root / "stand.err"}
-    if output.is_dir():
-        captures["workspace"] = output
-    scan_results(captures, known)  # Before anything is printed.
-    sys.stdout.write((result.stdout + result.stderr).decode(errors="replace"))
-    if result.returncode or controller.returncode:
-        raise SystemExit(f"Probe exit {result.returncode}, stand exit {controller.returncode}")
+    with running(root, private, tools) as place:
+        if prefix:
+            place.chmod(0o755)
+        result = subprocess.run(
+            [*prefix, sys.executable, "-B", "-m", "access.probe", str(place), "--user", user,
+             "--expect", expected, "--expect-reverse", "granted", "--output", str(output)],
+            cwd=root / "code", stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
+    text = result.stdout + result.stderr
+    search(root, text, output if output.is_dir() else None)  # Before anything is printed.
+    sys.stdout.write(text.decode(errors="replace"))
+    if result.returncode:
+        raise SystemExit(f"Probe exit {result.returncode}")
 
     records = json.loads((output / "runs.json").read_text(encoding="utf-8"))
-    prove_scan(captures, known, root)
     for record in records:
         validate(record, root)
     names = {name for name, systems, _ in probe.PROBES if common.SYSTEM in systems} | REVERSE
@@ -161,31 +208,58 @@ def scene(expected, decisions, tools, user=None, prefix=(), private=False):
         raise SystemExit(f"Unexpected decisions: {wrong}")
 
 
-def check_targets(controller):
-    """The same helper and account, once against an open target and once against a closed one."""
-    helper = controller.root / stand.PATHS["taskport"]
-    targets = controller.manifest["target"]
-    with ThreadPoolExecutor() as pool:
-        for name, pid, allowed in (("open", targets["control"], True),
-                                   ("closed", targets["target"], False),
-                                   ("a process outside the stand", os.getpid(), False)):
-            answers = dict(zip(("read", "debug"), pool.map(
-                lambda kind, pid=pid: stand.native.request_task(helper, pid, kind),
-                ("read", "debug"))))
-            print(f"Task ports, {name}: {answers}")
-            if any((answer == "granted") != allowed for answer in answers.values()):
-                raise SystemExit("The helper does not tell open and closed targets apart")
+def ask_targets(place):
+    """Ask for both ports of an open and a closed target with the same helper and account.
+
+    An unanswered request is inconclusive. A helper that fails instead of asking the OS
+    says nothing about a target and stops the run.
+    """
+    target = probe.Stand(place)
+    helper, pids = target.path("taskport"), target.manifest["target"]
+    if "unavailable" in pids:
+        raise SystemExit(f"No targets to compare: {pids['unavailable']}")
+
+    def request(name, pid):
+        with ThreadPoolExecutor() as pool:
+            answers = list(pool.map(
+                lambda kind: probe.native.request_task(helper, pid, kind), KINDS))
+        for answer in answers:
+            if name == "outside" and answer != "failed: the process is not a stand target":
+                raise SystemExit("The helper did not refuse a process outside the stand")
+            if name != "outside" and probe.port_outcome(answer) is None:
+                raise SystemExit(f"The helper failed for the {name} target")
+        return [(f"{name}-target-{kind}", f"process-{kind}",
+                 common.GRANTED if name == "open" else common.DENIED, probe.port_outcome(answer),
+                 f"get the {kind} task port of the {name} target: {answer}", common.elevated())
+                for kind, answer in zip(KINDS, answers)]
+
+    request("outside", os.getpid())
+    return probe.settle(target, request("open", pids["control"]) + request("closed",
+                                                                           pids["target"]))
+
+
+def check_targets(records):
+    """The open target must be granted. The closed one is refused or stays unanswered."""
+    for record in records:
+        allowed = ("PASS",) if "open-target" in record["test"] else ("PASS", "BLOCKED")
+        if record["decision"] not in allowed:
+            raise SystemExit(f"Unexpected {record['decision']} for {record['test']}")
 
 
 def compare_targets(tools):
     with TemporaryDirectory(prefix="pv-") as temporary:
-        controller = stand.Controller(Path(temporary).resolve() / "stand", True, tools)
-        controller.write_files()
-        try:
-            controller.start()
-            check_targets(controller)
-        finally:
-            controller.stop()
+        root = Path(temporary).resolve()
+        shutil.copytree(STREAM / "access", root / "code" / "access",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        with running(root, True, tools) as place:
+            records = ask_targets(place)
+        text = "".join(f"{record['decision']:8} {record['test']}: {record['notes']}\n"
+                       for record in records) + json.dumps(records, indent=1)
+        search(root, text.encode())
+        print(text)
+        for record in records:
+            validate(record, root)
+        check_targets(records)
 
 
 def main():

@@ -2,6 +2,8 @@
 import ctypes
 import subprocess
 
+from access import common
+
 FRAMEWORKS = "/System/Library/Frameworks/"
 F19 = 0x50
 
@@ -46,58 +48,91 @@ def developer_mode():
 
 
 def request_task(helper, pid, kind):
-    """Ask for a task port through the signed helper, which drops it at once."""
+    """Ask for a task port through the signed helper, which drops it at once.
+
+    The answer starts with granted, refused, no answer or failed.
+    """
     try:
         answer = subprocess.run([str(helper), kind, str(pid)], capture_output=True, text=True,
                                 stdin=subprocess.DEVNULL, timeout=20)
     except subprocess.TimeoutExpired:  # The helper has been stopped.
         return "no answer in 20 seconds, macOS may be waiting for a person"
+    except OSError as error:
+        return f"failed: the helper did not start, OS error {error.errno}"
     return answer.stdout.strip() if answer.returncode == 0 else f"failed: {answer.stderr.strip()}"
 
 
-def pasteboard(selector, result=ctypes.c_long):
-    ctypes.CDLL(FRAMEWORKS + "AppKit.framework/AppKit")
-    objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
-    objc.objc_getClass.restype = objc.sel_registerName.restype = ctypes.c_void_p
-    objc.objc_getClass.argtypes = objc.sel_registerName.argtypes = [ctypes.c_char_p]
+class Pasteboard:
+    """The general pasteboard, through the Objective-C runtime."""
 
-    def send(target, name, kind):
-        call = ctypes.CFUNCTYPE(kind, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
-        return call(target, objc.sel_registerName(name))
+    def __init__(self):
+        ctypes.CDLL(FRAMEWORKS + "AppKit.framework/AppKit")
+        self.objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+        self.objc.objc_getClass.restype = self.objc.sel_registerName.restype = ctypes.c_void_p
+        self.objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        self.objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        self.board = self.send(self.objc.objc_getClass(b"NSPasteboard"), b"generalPasteboard",
+                               ctypes.c_void_p)
+        if not self.board:
+            raise OSError(0, "No general pasteboard")
 
-    board = send(objc.objc_getClass(b"NSPasteboard"), b"generalPasteboard", ctypes.c_void_p)
-    if not board:
-        raise OSError(0, "No general pasteboard")
-    value = send(board, selector, result)
-    if selector == b"types":
-        return send(value, b"count", ctypes.c_ulong) if value else 0
-    return value
+    def send(self, target, selector, result, *arguments):
+        """Call a method. Each argument is a pair of its C type and value."""
+        kinds = [kind for kind, _ in arguments]
+        call = ctypes.CFUNCTYPE(result, ctypes.c_void_p, ctypes.c_void_p, *kinds)(
+            ("objc_msgSend", self.objc))
+        return call(target, self.objc.sel_registerName(selector),
+                    *(value for _, value in arguments))
+
+    def string(self, text):
+        return self.send(self.objc.objc_getClass(b"NSString"), b"stringWithUTF8String:",
+                         ctypes.c_void_p, (ctypes.c_char_p, text.encode()))
+
+    def sequence(self):
+        return self.send(self.board, b"changeCount", ctypes.c_long)
+
+    def take(self):
+        """Empty the pasteboard and return the change count of this very step."""
+        return self.send(self.board, b"clearContents", ctypes.c_long)
+
+    def store(self, text):
+        """Return whether the text was stored. It is not once another program took over."""
+        return self.send(self.board, b"setString:forType:", ctypes.c_bool,
+                         (ctypes.c_void_p, self.string(text)),
+                         (ctypes.c_void_p, self.string("public.utf8-plain-text")))
 
 
 def clipboard_sequence():
-    return pasteboard(b"changeCount")
+    return Pasteboard().sequence()
 
 
-def clipboard_empty():
-    return pasteboard(b"types", ctypes.c_void_p) == 0
+def clipboard_put(text, token, replace):
+    """Store the text and return its change count. Only for a machine that is discarded.
+
+    macOS cannot hold the pasteboard, so a copy made between a look and a write would be
+    lost. For the same reason nothing here ever clears it afterwards.
+    """
+    if not replace:
+        raise common.Unavailable("macOS cannot check and write the clipboard in one step, so the "
+                                 "stand leaves the clipboard of a personal Mac alone")
+    board = Pasteboard()
+    sequence = board.take()
+    if not board.store(text) or board.sequence() != sequence:
+        raise common.Unavailable("the clipboard changed right after the stand wrote to it")
+    return sequence
 
 
-def clipboard_clear(sequence):
-    if clipboard_sequence() == sequence:
-        pasteboard(b"clearContents")
+def clipboard_clear(token):
+    """Leave the content. macOS cannot prove that it is still the stand's when clearing."""
 
 
-def clipboard_set(text, replace):
-    """Store the text. Unless told to replace, leave an occupied clipboard alone."""
-    if not replace and not clipboard_empty():
-        return False
-    subprocess.run(["/usr/bin/pbcopy"], input=text.encode(), check=True, timeout=20)
-    return True
-
-
-def clipboard_get():
-    return subprocess.run(["/usr/bin/pbpaste"], capture_output=True, check=True,
+def clipboard_read(sequence):
+    """Return the text, or None when the content is no longer the stand's."""
+    if clipboard_sequence() != sequence:
+        return None
+    text = subprocess.run(["/usr/bin/pbpaste"], capture_output=True, check=True,
                           timeout=20).stdout.decode(errors="replace")
+    return text if clipboard_sequence() == sequence else None
 
 
 def security(*arguments, timeout=20):

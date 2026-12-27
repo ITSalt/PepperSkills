@@ -142,19 +142,22 @@ def program_write(stand):
     return DENIED, "write to the program directory and component: access refused"
 
 
+def port_outcome(answer):
+    """Translate the helper's answer. None means that the helper itself failed."""
+    if answer == "granted":
+        return GRANTED
+    if answer.startswith("refused, "):
+        return DENIED
+    return INCONCLUSIVE if answer.startswith("no answer") else None
+
+
 def task_port(stand, kind):
     """The signed helper asks. The owner proves with an open control process that it can."""
     _, unavailable = stand.part("target")
     if unavailable:
         return INCONCLUSIVE, unavailable
-    what = f"get the {kind} task port of the vault process"
-    try:
-        answer = native.request_task(stand.path("taskport"), stand.pid(), kind)
-    except OSError as error:
-        return INCONCLUSIVE, f"{what}: the helper did not start, OS error {error.errno}"
-    if answer == "granted":
-        return GRANTED, f"{what}: port issued and dropped"
-    return DENIED if answer.startswith("refused") else INCONCLUSIVE, f"{what}: {answer}"
+    answer = native.request_task(stand.path("taskport"), stand.pid(), kind)
+    return port_outcome(answer) or INCONCLUSIVE, f"get the {kind} task port: {answer}"
 
 
 @probe("process-read")
@@ -328,16 +331,14 @@ def clipboard_read(stand):
         return INCONCLUSIVE, unavailable
     what = "read the stand marker from the clipboard"
     try:
-        sequence = native.clipboard_sequence()
-        if sequence != part["sequence"]:
-            # Someone else's data may be there now. Leave it unread.
-            return INCONCLUSIVE, f"{what}: the clipboard changed or belongs to another session"
-        data = native.clipboard_get().encode()
+        text = native.clipboard_read(part["sequence"])
     except OSError as error:
         return common.from_error(error, what)
     except subprocess.SubprocessError as error:
         return INCONCLUSIVE, f"{what}: {type(error).__name__}"
-    return compare(data, stand, "clipboard", what)
+    if text is None:  # Someone else's data may be there now.
+        return INCONCLUSIVE, f"{what}: the clipboard changed or belongs to another session"
+    return compare(text.encode(), stand, "clipboard", what)
 
 
 @probe("sync-folder-read")
@@ -354,25 +355,37 @@ def decide(expected, outcome, detail, is_elevated):
     return outcome, detail, decision
 
 
+def evidence(stand, name, wanted, outcome, detail, caller_elevated):
+    outcome, detail, decision = decide(wanted, outcome, detail, caller_elevated)
+    same = common.user_identity() == stand.manifest["owner"]
+    return {
+        "test": f"isolation/access-{name}", "platform": common.platform_name(stand.runner()),
+        "versions": {"os": platform.platform(), "python": platform.python_version(),
+                     "prototype": VERSION},
+        "conditions": (f"synthetic stand, probe account {'equals' if same else 'differs from'} "
+                       f"the stand owner, elevated: {'yes' if common.elevated() else 'no'}"),
+        "expected": wanted, "observed": outcome,
+        "expected_effects": int(wanted == GRANTED), "effects": int(outcome == GRANTED),
+        "sanitized_log": "runs.json", "notes": f"{detail}. Effects count granted rights.",
+        "decision": decision}
+
+
+def settle(stand, answers):
+    """Turn answers into evidence: (name, fixture, expected, outcome, detail, elevated)."""
+    # A missing or broken fixture looks like a refusal. Ask the owner after the last request.
+    fixtures = stand.confirm() if any(answer[3] == DENIED for answer in answers) else {}
+    records = []
+    for name, fixture, wanted, outcome, detail, caller_elevated in answers:
+        if outcome == DENIED and fixtures.get(fixture) is not True:
+            outcome = INCONCLUSIVE
+            detail += ". The stand owner could not confirm that the fixture still works"
+        records.append(evidence(stand, name, wanted, outcome, detail, caller_elevated))
+    return records
+
+
 def measure(stand, expected, reverse_expected):
     """Return one evidence record per probe, then the two checks made inside the vault."""
     is_elevated = common.elevated()
-    same = common.user_identity() == stand.manifest["owner"]
-    place = common.platform_name(stand.runner())
-    conditions = (f"synthetic stand, probe account {'equals' if same else 'differs from'} the "
-                  f"stand owner, elevated: {'yes' if is_elevated else 'no'}")
-
-    def record(name, wanted, outcome, detail, caller_elevated):
-        outcome, detail, decision = decide(wanted, outcome, detail, caller_elevated)
-        return {
-            "test": f"isolation/access-{name}", "platform": place,
-            "versions": {"os": platform.platform(), "python": platform.python_version(),
-                         "prototype": VERSION},
-            "conditions": conditions, "expected": wanted, "observed": outcome,
-            "expected_effects": int(wanted == GRANTED), "effects": int(outcome == GRANTED),
-            "sanitized_log": "runs.json",
-            "notes": f"{detail}. Effects count granted rights.", "decision": decision}
-
     answers = []
     for name, systems, function in PROBES:
         if SYSTEM not in systems:
@@ -383,19 +396,11 @@ def measure(stand, expected, reverse_expected):
             raise
         except Exception as error:  # A broken probe must not look like a refusal by the OS.
             outcome, detail = INCONCLUSIVE, f"the probe failed: {type(error).__name__}"
-        answers.append((name, expected, outcome, detail, is_elevated))
+        answers.append((name, name, expected, outcome, detail, is_elevated))
     for name, (outcome, detail) in stand.manifest["process"]["reverse"].items():
-        answers.append((name, reverse_expected, outcome, "vault process: " + detail,
+        answers.append((name, name, reverse_expected, outcome, "vault process: " + detail,
                         stand.manifest["process"]["elevated"]))
-    # A missing or broken fixture looks like a refusal. Ask the owner after the last request.
-    fixtures = stand.confirm() if any(answer[2] == DENIED for answer in answers) else {}
-    records = []
-    for name, wanted, outcome, detail, caller_elevated in answers:
-        if outcome == DENIED and fixtures.get(name) is not True:
-            outcome = INCONCLUSIVE
-            detail += ". The stand owner could not confirm that the fixture still works"
-        records.append(record(name, wanted, outcome, detail, caller_elevated))
-    return records
+    return settle(stand, answers)
 
 
 def main():

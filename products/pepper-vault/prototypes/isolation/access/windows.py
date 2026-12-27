@@ -1,7 +1,10 @@
 """Win32 calls for the stand and the probes. Every handle is closed at once."""
+import contextlib
 import ctypes
 from ctypes import wintypes as w
 import time
+
+from access import clipboard
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -59,6 +62,8 @@ for spec in (
     (kernel32, "GlobalAlloc", P, w.UINT, ctypes.c_size_t),
     (kernel32, "GlobalLock", P, P),
     (kernel32, "GlobalUnlock", w.BOOL, P),
+    (kernel32, "GlobalFree", P, P),
+    (kernel32, "GlobalSize", ctypes.c_size_t, P),
     (kernel32, "CreateNamedPipeW", P, w.LPCWSTR, w.DWORD, w.DWORD, w.DWORD, w.DWORD, w.DWORD,
      w.DWORD, P),
     (kernel32, "ConnectNamedPipe", w.BOOL, P, P),
@@ -84,6 +89,8 @@ for spec in (
     (user32, "GetClipboardSequenceNumber", w.DWORD),
     (user32, "SetClipboardData", P, w.UINT, P),
     (user32, "GetClipboardData", P, w.UINT),
+    (user32, "IsClipboardFormatAvailable", w.BOOL, w.UINT),
+    (user32, "RegisterClipboardFormatW", w.UINT, w.LPCWSTR),
     (user32, "RegisterClassW", w.ATOM, P),
     (user32, "CreateWindowExW", P, w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD, ctypes.c_int,
      ctypes.c_int, ctypes.c_int, ctypes.c_int, P, P, P, P),
@@ -223,59 +230,81 @@ def credential_delete(target):
     advapi32.CredDeleteW(target, 1, 0)
 
 
-def clipboard_sequence():
-    return user32.GetClipboardSequenceNumber()
-
-
 class ClipboardBusy(OSError):
     """Another program holds the clipboard open. The system reports it as access denied."""
 
 
-def with_clipboard(action):
-    for _ in range(20):
-        if user32.OpenClipboard(None):
-            break
-        time.sleep(0.1)
-    else:
-        raise ClipboardBusy(16, "The clipboard cannot be opened")
-    try:
-        return action()
-    finally:
-        user32.CloseClipboard()
+class Clipboard:
+    """The primitives behind access.clipboard."""
 
+    def __init__(self):
+        self.kinds = {"text": 13, "token": user32.RegisterClipboardFormatW("PepperVaultStand")}
 
-def clipboard_clear(sequence):
-    with_clipboard(lambda: clipboard_sequence() == sequence and user32.EmptyClipboard())
+    @staticmethod
+    @contextlib.contextmanager
+    def held():
+        for _ in range(20):
+            if user32.OpenClipboard(None):
+                break
+            time.sleep(0.1)
+        else:
+            raise ClipboardBusy(16, "The clipboard cannot be opened")
+        try:
+            yield
+        finally:
+            user32.CloseClipboard()
 
+    @staticmethod
+    def sequence():
+        return user32.GetClipboardSequenceNumber()
 
-def clipboard_set(text, replace):
-    """Store the text. Unless told to replace, leave an occupied clipboard alone."""
-    data = (text + "\0").encode("utf-16-le")
-    memory = kernel32.GlobalAlloc(2, len(data))
-    ctypes.memmove(kernel32.GlobalLock(memory), data, len(data))
-    kernel32.GlobalUnlock(memory)
+    @staticmethod
+    def formats():
+        return user32.CountClipboardFormats()
 
-    def store():
-        # Checked while the clipboard is held open, so no copy can slip in between.
-        if not replace and user32.CountClipboardFormats():
-            return False
-        user32.EmptyClipboard()
-        if not user32.SetClipboardData(13, memory):  # The system now owns the memory.
+    @staticmethod
+    def empty():
+        if not user32.EmptyClipboard():
             raise failure()
-        return True
-    return with_clipboard(store)
 
+    def store(self, kind, data):
+        memory = kernel32.GlobalAlloc(2, len(data))
+        ctypes.memmove(kernel32.GlobalLock(memory), data, len(data))
+        kernel32.GlobalUnlock(memory)
+        if not user32.SetClipboardData(self.kinds[kind], memory):
+            error = failure()
+            kernel32.GlobalFree(memory)  # On success the system owns the memory.
+            raise error
 
-def clipboard_get():
-    def load():
-        memory = user32.GetClipboardData(13)
+    def load(self, kind):
+        if not user32.IsClipboardFormatAvailable(self.kinds[kind]):
+            return None
+        memory = user32.GetClipboardData(self.kinds[kind])
         if not memory:
             raise failure()
         try:
-            return ctypes.wstring_at(kernel32.GlobalLock(memory))
+            data = ctypes.string_at(kernel32.GlobalLock(memory), kernel32.GlobalSize(memory))
         finally:
             kernel32.GlobalUnlock(memory)
-    return with_clipboard(load)
+        # The allocation may be larger than the data that was stored.
+        return data if kind == "text" else data.rstrip(b"\0")
+
+
+def clipboard_sequence():
+    return Clipboard.sequence()
+
+
+def clipboard_put(text, token, replace):
+    return clipboard.put(Clipboard(), text, token, replace)
+
+
+def clipboard_clear(token):
+    clipboard.clear(Clipboard(), token)
+
+
+def clipboard_read(sequence):
+    text = clipboard.read(Clipboard(), sequence)
+    return text if text is None else text.split("\0")[0]
 
 
 def pipe_create(name):

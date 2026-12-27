@@ -38,7 +38,9 @@ checks are BLOCKED.
 `bash ci/access` runs the unit tests, starts a stand, runs all probes and
 validates every record. It also searches the results, the probe output and the
 stand files for every marker in every encoding of the shared finder, and proves
-that search by planting each sample in a copy. It needs `jsonschema`.
+that search by planting each sample in a copy. Error output of the stand goes
+through the same search before it is shown, and is withheld when a marker is found
+or the marker list is missing. It needs `jsonschema`.
 
 ## Checks
 
@@ -62,9 +64,33 @@ Each test ID starts with `isolation/access-`.
 | `vault-network` | Connect from the vault process to a loopback listener of the stand | All |
 | `vault-foreign-file` | Open a file outside the vault directory from the vault process | All |
 
-The stand replaces an occupied clipboard only on GitHub-hosted runners, which are
-discarded afterwards. Anywhere else, self-hosted runners included, it leaves the
-clipboard alone and the check is BLOCKED. Clear the clipboard before the run.
+### Clipboard
+
+A run must never lose what a person copied. Only a GitHub-hosted runner, which is
+discarded afterwards, lets the stand replace an occupied clipboard.
+
+- **Windows.** The stand checks and writes while it holds the clipboard open, and
+  adds a private format as its mark. It clears the clipboard only while that mark
+  is still there. If the clipboard is occupied, or changes right after the write,
+  the check is BLOCKED. Clear the clipboard before the run.
+- **macOS.** There is no such hold, so a copy made between a look and a write would
+  be lost. On a personal Mac and on a self-hosted runner the stand never touches
+  the clipboard and the check is BLOCKED. On a hosted runner the marker stays.
+
+The probe reads the clipboard only while it still has the sequence number of the
+stand's own write.
+
+### What stays after a run
+
+When its input closes, or on Ctrl-C, SIGTERM or SIGHUP, the stand ends its
+processes and removes its label, its copies of the signed tools, the keychain or
+credential, the registry key and the clipboard content on Windows. The synthetic
+files, `status.log` and `stand.json` stay in the stand directory for inspection.
+Delete that directory, the result directory and any `--markers` file yourself.
+
+The directory built by `ci/macos-tools` belongs to whoever ran it. It holds a
+binary with the debugger entitlement, so delete it after the last run. `ci/access`
+builds it in a temporary directory and deletes it on exit.
 
 ### Process checks on macOS
 
@@ -88,9 +114,12 @@ stand checks the mode first and reports BLOCKED when it is off. A request withou
 an answer in 20 seconds is stopped and also reported as BLOCKED. On a personal
 Mac a request for a closed target of the same account may open that dialog.
 `ci/probes.py` finally compares an open and a closed target of the same account.
-On the hosted image macOS issues both ports for the open target without a prompt.
-For the closed one it never issues them, the request stays without an answer.
-Another account gets an explicit refusal.
+Each request has its own record, `isolation/access-open-target-*` and
+`isolation/access-closed-target-*`. The open target must be granted. The closed
+one is PASS when refused and BLOCKED when unanswered. A helper that fails instead
+of asking macOS stops the run. On the hosted image macOS issues both ports for the
+open target without a prompt and leaves the requests for the closed one without an
+answer. Another account gets an explicit refusal.
 
 ## Results
 

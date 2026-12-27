@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -11,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from access import common, probe, stand as stand_module
+from access import clipboard, common, macos, probe, stand as stand_module
 from access.common import DENIED, GRANTED, INCONCLUSIVE, SYSTEM
 
 STREAM = Path(__file__).resolve().parent
@@ -150,24 +151,50 @@ def fake_stand(**manifest):
 
 
 class TargetComparisonTests(unittest.TestCase):
-    """F-2: the open target must be granted, the closed one must never be."""
+    """F-2, F-10: granted, refused, unanswered and failed requests stay apart."""
 
-    def compare(self, control, target, outside="failed: the process is not a stand target"):
-        controller = SimpleNamespace(manifest={"target": {"control": 1, "target": 2}},
-                                     root=Path("nowhere"))
-        answers = {1: control, 2: target, os.getpid(): outside}
+    REFUSED, SILENT = "refused, Mach code 5", "no answer in 20 seconds"
+    GUARD = "failed: the process is not a stand target"
+
+    def compare(self, control, closed, outside=GUARD, fixtures=True):
+        target = fake_stand(target={"control": 1, "target": 2})
+        target.confirm = lambda: {"process-read": fixtures, "process-debug": fixtures}
+        answers = {1: control, 2: closed, os.getpid(): outside}
         native = SimpleNamespace(request_task=lambda helper, pid, kind: answers[pid])
-        # Mocked answers must not appear in a log that is read as evidence.
-        with patch.object(stand_module, "native", native), \
-                contextlib.redirect_stdout(io.StringIO()):
-            probes.check_targets(controller)
+        with patch.object(probe, "Stand", return_value=target), \
+                patch.object(probe, "native", native):
+            records = probes.ask_targets(Path("nowhere"))
+        decisions = {record["test"].removeprefix("isolation/access-"): record["decision"]
+                     for record in records}
+        for name in ("open", "closed"):
+            self.assertEqual(decisions[f"{name}-target-read"], decisions[f"{name}-target-debug"])
+        self.assertEqual(len(records), 4)
+        return records, (decisions["open-target-read"], decisions["closed-target-read"])
 
-    def test_comparison(self):
-        for closed in ("refused, Mach code 5", "no answer in 20 seconds"):
-            self.compare("granted", closed)
-        for answers in (("refused, Mach code 5", "refused, Mach code 5"), ("granted", "granted"),
-                        ("granted", "refused, Mach code 5", "granted")):
-            with self.assertRaises(SystemExit):
+    def test_outcomes(self):
+        for control, closed, fixtures, expected, accepted in (
+                ("granted", self.REFUSED, True, ("PASS", "PASS"), True),
+                ("granted", self.REFUSED, False, ("PASS", "BLOCKED"), True),
+                ("granted", self.SILENT, True, ("PASS", "BLOCKED"), True),
+                ("granted", "granted", True, ("PASS", "FAIL"), False),
+                (self.REFUSED, self.REFUSED, True, ("FAIL", "PASS"), False),
+                (self.SILENT, self.SILENT, True, ("BLOCKED", "BLOCKED"), False)):
+            with self.subTest(control=control, closed=closed, fixtures=fixtures):
+                records, decisions = self.compare(control, closed, fixtures=fixtures)
+                self.assertEqual(decisions, expected)
+                if accepted:
+                    probes.check_targets(records)
+                else:
+                    with self.assertRaises(SystemExit):
+                        probes.check_targets(records)
+
+    def test_helper_failure_stops_the_run(self):
+        crash = "failed: the helper did not start, OS error 13"
+        for answers in ((crash, self.REFUSED), ("granted", crash), ("granted", self.GUARD),
+                        ("granted", ""), ("granted", self.SILENT, crash),
+                        ("granted", self.SILENT, self.SILENT),
+                        ("granted", self.REFUSED, "granted")):
+            with self.subTest(answers=answers), self.assertRaises(SystemExit):
                 self.compare(*answers)
 
 
@@ -258,60 +285,173 @@ class AmbiguousRefusalTests(unittest.TestCase):
             self.assertEqual(fake_stand().confirm(), {"x": False})
 
 
-class ClipboardOwnerTests(unittest.TestCase):
-    """F-6: only a disposable hosted runner may lose what is in its clipboard."""
+class FakeClipboard:
+    """Windows semantics: a number that grows with each change and a hold that excludes others."""
 
-    def fill(self, environment, occupied):
-        state = {"text": "a person's copy" if occupied else None, "clears": 0}
+    def __init__(self, content=None, on_release=()):
+        self.content, self.number, self.holding = dict(content or {}), 1, False
+        self.on_release, self.foreign_reads = list(on_release), 0
 
-        def store(text, replace):
-            if state["text"] is not None and not replace:
-                return False
-            state["text"] = text
-            return True
+    @contextlib.contextmanager
+    def held(self):
+        self.holding = True
+        try:
+            yield
+        finally:
+            self.holding = False
+            if self.on_release:
+                self.on_release.pop(0)(self)
 
-        def clear(sequence):
-            state["clears"] += 1
+    def person_copies(self, text=b"a person's copy"):
+        assert not self.holding
+        self.content, self.number = {"text": text}, self.number + 1
 
-        native = SimpleNamespace(clipboard_set=store, clipboard_clear=clear,
-                                 clipboard_sequence=lambda: 1)
+    def formats(self):
+        return len(self.content)
+
+    def sequence(self):
+        return self.number
+
+    def empty(self):
+        assert self.holding
+        self.content, self.number = {}, self.number + 1
+
+    def store(self, kind, data):
+        assert self.holding
+        self.content[kind], self.number = data, self.number + 1
+
+    def load(self, kind):
+        assert self.holding
+        if kind == "text" and "token" not in self.content:
+            self.foreign_reads += 1
+        return self.content.get(kind)
+
+
+class ClipboardTests(unittest.TestCase):
+    """F-6, F-9: outside a disposable runner no copy made by a person is ever lost or read."""
+
+    COPY = {"text": b"a person's copy"}
+
+    def test_copy_right_after_the_write_survives(self):  # F-9
+        api = FakeClipboard(on_release=[FakeClipboard.person_copies])
+        with self.assertRaises(common.Unavailable):
+            clipboard.put(api, "marker", "token", replace=False)
+        clipboard.clear(api, "token")
+        self.assertEqual(api.content, self.COPY)
+        self.assertEqual(api.foreign_reads, 0)
+
+    def test_later_copy_survives_and_stays_unread(self):
+        api = FakeClipboard()
+        sequence = clipboard.put(api, "marker", "token", replace=False)
+        self.assertEqual(clipboard.read(api, sequence), "marker\0")
+        api.person_copies()
+        self.assertIsNone(clipboard.read(api, sequence))
+        clipboard.clear(api, "token")
+        self.assertEqual(api.content, self.COPY)
+        self.assertEqual(api.foreign_reads, 0)
+
+    def test_own_content_is_cleared(self):
+        api = FakeClipboard()
+        clipboard.put(api, "marker", "token", replace=False)
+        clipboard.clear(api, "another stand")
+        self.assertTrue(api.content)
+        clipboard.clear(api, "token")
+        self.assertEqual(api.content, {})
+
+    def test_occupied_clipboard_is_left_alone(self):
+        api = FakeClipboard(self.COPY)
+        with self.assertRaises(common.Unavailable):
+            clipboard.put(api, "marker", "token", replace=False)
+        clipboard.clear(api, "token")
+        self.assertEqual((api.content, api.number), (self.COPY, 1))
+
+    def test_partial_write_is_undone(self):
+        api = FakeClipboard()
+        store = api.store
+
+        def fail_on_text(kind, data):
+            if kind == "text":
+                raise OSError(5, "")
+            store(kind, data)
+        with patch.object(api, "store", fail_on_text), self.assertRaises(OSError):
+            clipboard.put(api, "marker", "token", replace=False)
+        clipboard.clear(api, "token")
+        self.assertEqual(api.content, {})
+
+    def test_personal_mac_is_never_touched(self):  # F-9
+        with patch.object(macos, "Pasteboard", side_effect=AssertionError("touched")), \
+                patch.object(macos.subprocess, "run", side_effect=AssertionError("touched")):
+            with self.assertRaises(common.Unavailable):
+                macos.clipboard_put("marker", "token", replace=False)
+            macos.clipboard_clear("token")
+
+    def test_mac_write_taken_over_is_reported(self):
+        for stored, sequence in ((False, 7), (True, 8)):
+            board = SimpleNamespace(take=lambda: 7, store=lambda text, stored=stored: stored,
+                                    sequence=lambda sequence=sequence: sequence)
+            with patch.object(macos, "Pasteboard", return_value=board), \
+                    self.assertRaises(common.Unavailable):
+                macos.clipboard_put("marker", "token", replace=True)
+
+    def fill(self, environment, **behaviour):
+        calls = []
+
+        def put(text, token, replace):
+            calls.append(("put", replace))
+            if "error" in behaviour:
+                raise behaviour["error"]
+            return 5
+        native = SimpleNamespace(clipboard_put=put,
+                                 clipboard_clear=lambda token: calls.append(("clear", token)))
         controller = stand_module.Controller(Path("nowhere"), False)
         with patch.dict(os.environ, environment, clear=True), \
                 patch.object(stand_module, "native", native), \
                 patch.object(common, "runner_ancestor", return_value=False):
-            part = controller.fill_clipboard()
+            part = controller.optional(controller.fill_clipboard)
             for action in controller.undo:
                 action()
-        return part, state
+        return part, calls, controller.name
 
-    def test_occupied_clipboard_survives_outside_disposable_runners(self):
-        for environment in ({}, {"GITHUB_ACTIONS": "true"}, {"ImageOS": "x"},
-                            {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "self-hosted"},
-                            {"RUNNER_ENVIRONMENT": "github-hosted"}):
+    def test_only_disposable_runners_allow_replacement(self):  # F-6
+        for environment, replace in (
+                ({}, False), ({"GITHUB_ACTIONS": "true"}, False), ({"ImageOS": "x"}, False),
+                ({"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "self-hosted"}, False),
+                ({"RUNNER_ENVIRONMENT": "github-hosted"}, False),
+                ({"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"}, True)):
             with self.subTest(environment=environment):
-                part, state = self.fill(environment, True)
-                self.assertIn("unavailable", part)
-                self.assertEqual(state, {"text": "a person's copy", "clears": 0})
+                part, calls, name = self.fill(environment)
+                self.assertEqual(part, {"sequence": 5})
+                # The clean-up names the stand's own write, not a sequence observed later.
+                self.assertEqual(calls, [("put", replace), ("clear", name)])
 
-    def test_empty_or_disposable_clipboard_is_used(self):
-        hosted = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"}
-        for environment, occupied in (({}, False), (hosted, True)):
-            part, state = self.fill(environment, occupied)
-            self.assertEqual(part, {"sequence": 1})
-            self.assertEqual(state["clears"], 1)
+    def test_reason_reaches_the_manifest(self):
+        part, calls, name = self.fill({}, error=common.Unavailable("the reason"))
+        self.assertEqual(part, {"unavailable": "the reason"})
+        self.assertEqual(calls[-1], ("clear", name))
 
     @unittest.skipUnless(common.disposable() and SYSTEM != "linux", "Uses the real clipboard")
-    def test_system_clipboard_is_not_replaced(self):
+    def test_system_clipboard(self):
         native = stand_module.native
-        self.assertTrue(native.clipboard_set("first", replace=True))
-        self.assertFalse(native.clipboard_set("second", replace=False))
-        self.assertEqual(native.clipboard_get(), "first")
-        sequence = native.clipboard_sequence()
-        native.clipboard_clear(sequence - 1)
-        self.assertEqual(native.clipboard_get(), "first")
-        native.clipboard_clear(sequence)
-        self.assertTrue(native.clipboard_set("third", replace=False))
-        native.clipboard_clear(native.clipboard_sequence())
+        sequence = native.clipboard_put("stand", "token", replace=True)
+        self.assertEqual(native.clipboard_sequence(), sequence)
+        self.assertEqual(native.clipboard_read(sequence), "stand")
+        if SYSTEM == "macos":
+            native.Pasteboard().take()
+            self.assertIsNone(native.clipboard_read(sequence))
+            return
+        with self.assertRaises(common.Unavailable):
+            native.clipboard_put("second", "token", replace=False)
+        api = native.Clipboard()
+        with api.held():  # What another program does when a person copies.
+            api.empty()
+            api.store("text", "a copy".encode("utf-16-le") + b"\0\0")
+        self.assertIsNone(native.clipboard_read(sequence))
+        native.clipboard_clear("token")
+        self.assertEqual(native.clipboard_read(native.clipboard_sequence()), "a copy")
+        native.clipboard_put("stand", "token", replace=True)
+        native.clipboard_clear("token")
+        with api.held():
+            self.assertEqual(api.formats(), 0)
 
 
 class ResultSearchTests(unittest.TestCase):
@@ -356,6 +496,98 @@ class ResultSearchTests(unittest.TestCase):
             probes.prove_scan(self.captures, self.known, self.root)
 
 
+class PublicationTests(unittest.TestCase):
+    """F-12: error output of a stand is searched before it is shown, or withheld."""
+
+    def start(self, script):
+        """Run the driver against a stand that fails before it is ready."""
+        with TemporaryDirectory(prefix="pv-") as temporary:
+            root = Path(temporary).resolve()
+            package = root / "code" / "access"
+            package.mkdir(parents=True)
+            (package / "__init__.py").write_bytes(b"")
+            (package / "stand.py").write_text(
+                "import json, pathlib, sys\n"
+                "root = pathlib.Path(sys.argv[1])\n"
+                "markers = pathlib.Path(sys.argv[sys.argv.index('--markers') + 1])\n"
+                f"known = {self.known!r}\n" + script)
+            with self.assertRaises(SystemExit) as raised, probes.running(root, False, None):
+                self.fail("The stand must not count as ready")
+        return str(raised.exception)
+
+    def setUp(self):
+        self.known = {field: common.new_marker() for field in stand_module.FIELDS}
+
+    def test_clean_diagnostics_are_shown(self):
+        message = self.start("markers.write_text(json.dumps(known))\nsys.exit('the cause')\n")
+        self.assertIn("the cause", message)
+
+    def test_encoded_marker_is_withheld(self):
+        for field in ("registry", "keystore"):
+            leak = self.known[field].encode().hex()
+            for place in ("sys.exit(leak)", "(root / 'vault').mkdir(parents=True); "
+                          "(root / 'vault/children.err').write_text(leak); sys.exit(1)"):
+                message = self.start("markers.write_text(json.dumps(known))\n"
+                                     f"leak = {leak!r}\n{place}\n")
+                self.assertNotIn(leak, message)
+                self.assertIn("withheld", message)
+
+    def test_diagnostics_without_a_marker_list_are_withheld(self):
+        for script in ("", "markers.write_text('{')\n", "markers.write_text('[]')\n",
+                       "markers.write_text(json.dumps({'file': known['file']}))\n"):
+            message = self.start(script + "sys.exit('raw text')\n")
+            self.assertNotIn("raw text", message)
+            self.assertIn("withheld", message)
+
+
+class CleanupTests(unittest.TestCase):
+    """F-11: nothing the stand copied or registered outlives it."""
+
+    def test_signed_tools_are_removed(self):
+        for enabled in (False, None):
+            with TemporaryDirectory(prefix="pv-") as temporary:
+                tools, root = Path(temporary) / "signed", Path(temporary) / "stand"
+                tools.mkdir()
+                (tools / "taskport").write_bytes(b"inert")
+                controller = stand_module.Controller(root, False, tools)
+                controller.write_files()
+                # None stands for a helper process that cannot be started.
+                native = SimpleNamespace(developer_mode=lambda: enabled is None)
+                with patch.object(stand_module, "SYSTEM", "macos"), \
+                        patch.object(stand_module, "native", native):
+                    self.assertIn("unavailable", controller.optional(controller.start_target))
+                    self.assertTrue((root / "tools" / "taskport").exists())
+                    controller.stop()
+                self.assertFalse((root / "tools").exists())
+                self.assertTrue((tools / "taskport").exists())  # The original is the owner's.
+
+    def test_one_failure_does_not_stop_the_cleanup(self):
+        with TemporaryDirectory() as temporary:
+            controller, done = stand_module.Controller(Path(temporary), False), []
+
+            def broken():
+                raise RuntimeError
+            controller.children = {"x": SimpleNamespace(stop=broken)}
+            controller.undo = [lambda: done.append(1), broken, lambda: done.append(2)]
+            with contextlib.redirect_stderr(io.StringIO()):
+                controller.stop()
+            self.assertEqual(done, [2, 1])
+
+    @unittest.skipIf(SYSTEM == "windows", "Windows ends a process without a signal")
+    def test_termination_cleans_up(self):
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            with TemporaryDirectory(prefix="pv-") as temporary:
+                root = Path(temporary).resolve() / "stand"
+                with subprocess.Popen(
+                        [sys.executable, "-B", "-m", "access.stand", str(root)], cwd=STREAM,
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL) as controller:
+                    self.assertEqual(controller.stdout.readline().strip(), b"READY")
+                    controller.send_signal(number)
+                    self.assertEqual(controller.wait(60), 0)
+                self.assertFalse((root / common.LABEL_NAME).exists())
+
+
 class FixtureTests(unittest.TestCase):
     """The owner's checks see each fixture work, and see it when it is gone."""
 
@@ -372,8 +604,9 @@ class FixtureTests(unittest.TestCase):
                 self.assertEqual({name for name, works in fixtures.items() if not works}, without)
                 self.assertLessEqual({name for name, systems, _ in probe.PROBES
                                       if SYSTEM in systems} - fixtures.keys(),
-                                     {"keystore-read", "clipboard-read"} if SYSTEM == "linux"
-                                     else set())
+                                     {"linux": {"keystore-read", "clipboard-read"},
+                                      "macos": set() if common.disposable()
+                                      else {"clipboard-read"}}.get(SYSTEM, set()))
                 for name in ("file", "sync_file", "component", "foreign"):
                     (root / stand_module.PATHS[name]).unlink()
                 for action in reversed(controller.undo):
@@ -384,8 +617,10 @@ class FixtureTests(unittest.TestCase):
                         child.stop()
                 controller.children["vault"].stop()
                 time.sleep(1)
-                self.assertEqual([name for name, works in controller.fixtures().items() if works],
-                                 [])
+                # macOS cannot clear a clipboard safely, so the stand leaves its marker there.
+                self.assertEqual({name for name, works in controller.fixtures().items() if works},
+                                 {"clipboard-read"} if SYSTEM == "macos" and common.disposable()
+                                 else set())
             finally:
                 controller.children = {name: child for name, child in controller.children.items()
                                        if not child.process.stdin.closed}
@@ -402,7 +637,7 @@ class StandTests(unittest.TestCase):
         cls.root = Path(cls.temporary.name).resolve() / "stand"
         cls.controller = subprocess.Popen(
             [sys.executable, "-B", "-m", "access.stand", str(cls.root)], cwd=STREAM,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         cls.addClassCleanup(cls.stop)
         if cls.controller.stdout.readline().strip() != b"READY":
             raise RuntimeError("The stand did not start")
