@@ -88,7 +88,7 @@ def informational(record, name):
                 if item["package"]["ecosystem"] == "crates.io"
                 and item["package"]["name"] == name]
     return bool(affected) and all(item.get("database_specific", {}).get("informational")
-                                  for item in affected)
+                                  in ("unmaintained", "notice") for item in affected)
 
 
 def advisories(name, version):
