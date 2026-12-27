@@ -1148,3 +1148,37 @@ fn dropping_the_guard_releases_the_lock_even_with_an_inherited_descriptor() {
     r.maintain().unwrap();
     drop(inherited);
 }
+
+#[test]
+fn reconciliation_without_an_intent_leaves_a_foreign_stage_untouched() {
+    let f = Fixture::new();
+    let stage = f
+        .previous()
+        .to_str()
+        .unwrap()
+        .replace("-previous", "-stage");
+    create(Path::new(&stage), NEW);
+    assert_eq!(
+        f.receiver().reconcile_file("app", 7, NAMES),
+        Err(Error::Conflict)
+    );
+    assert_eq!(read(Path::new(&stage)), NEW);
+    assert_eq!(read(&f.live()), INITIAL);
+}
+
+#[test]
+fn stale_live_observation_cannot_discard_an_edited_backup() {
+    let f = Fixture::new();
+    f.apply();
+    let r = f.receiver();
+    let p = r.plan(USER, "app", NEXT, NAMES).unwrap();
+    f.cut("prepared");
+    fs::write(f.previous(), b"edited").unwrap();
+    let observed = r.observe_file("app", 8, FRESH).unwrap();
+    fs::write(f.live(), INITIAL).unwrap();
+    assert_eq!(
+        r.close_and_reconcile_file(USER, &p.ticket, &observed),
+        Err(Error::Conflict)
+    );
+    assert_eq!(read(&f.previous()), b"edited");
+}
