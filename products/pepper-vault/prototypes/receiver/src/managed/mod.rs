@@ -537,8 +537,8 @@ impl Receiver {
         observed: FileObservation,
         revision: u64,
         prepared: bool,
-        guard: std::fs::File,
-    ) -> Result<(Binding, std::fs::File)> {
+        guard: crate::TargetGuard,
+    ) -> Result<(Binding, crate::TargetGuard)> {
         self.bounded(move |worker| {
             file.parent = observed.parent;
             let key = worker.tag_key(false)?;

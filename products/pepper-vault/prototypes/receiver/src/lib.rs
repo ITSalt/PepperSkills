@@ -95,6 +95,16 @@ const PLAN_SECONDS: u64 = 300;
 const PLAN_LIMIT: usize = 16;
 const HISTORY: usize = 64;
 
+// A child spawned on another thread can inherit the open file description
+// until exec. Closing our descriptor alone would leave its flock held.
+struct TargetGuard(File);
+
+impl Drop for TargetGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -505,11 +515,11 @@ impl Receiver {
 
     // Lock files use the first registered alias, shared by all aliases of
     // this path. Never wait for a file worker while holding the journal lock.
-    fn guard(&self, alias: &str) -> Result<File> {
+    fn guard(&self, alias: &str) -> Result<TargetGuard> {
         self.guard_for(alias, self.effect_limit)
     }
 
-    fn guard_for(&self, alias: &str, limit: Duration) -> Result<File> {
+    fn guard_for(&self, alias: &str, limit: Duration) -> Result<TargetGuard> {
         let (_, state) = self.open()?;
         let path = state.aliases.get(alias).ok_or(Error::NotFound)?;
         let key = state
@@ -527,7 +537,7 @@ impl Receiver {
         let start = Instant::now();
         loop {
             match lock.try_lock() {
-                Ok(()) => return Ok(lock),
+                Ok(()) => return Ok(TargetGuard(lock)),
                 Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < limit => {
                     std::thread::sleep(Duration::from_millis(2))
                 }

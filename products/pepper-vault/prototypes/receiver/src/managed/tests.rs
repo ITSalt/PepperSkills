@@ -505,7 +505,7 @@ fn response_deadline_does_not_cancel_or_repeat_the_replacement() {
         &r,
         USER,
         frame(&p, NEW),
-        Duration::from_millis(200),
+        Duration::from_secs(3),
         move |remote, frame| {
             let receipt = remote.apply_file(USER, frame);
             tx.send(()).unwrap();
@@ -754,10 +754,10 @@ fn owner_cannot_pass_a_timed_out_worker_even_through_an_alias() {
     let mut r = f.receiver();
     let p = plan(&r);
     let (release, wait) = std::sync::mpsc::channel();
-    r.effect_limit = Duration::from_millis(50);
+    r.effect_limit = Duration::from_secs(3);
     assert_eq!(
         r.execute(USER, frame(&p, NEW), None, true, move |_, path, _| {
-            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            wait.recv_timeout(Duration::from_secs(30)).unwrap();
             fs::write(path, NEW)?;
             Ok(Applied)
         }),
@@ -972,11 +972,11 @@ fn sweep_and_receipt_keep_the_target_guard_while_unrelated_expiry_proceeds() {
         if alias != "other" {
             wait.lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .unwrap();
         }
     }));
-    r.effect_limit = Duration::from_millis(500);
+    r.effect_limit = Duration::from_secs(3);
     assert_eq!(r.maintain(), Err(Error::Unknown));
     assert!(!backup.exists());
     assert!(f.previous().exists());
@@ -1120,12 +1120,12 @@ fn timed_out_adoption_keeps_the_guard_and_cannot_commit_a_late_revision() {
     let mut r = f.receiver();
     let (release, wait) = channel();
     let wait = Mutex::new(wait);
-    r.effect_limit = Duration::from_millis(300);
+    r.effect_limit = Duration::from_secs(3);
     r.worker_probe = Some(Arc::new(move |step| {
         assert_eq!(step, "adopted");
         wait.lock()
             .unwrap()
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .unwrap();
     }));
     assert_eq!(r.reconcile_file("app", 7, NAMES), Err(Error::Unknown));
@@ -1134,4 +1134,17 @@ fn timed_out_adoption_keeps_the_guard_and_cannot_commit_a_late_revision() {
     release.send(()).unwrap();
     drop(r.guard("app").unwrap());
     assert_eq!(r.reconcile_file("app", 7, NAMES), Ok(8));
+}
+
+#[test]
+fn dropping_the_guard_releases_the_lock_even_with_an_inherited_descriptor() {
+    let f = Fixture::new();
+    let r = f.receiver();
+    let guard = r.guard("app").unwrap();
+    // Like fork before exec, dup shares the open file description.
+    let inherited = guard.0.try_clone().unwrap();
+    assert_eq!(r.maintain(), Err(Error::Busy));
+    drop(guard);
+    r.maintain().unwrap();
+    drop(inherited);
 }

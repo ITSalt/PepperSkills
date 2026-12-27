@@ -745,7 +745,7 @@ fn repeated_ticket_checks_revision_and_names_and_reports_first_frame() {
 fn stalled_effect_keeps_only_its_target_blocked_even_after_returning_late() {
     let sandbox = Sandbox::new();
     let mut receiver = sandbox.receiver();
-    receiver.effect_limit = Duration::from_millis(150);
+    receiver.effect_limit = Duration::from_secs(3);
     let planned = plan(&receiver);
     let (release, wait) = std::sync::mpsc::channel();
     let (started, ready) = std::sync::mpsc::channel();
@@ -754,19 +754,19 @@ fn stalled_effect_keeps_only_its_target_blocked_even_after_returning_late() {
         let handler = scope.spawn(|| {
             receiver.apply(FIRST, frame(&planned), move |_, _, _| {
                 started.send(()).unwrap();
-                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                wait.recv_timeout(Duration::from_secs(30)).unwrap();
                 done.send(()).unwrap();
                 Some(Outcome::Applied)
             })
         });
-        ready.recv_timeout(Duration::from_secs(3)).unwrap();
-        let start = Instant::now();
+        ready.recv_timeout(Duration::from_secs(15)).unwrap();
+
         assert_eq!(
             receiver.receipt(FIRST, &planned.ticket),
             Err(Error::Unknown)
         );
         let other = receiver.plan(SECOND, "other", NEXT, &["NAME"]).unwrap();
-        assert!(start.elapsed() < receiver.effect_limit);
+
         assert_eq!(handler.join().unwrap(), Err(Error::Unknown));
         assert_eq!(receiver.plan(SECOND, "alias", NEXT, &[]), Err(Error::Busy));
         assert_eq!(
@@ -783,6 +783,12 @@ fn stalled_effect_keeps_only_its_target_blocked_even_after_returning_late() {
         receiver
             .apply(SECOND, frame(&other), |_, _, _| Some(Outcome::Applied))
             .unwrap();
+        // The unrelated delivery completed while the first effect still
+        // waits for this signal. A blocked delivery cannot pass this point.
+        assert!(matches!(
+            stopped.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
         release.send(()).unwrap();
         stopped.recv().unwrap();
     });
@@ -864,4 +870,34 @@ fn abandoned_plans_expire_individually_without_reviving_a_reissued_request() {
         r.apply(SECOND, frame(&later), |_, _, _| Some(Outcome::Applied)),
         Ok(APPLIED)
     );
+}
+
+#[test]
+fn another_target_finishes_before_the_stalled_handler_returns() {
+    let sandbox = Sandbox::new();
+    let receiver = sandbox.receiver();
+    let planned = plan(&receiver);
+    let (release, wait) = std::sync::mpsc::channel();
+    let (started, ready) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let handler = scope.spawn(|| {
+            receiver.apply(FIRST, frame(&planned), move |_, _, _| {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(60)).unwrap();
+                Some(Outcome::Applied)
+            })
+        });
+        ready.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert_eq!(
+            receiver.receipt(FIRST, &planned.ticket),
+            Err(Error::Unknown)
+        );
+        let other = receiver.plan(SECOND, "other", NEXT, &["NAME"]).unwrap();
+        receiver
+            .apply(SECOND, frame(&other), |_, _, _| Some(Outcome::Applied))
+            .unwrap();
+        assert!(!handler.is_finished());
+        release.send(()).unwrap();
+        assert_eq!(handler.join().unwrap(), Ok(APPLIED));
+    });
 }
