@@ -881,6 +881,10 @@ fn tags_need_a_separate_key_and_orphan_slots_stop_registration() {
     assert!(contents.contains(&serde_json::to_string(&tag(key)).unwrap()));
     f.apply();
     let old = f.previous();
+    let live = f.live();
+    let item = registration(&live, &["app"]);
+    let slot = old.file_name().unwrap().to_str().unwrap();
+    assert_eq!(r.discard_orphan(&item, slot), Err(Error::Conflict));
     fs::remove_file(&journal).unwrap();
     let register = || {
         r.register_files(&[FileRegistration {
@@ -890,10 +894,14 @@ fn tags_need_a_separate_key_and_orphan_slots_stop_registration() {
     };
     assert_eq!(register(), Err(Error::OrphanedFiles));
     assert!(!journal.exists());
-    let staged = f.0.join("files/.pv-old-stage");
-    fs::rename(old, &staged).unwrap();
+    let staged = slot.replace("-previous", "-stage");
+    create(&f.0.join("files").join(&staged), NEW);
+    assert_eq!(r.discard_orphan(&item, "app"), Err(Error::Invalid));
+    r.discard_orphan(&item, slot).unwrap();
+    assert!(!old.exists());
     assert_eq!(register(), Err(Error::OrphanedFiles));
-    fs::remove_file(staged).unwrap();
+    r.discard_orphan(&item, &staged).unwrap();
+    assert_eq!(read(&live), NEW);
     register().unwrap();
     fs::remove_file(f.0.join("journal.key")).unwrap();
     assert!(r.maintain().is_err());
@@ -1103,4 +1111,27 @@ fn prepared_closure_confirms_backup_and_rejects_older_ticket_or_foreign_stage() 
             assert_eq!(read(&f.previous()), b"LOCAL=confirmed\n");
         }
     }
+}
+
+#[test]
+fn timed_out_adoption_keeps_the_guard_and_cannot_commit_a_late_revision() {
+    use std::sync::{Arc, Mutex, mpsc::channel};
+    let f = Fixture::new();
+    let mut r = f.receiver();
+    let (release, wait) = channel();
+    let wait = Mutex::new(wait);
+    r.effect_limit = Duration::from_millis(300);
+    r.worker_probe = Some(Arc::new(move |step| {
+        assert_eq!(step, "adopted");
+        wait.lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+    }));
+    assert_eq!(r.reconcile_file("app", 7, NAMES), Err(Error::Unknown));
+    let r = f.receiver();
+    assert_eq!(r.reconcile_file("alias", 7, NAMES), Err(Error::Busy));
+    release.send(()).unwrap();
+    drop(r.guard("app").unwrap());
+    assert_eq!(r.reconcile_file("app", 7, NAMES), Ok(8));
 }

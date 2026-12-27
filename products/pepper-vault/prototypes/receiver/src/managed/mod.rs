@@ -261,6 +261,41 @@ impl Binding {
 }
 
 impl Receiver {
+    /// Owner only, with all writers stopped after journal loss. Require
+    /// explicit confirmation of each reserved slot in the dedicated directory.
+    /// No trustworthy creation time remains, so unlink immediately.
+    pub fn discard_orphan(&self, registration: &FileRegistration<'_>, slot: &str) -> Result<()> {
+        let mut parts = slot.split('-');
+        if parts.next() != Some(".pv")
+            || !parts.next().is_some_and(|epoch| {
+                epoch.len() == 32 && epoch.bytes().all(|c| c.is_ascii_hexdigit())
+            })
+            || parts
+                .next()
+                .and_then(|index| index.parse::<usize>().ok())
+                .is_none()
+            || !matches!(parts.next(), Some("stage" | "previous"))
+            || parts.next().is_some()
+        {
+            return Err(Error::Invalid);
+        }
+        let path = registration.target.path;
+        if !path.starts_with('/') || path.rsplit('/').next() == Some(slot) {
+            return Err(Error::Invalid);
+        }
+        let uid = registration.service_uid;
+        let path = path.to_owned();
+        let slot = slot.to_owned();
+        self.bounded(move |worker| {
+            let _lock = Journal::lock(&worker.dir)?;
+            if worker.dir.join("journal").try_exists()? {
+                return Err(Error::Conflict);
+            }
+            let dir = Directory::open(&path, uid, "inspection", [0; 32])?;
+            dir.remove(&slot)
+        })
+    }
+
     /// Explicit owner registration of existing, independently reconciled files.
     pub fn register_files(&self, registrations: &[FileRegistration<'_>]) -> Result<()> {
         let mut state = Self::registration(registrations.iter().map(|item| &item.target))?;

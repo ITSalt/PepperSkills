@@ -19,8 +19,10 @@
 //! participate in planning. The private journal holds file identities and
 //! HMAC-SHA-256 tags for detecting drift. Keep the sibling .key file private
 //! and separate from journal exports. Use a dedicated protected parent.
-//! Stop writers and re-register after key or journal loss. Inspect and remove
-//! orphaned .pv- slots before re-registration in a dedicated service directory.
+//! On journal loss stop writers and inspect reserved .pv- slots before
+//! re-registration. OrphanedFiles blocks registration until the owner
+//! discards each confirmed leftover immediately with discard_orphan.
+//! Never share the reserved namespace between independent journals.
 //! Linux openat2, local atomic rename exchange and directory sync are required.
 //! A target admits 16 competing plans for five minutes each and retains
 //! its latest 64 intents. Clock rollback before planning expires a plan.
@@ -35,6 +37,9 @@
 //! action refuses a running worker or changed file, skips the possible write
 //! revision and starts a new generation. Client::resume records and ACKs
 //! OwnerClosedUnknown without resending values. Use close for proven outcomes.
+//! Owner reconciliation also adopts a verified replacement directory and
+//! discards an edited backup in its reserved slot. Inspect these along with
+//! the live file and remove copies from any retired directories separately.
 //!
 //! Run receiver-maintain with the absolute journal directory at boot before
 //! serving requests and on a persistent service-manager timer as the same UID.
@@ -51,9 +56,12 @@
 //! files with systemd EnvironmentFile, Docker --env-file and Node's built-in
 //! dotenv parser. Validate the registered service's actual loader separately.
 //!
-//! Transport proposal: bind each authorized SSH key to an installation ID in
-//! server-owned forced-command configuration. Pass that ID via a trusted
-//! launcher. Reject unmapped keys and ignore client commands and environment.
+//! The disposable Linux fixture installs receiver-ssh as the service account
+//! shell. A restricted forced command binds each key to an installation ID.
+//! Only an exact operation and public registration digest are accepted from
+//! SSH_ORIGINAL_COMMAND. The client requires the pinned SSH host and receiver
+//! readiness before sending a version 1 apply frame. The ci-faults feature
+//! belongs only in disposable tests. Never install the fixture for production.
 //!
 //! Snapshot rollback proposal: before allowing an effect, reserve its generation
 //! in an independent durable witness outside the VPS snapshot. Mirror outcomes
