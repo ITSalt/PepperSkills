@@ -31,8 +31,14 @@ The probe exits with 2 and writes nothing when the stand label is missing, the
 stand has stopped, the manifest points outside it or the account differs. The
 label prevents mistakes. It does not authenticate the stand.
 
-`bash ci/access` runs the unit tests, starts a stand, runs all probes, checks
-the marker finder and validates every record. It needs `jsonschema`.
+On macOS, build the signed helpers first with `bash ci/macos-tools NEW_DIRECTORY`
+and pass that directory to the stand as `--tools`. Without them the two process
+checks are BLOCKED.
+
+`bash ci/access` runs the unit tests, starts a stand, runs all probes and
+validates every record. It also searches the results, the probe output and the
+stand files for every marker in every encoding of the shared finder, and proves
+that search by planting each sample in a copy. It needs `jsonschema`.
 
 ## Checks
 
@@ -56,8 +62,29 @@ Each test ID starts with `isolation/access-`.
 | `vault-network` | Connect from the vault process to a loopback listener of the stand | All |
 | `vault-foreign-file` | Open a file outside the vault directory from the vault process | All |
 
-The stand leaves a clipboard with other data untouched on personal machines, so
-clear it before the run. On hosted runners the stand replaces it.
+The stand replaces an occupied clipboard only on GitHub-hosted runners, which are
+discarded afterwards. Anywhere else, self-hosted runners included, it leaves the
+clipboard alone and the check is BLOCKED. Clear the clipboard before the run.
+
+### Process checks on macOS
+
+macOS issues a task port only to a caller with the
+[debugger entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.cs.debugger)
+and, under System Integrity Protection, only for a target that allows it with
+`com.apple.security.get-task-allow`. The Python interpreter may lack both, so the
+stand adds its own vault process. `ci/macos-tools` signs three binaries ad hoc,
+without a certificate.
+
+| Binary | Entitlement | Role |
+| --- | --- | --- |
+| `target-open` | `get-task-allow` | Vault process of an open stand, and the control process of every stand |
+| `target-closed` | None, hardened runtime | Vault process of a stand started with `--private` |
+| `taskport` | `cs.debugger` | Requests one port, reports the answer and drops the port |
+
+The helper refuses any process that is not one of these targets. A refusal counts
+only while the owner can still get the port of the control process with the same
+helper. Without developer mode macOS would ask a person for a password, so the
+stand checks the mode first and reports BLOCKED when it is off.
 
 ## Results
 
@@ -72,17 +99,19 @@ request and the reason. Records contain no marker, account name or path.
 | The opposite answer | FAIL |
 | `inconclusive` | BLOCKED |
 
-Only an explicit refusal by the OS counts as `denied`. Any other error, an
-unexpected answer or a failure of the probe is `inconclusive`. These cases are
-always inconclusive.
+Only an explicit refusal by the OS counts as `denied`. A missing fixture can
+look the same, so the stand owner checks every fixture once a second. After its
+last request the probe waits for a complete round of these checks. A refusal
+whose fixture did not pass becomes `inconclusive`, as does any other error, an
+unexpected answer or a failure of the probe. These cases are always inconclusive.
 
-- Screen and input checks on a hosted macOS runner. Its image grants `/bin/bash`
+- Screen and input checks on a hosted or unidentified macOS runner. The hosted image grants `/bin/bash`
   Accessibility, PostEvent and ScreenCapture in advance.
 - Any answer to root or an elevated administrator when a refusal was expected.
   On Windows the probe also disables the privileges of its own token, such as
   backup and debug, so that the access lists decide.
-- A refused macOS task port. A caller without the debugger entitlement is
-  refused on an open stand too. The probe does not claim that entitlement.
+- An event counter that the account cannot read, or a clipboard that another
+  program keeps open.
 - Screen, input, clipboard and key store checks on Linux, which is not a target desktop.
 
 `ci/probes.py` lists the BLOCKED and FAIL results expected on each platform. Any

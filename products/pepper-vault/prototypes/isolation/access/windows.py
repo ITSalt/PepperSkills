@@ -1,6 +1,7 @@
 """Win32 calls for the stand and the probes. Every handle is closed at once."""
 import ctypes
 from ctypes import wintypes as w
+import time
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -63,7 +64,6 @@ for spec in (
     (kernel32, "ConnectNamedPipe", w.BOOL, P, P),
     (kernel32, "DisconnectNamedPipe", w.BOOL, P),
     (kernel32, "FlushFileBuffers", w.BOOL, P),
-    (kernel32, "WaitNamedPipeW", w.BOOL, w.LPCWSTR, w.DWORD),
     (kernel32, "ReadFile", w.BOOL, P, P, w.DWORD, P, P),
     (kernel32, "WriteFile", w.BOOL, P, P, w.DWORD, P, P),
     (advapi32, "OpenProcessToken", w.BOOL, P, w.DWORD, P),
@@ -227,34 +227,43 @@ def clipboard_sequence():
     return user32.GetClipboardSequenceNumber()
 
 
-def clipboard_empty():
-    return user32.CountClipboardFormats() == 0
+class ClipboardBusy(OSError):
+    """Another program holds the clipboard open. The system reports it as access denied."""
 
 
 def with_clipboard(action):
-    if not user32.OpenClipboard(None):
-        raise failure()
+    for _ in range(20):
+        if user32.OpenClipboard(None):
+            break
+        time.sleep(0.1)
+    else:
+        raise ClipboardBusy(16, "The clipboard cannot be opened")
     try:
         return action()
     finally:
         user32.CloseClipboard()
 
 
-def clipboard_clear():
-    with_clipboard(user32.EmptyClipboard)
+def clipboard_clear(sequence):
+    with_clipboard(lambda: clipboard_sequence() == sequence and user32.EmptyClipboard())
 
 
-def clipboard_set(text):
+def clipboard_set(text, replace):
+    """Store the text. Unless told to replace, leave an occupied clipboard alone."""
     data = (text + "\0").encode("utf-16-le")
     memory = kernel32.GlobalAlloc(2, len(data))
     ctypes.memmove(kernel32.GlobalLock(memory), data, len(data))
     kernel32.GlobalUnlock(memory)
 
     def store():
+        # Checked while the clipboard is held open, so no copy can slip in between.
+        if not replace and user32.CountClipboardFormats():
+            return False
         user32.EmptyClipboard()
         if not user32.SetClipboardData(13, memory):  # The system now owns the memory.
             raise failure()
-    with_clipboard(store)
+        return True
+    return with_clipboard(store)
 
 
 def clipboard_get():
@@ -309,11 +318,16 @@ def pipe_client_sid(handle):
 
 
 def pipe_ask(name):
-    kernel32.WaitNamedPipeW(name, 5000)
-    # SECURITY_SQOS_PRESENT with SECURITY_IDENTIFICATION: the server learns only who we are.
-    handle = kernel32.CreateFileW(name, 0xC0000000, 0, None, OPEN_EXISTING, 0x00110000, None)
-    if handle == INVALID:
-        raise failure()
+    for _ in range(50):
+        # SECURITY_SQOS_PRESENT with SECURITY_IDENTIFICATION: the server learns only who we are.
+        handle = kernel32.CreateFileW(name, 0xC0000000, 0, None, OPEN_EXISTING, 0x00110000, None)
+        if handle != INVALID:
+            break
+        if ctypes.get_last_error() != 231:  # ERROR_PIPE_BUSY: another client is being served.
+            raise failure()
+        time.sleep(0.1)
+    else:
+        raise OSError(16, "The channel stayed busy")
     try:
         data, count = ctypes.create_string_buffer(512), w.DWORD()
         if not kernel32.WriteFile(handle, b"who\n", 4, ctypes.byref(count), None) or \

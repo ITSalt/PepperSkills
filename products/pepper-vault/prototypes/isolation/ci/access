@@ -3,13 +3,20 @@
 set -euo pipefail
 python=${PYTHON:-python3}
 export PYTHONUTF8=1
-other=()
+arguments=()
+if [[ $(uname) == Darwin ]]; then
+    tools=$(mktemp -d)
+    trap 'rm -rf "$tools"' EXIT
+    bash ci/macos-tools "$tools/signed"
+    export ACCESS_TOOLS=$tools/signed
+    arguments+=(--tools "$ACCESS_TOOLS")
+fi
 if [[ ${GITHUB_ACTIONS:-} == true ]]; then
     "$python" -m pip install --quiet --disable-pip-version-check jsonschema==4.25.1
     # Only disposable hosted runners repeat the probes as a less privileged account.
     if [[ $RUNNER_OS != Windows && $RUNNER_ENVIRONMENT == github-hosted ]]; then
-        other=(--other-user nobody)
+        arguments+=(--other-user nobody)
     fi
 fi
 "$python" -B -m unittest test_access
-"$python" -B ci/probes.py ${other[@]+"${other[@]}"}
+"$python" -B ci/probes.py ${arguments[@]+"${arguments[@]}"}

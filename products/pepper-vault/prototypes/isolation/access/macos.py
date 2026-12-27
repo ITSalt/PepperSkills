@@ -1,4 +1,4 @@
-"""macOS calls for the stand and the probes. None of them opens a permission prompt."""
+"""macOS calls for the stand and the probes. They avoid calls that ask a person."""
 import ctypes
 import subprocess
 
@@ -38,23 +38,18 @@ def post_key(pid):
         foundation.CFRelease(event)
 
 
-def request_task(pid, name):
-    """Ask for a task port and drop it. Returns None if granted, else the refusal."""
-    system = ctypes.CDLL(None, use_errno=True)
-    function = getattr(system, name, None)
-    if function is None:
-        return "not provided by this macOS version"
-    function.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.POINTER(ctypes.c_uint)]
-    function.restype = ctypes.c_int
-    own = ctypes.c_uint.in_dll(system, "mach_task_self_").value
-    port = ctypes.c_uint(0)
-    code = function(own, pid, ctypes.byref(port))
-    if code == 0:
-        system.mach_port_deallocate.argtypes = [ctypes.c_uint, ctypes.c_uint]
-        system.mach_port_deallocate(own, port.value)
-        return None
-    # task_read_for_pid is a BSD system call: it returns -1 and sets errno.
-    return f"refused, OS error {ctypes.get_errno()}" if code == -1 else f"refused, Mach code {code}"
+def developer_mode():
+    """With developer mode off, a task port request would ask a person for a password."""
+    answer = subprocess.run(["/usr/sbin/DevToolsSecurity", "-status"], capture_output=True,
+                            stdin=subprocess.DEVNULL, timeout=20)
+    return b"enabled" in answer.stdout + answer.stderr
+
+
+def request_task(helper, pid, kind):
+    """Ask for a task port through the signed helper, which drops it at once."""
+    answer = subprocess.run([str(helper), kind, str(pid)], capture_output=True, text=True,
+                            stdin=subprocess.DEVNULL, timeout=20)
+    return answer.stdout.strip() if answer.returncode == 0 else f"failed: {answer.stderr.strip()}"
 
 
 def pasteboard(selector, result=ctypes.c_long):
@@ -84,12 +79,17 @@ def clipboard_empty():
     return pasteboard(b"types", ctypes.c_void_p) == 0
 
 
-def clipboard_clear():
-    pasteboard(b"clearContents")
+def clipboard_clear(sequence):
+    if clipboard_sequence() == sequence:
+        pasteboard(b"clearContents")
 
 
-def clipboard_set(text):
+def clipboard_set(text, replace):
+    """Store the text. Unless told to replace, leave an occupied clipboard alone."""
+    if not replace and not clipboard_empty():
+        return False
     subprocess.run(["/usr/bin/pbcopy"], input=text.encode(), check=True, timeout=20)
+    return True
 
 
 def clipboard_get():

@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import re
 import secrets
+import socket
 import subprocess
 import sys
 import time
@@ -14,6 +15,7 @@ import time
 LABEL_NAME = "pepper-vault-stand.label"
 LABEL = b"Pepper Vault synthetic stand, version 1\n"
 HEARTBEAT = "heartbeat"
+STATUS = "status.log"
 STALE_SECONDS = 15
 MARKER = re.compile(rb"PV-STAND-[0-9a-f]{32}")
 SYSTEM = {"darwin": "macos", "win32": "windows"}.get(sys.platform, "linux")
@@ -64,9 +66,33 @@ def open_stand(root):
     return manifest
 
 
+def last_status(root):
+    """Return the owner's newest complete round of fixture checks as (number, results)."""
+    lines = (Path(root) / STATUS).read_bytes().split(b"\n")[:-1]
+    if not lines:
+        return 0, {}
+    value = json.loads(lines[-1])
+    return value["round"], value["fixtures"]
+
+
+def ask_channel(root, manifest):
+    """Connect to the vault channel and return the identity the server saw."""
+    if SYSTEM == "windows":
+        from access import windows
+        reply = windows.pipe_ask(manifest["process"]["pipe"])
+    else:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(10)
+            client.connect(str(Path(root) / manifest["paths"]["socket"]))
+            client.sendall(b"who\n")
+            reply = client.recv(512)
+    return json.loads(reply)["client"]
+
+
 def from_error(error, what):
     """Translate an OS error. Only an explicit refusal of access counts as denied."""
-    if isinstance(error, PermissionError):
+    # Windows reports sharing and lock conflicts as PermissionError too.
+    if isinstance(error, PermissionError) and getattr(error, "winerror", None) not in (32, 33):
         return DENIED, f"{what}: access refused, OS error {error.errno}"
     return INCONCLUSIVE, f"{what}: {type(error).__name__}, OS error {error.errno}"
 
@@ -97,10 +123,8 @@ def elevated():
     return os.geteuid() == 0
 
 
-def hosted():
-    """Detect a GitHub image by its environment or by a runner among the ancestors."""
-    if os.environ.get("GITHUB_ACTIONS") == "true" or os.environ.get("ImageOS"):
-        return True
+def runner_ancestor():
+    """Look for an Actions runner among the ancestors, for example below sudo."""
     if SYSTEM == "windows":
         return False
     listing = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,comm="], capture_output=True,
@@ -120,10 +144,26 @@ def hosted():
     return False
 
 
-def platform_name(on_hosted):
+def runner():
+    """Return github-hosted, self-hosted, unknown for an unidentified runner, or None."""
+    actions = os.environ.get("GITHUB_ACTIONS") == "true"
+    declared = os.environ.get("RUNNER_ENVIRONMENT")
+    if actions and declared in ("github-hosted", "self-hosted"):
+        return declared
+    return "unknown" if actions or os.environ.get("ImageOS") or runner_ancestor() else None
+
+
+def disposable():
+    """Only a runner that GitHub discards afterwards. A self-hosted one is someone's machine."""
+    return runner() == "github-hosted"
+
+
+def platform_name(kind):
     machine = {"AMD64": "x64", "x86_64": "x64", "ARM64": "arm64",
                "aarch64": "arm64"}.get(platform.machine(), platform.machine())
     system = SYSTEM
     if system == "windows" and sys.getwindowsversion().product_type != 1:
         system = "windows-server"
-    return f"{system}-{machine}" + ("-hosted" if on_hosted else "")
+    return f"{system}-{machine}" + (
+        {"github-hosted": "-hosted", "self-hosted": "-self-hosted", "unknown": "-runner"}
+        .get(kind, ""))

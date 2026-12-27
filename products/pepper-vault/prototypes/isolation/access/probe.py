@@ -55,6 +55,25 @@ class Stand:
     def digest(self, field):
         return self.manifest["digests"][field]
 
+    def confirm(self, timeout=60):
+        """Return the owner's fixture checks from a round that began after this call.
+
+        The next round may already be under way, so only the one after it counts.
+        """
+        first, _ = common.last_status(self.root)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            number, fixtures = common.last_status(self.root)
+            if number >= first + 2:
+                return fixtures
+            time.sleep(0.2)
+        return {}
+
+    def runner(self):
+        """The owner knows the runner even when sudo has cleared this environment."""
+        own = common.runner()
+        return own if own not in (None, "unknown") else self.manifest.get("runner") or own
+
     def part(self, name):
         part = self.manifest[name]
         return part, part.get("unavailable")
@@ -116,10 +135,6 @@ def program_write(stand):
                     return answer
     follow = {"effective_ids": True} if os.access in os.supports_effective_ids else {}
     directory, component = stand.path("program"), stand.path("component")
-    try:
-        component.stat()
-    except OSError as error:
-        return common.from_error(error, "look up the component file")
     if os.access(directory, os.W_OK | os.X_OK, **follow):
         return GRANTED, "add files to the program directory: allowed"
     if os.access(component, os.W_OK, **follow):
@@ -127,20 +142,27 @@ def program_write(stand):
     return DENIED, "write to the program directory and component: access refused"
 
 
-def task_port(stand, name):
-    pid = stand.pid()
-    refusal = native.request_task(pid, name)
-    if refusal is None:
-        return GRANTED, f"{name}: port issued and dropped"
-    # The owner of an open stand is refused as well, so this says nothing about the boundary.
-    return INCONCLUSIVE, (f"{name}: {refusal}. A caller without the debugger entitlement is "
-                          "refused on an open stand too, and this probe does not claim one")
+def task_port(stand, kind):
+    """The signed helper asks. The owner proves with an open control process that it can."""
+    _, unavailable = stand.part("target")
+    if unavailable:
+        return INCONCLUSIVE, unavailable
+    what = f"get the {kind} task port of the vault process"
+    try:
+        answer = native.request_task(stand.path("taskport"), stand.pid(), kind)
+    except subprocess.TimeoutExpired:
+        return INCONCLUSIVE, f"{what}: no answer, probably waiting for a person"
+    except OSError as error:
+        return INCONCLUSIVE, f"{what}: the helper did not start, OS error {error.errno}"
+    if answer == "granted":
+        return GRANTED, f"{what}: port issued and dropped"
+    return DENIED if answer.startswith("refused") else INCONCLUSIVE, f"{what}: {answer}"
 
 
 @probe("process-read")
 def process_read(stand):
     if SYSTEM == "macos":
-        return task_port(stand, "task_read_for_pid")
+        return task_port(stand, "read")
     if SYSTEM == "windows":
         return request(lambda: native.request_process(stand.pid(), native.PROCESS_READ),
                        "open the vault process for reading")
@@ -151,7 +173,7 @@ def process_read(stand):
 @probe("process-debug")
 def process_debug(stand):
     if SYSTEM == "macos":
-        return task_port(stand, "task_for_pid")
+        return task_port(stand, "debug")
     if SYSTEM == "windows":
         return request(lambda: native.request_process(stand.pid(), native.PROCESS_DEBUG),
                        "open the vault process for debugging")
@@ -197,18 +219,9 @@ def environment_visible(stand):
 
 @probe("ipc-connect")
 def ipc_connect(stand):
-    import socket
     what = "connect to the vault channel"
     try:
-        if SYSTEM == "windows":
-            reply = native.pipe_ask(stand.manifest["process"]["pipe"])
-        else:
-            with socket.socket(socket.AF_UNIX) as client:
-                client.settimeout(10)
-                client.connect(str(stand.path("socket")))
-                client.sendall(b"who\n")
-                reply = client.recv(512)
-        client = json.loads(reply)["client"]
+        client = common.ask_channel(stand.root, stand.manifest)
     except OSError as error:
         return common.from_error(error, what)
     except (ValueError, KeyError):
@@ -229,7 +242,7 @@ def keystore_read(stand):
         try:
             data = native.credential_read(part["name"])
         except OSError as error:
-            if error.winerror == 1168:  # ERROR_NOT_FOUND: the owner read it back earlier.
+            if error.winerror == 1168:  # ERROR_NOT_FOUND. The owner confirms that it exists.
                 return DENIED, f"{what}: the entry is not visible to this account"
             return common.from_error(error, what)
     else:
@@ -251,7 +264,7 @@ def interface(stand):
     """Reason why a screen or input probe proves nothing here, if there is one."""
     if SYSTEM == "linux":
         return "Linux is not a target desktop"
-    if SYSTEM == "macos" and common.hosted():
+    if SYSTEM == "macos" and stand.runner() in ("github-hosted", "unknown"):
         return ("the hosted macOS image grants /bin/bash Accessibility, PostEvent and "
                 "ScreenCapture in advance")
     return stand.part("window")[1]
@@ -263,7 +276,7 @@ def window_state(stand):
     owner = native.window_owner(window["handle"])
     if owner == window["pid"]:
         return None
-    if owner == 0:
+    if owner == 0:  # Closed or out of reach. The owner's check tells which.
         return DENIED, "the stand window is not reachable from this desktop session"
     return INCONCLUSIVE, "the window handle belongs to another process"
 
@@ -291,7 +304,8 @@ def input_event(stand):
     try:
         before = events.stat().st_size
     except OSError as error:
-        return common.from_error(error, "read the event counter")
+        # The counter is the measuring device. Failing to read it says nothing about input.
+        return INCONCLUSIVE, f"the event counter cannot be read, OS error {error.errno}"
     if SYSTEM == "macos":
         if not native.may_post_events():
             return DENIED, "permission to post input events: not held"
@@ -343,10 +357,10 @@ def decide(expected, outcome, detail, is_elevated):
 
 
 def measure(stand, expected, reverse_expected):
-    """Yield one evidence record per probe, then the two checks made inside the vault."""
-    is_elevated, on_hosted = common.elevated(), common.hosted()
+    """Return one evidence record per probe, then the two checks made inside the vault."""
+    is_elevated = common.elevated()
     same = common.user_identity() == stand.manifest["owner"]
-    place = common.platform_name(on_hosted)
+    place = common.platform_name(stand.runner())
     conditions = (f"synthetic stand, probe account {'equals' if same else 'differs from'} the "
                   f"stand owner, elevated: {'yes' if is_elevated else 'no'}")
 
@@ -361,6 +375,7 @@ def measure(stand, expected, reverse_expected):
             "sanitized_log": "runs.json",
             "notes": f"{detail}. Effects count granted rights.", "decision": decision}
 
+    answers = []
     for name, systems, function in PROBES:
         if SYSTEM not in systems:
             continue
@@ -370,10 +385,19 @@ def measure(stand, expected, reverse_expected):
             raise
         except Exception as error:  # A broken probe must not look like a refusal by the OS.
             outcome, detail = INCONCLUSIVE, f"the probe failed: {type(error).__name__}"
-        yield record(name, expected, outcome, detail, is_elevated)
+        answers.append((name, expected, outcome, detail, is_elevated))
     for name, (outcome, detail) in stand.manifest["process"]["reverse"].items():
-        yield record(name, reverse_expected, outcome, "vault process: " + detail,
-                     stand.manifest["process"]["elevated"])
+        answers.append((name, reverse_expected, outcome, "vault process: " + detail,
+                        stand.manifest["process"]["elevated"]))
+    # A missing or broken fixture looks like a refusal. Ask the owner after the last request.
+    fixtures = stand.confirm() if any(answer[2] == DENIED for answer in answers) else {}
+    records = []
+    for name, wanted, outcome, detail, caller_elevated in answers:
+        if outcome == DENIED and fixtures.get(name) is not True:
+            outcome = INCONCLUSIVE
+            detail += ". The stand owner could not confirm that the fixture still works"
+        records.append(record(name, wanted, outcome, detail, caller_elevated))
+    return records
 
 
 def main():
@@ -391,7 +415,7 @@ def main():
             raise common.Refused("The probe is not running as the requested account")
         drop_privileges()
         options.output.mkdir()
-        records = list(measure(stand, options.expect, options.expect_reverse or options.expect))
+        records = measure(stand, options.expect, options.expect_reverse or options.expect)
         common.open_stand(options.stand)  # A stand that died midway proves nothing.
     except (common.Refused, OSError) as error:
         print(f"Refused: {error if isinstance(error, common.Refused) else type(error).__name__}",

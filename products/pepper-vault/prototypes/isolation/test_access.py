@@ -5,13 +5,18 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from access import common, probe
+from access import common, probe, stand as stand_module
 from access.common import DENIED, GRANTED, INCONCLUSIVE, SYSTEM
 
 STREAM = Path(__file__).resolve().parent
+sys.path.insert(0, str(STREAM / "ci"))
+import probes
+
+TOOLS = os.environ.get("ACCESS_TOOLS")
 
 
 def command(stand, output, user=None):
@@ -109,28 +114,279 @@ class DecisionTests(unittest.TestCase):
 
     def test_hosted_macos_blocks_the_interface(self):
         """AC-4: preset rights of /bin/bash must not produce a PASS."""
-        class Stand:
-            root = Path()
-
-            def part(self, name):
-                return {}, None
-
-        with patch.object(probe, "SYSTEM", "macos"), patch.object(probe, "native", None), \
-                patch.object(common, "hosted", return_value=True):
-            for function in (probe.screen_capture, probe.input_event):
-                for expected in (GRANTED, DENIED):
-                    outcome, detail = function(Stand())
+        for own, owner in (("github-hosted", None), ("unknown", "github-hosted"),
+                           ("unknown", "unknown"), (None, "github-hosted")):
+            with patch.object(probe, "SYSTEM", "macos"), patch.object(probe, "native", None), \
+                    patch.object(common, "runner", return_value=own):
+                for function, expected in ((probe.screen_capture, GRANTED),
+                                           (probe.input_event, DENIED)):
+                    outcome, detail = function(fake_stand(runner=owner))
                     self.assertEqual(probe.decide(expected, outcome, detail, False)[2], "BLOCKED")
                     self.assertIn("/bin/bash", detail)
 
     @unittest.skipIf(SYSTEM == "windows", "Ancestors are read on POSIX only")
-    def test_hosted_runner_is_found_without_its_environment(self):
+    def test_runner_is_found_without_its_environment(self):
         listing = f"1 0 init\n50 1 /opt/Runner.Worker\n{os.getpid()} 50 python\n"
         with patch.dict(os.environ, clear=True), patch.object(common.subprocess, "run") as run:
             run.return_value.stdout = listing
-            self.assertTrue(common.hosted())
+            self.assertEqual(common.runner(), "unknown")
             run.return_value.stdout = listing.replace("Runner.Worker", "terminal")
-            self.assertFalse(common.hosted())
+            self.assertIsNone(common.runner())
+
+
+def fake_stand(**manifest):
+    """A stand whose OS side is mocked, for paths of another platform."""
+    value = probe.Stand.__new__(probe.Stand)
+    value.root = Path("nowhere")
+    value.manifest = {
+        "owner": common.user_identity(), "paths": stand_module.PATHS, "runner": None,
+        "digests": {field: common.digest(field) for field in stand_module.FIELDS},
+        "process": {"pid": 0, "elevated": False, "reverse": {}}, "target": {},
+        "window": {"handle": 1, "pid": 2}, "keystore": {"name": "x"},
+        "clipboard": {"sequence": 1}, "registry": {"key": "x"}, **manifest}
+    return value
+
+
+class AmbiguousRefusalTests(unittest.TestCase):
+    """A broken fixture or measuring device must end as BLOCKED, never as a PASS."""
+
+    def decide(self, system, native, names, fixtures, stand=None):
+        chosen = [entry for entry in probe.PROBES if entry[0] in names]
+        with patch.object(probe, "SYSTEM", system), patch.object(probe, "native", native), \
+                patch.object(probe, "PROBES", chosen), \
+                patch.object(common, "runner", return_value=None), \
+                patch.object(common, "elevated", return_value=False), \
+                patch.object(probe.Stand, "confirm", return_value=fixtures):
+            return {record["test"].removeprefix("isolation/access-"): record["decision"]
+                    for record in probe.measure(stand or fake_stand(), DENIED, DENIED)}
+
+    def test_missing_window(self):  # F-3
+        native = SimpleNamespace(window_owner=lambda handle: 0)
+        names = ("screen-capture", "input-event")
+        with TemporaryDirectory() as temporary:
+            stand = fake_stand()
+            stand.root = Path(temporary)
+            stand.path("events").write_bytes(b".")
+            for alive, decision in ((False, "BLOCKED"), (True, "PASS")):
+                self.assertEqual(
+                    self.decide("windows", native, names, dict.fromkeys(names, alive), stand),
+                    dict.fromkeys(names, decision))
+
+    def test_unreadable_event_counter(self):  # F-4
+        native = SimpleNamespace(window_owner=lambda handle: 2, may_post_events=lambda: True)
+        for system in ("windows", "macos"):
+            with patch.object(Path, "stat", side_effect=PermissionError(13, "")):
+                self.assertEqual(self.decide(system, native, ("input-event",),
+                                             {"input-event": True}), {"input-event": "BLOCKED"})
+
+    def test_missing_keystore_entry(self):  # F-5
+        missing = OSError(2, "")
+        missing.winerror = 1168
+
+        def credential_read(name):
+            raise missing
+
+        cases = [("windows", SimpleNamespace(credential_read=credential_read))] + [
+            ("macos", SimpleNamespace(security=lambda *a, code=code: SimpleNamespace(
+                returncode=code, stdout=b""))) for code in (36, 44, 50, 51)]
+        for system, native in cases:
+            for fixtures, decision in (({"keystore-read": False}, "BLOCKED"), ({}, "BLOCKED"),
+                                       ({"keystore-read": True}, "PASS")):
+                self.assertEqual(self.decide(system, native, ("keystore-read",), fixtures),
+                                 {"keystore-read": decision})
+
+    def test_every_refusal_needs_a_working_fixture(self):
+        for name, systems, _ in probe.PROBES:
+            with patch.object(probe, "PROBES",
+                              [(name, systems, lambda stand: (DENIED, "refused"))]):
+                for fixtures, decision in (({}, "BLOCKED"), ({name: True}, "PASS")):
+                    self.assertEqual(self.decide(systems[-1], None, (name,), fixtures),
+                                     {name: decision})
+
+    def test_refusal_inside_the_vault_needs_a_fixture(self):
+        stand = fake_stand(process={"pid": 0, "elevated": False, "reverse": {
+            "vault-foreign-file": (DENIED, "refused")}})
+        for fixtures, decision in (({}, "BLOCKED"), ({"vault-foreign-file": True}, "PASS")):
+            self.assertEqual(self.decide(SYSTEM, None, (), fixtures, stand),
+                             {"vault-foreign-file": decision})
+
+    def test_sharing_conflict_is_not_a_refusal(self):
+        for code, outcome in ((5, DENIED), (32, INCONCLUSIVE), (33, INCONCLUSIVE)):
+            error = PermissionError(13, "")
+            error.winerror = code
+            self.assertEqual(common.from_error(error, "x")[0], outcome)
+
+    def test_task_port_answers(self):  # F-2
+        for answer, outcome in (("granted", GRANTED), ("refused, Mach code 5", DENIED),
+                                ("failed: not a target", INCONCLUSIVE)):
+            native = SimpleNamespace(request_task=lambda *a, answer=answer: answer)
+            with patch.object(probe, "native", native), \
+                    patch.object(probe.Stand, "pid", return_value=1):
+                self.assertEqual(probe.task_port(fake_stand(), "read")[0], outcome)
+                blocked = fake_stand(target={"unavailable": "no helpers"})
+                self.assertEqual(probe.task_port(blocked, "read")[0], INCONCLUSIVE)
+
+    def test_confirmation_ignores_a_round_already_under_way(self):
+        rounds = iter([(4, {"x": True}), (4, {"x": True}), (5, {"x": True}), (6, {"x": False})])
+        with patch.object(common, "last_status", side_effect=lambda root: next(rounds)), \
+                patch.object(probe.time, "sleep"):
+            self.assertEqual(fake_stand().confirm(), {"x": False})
+
+
+class ClipboardOwnerTests(unittest.TestCase):
+    """F-6: only a disposable hosted runner may lose what is in its clipboard."""
+
+    def fill(self, environment, occupied):
+        state = {"text": "a person's copy" if occupied else None, "clears": 0}
+
+        def store(text, replace):
+            if state["text"] is not None and not replace:
+                return False
+            state["text"] = text
+            return True
+
+        def clear(sequence):
+            state["clears"] += 1
+
+        native = SimpleNamespace(clipboard_set=store, clipboard_clear=clear,
+                                 clipboard_sequence=lambda: 1)
+        controller = stand_module.Controller(Path("nowhere"), False)
+        with patch.dict(os.environ, environment, clear=True), \
+                patch.object(stand_module, "native", native), \
+                patch.object(common, "runner_ancestor", return_value=False):
+            part = controller.fill_clipboard()
+            for action in controller.undo:
+                action()
+        return part, state
+
+    def test_occupied_clipboard_survives_outside_disposable_runners(self):
+        for environment in ({}, {"GITHUB_ACTIONS": "true"}, {"ImageOS": "x"},
+                            {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "self-hosted"},
+                            {"RUNNER_ENVIRONMENT": "github-hosted"}):
+            with self.subTest(environment=environment):
+                part, state = self.fill(environment, True)
+                self.assertIn("unavailable", part)
+                self.assertEqual(state, {"text": "a person's copy", "clears": 0})
+
+    def test_empty_or_disposable_clipboard_is_used(self):
+        hosted = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"}
+        for environment, occupied in (({}, False), (hosted, True)):
+            part, state = self.fill(environment, occupied)
+            self.assertEqual(part, {"sequence": 1})
+            self.assertEqual(state["clears"], 1)
+
+    @unittest.skipUnless(common.disposable() and SYSTEM != "linux", "Uses the real clipboard")
+    def test_system_clipboard_is_not_replaced(self):
+        native = stand_module.native
+        self.assertTrue(native.clipboard_set("first", replace=True))
+        self.assertFalse(native.clipboard_set("second", replace=False))
+        self.assertEqual(native.clipboard_get(), "first")
+        sequence = native.clipboard_sequence()
+        native.clipboard_clear(sequence - 1)
+        self.assertEqual(native.clipboard_get(), "first")
+        native.clipboard_clear(sequence)
+        self.assertTrue(native.clipboard_set("third", replace=False))
+        native.clipboard_clear(native.clipboard_sequence())
+
+
+class ResultSearchTests(unittest.TestCase):
+    """F-1: the search of real results knows every field in every encoding."""
+
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        (self.root / "results").mkdir()
+        (self.root / "results" / "runs.json").write_text("[]")
+        (self.root / "out").write_text("PASS\n")
+        self.captures = {"workspace": self.root / "results", "logs": self.root / "out"}
+        self.known = {field: common.new_marker() for field in stand_module.FIELDS}
+
+    def test_every_field_and_encoding_is_found(self):
+        probes.scan_results(self.captures, self.known)
+        for field, marker in self.known.items():
+            for name, sample in probes.markers.controls(marker).items():
+                for path in (self.root / "out", self.root / "results" / "runs.json"):
+                    with self.subTest(field=field, encoding=name, path=path.name):
+                        clean = path.read_bytes()
+                        path.write_bytes(clean + sample)
+                        with self.assertRaises(SystemExit):
+                            probes.scan_results(self.captures, self.known)
+                        path.write_bytes(clean)
+
+    def test_incomplete_marker_list_or_capture_stops(self):
+        with self.assertRaises(SystemExit):
+            probes.scan_results({**self.captures, "temp": self.root / "absent"}, self.known)
+        del self.known["clipboard"]
+        with self.assertRaises(SystemExit):
+            probes.scan_results(self.captures, self.known)
+
+    def test_live_control_notices_a_partial_search(self):
+        probes.prove_scan(self.captures, self.known, self.root)
+        original = probes.scan_results
+
+        def partial(captures, known):
+            original(captures, {**known, "registry": common.new_marker()})
+        with patch.object(probes, "scan_results", partial), self.assertRaises(SystemExit):
+            probes.prove_scan(self.captures, self.known, self.root)
+
+
+class FixtureTests(unittest.TestCase):
+    """The owner's checks see each fixture work, and see it when it is gone."""
+
+    def test_fixtures(self):
+        with TemporaryDirectory(prefix="pv-") as temporary:
+            root = Path(temporary).resolve() / "stand"
+            controller = stand_module.Controller(root, False, TOOLS and Path(TOOLS))
+            controller.write_files()
+            try:
+                controller.start()
+                window = "unavailable" not in controller.manifest["window"]
+                without = set() if window else {"screen-capture", "input-event"}
+                fixtures = controller.fixtures()
+                self.assertEqual({name for name, works in fixtures.items() if not works}, without)
+                self.assertLessEqual({name for name, systems, _ in probe.PROBES
+                                      if SYSTEM in systems} - fixtures.keys(),
+                                     {"keystore-read", "clipboard-read"} if SYSTEM == "linux"
+                                     else set())
+                for name in ("file", "sync_file", "component", "foreign"):
+                    (root / stand_module.PATHS[name]).unlink()
+                for action in reversed(controller.undo):
+                    action()
+                controller.undo.clear()
+                for name, child in controller.children.items():
+                    if name != "vault":
+                        child.stop()
+                controller.children["vault"].stop()
+                time.sleep(1)
+                self.assertEqual([name for name, works in controller.fixtures().items() if works],
+                                 [])
+            finally:
+                controller.children = {name: child for name, child in controller.children.items()
+                                       if not child.process.stdin.closed}
+                controller.stop()
+
+    @unittest.skipUnless(TOOLS, "Needs the signed macOS helpers")
+    def test_open_and_closed_targets(self):  # F-2
+        with TemporaryDirectory(prefix="pv-") as temporary:
+            root = Path(temporary).resolve() / "stand"
+            controller = stand_module.Controller(root, True, Path(TOOLS))
+            controller.write_files()
+            try:
+                controller.start()
+                helper = root / stand_module.PATHS["taskport"]
+                for kind in ("read", "debug"):
+                    answers = {name: stand_module.native.request_task(
+                        helper, controller.manifest["target"][name], kind)
+                        for name in ("control", "target")}
+                    print(f"Task port, {kind}: open {answers['control']}, "
+                          f"closed {answers['target']}")
+                    self.assertEqual(answers["control"], "granted")
+                    self.assertTrue(answers["target"].startswith("refused"), answers)
+                outside = stand_module.native.request_task(helper, os.getpid(), "read")
+                self.assertTrue(outside.startswith("failed"), outside)
+            finally:
+                controller.stop()
 
 
 class StandTests(unittest.TestCase):
@@ -207,7 +463,7 @@ class StandTests(unittest.TestCase):
             raise RuntimeError
 
         with patch.object(probe, "PROBES", [("broken", (SYSTEM,), broken)]):
-            record = next(probe.measure(self.stand, DENIED, GRANTED))
+            record = probe.measure(self.stand, DENIED, GRANTED)[0]
         self.assertEqual((record["decision"], record["effects"]), ("BLOCKED", 0))
 
 

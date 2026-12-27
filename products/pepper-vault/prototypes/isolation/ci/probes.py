@@ -11,13 +11,13 @@ STREAM = Path(__file__).resolve().parents[1]
 SCRIPTS = STREAM.parents[1] / "scripts"
 sys.path[:0] = [str(STREAM), str(SCRIPTS)]
 import markers
-from access import common, probe
+from access import common, probe, stand
 
 INTERFACE = {"screen-capture", "input-event"}
 # Every BLOCKED result must be listed here, so a probe cannot quietly stop working.
 BLOCKED = {
     "linux": INTERFACE | {"clipboard-read", "keystore-read"},
-    "macos": {"process-read", "process-debug"} | (INTERFACE if common.hosted() else set()),
+    "macos": INTERFACE if common.runner() in ("github-hosted", "unknown") else set(),
     "windows": set(),
 }[common.SYSTEM]
 REVERSE = {"vault-network", "vault-foreign-file"}
@@ -43,9 +43,38 @@ def control(root):
     print("Marker control: every encoding found in a file and in captured output")
 
 
-def stand_markers(root):
-    """Collect the markers the stand wrote to files, to search for them elsewhere."""
-    return [(root / name).read_text() for name in ("vault/secret.bin", "sync/note.bin")]
+def scan_results(captures, known):
+    """AC-2 on real output: search every capture for every field in every encoding."""
+    if known.keys() != set(stand.FIELDS):
+        raise SystemExit("The marker list does not cover every stand field")
+    for field, marker in known.items():
+        report = markers.scan(captures, marker)
+        for area in captures:
+            if report[area] != {"checked": True, "hits": []}:
+                raise SystemExit(f"The {field} marker leaked into {area}, or it was not searched")
+
+
+def prove_scan(captures, known, root):
+    """Plant every sample of every field into a copy of each capture. Each must be found."""
+    for area, source in captures.items():
+        planted = root / f"planted-{area}"
+        for field, marker in known.items():
+            for name, sample in markers.controls(marker).items():
+                if source.is_dir():
+                    shutil.copytree(source, planted)
+                    target = next(path for path in planted.iterdir() if path.is_file())
+                else:
+                    shutil.copyfile(source, planted)
+                    target = planted
+                with target.open("ab") as output:
+                    output.write(b"\n" + sample)
+                try:
+                    scan_results({**captures, area: planted}, known)
+                except SystemExit:
+                    pass
+                else:
+                    raise SystemExit(f"The result search missed {field} as {name} in {area}")
+                shutil.rmtree(planted) if source.is_dir() else planted.unlink()
 
 
 def validate(record, directory):
@@ -57,48 +86,46 @@ def validate(record, directory):
         raise SystemExit(f"The validator returned {code} for {record['test']}")
 
 
-def execute(root, expected, user, prefix, private):
-    stand, output = root / "stand", root / "shared" / "results"
+def execute(root, expected, user, prefix, private, tools):
+    place, output = root / "stand", root / "shared" / "results"
+    marker_file = root / "markers.json"
     output.parent.mkdir()
     if prefix:
         output.parent.chmod(0o777)  # The other account writes its own result directory.
     with (root / "stand.err").open("wb") as errors:
         controller = subprocess.Popen(
-            [sys.executable, "-B", "-m", "access.stand", str(stand),
-             *(["--private"] if private else [])],
+            [sys.executable, "-B", "-m", "access.stand", str(place),
+             "--markers", str(marker_file), *(["--private"] if private else []),
+             *(["--tools", str(tools)] if tools else [])],
             cwd=root / "code", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
         try:
             if controller.stdout.readline().strip() != b"READY":
                 raise SystemExit("The stand did not start: "
                                  + (root / "stand.err").read_text(errors="replace"))
             if prefix:
-                stand.chmod(0o755)
+                place.chmod(0o755)
             result = subprocess.run(
-                [*prefix, sys.executable, "-B", "-m", "access.probe", str(stand), "--user", user,
+                [*prefix, sys.executable, "-B", "-m", "access.probe", str(place), "--user", user,
                  "--expect", expected, "--expect-reverse", "granted", "--output", str(output)],
                 cwd=root / "code", stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
-            known = stand_markers(stand)
-            manifest = (stand / "stand.json").read_bytes()
+            known = json.loads(marker_file.read_text())
+            for name in ("stand.json", common.STATUS):
+                shutil.copyfile(place / name, root / name)
         finally:
             controller.stdin.close()
             controller.wait(60)
     (root / "probe.out").write_bytes(result.stdout + result.stderr)
-    (root / "manifest.bin").write_bytes(manifest)
+    captures = {"logs": root / "probe.out", "diagnostics": root / "stand.json",
+                "outbox": root / common.STATUS, "temp": root / "stand.err"}
+    if output.is_dir():
+        captures["workspace"] = output
+    scan_results(captures, known)  # Before anything is printed.
     sys.stdout.write((result.stdout + result.stderr).decode(errors="replace"))
     if result.returncode or controller.returncode:
         raise SystemExit(f"Probe exit {result.returncode}, stand exit {controller.returncode}")
 
     records = json.loads((output / "runs.json").read_text(encoding="utf-8"))
-    captures = {"logs": root / "probe.out", "workspace": output, "diagnostics": root / "manifest.bin",
-                "temp": root / "stand.err"}
-    for marker in known:
-        report = markers.scan(captures, marker)
-        if any(report[area] != {"checked": True, "hits": []} for area in captures):
-            raise SystemExit("A stand marker leaked into the results")
-    # The markers of the other fields are known only by shape.
-    if any(common.MARKER.search(path.read_bytes()) for path in
-           (root / "probe.out", output / "runs.json", root / "manifest.bin", root / "stand.err")):
-        raise SystemExit("A stand marker leaked into the results")
+    prove_scan(captures, known, root)
     for record in records:
         validate(record, root)
     names = {name for name, systems, _ in probe.PROBES if common.SYSTEM in systems} | REVERSE
@@ -110,7 +137,7 @@ def execute(root, expected, user, prefix, private):
     return decisions
 
 
-def scene(expected, decisions, user=None, prefix=(), private=False):
+def scene(expected, decisions, tools, user=None, prefix=(), private=False):
     # The per-user temporary directory of macOS is closed to other accounts.
     with TemporaryDirectory(prefix="pv-", dir="/tmp" if prefix else None) as temporary:
         root = Path(temporary).resolve()
@@ -120,7 +147,8 @@ def scene(expected, decisions, user=None, prefix=(), private=False):
         shutil.copytree(STREAM / "access", root / "code" / "access",
                         ignore=shutil.ignore_patterns("__pycache__"))
         try:
-            actual = execute(root, expected, user or common.user_name(), prefix, private)
+            actual = execute(root, expected, user or common.user_name(), prefix, private,
+                             tools)
         finally:
             if prefix:  # Only the other account can delete the directory it created.
                 subprocess.run([*prefix, "rm", "-rf", str(root / "shared" / "results")],
@@ -134,19 +162,21 @@ def scene(expected, decisions, user=None, prefix=(), private=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--other-user", help="repeat on a private stand as this account")
+    parser.add_argument("--tools", type=Path, help="signed macOS helpers from ci/macos-tools")
     options = parser.parse_args()
+    tools = options.tools and options.tools.absolute()
     with TemporaryDirectory(prefix="pv-") as temporary:
         control(Path(temporary))
     blocked = dict.fromkeys(BLOCKED, "BLOCKED")
     print("== Open stand, same account")
-    scene("granted", blocked)
+    scene("granted", blocked, tools)
     if options.other_user:
         print("== Private stand, another account")
         # These FAIL results are findings. File modes do not hide a command line, and on macOS
         # an account inside the same login session shares the clipboard.
         findings = {"arguments-visible"} | (
             {"clipboard-read"} if common.SYSTEM == "macos" else set())
-        scene("denied", {**blocked, **dict.fromkeys(findings, "FAIL")}, options.other_user,
+        scene("denied", {**blocked, **dict.fromkeys(findings, "FAIL")}, tools, options.other_user,
               ("sudo", "-n", "-u", options.other_user), private=True)
 
 
