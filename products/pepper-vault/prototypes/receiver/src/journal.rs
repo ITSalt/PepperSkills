@@ -75,8 +75,28 @@ pub(crate) fn checkpoint(step: &str) {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(feature = "ci-faults")))]
 pub(crate) fn checkpoint(_: &str) {}
+
+// Hosted fault fixture only. The administrator selects a boundary in the
+// root-owned installation directory. Peers cannot select a cut via SSH.
+#[cfg(all(not(test), feature = "ci-faults"))]
+pub(crate) fn checkpoint(step: &str) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(root) = exe.parent() else { return };
+    let pause = root.join("pause");
+    if fs::read_to_string(&pause).as_deref().ok() == Some(step) {
+        let _ = fs::write(root.join("state/paused"), step);
+        for _ in 0..1500 {
+            if !pause.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
 
 pub(crate) fn sync(file: &File, _kind: &'static str) -> Result<()> {
     file.sync_all()?;

@@ -68,6 +68,8 @@ mod journal;
 #[cfg(target_os = "linux")]
 mod managed;
 #[cfg(target_os = "linux")]
+pub mod transport;
+#[cfg(target_os = "linux")]
 pub use managed::{FileObservation, FileRegistration};
 #[cfg(test)]
 mod tests;
@@ -119,6 +121,7 @@ pub struct Registration<'a> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Ticket {
     pub target_id: String,
     pub request_id: String,

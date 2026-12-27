@@ -17,3 +17,6 @@ serde_json = "1"
 rustix = { version = "1", features = ["fs", "process"] }
 hmac = "0.12"
 sha2 = "0.10"
+
+[features]
+ci-faults = []
