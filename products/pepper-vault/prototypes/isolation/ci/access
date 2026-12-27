@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Unit tests, then every access probe against a synthetic stand.
+set -euo pipefail
+python=${PYTHON:-python3}
+export PYTHONUTF8=1
+other=()
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+    "$python" -m pip install --quiet --disable-pip-version-check jsonschema==4.25.1
+    # Only disposable hosted runners repeat the probes as a less privileged account.
+    if [[ $RUNNER_OS == Linux && $RUNNER_ENVIRONMENT == github-hosted ]]; then
+        other=(--other-user nobody)
+    fi
+fi
+"$python" -B -m unittest test_access
+"$python" -B ci/probes.py ${other[@]+"${other[@]}"}
