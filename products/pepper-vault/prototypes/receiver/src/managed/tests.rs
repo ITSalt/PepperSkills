@@ -1071,7 +1071,7 @@ fn prepared_closure_confirms_backup_and_rejects_older_ticket_or_foreign_stage() 
                 fs::write(&stage, b"Z=changed\nKEEP=same\n").unwrap();
                 assert_eq!(
                     r.close_and_reconcile_file(USER, &p.ticket, &seen),
-                    Err(Error::Conflict)
+                    Err(Error::MoveAsideAndRetry(stage.clone()))
                 );
                 assert!(stage.exists());
                 fs::write(stage, bytes).unwrap();
@@ -1229,7 +1229,9 @@ fn owner_can_quarantine_the_named_slot_and_resume_without_resetting_the_journal(
             } else {
                 f.previous()
             };
-            fs::remove_file(&slot).unwrap();
+            if !staged {
+                fs::remove_file(&slot).unwrap();
+            }
             match case {
                 "mode" => {
                     File::options()
@@ -1244,13 +1246,16 @@ fn owner_can_quarantine_the_named_slot_and_resume_without_resetting_the_journal(
                 }
                 "symlink" => symlink(f.0.join("files/other"), &slot).unwrap(),
                 "oversize" => create(&slot, &vec![b'x'; crate::MAX_FRAME + 1]),
-                _ => create(&slot, b"LOCAL=edit\n"),
+                _ => fs::write(&slot, b"LOCAL=edit\n").unwrap(),
             }
             let before = fs::read(f.0.join("journal/journal")).unwrap();
             let Err(Error::MoveAsideAndRetry(path)) = r.observe_file("app", 8, names) else {
                 panic!("missing owner remedy for {case}");
             };
             assert_eq!(path, slot);
+            if staged {
+                assert_eq!(r.maintain(), Err(Error::MoveAsideAndRetry(slot.clone())));
+            }
             if !pending {
                 assert_eq!(
                     r.reconcile_file("app", 8, names),

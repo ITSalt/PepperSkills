@@ -178,20 +178,32 @@ impl Binding {
         dialect::encode(&frame.values)
     }
 
+    fn inspect_stage(&self, dir: &Directory) -> Result<Option<Identity>> {
+        let stage = dir.slot_identity(&dir.stage)?;
+        if let (Some(identity), Some(next)) = (&stage, &self.pending)
+            && *identity != self.current.identity()
+            && *identity != next.stamp.identity()
+        {
+            return Err(dir.move_aside(&dir.stage));
+        }
+        Ok(stage)
+    }
+
     // A crash can leave the old live inode in the staging slot. Only complete
     // housekeeping for an observed exchange. Never replay an exchange or ACK.
     fn recover(&mut self, dir: &Directory, prepared: bool) -> Result<bool> {
         if let Some(next) = &self.pending {
+            let staged = self.inspect_stage(dir)?.is_some();
             if dir.current(next.stamp.revision)? == next.stamp {
                 dir.sync()?;
-                if dir.exists(&dir.stage)? {
+                if staged {
                     dir.rotate(self)?;
                 } else {
                     dir.checked(&dir.previous, &self.current)?;
                 }
                 self.finish(Outcome::Applied)?;
             } else if dir.current(self.revision())? == self.current {
-                if dir.exists(&dir.stage)? {
+                if staged {
                     dir.checked(&dir.stage, &next.stamp)?;
                     dir.remove(&dir.stage)?;
                 }
@@ -218,7 +230,7 @@ impl Binding {
         observed: &FileObservation,
         prepared: bool,
     ) -> Result<()> {
-        let stage = dir.slot_identity(&dir.stage)?;
+        let stage = self.inspect_stage(dir)?;
         if stage != observed.stage {
             return Err(Error::Conflict);
         }
@@ -266,7 +278,6 @@ impl Binding {
     }
 
     fn expire(&mut self, dir: &Directory, now: u64) -> Result<bool> {
-        let mut changed = false;
         if let Some(old) = &self.previous
             && old.expired(now)
         {
@@ -275,9 +286,9 @@ impl Binding {
             }
             dir.remove(&dir.previous)?;
             self.previous = None;
-            changed = true;
+            return Ok(true);
         }
-        Ok(changed)
+        Ok(false)
     }
 
     fn expire_leftovers(&mut self, dir: &Directory, now: u64) -> Result<bool> {
@@ -570,13 +581,7 @@ impl Receiver {
         let file = file.clone();
         let observed = self.bounded(move |worker| {
             let dir = Directory::open(&path, file.uid, &file.id, worker.tag_key(false)?)?;
-            let stage = dir.slot_identity(&dir.stage)?;
-            if let (Some(identity), Some(next)) = (&stage, &file.pending)
-                && *identity != file.current.identity()
-                && *identity != next.stamp.identity()
-            {
-                return Err(dir.move_aside(&dir.stage));
-            }
+            let stage = file.inspect_stage(&dir)?;
             Ok(FileObservation {
                 stage,
                 live: dir.current(expected_revision)?,
