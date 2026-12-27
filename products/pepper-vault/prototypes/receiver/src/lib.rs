@@ -40,6 +40,11 @@
 //! Owner reconciliation also adopts a verified replacement directory and
 //! discards an edited backup in its reserved slot. Inspect these along with
 //! the live file and remove copies from any retired directories separately.
+//! MoveAsideAndRetry identifies an entry to move into private storage before
+//! observing again. Move the entry itself, never follow a symlink.
+//! Reconciliation of a recreated directory authorizes cleanup of old epoch
+//! slots after one day. ReconciledFile lists their names and deadlines.
+//! Maintenance refuses to unlink a changed or replaced entry.
 //!
 //! Run receiver-maintain with the absolute journal directory at boot before
 //! serving requests and on a persistent service-manager timer as the same UID.
@@ -78,7 +83,7 @@ mod managed;
 #[cfg(target_os = "linux")]
 pub mod transport;
 #[cfg(target_os = "linux")]
-pub use managed::{FileObservation, FileRegistration};
+pub use managed::{FileObservation, FileRegistration, ReconciledFile};
 #[cfg(test)]
 mod tests;
 

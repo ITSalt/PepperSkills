@@ -119,6 +119,30 @@ impl<'a> Directory<'a> {
         Ok(())
     }
 
+    // A dedicated directory can hold several targets of the current epoch.
+    // Never claim another target's active slots or arbitrary hidden files.
+    pub fn leftovers(
+        &self,
+        id: &str,
+        since: u64,
+    ) -> Result<super::BTreeMap<String, super::Leftover>> {
+        let (current, _) = id.split_once('-').ok_or(Error::Invalid)?;
+        let mut found = super::BTreeMap::new();
+        for entry in fs::Dir::read_from(&self.dir)? {
+            let entry = entry?;
+            let Ok(slot) = entry.file_name().to_str() else {
+                continue;
+            };
+            if let Ok(epoch) = super::slot_epoch(slot)
+                && epoch != current
+                && let Some(identity) = self.slot_identity(slot)?
+            {
+                found.insert(slot.to_owned(), super::Leftover { identity, since });
+            }
+        }
+        Ok(found)
+    }
+
     fn file(&self, name: &str) -> Result<Option<File>> {
         let fd = match fs::openat2(
             &self.dir,
@@ -265,6 +289,20 @@ impl<'a> Directory<'a> {
         checkpoint("previous-synced");
         self.checked(&self.previous, &binding.current)?;
         Ok(())
+    }
+
+    pub fn remove_leftover(&self, slot: &str, expected: &super::Identity) -> Result<()> {
+        if let Some(identity) = self.slot_identity(slot)? {
+            if &identity != expected {
+                return Err(self.move_aside(slot));
+            }
+            // Two targets may have adopted the same restored directory.
+            match fs::unlinkat(&self.dir, slot, AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        self.sync()
     }
 
     pub fn remove(&self, name: &str) -> Result<()> {

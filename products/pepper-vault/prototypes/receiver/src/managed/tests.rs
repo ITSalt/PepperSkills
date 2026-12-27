@@ -481,7 +481,11 @@ fn owner_reconciliation_is_local_and_fences_preexisting_tickets() {
     fs::write(f.live(), b"Z=edited\nKEEP=same\n").unwrap();
     assert_eq!(r.reconcile_file("app", 6, NAMES), Err(Error::Conflict));
     assert_eq!(r.reconcile_file("app", 7, &["Z"]), Err(Error::Conflict));
-    assert_eq!(r.reconcile_file("alias", 7, NAMES), Ok(8));
+    assert_eq!(
+        r.reconcile_file("alias", 7, NAMES)
+            .map(|report| report.revision),
+        Ok(8)
+    );
     assert_eq!(r.apply_file(USER, frame(&old, NEW)), Err(Error::Conflict));
     let fresh = plan(&r);
     assert_ne!(old.ticket.generation, fresh.ticket.generation);
@@ -1007,7 +1011,11 @@ fn owner_can_replace_the_directory_or_discard_a_missing_or_changed_backup() {
             "lost" => fs::remove_file(previous).unwrap(),
             _ => fs::write(previous, b"manual edit").unwrap(),
         }
-        assert_eq!(r.reconcile_file("alias", 8, FRESH), Ok(9));
+        assert_eq!(
+            r.reconcile_file("alias", 8, FRESH)
+                .map(|report| report.revision),
+            Ok(9)
+        );
         assert!(!f.previous().exists());
         assert_eq!(r.plan(USER, "other", ID, FRESH).unwrap(), other);
         let p = r.plan(USER, "app", NEXT, NAMES).unwrap();
@@ -1133,7 +1141,11 @@ fn timed_out_adoption_keeps_the_guard_and_cannot_commit_a_late_revision() {
     assert_eq!(r.reconcile_file("alias", 7, NAMES), Err(Error::Busy));
     release.send(()).unwrap();
     drop(r.guard("app").unwrap());
-    assert_eq!(r.reconcile_file("app", 7, NAMES), Ok(8));
+    assert_eq!(
+        r.reconcile_file("app", 7, NAMES)
+            .map(|report| report.revision),
+        Ok(8)
+    );
 }
 
 #[test]
@@ -1260,4 +1272,70 @@ fn owner_can_quarantine_the_named_slot_and_resume_without_resetting_the_journal(
             assert_eq!(read(&f.0.join("files/other")), INITIAL);
         }
     }
+}
+
+#[test]
+fn recreated_directory_reports_and_expires_only_unchanged_old_slots() {
+    let f = Fixture::new();
+    let r = f.receiver();
+    let files = f.0.join("files");
+    let current = f.previous();
+    fs::rename(&files, f.0.join("retired")).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&files).unwrap();
+    create(&f.live(), INITIAL);
+    let previous = ".pv-0123456789abcdef0123456789abcdef-0-previous";
+    let stage = ".pv-0123456789abcdef0123456789abcdef-1-stage";
+    let unrelated = ".pv-not-a-slot";
+    for slot in [previous, stage, unrelated] {
+        create(&files.join(slot), NEW);
+    }
+    let sibling = current.with_file_name(
+        current
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .replace("-0-previous", "-1-previous"),
+    );
+    create(&sibling, NEW);
+    let report = r.reconcile_file("app", 7, NAMES).unwrap();
+    assert_eq!(report.revision, 8);
+    assert_eq!(
+        report.cleanup,
+        BTreeMap::from([(previous.into(), START + DAY), (stage.into(), START + DAY)])
+    );
+    let mut early = f.receiver();
+    early.clock = || SystemTime::UNIX_EPOCH + Duration::from_secs(START + DAY - 1);
+    // The other target still refers to the retired directory.
+    early.maintain_locked("app").unwrap();
+    assert_eq!(read(&files.join(previous)), NEW);
+    assert_eq!(read(&files.join(stage)), NEW);
+    create(&files.join("other"), INITIAL);
+    fs::remove_file(&sibling).unwrap();
+    r.reconcile_file("other", 7, NAMES).unwrap();
+    expire(f.receiver()).maintain().unwrap();
+    assert!(!files.join(previous).exists());
+    assert!(!files.join(stage).exists());
+    assert_eq!(read(&files.join(unrelated)), NEW);
+}
+
+#[test]
+fn maintenance_preserves_edits_to_a_scheduled_leftover() {
+    let f = Fixture::empty();
+    let r = f.receiver();
+    r.register_files(&[registration(&f.live(), &["app"])])
+        .unwrap();
+    let files = f.0.join("files");
+    fs::rename(&files, f.0.join("retired")).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&files).unwrap();
+    create(&f.live(), INITIAL);
+    let slot = files.join(".pv-0123456789abcdef0123456789abcdef-0-previous");
+    create(&slot, INITIAL);
+    r.reconcile_file("app", 7, NAMES).unwrap();
+    fs::write(&slot, NEW).unwrap();
+    assert_eq!(
+        expire(f.receiver()).maintain(),
+        Err(Error::MoveAsideAndRetry(slot.clone()))
+    );
+    assert_eq!(read(&slot), NEW);
 }
