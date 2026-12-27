@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -155,7 +157,9 @@ class TargetComparisonTests(unittest.TestCase):
                                      root=Path("nowhere"))
         answers = {1: control, 2: target, os.getpid(): outside}
         native = SimpleNamespace(request_task=lambda helper, pid, kind: answers[pid])
-        with patch.object(stand_module, "native", native):
+        # Mocked answers must not appear in a log that is read as evidence.
+        with patch.object(stand_module, "native", native), \
+                contextlib.redirect_stdout(io.StringIO()):
             probes.check_targets(controller)
 
     def test_comparison(self):

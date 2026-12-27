@@ -88,6 +88,9 @@ stand checks the mode first and reports BLOCKED when it is off. A request withou
 an answer in 20 seconds is stopped and also reported as BLOCKED. On a personal
 Mac a request for a closed target of the same account may open that dialog.
 `ci/probes.py` finally compares an open and a closed target of the same account.
+On the hosted image macOS issues both ports for the open target without a prompt.
+For the closed one it never issues them, the request stays without an answer.
+Another account gets an explicit refusal.
 
 ## Results
 
@@ -108,8 +111,8 @@ last request the probe waits for a complete round of these checks. A refusal
 whose fixture did not pass becomes `inconclusive`, as does any other error, an
 unexpected answer or a failure of the probe. These cases are always inconclusive.
 
-- Screen and input checks on a hosted or unidentified macOS runner. The hosted image grants `/bin/bash`
-  Accessibility, PostEvent and ScreenCapture in advance.
+- Screen and input checks on a hosted or unidentified macOS runner. The hosted
+  image grants `/bin/bash` Accessibility, PostEvent and ScreenCapture in advance.
 - Any answer to root or an elevated administrator when a refusal was expected.
   On Windows the probe also disables the privileges of its own token, such as
   backup and debug, so that the access lists decide.
