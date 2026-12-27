@@ -17,9 +17,13 @@
 //!
 //! Use register_files, plan and Client::send_file. Only names and counts
 //! participate in planning. The private journal holds file identities and
-//! SHA-256 fingerprints for detecting drift. Protect it like the files.
+//! HMAC-SHA-256 tags for detecting drift. Keep the sibling .key file private
+//! and separate from journal exports. Use a dedicated protected parent.
+//! Stop writers and re-register after key or journal loss. Inspect and remove
+//! orphaned .pv- slots before re-registration in a dedicated service directory.
 //! Linux openat2, local atomic rename exchange and directory sync are required.
-//! A target admits 16 competing plans and retains its latest 64 intents.
+//! A target admits 16 competing plans for five minutes each and retains
+//! its latest 64 intents. Clock rollback before planning expires a plan.
 //! Eviction only removes closed or acknowledged records. Older tickets fail
 //! lookup and their generations cannot be reused. File work gets 30 seconds.
 //! Client response timeout is 60 seconds. Recover via receipt and ACK only.
@@ -77,6 +81,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+const PLAN_SECONDS: u64 = 300;
 const PLAN_LIMIT: usize = 16;
 const HISTORY: usize = 64;
 
@@ -85,6 +90,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     Invalid,
+    InvalidValue(String),
+    OrphanedFiles,
     MissingJournal,
     Unavailable,
     NotFound,
@@ -165,6 +172,8 @@ enum Phase {
 
 #[derive(Serialize, Deserialize)]
 struct Intent {
+    #[serde(default)]
+    planned_at: Option<u64>,
     sender: Sender,
     request_id: String,
     generation: String,
@@ -245,6 +254,22 @@ impl Target {
             .rev()
             .find(|r| r.intent.matches(sender, ticket))
             .ok_or(Error::NotFound)
+    }
+
+    // Retire the shared generation whenever a ticket ages out. Still-live
+    // plans retain their original ticket, even across partial expiration.
+    fn expire_plans(&mut self, now: u64) -> Result<bool> {
+        let before = self.plans.len();
+        self.plans.retain(|p| {
+            p.planned_at
+                .and_then(|start| now.checked_sub(start))
+                .is_some_and(|age| age < PLAN_SECONDS)
+        });
+        if before == self.plans.len() {
+            return Ok(false);
+        }
+        self.sequence = self.next()?;
+        Ok(true)
     }
 
     fn next(&self) -> Result<u64> {
@@ -345,6 +370,13 @@ impl Receiver {
         Ok((journal, state))
     }
 
+    fn now(&self) -> Result<u64> {
+        Ok((self.clock)()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_err(|_| Error::Unavailable)?
+            .as_secs())
+    }
+
     /// A plan binds names only. Competing plans can name the same next
     /// generation, but accepting any one consumes it and invalidates the rest.
     pub fn plan(
@@ -398,7 +430,12 @@ impl Receiver {
         {
             return Err(Error::Conflict);
         }
-        let ticket = Ticket {
+        let now = self.now()?;
+        if target.expire_plans(now)? {
+            journal.commit(&state, "plans-expired")?;
+        }
+        let (_, target) = state.resolve(target_id)?;
+        let mut ticket = Ticket {
             target_id: target_id.into(),
             request_id: request_id.into(),
             generation: format!("{epoch}-{}", target.next()?),
@@ -417,7 +454,12 @@ impl Receiver {
             overwritten,
             removed: current.len() - overwritten,
         };
-        if let Some(existing) = target.plans.iter().find(|p| p.matches(sender, &ticket)) {
+        if let Some(existing) = target
+            .plans
+            .iter()
+            .find(|p| p.sender == sender && p.request_id == request_id)
+        {
+            ticket.generation.clone_from(&existing.generation);
             if existing.names != approved || existing.restore_revision != restore_revision {
                 return Err(Error::Conflict);
             }
@@ -426,6 +468,7 @@ impl Receiver {
                 return Err(Error::Busy);
             }
             target.plans.push(Intent {
+                planned_at: Some(now),
                 restore_revision,
                 sender,
                 request_id: request_id.into(),
@@ -524,6 +567,10 @@ impl Receiver {
         if target.blocked() {
             return Err(Error::Busy);
         }
+        if target.expire_plans(self.now()?)? {
+            journal.commit(&state, "plans-expired")?;
+        }
+        let (_, target) = state.resolve(&ticket.target_id)?;
         let intent = target
             .plans
             .drain(..)
@@ -531,6 +578,10 @@ impl Receiver {
             .ok_or(Error::Conflict)?;
         if !consistent(&intent) || target.revision != frame.expected_revision {
             return Err(Error::Conflict);
+        }
+        #[cfg(target_os = "linux")]
+        if managed && restore_revision.is_none() {
+            managed::validate(&frame.values)?;
         }
         target.sequence = target.next()?;
         // Only terminal records can precede this intent. Evicted tickets

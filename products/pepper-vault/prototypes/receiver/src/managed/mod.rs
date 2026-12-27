@@ -10,9 +10,9 @@ use crate::{
     Error, Frame, Journal, Outcome, Plan, Receipt, Receiver, Registration, Result, Sender, Ticket,
     Values,
 };
+pub(super) use dialect::validate;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::time::SystemTime;
 
 const DAY: u64 = 86_400;
 
@@ -28,7 +28,7 @@ struct Stamp {
     revision: u64,
     inode: (u64, u64),
     names: BTreeSet<String>,
-    digest: [u8; 32],
+    tag: [u8; 32],
 }
 
 /// Local owner observation of one revision, inode, inventory and file contents.
@@ -220,17 +220,20 @@ impl Receiver {
     /// Explicit owner registration of existing, independently reconciled files.
     pub fn register_files(&self, registrations: &[FileRegistration<'_>]) -> Result<()> {
         let mut state = Self::registration(registrations.iter().map(|item| &item.target))?;
+        let journal = Journal::lock(&self.dir)?;
+        if self.dir.join("journal").try_exists()? {
+            return Err(Error::Conflict);
+        }
+        let key = self.tag_key(true)?;
         let mut seen = BTreeSet::new();
         for (index, item) in registrations.iter().enumerate() {
             let path = item.target.path;
             let id = format!("{}-{index}", state.epoch);
-            let dir = Directory::open(path, item.service_uid, &id)?;
+            let dir = Directory::open(path, item.service_uid, &id, key)?;
+            dir.check_slots_empty()?;
             let current = dir.current(item.target.revision)?;
             current.inventory(item.names)?;
-            if !seen.insert(current.inode)
-                || dir.exists(&dir.stage)?
-                || dir.exists(&dir.previous)?
-            {
+            if !seen.insert(current.inode) {
                 return Err(Error::Conflict);
             }
             state.targets.get_mut(path).ok_or(Error::Invalid)?.file = Some(Binding {
@@ -242,14 +245,7 @@ impl Receiver {
                 pending: None,
             });
         }
-        Journal::lock(&self.dir)?.initialize(&state, "registered")
-    }
-
-    pub(super) fn now(&self) -> Result<u64> {
-        Ok((self.clock)()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_err(|_| Error::Unavailable)?
-            .as_secs())
+        journal.initialize(&state, "registered")
     }
 
     /// A duplicate with matching sender, path, generation, request, revision
@@ -311,7 +307,7 @@ impl Receiver {
                     .get(&path)
                     .and_then(|t| t.file.as_ref())
                     .ok_or(Error::Invalid)?;
-                let Ok(dir) = Directory::verified(&path, file) else {
+                let Ok(dir) = Directory::verified(&path, file, receiver.tag_key(false)?) else {
                     return Ok(Outcome::Rejected);
                 };
                 let Ok(bytes) = file.replacement(&dir, &frame, restore, receiver.now()?) else {
@@ -370,7 +366,7 @@ impl Receiver {
         let Some(mut file) = target.file.take() else {
             return Ok(());
         };
-        let dir = Directory::verified(path, &file)?;
+        let dir = Directory::verified(path, &file, self.tag_key(false)?)?;
         let save = |file: &Binding, step| {
             let (journal, mut latest) = self.open()?;
             latest.resolve(alias)?.1.file = Some(file.clone());
@@ -405,7 +401,8 @@ impl Receiver {
             return Err(Error::Conflict);
         }
         let file = target.file.as_ref().ok_or(Error::Invalid)?;
-        let actual = Directory::verified(path, file)?.current(expected_revision)?;
+        let actual =
+            Directory::verified(path, file, self.tag_key(false)?)?.current(expected_revision)?;
         actual.inventory(names)?;
         Ok(FileObservation(actual))
     }
@@ -432,13 +429,14 @@ impl Receiver {
         let sequence = target.next()?;
         let receipt = record.intent.result(Outcome::OwnerClosedUnknown)?;
         let mut file = target.file.take().ok_or(Error::Invalid)?;
-        let dir = Directory::verified(path, &file)?;
+        let dir = Directory::verified(path, &file, self.tag_key(false)?)?;
         if dir.current(target.revision)? != observed.0 {
             return Err(Error::Conflict);
         }
         dir.sync_live()?;
         file.reconcile_slots(&dir)?;
-        file.current = Directory::verified(path, &file)?.current(target.revision)?;
+        file.current =
+            Directory::verified(path, &file, self.tag_key(false)?)?.current(target.revision)?;
         if file.current != observed.0 {
             return Err(Error::Conflict);
         }
@@ -476,7 +474,7 @@ impl Receiver {
         }
         let revision = expected_revision.checked_add(1).ok_or(Error::Conflict)?;
         let file = target.file.as_ref().ok_or(Error::Invalid)?;
-        let actual = Directory::verified(path, file)?.current(revision)?;
+        let actual = Directory::verified(path, file, self.tag_key(false)?)?.current(revision)?;
         actual.inventory(names)?;
         let (journal, mut latest) = self.open()?;
         let (_, target) = latest.resolve(alias)?;

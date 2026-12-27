@@ -5,7 +5,7 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 const USER: Sender = Sender(5);
 const INITIAL: &[u8] = b"Z=old\nKEEP=same\n";
@@ -355,13 +355,12 @@ fn rejects_foreign_inode_link_parent_replacement_drift_and_invalid_values() {
         "extra",
         "dialect",
         "drift",
-        "injection",
     ] {
         let f = Fixture::new();
         let r = f.receiver();
         let p = plan(&r);
         let live = f.live();
-        let mut input = frame(&p, NEW);
+        let input = frame(&p, NEW);
         let saved = f.0.join("saved");
         match case {
             "foreign" => {
@@ -390,9 +389,6 @@ fn rejects_foreign_inode_link_parent_replacement_drift_and_invalid_values() {
             "extra" => fs::write(&live, b"Z=old\nKEEP=same\nEXTRA=x\n").unwrap(),
             "dialect" => fs::write(&live, b"Z='old'\nKEEP=same\n").unwrap(),
             "drift" => fs::write(&live, b"Z=abc\nKEEP=same\n").unwrap(),
-            "injection" => {
-                input.values.insert("ADD".into(), "a\nMORE=x".into());
-            }
             _ => unreachable!(),
         }
         let before = fs::read(&live).unwrap();
@@ -533,7 +529,7 @@ fn service_file_and_directory_are_synced_in_order() {
     let (_, mut state) = f.receiver().open().unwrap();
     let (path, target) = state.resolve("app").unwrap();
     let binding = target.file.as_ref().unwrap();
-    let dir = Directory::verified(path, binding).unwrap();
+    let dir = Directory::verified(path, binding, f.receiver().tag_key(false).unwrap()).unwrap();
     journal::SYNCS.with_borrow_mut(Vec::clear);
     let next = dir.stage(NEW, 8).unwrap();
     dir.exchange(binding, &next).unwrap();
@@ -668,6 +664,8 @@ fn owner_closes_interrupted_delivery_against_the_observed_file() {
             assert_ne!(fresh.ticket.generation, p.ticket.generation);
             expire(f.receiver()).maintain().unwrap();
             assert!(!f.previous().exists());
+            let r = expire(f.receiver());
+            let fresh = r.plan(USER, "app", OTHER, FRESH).unwrap();
             assert_eq!(
                 r.apply_file(USER, frame(&fresh, NEW)).unwrap().outcome,
                 Applied
@@ -840,4 +838,64 @@ fn interrupted_restore_uses_the_same_owner_closure_without_replaying_values() {
     assert_eq!(read(&f.previous()), NEW);
     expire(f.receiver()).maintain().unwrap();
     assert_eq!(fs::read_dir(f.0.join("files")).unwrap().count(), 2);
+}
+
+#[test]
+fn invalid_fields_leave_the_plan_unconsumed_and_name_only_the_field() {
+    let f = Fixture::new();
+    let r = f.receiver();
+    let p = plan(&r);
+    let journal = f.0.join("journal/journal");
+    let before = fs::read(&journal).unwrap();
+    for value in ["", "synthetic?invalid", "a\nMORE=x", &"a".repeat(65532)] {
+        let mut input = frame(&p, NEW);
+        input.values.insert("ADD".into(), value.into());
+        assert_eq!(
+            r.apply_file(USER, input),
+            Err(Error::InvalidValue("ADD".into()))
+        );
+        assert_eq!(fs::read(&journal).unwrap(), before);
+        assert_eq!(r.receipt(USER, &p.ticket), Err(Error::NotFound));
+    }
+    assert_eq!(r.apply_file(USER, frame(&p, NEW)).unwrap().outcome, Applied);
+}
+
+#[test]
+fn tags_need_a_separate_key_and_orphan_slots_stop_registration() {
+    use sha2::{Digest, Sha256};
+    let f = Fixture::new();
+    let r = f.receiver();
+    let journal = f.0.join("journal/journal");
+    let contents = fs::read_to_string(&journal).unwrap();
+    let key = r.tag_key(false).unwrap();
+    assert!(!contents.contains(&serde_json::to_string(&key).unwrap()));
+    assert!(!contents.contains(&serde_json::to_string(&Sha256::digest(INITIAL).to_vec()).unwrap()));
+    let tag = |key| {
+        Directory::open(f.live().to_str().unwrap(), uid(), "test", key)
+            .unwrap()
+            .current(7)
+            .unwrap()
+            .tag
+    };
+    assert_ne!(tag(key), tag([1; 32]));
+    assert!(contents.contains(&serde_json::to_string(&tag(key)).unwrap()));
+    f.apply();
+    let old = f.previous();
+    fs::remove_file(&journal).unwrap();
+    let register = || {
+        r.register_files(&[FileRegistration {
+            names: FRESH,
+            ..registration(&f.live(), &["app"])
+        }])
+    };
+    assert_eq!(register(), Err(Error::OrphanedFiles));
+    assert!(!journal.exists());
+    let staged = f.0.join("files/.pv-old-stage");
+    fs::rename(old, &staged).unwrap();
+    assert_eq!(register(), Err(Error::OrphanedFiles));
+    fs::remove_file(staged).unwrap();
+    register().unwrap();
+    fs::remove_file(f.0.join("journal.key")).unwrap();
+    assert!(r.maintain().is_err());
+    assert!(!f.0.join("journal.key").exists());
 }

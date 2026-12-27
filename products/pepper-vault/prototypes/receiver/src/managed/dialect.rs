@@ -4,6 +4,22 @@ use crate::{Error, MAX_FRAME, Result, Values, frame};
 // Leave room for the delimiter in Docker's line scanner.
 const LINE_LIMIT: usize = 65_535;
 
+fn valid_value(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./:@%+=,-".contains(&b))
+}
+
+pub(crate) fn validate(values: &Values) -> Result<()> {
+    for (name, value) in values {
+        if name.len() + 1 + value.len() > LINE_LIMIT || !valid_value(value) {
+            return Err(Error::InvalidValue(name.clone()));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn parse(bytes: &[u8]) -> Result<Values> {
     if bytes.len() > MAX_FRAME || (!bytes.is_empty() && !bytes.ends_with(b"\n")) {
         return Err(Error::Invalid);
@@ -17,10 +33,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Values> {
         if line.len() > LINE_LIMIT
             || values.len() == frame::MAX_NAMES
             || !frame::valid_name(name)
-            || value.is_empty()
-            || !value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_./:@%+=,-".contains(&b))
+            || !valid_value(value)
             || values.insert(name.into(), value.into()).is_some()
         {
             return Err(Error::Invalid);

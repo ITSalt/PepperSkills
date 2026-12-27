@@ -2,12 +2,13 @@
 //! directory and its ancestors must be protected from other writers.
 use super::{Binding, Stamp, dialect};
 use crate::{Error, MAX_FRAME, Result, journal::checkpoint};
+use hmac::{Hmac, Mac};
 use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags, ResolveFlags};
 use rustix::io::Errno;
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 impl From<Errno> for Error {
@@ -16,7 +17,50 @@ impl From<Errno> for Error {
     }
 }
 
+pub(super) type Key = [u8; 32];
+
+impl crate::Receiver {
+    // Never serialize this key, even in the temporary journal snapshot.
+    pub(super) fn tag_key(&self, initialize: bool) -> Result<Key> {
+        let mut path = self.dir.clone();
+        if !path.add_extension("key") {
+            return Err(Error::Invalid);
+        }
+        let mut key = Key::default();
+        if initialize && !path.try_exists()? {
+            getrandom::fill(&mut key).map_err(|_| Error::Unavailable)?;
+            let mut file = File::options()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)?;
+            file.write_all(&key)?;
+            file.sync_all()?;
+            File::open(path.parent().ok_or(Error::Invalid)?)?.sync_all()?;
+        }
+        let mut file = File::from(fs::openat2(
+            fs::CWD,
+            &path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )?);
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.uid() != rustix::process::geteuid().as_raw()
+            || meta.mode() & 0o7777 != 0o600
+            || meta.len() != key.len() as u64
+        {
+            return Err(Error::Invalid);
+        }
+        file.read_exact(&mut key)?;
+        Ok(key)
+    }
+}
+
 pub(super) struct Directory<'a> {
+    key: Key,
     dir: File,
     path: &'a str,
     live: &'a str,
@@ -27,7 +71,7 @@ pub(super) struct Directory<'a> {
 }
 
 impl<'a> Directory<'a> {
-    pub fn open(path: &'a str, uid: u32, id: &str) -> Result<Self> {
+    pub fn open(path: &'a str, uid: u32, id: &str, key: Key) -> Result<Self> {
         let parent = Path::new(path).parent().ok_or(Error::Invalid)?;
         let live = path.rsplit('/').next().ok_or(Error::Invalid)?;
         let dir = File::from(fs::openat2(
@@ -45,6 +89,7 @@ impl<'a> Directory<'a> {
             return Err(Error::Invalid);
         }
         Ok(Self {
+            key,
             dir,
             path,
             live,
@@ -55,12 +100,21 @@ impl<'a> Directory<'a> {
         })
     }
 
-    pub fn verified(path: &'a str, binding: &Binding) -> Result<Self> {
-        let dir = Self::open(path, binding.uid, &binding.id)?;
+    pub fn verified(path: &'a str, binding: &Binding, key: Key) -> Result<Self> {
+        let dir = Self::open(path, binding.uid, &binding.id, key)?;
         if dir.id != binding.parent {
             return Err(Error::Conflict);
         }
         Ok(dir)
+    }
+
+    pub fn check_slots_empty(&self) -> Result<()> {
+        for entry in fs::Dir::read_from(&self.dir)? {
+            if entry?.file_name().to_bytes().starts_with(b".pv-") {
+                return Err(Error::OrphanedFiles);
+            }
+        }
+        Ok(())
     }
 
     fn file(&self, name: &str) -> Result<Option<File>> {
@@ -97,12 +151,14 @@ impl<'a> Directory<'a> {
         let meta = file.metadata()?;
         let mut bytes = Vec::new();
         file.take(MAX_FRAME as u64 + 1).read_to_end(&mut bytes)?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).map_err(|_| Error::Invalid)?;
+        mac.update(&bytes);
         let names = dialect::parse(&bytes)?.into_keys().collect();
         let stamp = Stamp {
             revision,
             inode: (meta.dev(), meta.ino()),
             names,
-            digest: Sha256::digest(&bytes).into(),
+            tag: mac.finalize().into_bytes().into(),
         };
         Ok((stamp, bytes))
     }
@@ -141,7 +197,7 @@ impl<'a> Directory<'a> {
     }
 
     pub fn exchange(&self, binding: &Binding, next: &Stamp) -> Result<()> {
-        let fresh = Self::verified(self.path, binding)?;
+        let fresh = Self::verified(self.path, binding, self.key)?;
         fresh.checked(self.live, &binding.current)?;
         fresh.checked(&self.stage, next)?;
         fs::renameat_with(
@@ -156,7 +212,7 @@ impl<'a> Directory<'a> {
         checkpoint("exchange-synced");
         self.checked(self.live, next)?;
         self.rotate(binding)?;
-        Self::verified(self.path, binding)?.checked(self.live, next)?;
+        Self::verified(self.path, binding, self.key)?.checked(self.live, next)?;
         Ok(())
     }
 

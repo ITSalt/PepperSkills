@@ -834,3 +834,34 @@ fn journal_syncs_file_before_directory() {
     journal.commit(&state, "test").unwrap();
     journal::SYNCS.with_borrow(|calls| assert_eq!(calls, &["journal-file", "journal-directory"]));
 }
+
+#[test]
+fn abandoned_plans_expire_individually_without_reviving_a_reissued_request() {
+    let sandbox = Sandbox::new();
+    let mut r = sandbox.receiver();
+    r.clock = || SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+    let old = plan(&r);
+    for n in 2..PLAN_LIMIT {
+        r.plan(
+            FIRST,
+            "service",
+            &format!("00000000-0000-4000-8000-{n:012}"),
+            &[],
+        )
+        .unwrap();
+    }
+    r.clock = || SystemTime::UNIX_EPOCH + Duration::from_secs(PLAN_SECONDS);
+    assert_eq!(plan(&r), old);
+    let later = r.plan(SECOND, "alias", NEXT, &["NAME"]).unwrap();
+    assert_eq!(r.plan(SECOND, "service", ID, &[]), Err(Error::Busy));
+    r.clock = || SystemTime::UNIX_EPOCH + Duration::from_secs(PLAN_SECONDS + 1);
+    assert_eq!(r.apply(FIRST, frame(&old), forbidden), Err(Error::Conflict));
+    let fresh = plan(&r);
+    assert_ne!(fresh.ticket.generation, old.ticket.generation);
+    assert_eq!(r.apply(FIRST, frame(&old), forbidden), Err(Error::Conflict));
+    assert_eq!(r.plan(SECOND, "alias", NEXT, &["NAME"]).unwrap(), later);
+    assert_eq!(
+        r.apply(SECOND, frame(&later), |_, _, _| Some(Outcome::Applied)),
+        Ok(APPLIED)
+    );
+}
