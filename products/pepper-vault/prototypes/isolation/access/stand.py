@@ -280,7 +280,6 @@ class Controller:
             return {"unavailable": f"{fill.__name__} failed: {type(error).__name__}"}
 
     def start(self):
-        self.write_files()
         process = self.start_vault()
         manifest = {"paths": PATHS, "process": process, "owner": common.user_identity(),
                     "digests": {field: common.digest(value)
@@ -318,6 +317,7 @@ class Controller:
 
 def control(root, private):
     controller = Controller(root, private)
+    controller.write_files()  # Outside the cleanup: a refused directory is not ours.
     closed = threading.Event()
 
     def wait():

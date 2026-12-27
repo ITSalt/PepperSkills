@@ -214,11 +214,12 @@ class StandTests(unittest.TestCase):
 class LifecycleTests(unittest.TestCase):
     def test_stand_needs_an_empty_directory(self):
         with TemporaryDirectory() as temporary:
-            (Path(temporary) / "mine").write_text("keep")
+            for name in ("mine", common.LABEL_NAME, common.HEARTBEAT):
+                (Path(temporary) / name).write_text("keep")
             result = subprocess.run([sys.executable, "-B", "-m", "access.stand", temporary],
                                     cwd=STREAM, stdin=subprocess.DEVNULL, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
-            self.assertEqual(os.listdir(temporary), ["mine"])
+            self.assertEqual(len(os.listdir(temporary)), 3)
 
 
 if __name__ == "__main__":
