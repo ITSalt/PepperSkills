@@ -291,8 +291,13 @@ impl State {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+type WorkerProbe = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Receiver {
+    #[cfg(all(test, target_os = "linux"))]
+    worker_probe: Option<WorkerProbe>,
     effect_limit: Duration,
     dir: PathBuf,
     clock: fn() -> SystemTime,
@@ -304,6 +309,8 @@ impl Receiver {
         Self {
             dir: dir.as_ref().to_owned(),
             clock: SystemTime::now,
+            #[cfg(all(test, target_os = "linux"))]
+            worker_probe: None,
             effect_limit: Duration::from_secs(30),
         }
     }
@@ -617,6 +624,10 @@ impl Receiver {
             .map_err(|_| Error::Unknown)?;
         let outcome = result.map_err(|_| Error::Unknown)?;
         journal::checkpoint("effect");
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(hook) = &self.worker_probe {
+            hook("effect");
+        }
         let (journal, mut state) = self.open().map_err(|_| Error::Unknown)?;
         let (_, target) = state
             .resolve(&ticket.target_id)
@@ -669,9 +680,16 @@ impl Receiver {
         if evidence.outcome == Outcome::OwnerClosedUnknown {
             return Err(Error::Invalid);
         }
-        let _guard = self.guard(&ticket.target_id)?;
+        let guard = self.guard(&ticket.target_id)?;
         #[cfg(target_os = "linux")]
-        self.maintain_locked(&ticket.target_id)?;
+        let guard = {
+            let alias = ticket.target_id.clone();
+            self.bounded(move |worker| {
+                worker.maintain_locked(&alias)?;
+                Ok(guard)
+            })?
+        };
+        let _guard = guard;
         let (journal, mut state) = self.open()?;
         let (_, target) = state.resolve(&ticket.target_id)?;
         #[cfg(target_os = "linux")]

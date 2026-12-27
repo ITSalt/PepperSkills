@@ -70,6 +70,13 @@ pub(super) struct Directory<'a> {
     uid: u32,
 }
 
+pub(super) fn verify_parent(mode: u32, owner: u32, service: u32) -> Result<()> {
+    if mode & 0o022 != 0 || owner != rustix::process::geteuid().as_raw() || service != owner {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
 impl<'a> Directory<'a> {
     pub fn open(path: &'a str, uid: u32, id: &str, key: Key) -> Result<Self> {
         let parent = Path::new(path).parent().ok_or(Error::Invalid)?;
@@ -82,12 +89,7 @@ impl<'a> Directory<'a> {
             ResolveFlags::NO_SYMLINKS,
         )?);
         let meta = dir.metadata()?;
-        if meta.mode() & 0o022 != 0
-            || meta.uid() != rustix::process::geteuid().as_raw()
-            || uid != meta.uid()
-        {
-            return Err(Error::Invalid);
-        }
+        verify_parent(meta.mode(), meta.uid(), uid)?;
         Ok(Self {
             key,
             dir,
@@ -146,19 +148,35 @@ impl<'a> Directory<'a> {
         Ok(self.file(name)?.is_some())
     }
 
-    pub fn read(&self, name: &str, revision: u64) -> Result<(Stamp, Vec<u8>)> {
-        let file = self.file(name)?.ok_or(Error::NotFound)?;
+    fn contents(&self, file: File) -> Result<(super::Identity, Vec<u8>)> {
         let meta = file.metadata()?;
         let mut bytes = Vec::new();
         file.take(MAX_FRAME as u64 + 1).read_to_end(&mut bytes)?;
         let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).map_err(|_| Error::Invalid)?;
         mac.update(&bytes);
+        Ok((
+            super::Identity {
+                inode: (meta.dev(), meta.ino()),
+                tag: mac.finalize().into_bytes().into(),
+            },
+            bytes,
+        ))
+    }
+
+    pub fn backup(&self) -> Result<Option<super::Identity>> {
+        self.file(&self.previous)?
+            .map(|file| self.contents(file).map(|pair| pair.0))
+            .transpose()
+    }
+
+    pub fn read(&self, name: &str, revision: u64) -> Result<(Stamp, Vec<u8>)> {
+        let (identity, bytes) = self.contents(self.file(name)?.ok_or(Error::NotFound)?)?;
         let names = dialect::parse(&bytes)?.into_keys().collect();
         let stamp = Stamp {
             revision,
-            inode: (meta.dev(), meta.ino()),
+            inode: identity.inode,
             names,
-            tag: mac.finalize().into_bytes().into(),
+            tag: identity.tag,
         };
         Ok((stamp, bytes))
     }
@@ -258,5 +276,25 @@ impl<'a> Directory<'a> {
     pub fn sync(&self) -> Result<()> {
         crate::journal::sync(&self.dir, "service-directory")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_other_writers_even_when_the_owner_matches() {
+        let uid = rustix::process::geteuid().as_raw();
+        for mode in [0o702, 0o720] {
+            assert_eq!(verify_parent(mode, uid, uid), Err(Error::Invalid));
+        }
+        verify_parent(0o755, uid, uid).unwrap();
+    }
+
+    pub(in crate::managed) fn wrong_owner(dir: &mut Directory<'_>) {
+        dir.uid += 1;
+        assert!(matches!(dir.current(7), Err(Error::Invalid)));
+        dir.uid -= 1;
     }
 }

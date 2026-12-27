@@ -32,9 +32,36 @@ struct Stamp {
 }
 
 /// Local owner observation of one revision, inode, inventory and file contents.
-pub struct FileObservation(Stamp);
+#[derive(Clone)]
+pub struct FileObservation {
+    live: Stamp,
+    parent: (u64, u64),
+    previous: Option<Identity>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Identity {
+    inode: (u64, u64),
+    tag: [u8; 32],
+}
 
 impl Stamp {
+    fn identity(&self) -> Identity {
+        Identity {
+            inode: self.inode,
+            tag: self.tag,
+        }
+    }
+}
+
+impl Stamp {
+    fn register_inode(&self, seen: &mut BTreeSet<(u64, u64)>) -> Result<()> {
+        if !seen.insert(self.inode) {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
     fn inventory(&self, names: &[&str]) -> Result<()> {
         if names.len() != self.names.len()
             || names
@@ -167,37 +194,54 @@ impl Binding {
         Ok(false)
     }
 
-    // The owner can confirm a live file which matches neither candidate.
-    // Identify the old live inode by its slot, independently of the new live
-    // contents. Both rotation and removal can be interrupted before commit.
-    fn reconcile_slots(&mut self, dir: &Directory) -> Result<()> {
-        let Some(next) = self.pending.take() else {
-            // Prepared before staging finished, or maintenance already ran.
-            self.recover(dir, true)?;
-            return Ok(());
-        };
+    // Owner confirmation authorizes discarding a lost or edited backup in
+    // this reserved slot only. Never restore edited bytes or reset their age.
+    fn reconcile_slots(
+        &mut self,
+        dir: &Directory,
+        observed: &FileObservation,
+        prepared: bool,
+    ) -> Result<()> {
         let staged = dir.exists(&dir.stage)?;
-        let exchanged = if staged {
-            dir.read(&dir.stage, self.revision())?.0 == self.current
+        let exchanged = if let Some(next) = &self.pending {
+            if staged {
+                let old_live = dir.read(&dir.stage, self.revision())?.0 == self.current;
+                if !old_live {
+                    dir.checked(&dir.stage, &next.stamp)?;
+                }
+                old_live
+            } else {
+                observed.previous == Some(self.current.identity())
+            }
         } else {
-            dir.exists(&dir.previous)?
-                && dir.read(&dir.previous, self.revision())?.0 == self.current
+            if staged && !prepared {
+                return Err(Error::Conflict);
+            }
+            false
         };
+        // Check again immediately before touching either slot. A changed
+        // backup needs another observation, even if the live file matches.
+        if dir.backup()? != observed.previous {
+            return Err(Error::Conflict);
+        }
+        if (!exchanged || staged)
+            && self.previous.as_ref().map(|old| old.stamp.identity()) != observed.previous
+        {
+            dir.remove(&dir.previous)?;
+            self.previous = None;
+        }
         if exchanged {
             if staged {
                 dir.rotate(self)?;
             }
             self.previous = Some(Version {
                 stamp: self.current.clone(),
-                since: next.since,
+                since: self.pending.as_ref().ok_or(Error::Conflict)?.since,
             });
-        } else {
-            dir.check_previous(self)?;
-            if staged {
-                dir.checked(&dir.stage, &next.stamp)?;
-                dir.remove(&dir.stage)?;
-            }
+        } else if staged {
+            dir.remove(&dir.stage)?;
         }
+        self.pending = None;
         Ok(())
     }
 
@@ -233,9 +277,7 @@ impl Receiver {
             dir.check_slots_empty()?;
             let current = dir.current(item.target.revision)?;
             current.inventory(item.names)?;
-            if !seen.insert(current.inode) {
-                return Err(Error::Conflict);
-            }
+            current.register_inode(&mut seen)?;
             state.targets.get_mut(path).ok_or(Error::Invalid)?.file = Some(Binding {
                 id,
                 uid: item.service_uid,
@@ -343,18 +385,52 @@ impl Receiver {
         )
     }
 
+    // The caller owns the deadline. A stalled worker retains its target
+    // lock until it actually stops. No service I/O holds the journal lock.
+    pub(super) fn bounded<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(Self) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let worker = self.clone();
+        std::thread::Builder::new().spawn(move || {
+            let _ = tx.send(work(worker));
+        })?;
+        rx.recv_timeout(self.effect_limit)
+            .map_err(|_| Error::Unknown)?
+    }
+
     /// Invoke at startup and from a persistent timer even during idle periods.
     /// A failed target must not prevent expiration on the remaining targets.
     pub fn maintain(&self) -> Result<()> {
         let (_, state) = self.open()?;
         let mut seen = BTreeSet::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut outstanding = 0;
         let mut result = Ok(());
-        for (alias, path) in &state.aliases {
+        for (alias, path) in state.aliases {
             if seen.insert(path) {
-                let attempt = self
-                    .guard(alias)
-                    .and_then(|_lock| self.maintain_locked(alias));
-                result = result.and(attempt);
+                let worker = self.clone();
+                let tx = tx.clone();
+                let started = std::thread::Builder::new().spawn(move || {
+                    let attempt = worker
+                        .guard_for(&alias, std::time::Duration::ZERO)
+                        .and_then(|_lock| worker.maintain_locked(&alias));
+                    let _ = tx.send(attempt);
+                });
+                if started.is_ok() {
+                    outstanding += 1;
+                } else {
+                    result = Err(Error::Unavailable);
+                }
+            }
+        }
+        drop(tx);
+        let start = std::time::Instant::now();
+        for _ in 0..outstanding {
+            match rx.recv_timeout(self.effect_limit.saturating_sub(start.elapsed())) {
+                Ok(attempt) => result = result.and(attempt),
+                Err(_) => return Err(Error::Unknown),
             }
         }
         result
@@ -366,6 +442,10 @@ impl Receiver {
         let Some(mut file) = target.file.take() else {
             return Ok(());
         };
+        #[cfg(test)]
+        if let Some(hook) = &self.worker_probe {
+            hook(alias);
+        }
         let dir = Directory::verified(path, &file, self.tag_key(false)?)?;
         let save = |file: &Binding, step| {
             let (journal, mut latest) = self.open()?;
@@ -401,10 +481,50 @@ impl Receiver {
             return Err(Error::Conflict);
         }
         let file = target.file.as_ref().ok_or(Error::Invalid)?;
-        let actual =
-            Directory::verified(path, file, self.tag_key(false)?)?.current(expected_revision)?;
-        actual.inventory(names)?;
-        Ok(FileObservation(actual))
+        let path = path.to_owned();
+        let file = file.clone();
+        let observed = self.bounded(move |worker| {
+            let dir = Directory::open(&path, file.uid, &file.id, worker.tag_key(false)?)?;
+            Ok(FileObservation {
+                live: dir.current(expected_revision)?,
+                parent: dir.id,
+                previous: dir.backup()?,
+            })
+        })?;
+        observed.live.inventory(names)?;
+        Ok(observed)
+    }
+
+    fn adopt(
+        &self,
+        path: String,
+        mut file: Binding,
+        observed: FileObservation,
+        revision: u64,
+        prepared: bool,
+        guard: std::fs::File,
+    ) -> Result<(Binding, std::fs::File)> {
+        self.bounded(move |worker| {
+            file.parent = observed.parent;
+            let key = worker.tag_key(false)?;
+            let dir = Directory::verified(&path, &file, key)?;
+            if dir.current(observed.live.revision)? != observed.live {
+                return Err(Error::Conflict);
+            }
+            dir.sync_live()?;
+            file.reconcile_slots(&dir, &observed, prepared)?;
+            file.current =
+                Directory::verified(&path, &file, key)?.current(observed.live.revision)?;
+            if file.current != observed.live {
+                return Err(Error::Conflict);
+            }
+            file.current.revision = revision;
+            #[cfg(test)]
+            if let Some(hook) = &worker.worker_probe {
+                hook("adopted");
+            }
+            Ok((file, guard))
+        })
     }
 
     /// Owner only. Close this exact prepared intent without asserting an
@@ -416,32 +536,27 @@ impl Receiver {
         observed: &FileObservation,
     ) -> Result<Receipt> {
         let alias = &ticket.target_id;
-        let _guard = self.guard_for(alias, std::time::Duration::ZERO)?;
+        let guard = self.guard_for(alias, std::time::Duration::ZERO)?;
         let (_, mut state) = self.open()?;
         let (path, target) = state.resolve(alias)?;
         let record = target.records.last().ok_or(Error::NotFound)?;
         if !record.intent.matches(sender, ticket) {
             return Err(Error::NotFound);
         }
-        if record.phase != crate::Phase::Prepared || target.revision != observed.0.revision {
+        if record.phase != crate::Phase::Prepared || target.revision != observed.live.revision {
             return Err(Error::Conflict);
         }
         let sequence = target.next()?;
         let receipt = record.intent.result(Outcome::OwnerClosedUnknown)?;
-        let mut file = target.file.take().ok_or(Error::Invalid)?;
-        let dir = Directory::verified(path, &file, self.tag_key(false)?)?;
-        if dir.current(target.revision)? != observed.0 {
-            return Err(Error::Conflict);
-        }
-        dir.sync_live()?;
-        file.reconcile_slots(&dir)?;
-        file.current =
-            Directory::verified(path, &file, self.tag_key(false)?)?.current(target.revision)?;
-        if file.current != observed.0 {
-            return Err(Error::Conflict);
-        }
-        file.current.revision = receipt.revision;
-
+        let file = target.file.take().ok_or(Error::Invalid)?;
+        let (file, _guard) = self.adopt(
+            path.to_owned(),
+            file,
+            observed.clone(),
+            receipt.revision,
+            true,
+            guard,
+        )?;
         let (journal, mut latest) = self.open()?;
         let (_, target) = latest.resolve(alias)?;
         let record = target.lookup(sender, ticket)?;
@@ -463,7 +578,7 @@ impl Receiver {
         expected_revision: u64,
         names: &[&str],
     ) -> Result<u64> {
-        let _guard = self.guard(alias)?;
+        let guard = self.guard_for(alias, std::time::Duration::ZERO)?;
         let (_, mut state) = self.open()?;
         let (path, target) = state.resolve(alias)?;
         if target.blocked() {
@@ -473,14 +588,14 @@ impl Receiver {
             return Err(Error::Conflict);
         }
         let revision = expected_revision.checked_add(1).ok_or(Error::Conflict)?;
-        let file = target.file.as_ref().ok_or(Error::Invalid)?;
-        let actual = Directory::verified(path, file, self.tag_key(false)?)?.current(revision)?;
-        actual.inventory(names)?;
+        let file = target.file.take().ok_or(Error::Invalid)?;
+        let observed = self.observe_file(alias, expected_revision, names)?;
+        let (file, _guard) = self.adopt(path.to_owned(), file, observed, revision, false, guard)?;
         let (journal, mut latest) = self.open()?;
         let (_, target) = latest.resolve(alias)?;
         target.sequence = target.next()?;
         target.revision = revision;
-        target.file.as_mut().ok_or(Error::Invalid)?.current = actual;
+        target.file = Some(file);
         target.plans.clear();
         journal.commit(&latest, "reconciled")?;
         Ok(revision)
