@@ -1,6 +1,51 @@
 //! Single-host delivery protocol prototype. Supply trusted registration data,
-//! an authenticated installation and a file-layer callback. Only the callback
-//! receives values. All operations on a receiver share a journal lock.
+//! an authenticated installation and a protected journal directory. The journal
+//! lock covers state transitions. Each target has a separate effect lock.
+//!
+//! # Linux file worker
+//!
+//! Use one protected local journal per service identity, on a single host.
+//! A trusted launcher hands delivery to a worker running as the registered
+//! service UID. This keeps ownership correct from creation without granting
+//! the SSH account ownership-changing privileges. A privileged helper could
+//! change ownership on an open temporary descriptor, but would need a separate
+//! authorization boundary. The owner provisions a private journal directory,
+//! dedicated service directory and initial service-owned 0600 file outside
+//! the repository. An empty file is a valid initial inventory. Keep ancestors
+//! and both directories free of untrusted writers. Stop other writers during
+//! registration and reconciliation. Trust the service and administrator.
+//!
+//! Use register_files, plan and Client::send_file. Only names and counts
+//! participate in planning. The private journal holds file identities and
+//! SHA-256 fingerprints for detecting drift. Protect it like the files.
+//! Linux openat2, local atomic rename exchange and directory sync are required.
+//! A target admits 16 competing plans and retains its latest 64 intents.
+//! Eviction only removes closed or acknowledged records. Older tickets fail
+//! lookup and their generations cannot be reused. File work gets 30 seconds.
+//! Client response timeout is 60 seconds. Recover via receipt and ACK only.
+//!
+//! If the owner cannot prove a prepared delivery or restore, stop external
+//! writers and inspect the live file. Use observe_file with the planned
+//! revision and independently checked names, then close_and_reconcile_file
+//! with that observation and the original sender and ticket. This local
+//! action refuses a running worker or changed file, skips the possible write
+//! revision and starts a new generation. Client::resume records and ACKs
+//! OwnerClosedUnknown without resending values. Use close for proven outcomes.
+//!
+//! Run receiver-maintain with the absolute journal directory at boot before
+//! serving requests and on a persistent service-manager timer as the same UID.
+//! Request-driven cleanup alone misses idle hosts. At 24 hours restoration
+//! is refused and the next sweep unlinks the backup, including after downtime.
+//! Use a trusted clock. Clock rollback before creation expires a backup early.
+//! No cleanup action acknowledges an intent or restarts a service.
+//!
+//! The dotenv subset permits unique uppercase ASCII identifiers, digits
+//! after the first character, and underscores. Values use ASCII alphanumerics
+//! and `_./:@%+=,-`. Require LF and nonempty values. Quoting and interpolation
+//! differ across loaders. Cap each assignment at 65535 bytes before LF to
+//! fit the Docker line scanner. Hosted checks compare the same synthetic
+//! files with systemd EnvironmentFile, Docker --env-file and Node's built-in
+//! dotenv parser. Validate the registered service's actual loader separately.
 //!
 //! Transport proposal: bind each authorized SSH key to an installation ID in
 //! server-owned forced-command configuration. Pass that ID via a trusted
@@ -16,6 +61,10 @@
 mod client;
 mod frame;
 mod journal;
+#[cfg(target_os = "linux")]
+mod managed;
+#[cfg(target_os = "linux")]
+pub use managed::{FileObservation, FileRegistration};
 #[cfg(test)]
 mod tests;
 
@@ -24,8 +73,12 @@ pub use frame::{Frame, MAX_FRAME, Values};
 use journal::Journal;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
+
+const PLAN_LIMIT: usize = 16;
+const HISTORY: usize = 64;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -66,7 +119,15 @@ pub struct Ticket {
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Counts {
+    pub added: usize,
+    pub overwritten: usize,
+    pub removed: usize,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
+    pub counts: Counts,
     pub ticket: Ticket,
     pub expected_revision: u64,
 }
@@ -75,6 +136,9 @@ pub struct Plan {
 pub enum Outcome {
     Applied,
     Rejected,
+    /// The owner adopted the observed file. The original effect remains unknown.
+    /// The receipt revision identifies the adoption, not the interrupted write.
+    OwnerClosedUnknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +170,8 @@ struct Intent {
     generation: String,
     expected_revision: u64,
     names: BTreeSet<String>,
+    #[serde(default)]
+    restore_revision: Option<u64>,
 }
 
 impl Intent {
@@ -116,12 +182,20 @@ impl Intent {
             && self.generation == ticket.generation
     }
 
-    fn result(&self, outcome: Outcome) -> Receipt {
-        Receipt {
+    fn result(&self, outcome: Outcome) -> Result<Receipt> {
+        let advance = match outcome {
+            Outcome::Rejected => 0,
+            Outcome::Applied => 1,
+            // Never reuse the revision the interrupted write might have installed.
+            Outcome::OwnerClosedUnknown => 2,
+        };
+        Ok(Receipt {
             outcome,
-            // Plans reserve headroom before accepting an intent.
-            revision: self.expected_revision + u64::from(outcome == Outcome::Applied),
-        }
+            revision: self
+                .expected_revision
+                .checked_add(advance)
+                .ok_or(Error::Conflict)?,
+        })
     }
 }
 
@@ -145,7 +219,7 @@ impl Record {
             Phase::Rejected => Outcome::Rejected,
             Phase::Acknowledged(o) | Phase::Closed(o) => o,
         };
-        Ok(self.intent.result(outcome))
+        self.intent.result(outcome)
     }
 }
 
@@ -155,6 +229,9 @@ struct Target {
     sequence: u64,
     plans: Vec<Intent>,
     records: Vec<Record>,
+    #[cfg(target_os = "linux")]
+    #[serde(default)]
+    file: Option<managed::Binding>,
 }
 
 impl Target {
@@ -189,7 +266,9 @@ impl State {
     }
 }
 
+#[derive(Clone)]
 pub struct Receiver {
+    effect_limit: Duration,
     dir: PathBuf,
     clock: fn() -> SystemTime,
 }
@@ -200,12 +279,22 @@ impl Receiver {
         Self {
             dir: dir.as_ref().to_owned(),
             clock: SystemTime::now,
+            effect_limit: Duration::from_secs(30),
         }
     }
 
-    /// Explicit owner action, including after journal loss. A new random epoch
-    /// makes even the first post-registration generation distinct from old ones.
-    pub fn register(&self, registrations: &[Registration<'_>]) -> Result<()> {
+    // Abstract protocol fixtures only. Real registration resolves every file.
+    #[cfg(test)]
+    fn register(&self, registrations: &[Registration<'_>]) -> Result<()> {
+        let state = Self::registration(registrations.iter())?;
+        Journal::lock(&self.dir)?.initialize(&state, "registered")
+    }
+
+    // A fresh epoch fences old tickets even after explicit re-registration.
+    #[cfg(any(test, target_os = "linux"))]
+    fn registration<'a>(
+        registrations: impl Iterator<Item = &'a Registration<'a>>,
+    ) -> Result<State> {
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).map_err(|_| Error::Unavailable)?;
         let mut state = State {
@@ -239,13 +328,15 @@ impl Receiver {
                     sequence: 0,
                     plans: vec![],
                     records: vec![],
+                    #[cfg(target_os = "linux")]
+                    file: None,
                 },
             );
         }
         if state.targets.is_empty() {
             return Err(Error::Invalid);
         }
-        Journal::lock(&self.dir)?.initialize(&state, "registered")
+        Ok(state)
     }
 
     fn open(&self) -> Result<(Journal<'_>, State)> {
@@ -262,6 +353,17 @@ impl Receiver {
         target_id: &str,
         request_id: &str,
         names: &[&str],
+    ) -> Result<Plan> {
+        self.plan_operation(sender, target_id, request_id, names, None)
+    }
+
+    fn plan_operation(
+        &self,
+        sender: Sender,
+        target_id: &str,
+        request_id: &str,
+        names: &[&str],
+        restore_revision: Option<u64>,
     ) -> Result<Plan> {
         if !frame::valid_request(request_id) || names.len() > frame::MAX_NAMES {
             return Err(Error::Invalid);
@@ -280,6 +382,14 @@ impl Receiver {
         if target.blocked() {
             return Err(Error::Busy);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(previous) = restore_revision {
+            target.file.as_ref().ok_or(Error::Invalid)?.check_restore(
+                previous,
+                names,
+                self.now()?,
+            )?;
+        }
         if target.revision == u64::MAX
             || target
                 .records
@@ -294,12 +404,29 @@ impl Receiver {
             generation: format!("{epoch}-{}", target.next()?),
         };
         let expected_revision = target.revision;
+        // Count every shared name, even if the value will be identical.
+        // Planning never opens a service file or accepts a value.
+        let empty = BTreeSet::new();
+        #[cfg(target_os = "linux")]
+        let current = target.file.as_ref().map(|f| f.names()).unwrap_or(&empty);
+        #[cfg(not(target_os = "linux"))]
+        let current = &empty;
+        let overwritten = current.intersection(&approved).count();
+        let counts = Counts {
+            added: approved.len() - overwritten,
+            overwritten,
+            removed: current.len() - overwritten,
+        };
         if let Some(existing) = target.plans.iter().find(|p| p.matches(sender, &ticket)) {
-            if existing.names != approved {
+            if existing.names != approved || existing.restore_revision != restore_revision {
                 return Err(Error::Conflict);
             }
         } else {
+            if target.plans.len() >= PLAN_LIMIT {
+                return Err(Error::Busy);
+            }
             target.plans.push(Intent {
+                restore_revision,
                 sender,
                 request_id: request_id.into(),
                 generation: ticket.generation.clone(),
@@ -309,27 +436,86 @@ impl Receiver {
             journal.commit(&state, "planned")?;
         }
         Ok(Plan {
+            counts,
             ticket,
             expected_revision,
         })
     }
 
-    /// Under the same lock the file layer must verify the actual path and
-    /// revision, then return Some only for a proven outcome. None leaves the
-    /// durable intent prepared, even if the replacement may have succeeded.
+    // Lock files use the first registered alias, shared by all aliases of
+    // this path. Never wait for a file worker while holding the journal lock.
+    fn guard(&self, alias: &str) -> Result<File> {
+        self.guard_for(alias, self.effect_limit)
+    }
+
+    fn guard_for(&self, alias: &str, limit: Duration) -> Result<File> {
+        let (_, state) = self.open()?;
+        let path = state.aliases.get(alias).ok_or(Error::NotFound)?;
+        let key = state
+            .aliases
+            .iter()
+            .find(|(_, p)| *p == path)
+            .ok_or(Error::Unavailable)?
+            .0;
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.dir.join(format!("target-{key}")))?;
+        let start = Instant::now();
+        loop {
+            match lock.try_lock() {
+                Ok(()) => return Ok(lock),
+                Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < limit => {
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return Err(Error::Busy),
+                Err(_) => return Err(Error::Unavailable),
+            }
+        }
+    }
+
+    /// Transport test hook for abstract targets only. A repeated ticket
+    /// returns the first accepted frame's receipt. Values are never compared.
     pub fn apply(
         &self,
         sender: Sender,
         frame: Frame,
-        effect: impl FnOnce(&str, u64, &Values) -> Option<Outcome>,
+        effect: impl FnOnce(&str, u64, &Values) -> Option<Outcome> + Send + 'static,
     ) -> Result<Receipt> {
+        self.execute(sender, frame, None, false, move |_, path, frame| {
+            effect(&path, frame.expected_revision, &frame.values).ok_or(Error::Unknown)
+        })
+    }
+
+    fn execute(
+        &self,
+        sender: Sender,
+        frame: Frame,
+        restore_revision: Option<u64>,
+        managed: bool,
+        effect: impl FnOnce(Self, String, Frame) -> Result<Outcome> + Send + 'static,
+    ) -> Result<Receipt> {
+        let guard = self.guard(&frame.ticket.target_id)?;
         let (journal, mut state) = self.open()?;
-        let ticket = &frame.ticket;
-        let (_, target) = state.resolve(&ticket.target_id)?;
+        let ticket = frame.ticket.clone();
+        let (path, target) = state.resolve(&ticket.target_id)?;
+        let path = path.to_owned();
+        #[cfg(target_os = "linux")]
+        if managed != target.file.is_some() {
+            return Err(Error::Invalid);
+        }
+        #[cfg(not(target_os = "linux"))]
+        if managed {
+            return Err(Error::Invalid);
+        }
         let consistent = |p: &Intent| {
-            p.expected_revision == frame.expected_revision && p.names.iter().eq(frame.values.keys())
+            p.restore_revision == restore_revision
+                && p.expected_revision == frame.expected_revision
+                && p.names.iter().eq(frame.values.keys())
         };
-        if let Ok(record) = target.lookup(sender, ticket) {
+        if let Ok(record) = target.lookup(sender, &ticket) {
             if !consistent(&record.intent) {
                 return Err(Error::Conflict);
             }
@@ -341,12 +527,17 @@ impl Receiver {
         let intent = target
             .plans
             .drain(..)
-            .find(|p| p.matches(sender, ticket))
+            .find(|p| p.matches(sender, &ticket))
             .ok_or(Error::Conflict)?;
         if !consistent(&intent) || target.revision != frame.expected_revision {
             return Err(Error::Conflict);
         }
         target.sequence = target.next()?;
+        // Only terminal records can precede this intent. Evicted tickets
+        // cannot execute again because their generation has been consumed.
+        if target.records.len() >= HISTORY {
+            target.records.drain(..=target.records.len() - HISTORY);
+        }
         target.records.push(Record {
             intent,
             prepared_unix_seconds: (self.clock)()
@@ -355,19 +546,48 @@ impl Receiver {
                 .map(|elapsed| elapsed.as_secs()),
             phase: Phase::Prepared,
         });
-        journal.commit(&state, "prepared")?;
+        journal
+            .commit(&state, "prepared")
+            .map_err(|_| Error::Unknown)?;
 
-        let (path, target) = state.resolve(&ticket.target_id)?;
-        let outcome = effect(path, target.revision, &frame.values).ok_or(Error::Unknown)?;
+        drop(journal);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let receiver = self.clone();
+        std::thread::Builder::new()
+            .spawn(move || {
+                // A timed-out effect retains its guard until it really stops.
+                // It cannot commit a receipt or release the durable barrier.
+                let result = effect(receiver, path, frame);
+                let _ = tx.send((guard, result));
+            })
+            .map_err(|_| Error::Unknown)?;
+        let (_guard, result) = rx
+            .recv_timeout(self.effect_limit)
+            .map_err(|_| Error::Unknown)?;
+        let outcome = result.map_err(|_| Error::Unknown)?;
         journal::checkpoint("effect");
-        let record = target.records.last_mut().ok_or(Error::Unavailable)?;
+        let (journal, mut state) = self.open().map_err(|_| Error::Unknown)?;
+        let (_, target) = state
+            .resolve(&ticket.target_id)
+            .map_err(|_| Error::Unknown)?;
+        #[cfg(target_os = "linux")]
+        if let Some(file) = &mut target.file {
+            file.finish(outcome)?;
+        }
+        let record = target.lookup(sender, &ticket).map_err(|_| Error::Unknown)?;
+        if record.phase != Phase::Prepared {
+            return Err(Error::Unknown);
+        }
         record.phase = match outcome {
             Outcome::Applied => Phase::Applied,
             Outcome::Rejected => Phase::Rejected,
+            Outcome::OwnerClosedUnknown => return Err(Error::Unknown),
         };
         let receipt = record.receipt()?;
         target.revision = receipt.revision;
-        journal.commit(&state, "receipt")?;
+        journal
+            .commit(&state, "receipt")
+            .map_err(|_| Error::Unknown)?;
         Ok(receipt)
     }
 
@@ -395,14 +615,28 @@ impl Receiver {
     /// Owner-only reconciliation. Bind evidence to the outstanding intent,
     /// preserve its receipt, and advance past its generation without a retry.
     pub fn close(&self, sender: Sender, ticket: &Ticket, evidence: Evidence) -> Result<()> {
+        if evidence.outcome == Outcome::OwnerClosedUnknown {
+            return Err(Error::Invalid);
+        }
+        let _guard = self.guard(&ticket.target_id)?;
+        #[cfg(target_os = "linux")]
+        self.maintain_locked(&ticket.target_id)?;
         let (journal, mut state) = self.open()?;
         let (_, target) = state.resolve(&ticket.target_id)?;
+        #[cfg(target_os = "linux")]
+        if target
+            .file
+            .as_ref()
+            .is_some_and(|f| f.revision() != evidence.observed_revision)
+        {
+            return Err(Error::Conflict);
+        }
         let next = target.next()?;
         let record = target.records.last_mut().ok_or(Error::NotFound)?;
         if !record.intent.matches(sender, ticket) || !record.blocked() {
             return Err(Error::NotFound);
         }
-        let result = record.intent.result(evidence.outcome);
+        let result = record.intent.result(evidence.outcome)?;
         if result.revision != evidence.observed_revision
             || record.receipt().is_ok_and(|r| r != result)
         {

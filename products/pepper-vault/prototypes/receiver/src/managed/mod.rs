@@ -1,0 +1,490 @@
+//! Linux service-identity worker. Paths, UID and initial inventory come from
+//! trusted owner configuration. Never expose owner methods to the SSH peer.
+mod dialect;
+mod files;
+#[cfg(test)]
+mod tests;
+
+use self::files::Directory;
+use crate::{
+    Error, Frame, Journal, Outcome, Plan, Receipt, Receiver, Registration, Result, Sender, Ticket,
+    Values,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::time::SystemTime;
+
+const DAY: u64 = 86_400;
+
+pub struct FileRegistration<'a> {
+    pub target: Registration<'a>,
+    pub service_uid: u32,
+    /// Exact initial inventory independently verified by the owner.
+    pub names: &'a [&'a str],
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Stamp {
+    revision: u64,
+    inode: (u64, u64),
+    names: BTreeSet<String>,
+    digest: [u8; 32],
+}
+
+/// Local owner observation of one revision, inode, inventory and file contents.
+pub struct FileObservation(Stamp);
+
+impl Stamp {
+    fn inventory(&self, names: &[&str]) -> Result<()> {
+        if names.len() != self.names.len()
+            || names
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .ne(self.names.iter().map(String::as_str))
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Version {
+    stamp: Stamp,
+    since: u64,
+}
+
+impl Version {
+    fn expired(&self, now: u64) -> bool {
+        now < self.since || now - self.since >= DAY
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Binding {
+    id: String,
+    uid: u32,
+    parent: (u64, u64),
+    current: Stamp,
+    previous: Option<Version>,
+    pending: Option<Version>,
+}
+
+impl Binding {
+    pub fn names(&self) -> &BTreeSet<String> {
+        &self.current.names
+    }
+    pub fn revision(&self) -> u64 {
+        self.current.revision
+    }
+
+    pub fn finish(&mut self, outcome: Outcome) -> Result<()> {
+        if outcome == Outcome::Applied {
+            let next = self.pending.take().ok_or(Error::Unknown)?;
+            self.previous = Some(Version {
+                stamp: std::mem::replace(&mut self.current, next.stamp),
+                since: next.since,
+            });
+        } else {
+            self.pending = None;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_restore(&self, revision: u64, names: &[&str], now: u64) -> Result<()> {
+        let old = self.previous.as_ref().ok_or(Error::NotFound)?;
+        if old.expired(now) || old.stamp.revision != revision {
+            return Err(Error::Conflict);
+        }
+        old.stamp.inventory(names)
+    }
+
+    fn replacement(
+        &self,
+        dir: &Directory,
+        frame: &Frame,
+        restore: Option<u64>,
+        now: u64,
+    ) -> Result<Vec<u8>> {
+        if self.current.revision != frame.expected_revision
+            || dir.current(frame.expected_revision)? != self.current
+            || dir.exists(&dir.stage)?
+        {
+            return Err(Error::Conflict);
+        }
+        if dir.exists(&dir.previous)? != self.previous.is_some() {
+            return Err(Error::Conflict);
+        }
+        if let Some(previous) = &self.previous {
+            let bytes = dir.checked(&dir.previous, &previous.stamp)?;
+            if let Some(revision) = restore {
+                if previous.expired(now)
+                    || previous.stamp.revision != revision
+                    || previous.stamp.names.iter().ne(frame.values.keys())
+                {
+                    return Err(Error::Conflict);
+                }
+                return Ok(bytes);
+            }
+        }
+        if restore.is_some() {
+            return Err(Error::NotFound);
+        }
+        dialect::encode(&frame.values)
+    }
+
+    // A crash can leave the old live inode in the staging slot. Only complete
+    // housekeeping for an observed exchange. Never replay an exchange or ACK.
+    fn recover(&mut self, dir: &Directory, prepared: bool) -> Result<bool> {
+        if let Some(next) = &self.pending {
+            if dir.current(next.stamp.revision)? == next.stamp {
+                dir.sync()?;
+                if dir.exists(&dir.stage)? {
+                    dir.rotate(self)?;
+                } else {
+                    dir.checked(&dir.previous, &self.current)?;
+                }
+                self.finish(Outcome::Applied)?;
+            } else if dir.current(self.revision())? == self.current {
+                if dir.exists(&dir.stage)? {
+                    dir.checked(&dir.stage, &next.stamp)?;
+                    dir.remove(&dir.stage)?;
+                }
+                self.finish(Outcome::Rejected)?;
+            } else {
+                return Err(Error::Conflict);
+            }
+            return Ok(true);
+        } else if dir.exists(&dir.stage)? {
+            // Only an interrupted intent can own this reserved slot.
+            if !prepared {
+                return Err(Error::Conflict);
+            }
+            dir.remove(&dir.stage)?;
+        }
+        Ok(false)
+    }
+
+    // The owner can confirm a live file which matches neither candidate.
+    // Identify the old live inode by its slot, independently of the new live
+    // contents. Both rotation and removal can be interrupted before commit.
+    fn reconcile_slots(&mut self, dir: &Directory) -> Result<()> {
+        let Some(next) = self.pending.take() else {
+            // Prepared before staging finished, or maintenance already ran.
+            self.recover(dir, true)?;
+            return Ok(());
+        };
+        let staged = dir.exists(&dir.stage)?;
+        let exchanged = if staged {
+            dir.read(&dir.stage, self.revision())?.0 == self.current
+        } else {
+            dir.exists(&dir.previous)?
+                && dir.read(&dir.previous, self.revision())?.0 == self.current
+        };
+        if exchanged {
+            if staged {
+                dir.rotate(self)?;
+            }
+            self.previous = Some(Version {
+                stamp: self.current.clone(),
+                since: next.since,
+            });
+        } else {
+            dir.check_previous(self)?;
+            if staged {
+                dir.checked(&dir.stage, &next.stamp)?;
+                dir.remove(&dir.stage)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn expire(&mut self, dir: &Directory, now: u64) -> Result<bool> {
+        if let Some(old) = &self.previous
+            && old.expired(now)
+        {
+            if dir.exists(&dir.previous)? {
+                dir.checked(&dir.previous, &old.stamp)?;
+            }
+            dir.remove(&dir.previous)?;
+            self.previous = None;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+impl Receiver {
+    /// Explicit owner registration of existing, independently reconciled files.
+    pub fn register_files(&self, registrations: &[FileRegistration<'_>]) -> Result<()> {
+        let mut state = Self::registration(registrations.iter().map(|item| &item.target))?;
+        let mut seen = BTreeSet::new();
+        for (index, item) in registrations.iter().enumerate() {
+            let path = item.target.path;
+            let id = format!("{}-{index}", state.epoch);
+            let dir = Directory::open(path, item.service_uid, &id)?;
+            let current = dir.current(item.target.revision)?;
+            current.inventory(item.names)?;
+            if !seen.insert(current.inode)
+                || dir.exists(&dir.stage)?
+                || dir.exists(&dir.previous)?
+            {
+                return Err(Error::Conflict);
+            }
+            state.targets.get_mut(path).ok_or(Error::Invalid)?.file = Some(Binding {
+                id,
+                uid: item.service_uid,
+                parent: dir.id,
+                current,
+                previous: None,
+                pending: None,
+            });
+        }
+        Journal::lock(&self.dir)?.initialize(&state, "registered")
+    }
+
+    pub(super) fn now(&self) -> Result<u64> {
+        Ok((self.clock)()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_err(|_| Error::Unavailable)?
+            .as_secs())
+    }
+
+    /// A duplicate with matching sender, path, generation, request, revision
+    /// and names returns the first accepted frame's receipt, even if values differ.
+    pub fn apply_file(&self, sender: Sender, frame: Frame) -> Result<Receipt> {
+        self.deliver(sender, frame, None)
+    }
+
+    /// Owner only. Bind the independently revalidated previous key inventory
+    /// and previous revision to a new request. Never send previous values.
+    pub fn plan_restore(
+        &self,
+        sender: Sender,
+        alias: &str,
+        request: &str,
+        previous_revision: u64,
+        names: &[&str],
+    ) -> Result<Plan> {
+        self.plan_operation(sender, alias, request, names, Some(previous_revision))
+    }
+
+    /// Separate owner confirmation. Supply only names whose keys are still
+    /// valid at the provider. This API never accepts replacement values.
+    pub fn restore(
+        &self,
+        sender: Sender,
+        confirmed: &Plan,
+        previous_revision: u64,
+        valid_names: &[&str],
+    ) -> Result<Receipt> {
+        let values: Values = valid_names
+            .iter()
+            .map(|s| (s.to_string(), String::new()))
+            .collect();
+        if values.len() != valid_names.len() {
+            return Err(Error::Invalid);
+        }
+        self.deliver(
+            sender,
+            Frame {
+                ticket: confirmed.ticket.clone(),
+                expected_revision: confirmed.expected_revision,
+                values,
+            },
+            Some(previous_revision),
+        )
+    }
+
+    fn deliver(&self, sender: Sender, frame: Frame, restore: Option<u64>) -> Result<Receipt> {
+        self.execute(
+            sender,
+            frame,
+            restore,
+            true,
+            move |receiver, path, frame| {
+                let (_, state) = receiver.open()?;
+                let file = state
+                    .targets
+                    .get(&path)
+                    .and_then(|t| t.file.as_ref())
+                    .ok_or(Error::Invalid)?;
+                let Ok(dir) = Directory::verified(&path, file) else {
+                    return Ok(Outcome::Rejected);
+                };
+                let Ok(bytes) = file.replacement(&dir, &frame, restore, receiver.now()?) else {
+                    return Ok(Outcome::Rejected);
+                };
+                let stamp = dir.stage(&bytes, file.revision() + 1)?;
+                let since = receiver.now()?;
+                if restore.is_some() && file.previous.as_ref().is_none_or(|old| old.expired(since))
+                {
+                    dir.remove(&dir.stage)?;
+                    return Ok(Outcome::Rejected);
+                }
+                // Persist both possible inode identities before the exchange.
+                {
+                    let (journal, mut latest) = receiver.open()?;
+                    let (_, target) = latest.resolve(&frame.ticket.target_id)?;
+                    if target.records.last().is_none_or(|record| {
+                        record.phase != crate::Phase::Prepared
+                            || record.intent.generation != frame.ticket.generation
+                    }) {
+                        return Err(Error::Conflict);
+                    }
+                    let binding = target.file.as_mut().ok_or(Error::Invalid)?;
+                    binding.pending = Some(Version {
+                        stamp: stamp.clone(),
+                        since,
+                    });
+                    journal.commit(&latest, "file-intent")?;
+                }
+                dir.exchange(file, &stamp)?;
+                Ok(Outcome::Applied)
+            },
+        )
+    }
+
+    /// Invoke at startup and from a persistent timer even during idle periods.
+    /// A failed target must not prevent expiration on the remaining targets.
+    pub fn maintain(&self) -> Result<()> {
+        let (_, state) = self.open()?;
+        let mut seen = BTreeSet::new();
+        let mut result = Ok(());
+        for (alias, path) in &state.aliases {
+            if seen.insert(path) {
+                let attempt = self
+                    .guard(alias)
+                    .and_then(|_lock| self.maintain_locked(alias));
+                result = result.and(attempt);
+            }
+        }
+        result
+    }
+
+    pub(super) fn maintain_locked(&self, alias: &str) -> Result<()> {
+        let (_, mut state) = self.open()?;
+        let (path, target) = state.resolve(alias)?;
+        let Some(mut file) = target.file.take() else {
+            return Ok(());
+        };
+        let dir = Directory::verified(path, &file)?;
+        let save = |file: &Binding, step| {
+            let (journal, mut latest) = self.open()?;
+            latest.resolve(alias)?.1.file = Some(file.clone());
+            journal.commit(&latest, step)
+        };
+        let prepared = target
+            .records
+            .last()
+            .is_some_and(|record| record.phase == crate::Phase::Prepared);
+        if file.recover(&dir, prepared)? {
+            // Recovery may need the previous inode as evidence. Persist
+            // the observed exchange before an overdue deletion can run.
+            save(&file, "recovered")?;
+        }
+        if file.expire(&dir, self.now()?)? {
+            save(&file, "expired")?;
+        }
+        Ok(())
+    }
+
+    /// Owner only. Capture the file state to confirm after inspecting the
+    /// inventory. Keep other writers stopped through reconciliation.
+    pub fn observe_file(
+        &self,
+        alias: &str,
+        expected_revision: u64,
+        names: &[&str],
+    ) -> Result<FileObservation> {
+        let (_, mut state) = self.open()?;
+        let (path, target) = state.resolve(alias)?;
+        if target.revision != expected_revision {
+            return Err(Error::Conflict);
+        }
+        let file = target.file.as_ref().ok_or(Error::Invalid)?;
+        let actual = Directory::verified(path, file)?.current(expected_revision)?;
+        actual.inventory(names)?;
+        Ok(FileObservation(actual))
+    }
+
+    /// Owner only. Close this exact prepared intent without asserting an
+    /// outcome. Adopt the confirmed file in the same durable transition.
+    pub fn close_and_reconcile_file(
+        &self,
+        sender: Sender,
+        ticket: &Ticket,
+        observed: &FileObservation,
+    ) -> Result<Receipt> {
+        let alias = &ticket.target_id;
+        let _guard = self.guard_for(alias, std::time::Duration::ZERO)?;
+        let (_, mut state) = self.open()?;
+        let (path, target) = state.resolve(alias)?;
+        let record = target.records.last().ok_or(Error::NotFound)?;
+        if !record.intent.matches(sender, ticket) {
+            return Err(Error::NotFound);
+        }
+        if record.phase != crate::Phase::Prepared || target.revision != observed.0.revision {
+            return Err(Error::Conflict);
+        }
+        let sequence = target.next()?;
+        let receipt = record.intent.result(Outcome::OwnerClosedUnknown)?;
+        let mut file = target.file.take().ok_or(Error::Invalid)?;
+        let dir = Directory::verified(path, &file)?;
+        if dir.current(target.revision)? != observed.0 {
+            return Err(Error::Conflict);
+        }
+        dir.sync_live()?;
+        file.reconcile_slots(&dir)?;
+        file.current = Directory::verified(path, &file)?.current(target.revision)?;
+        if file.current != observed.0 {
+            return Err(Error::Conflict);
+        }
+        file.current.revision = receipt.revision;
+
+        let (journal, mut latest) = self.open()?;
+        let (_, target) = latest.resolve(alias)?;
+        let record = target.lookup(sender, ticket)?;
+        record.phase = crate::Phase::Closed(receipt.outcome);
+        target.sequence = sequence;
+        target.revision = receipt.revision;
+        target.file = Some(file);
+        target.plans.clear();
+        journal.commit(&latest, "reconciled")?;
+        Ok(receipt)
+    }
+
+    /// Owner only, after independently inspecting an out-of-band change.
+    /// For a prepared delivery use close_and_reconcile_file. For a known
+    /// receipt, close or acknowledge it first.
+    pub fn reconcile_file(
+        &self,
+        alias: &str,
+        expected_revision: u64,
+        names: &[&str],
+    ) -> Result<u64> {
+        let _guard = self.guard(alias)?;
+        let (_, mut state) = self.open()?;
+        let (path, target) = state.resolve(alias)?;
+        if target.blocked() {
+            return Err(Error::Busy);
+        }
+        if target.revision != expected_revision {
+            return Err(Error::Conflict);
+        }
+        let revision = expected_revision.checked_add(1).ok_or(Error::Conflict)?;
+        let file = target.file.as_ref().ok_or(Error::Invalid)?;
+        let actual = Directory::verified(path, file)?.current(revision)?;
+        actual.inventory(names)?;
+        let (journal, mut latest) = self.open()?;
+        let (_, target) = latest.resolve(alias)?;
+        target.sequence = target.next()?;
+        target.revision = revision;
+        target.file.as_mut().ok_or(Error::Invalid)?.current = actual;
+        target.plans.clear();
+        journal.commit(&latest, "reconciled")?;
+        Ok(revision)
+    }
+}
