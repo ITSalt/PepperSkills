@@ -37,6 +37,7 @@ pub struct FileObservation {
     live: Stamp,
     parent: (u64, u64),
     previous: Option<Identity>,
+    stage: Option<Identity>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -202,7 +203,11 @@ impl Binding {
         observed: &FileObservation,
         prepared: bool,
     ) -> Result<()> {
-        let staged = dir.exists(&dir.stage)?;
+        let stage = dir.slot_identity(&dir.stage)?;
+        if stage != observed.stage {
+            return Err(Error::Conflict);
+        }
+        let staged = stage.is_some();
         let exchanged = if let Some(next) = &self.pending {
             if staged {
                 let old_live = dir.read(&dir.stage, self.revision())?.0 == self.current;
@@ -221,7 +226,7 @@ impl Binding {
         };
         // Check again immediately before touching either slot. A changed
         // backup needs another observation, even if the live file matches.
-        if dir.backup()? != observed.previous {
+        if dir.slot_identity(&dir.previous)? != observed.previous {
             return Err(Error::Conflict);
         }
         if (!exchanged || staged)
@@ -520,10 +525,18 @@ impl Receiver {
         let file = file.clone();
         let observed = self.bounded(move |worker| {
             let dir = Directory::open(&path, file.uid, &file.id, worker.tag_key(false)?)?;
+            let stage = dir.slot_identity(&dir.stage)?;
+            if let (Some(identity), Some(next)) = (&stage, &file.pending)
+                && *identity != file.current.identity()
+                && *identity != next.stamp.identity()
+            {
+                return Err(dir.move_aside(&dir.stage));
+            }
             Ok(FileObservation {
+                stage,
                 live: dir.current(expected_revision)?,
                 parent: dir.id,
-                previous: dir.backup()?,
+                previous: dir.slot_identity(&dir.previous)?,
             })
         })?;
         observed.live.inventory(names)?;

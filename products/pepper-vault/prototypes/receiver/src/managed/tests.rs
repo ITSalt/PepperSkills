@@ -1182,3 +1182,82 @@ fn stale_live_observation_cannot_discard_an_edited_backup() {
     );
     assert_eq!(read(&f.previous()), b"edited");
 }
+
+#[test]
+fn owner_can_quarantine_the_named_slot_and_resume_without_resetting_the_journal() {
+    for case in ["mode", "symlink", "oversize", "stage"] {
+        for pending in [false, true] {
+            if !pending && case == "stage" {
+                continue;
+            }
+            let f = Fixture::new();
+            f.apply();
+            let r = f.receiver();
+            let other = r.plan(USER, "other", ID, FRESH).unwrap();
+            let staged = case == "stage";
+            let ticket = pending.then(|| {
+                let p = r.plan(USER, "app", NEXT, NAMES).unwrap();
+                f.cut(if staged {
+                    "file-exchanged"
+                } else {
+                    "file-intent"
+                });
+                p.ticket
+            });
+            let names = if staged { NAMES } else { FRESH };
+            let slot = if staged {
+                f.previous().with_file_name(
+                    f.previous()
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .replace("-previous", "-stage"),
+                )
+            } else {
+                f.previous()
+            };
+            fs::remove_file(&slot).unwrap();
+            match case {
+                "mode" => {
+                    File::options()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o644)
+                        .open(&slot)
+                        .unwrap()
+                        .write_all(NEW)
+                        .unwrap();
+                    assert_eq!(slot.metadata().unwrap().mode() & 0o777, 0o644);
+                }
+                "symlink" => symlink(f.0.join("files/other"), &slot).unwrap(),
+                "oversize" => create(&slot, &vec![b'x'; crate::MAX_FRAME + 1]),
+                _ => create(&slot, b"LOCAL=edit\n"),
+            }
+            let before = fs::read(f.0.join("journal/journal")).unwrap();
+            let Err(Error::MoveAsideAndRetry(path)) = r.observe_file("app", 8, names) else {
+                panic!("missing owner remedy for {case}");
+            };
+            assert_eq!(path, slot);
+            if !pending {
+                assert_eq!(
+                    r.reconcile_file("app", 8, names),
+                    Err(Error::MoveAsideAndRetry(path.clone()))
+                );
+            }
+            assert_eq!(fs::read(f.0.join("journal/journal")).unwrap(), before);
+            fs::rename(path, f.0.join("quarantined")).unwrap();
+            if let Some(ticket) = ticket {
+                let observed = r.observe_file("app", 8, names).unwrap();
+                r.close_and_reconcile_file(USER, &ticket, &observed)
+                    .unwrap();
+            } else {
+                r.reconcile_file("app", 8, names).unwrap();
+            }
+            let p = r.plan(USER, "app", OTHER, FRESH).unwrap();
+            assert_eq!(r.apply_file(USER, frame(&p, NEW)).unwrap().outcome, Applied);
+            assert_eq!(r.plan(USER, "other", ID, FRESH).unwrap(), other);
+            assert_eq!(read(&f.0.join("files/other")), INITIAL);
+        }
+    }
+}

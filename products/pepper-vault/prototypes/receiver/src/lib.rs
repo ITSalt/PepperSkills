@@ -112,6 +112,9 @@ pub enum Error {
     Invalid,
     InvalidValue(String),
     OrphanedFiles,
+    /// Stop writers, move this entry (never its referent) to private
+    /// storage outside the service directory, then observe and retry.
+    MoveAsideAndRetry(PathBuf),
     MissingJournal,
     Unavailable,
     NotFound,

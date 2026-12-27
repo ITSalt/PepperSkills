@@ -163,8 +163,16 @@ impl<'a> Directory<'a> {
         ))
     }
 
-    pub fn backup(&self) -> Result<Option<super::Identity>> {
-        self.file(&self.previous)?
+    pub fn move_aside(&self, slot: &str) -> Error {
+        Error::MoveAsideAndRetry(Path::new(self.path).with_file_name(slot))
+    }
+
+    pub fn slot_identity(&self, slot: &str) -> Result<Option<super::Identity>> {
+        self.file(slot)
+            .map_err(|error| match error {
+                Error::Invalid => self.move_aside(slot),
+                other => other,
+            })?
             .map(|file| self.contents(file).map(|pair| pair.0))
             .transpose()
     }
