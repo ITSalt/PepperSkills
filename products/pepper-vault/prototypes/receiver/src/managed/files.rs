@@ -2,12 +2,13 @@
 //! directory and its ancestors must be protected from other writers.
 use super::{Binding, Stamp, dialect};
 use crate::{Error, MAX_FRAME, Result, journal::checkpoint};
+use hmac::{Hmac, Mac};
 use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags, ResolveFlags};
 use rustix::io::Errno;
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 impl From<Errno> for Error {
@@ -16,7 +17,50 @@ impl From<Errno> for Error {
     }
 }
 
+pub(super) type Key = [u8; 32];
+
+impl crate::Receiver {
+    // Never serialize this key, even in the temporary journal snapshot.
+    pub(super) fn tag_key(&self, initialize: bool) -> Result<Key> {
+        let mut path = self.dir.clone();
+        if !path.add_extension("key") {
+            return Err(Error::Invalid);
+        }
+        let mut key = Key::default();
+        if initialize && !path.try_exists()? {
+            getrandom::fill(&mut key).map_err(|_| Error::Unavailable)?;
+            let mut file = File::options()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)?;
+            file.write_all(&key)?;
+            file.sync_all()?;
+            File::open(path.parent().ok_or(Error::Invalid)?)?.sync_all()?;
+        }
+        let mut file = File::from(fs::openat2(
+            fs::CWD,
+            &path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )?);
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.uid() != rustix::process::geteuid().as_raw()
+            || meta.mode() & 0o7777 != 0o600
+            || meta.len() != key.len() as u64
+        {
+            return Err(Error::Invalid);
+        }
+        file.read_exact(&mut key)?;
+        Ok(key)
+    }
+}
+
 pub(super) struct Directory<'a> {
+    key: Key,
     dir: File,
     path: &'a str,
     live: &'a str,
@@ -26,8 +70,15 @@ pub(super) struct Directory<'a> {
     uid: u32,
 }
 
+pub(super) fn verify_parent(mode: u32, owner: u32, service: u32) -> Result<()> {
+    if mode & 0o022 != 0 || owner != rustix::process::geteuid().as_raw() || service != owner {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
 impl<'a> Directory<'a> {
-    pub fn open(path: &'a str, uid: u32, id: &str) -> Result<Self> {
+    pub fn open(path: &'a str, uid: u32, id: &str, key: Key) -> Result<Self> {
         let parent = Path::new(path).parent().ok_or(Error::Invalid)?;
         let live = path.rsplit('/').next().ok_or(Error::Invalid)?;
         let dir = File::from(fs::openat2(
@@ -38,13 +89,9 @@ impl<'a> Directory<'a> {
             ResolveFlags::NO_SYMLINKS,
         )?);
         let meta = dir.metadata()?;
-        if meta.mode() & 0o022 != 0
-            || meta.uid() != rustix::process::geteuid().as_raw()
-            || uid != meta.uid()
-        {
-            return Err(Error::Invalid);
-        }
+        verify_parent(meta.mode(), meta.uid(), uid)?;
         Ok(Self {
+            key,
             dir,
             path,
             live,
@@ -55,12 +102,21 @@ impl<'a> Directory<'a> {
         })
     }
 
-    pub fn verified(path: &'a str, binding: &Binding) -> Result<Self> {
-        let dir = Self::open(path, binding.uid, &binding.id)?;
+    pub fn verified(path: &'a str, binding: &Binding, key: Key) -> Result<Self> {
+        let dir = Self::open(path, binding.uid, &binding.id, key)?;
         if dir.id != binding.parent {
             return Err(Error::Conflict);
         }
         Ok(dir)
+    }
+
+    pub fn check_slots_empty(&self) -> Result<()> {
+        for entry in fs::Dir::read_from(&self.dir)? {
+            if entry?.file_name().to_bytes().starts_with(b".pv-") {
+                return Err(Error::OrphanedFiles);
+            }
+        }
+        Ok(())
     }
 
     fn file(&self, name: &str) -> Result<Option<File>> {
@@ -92,17 +148,35 @@ impl<'a> Directory<'a> {
         Ok(self.file(name)?.is_some())
     }
 
-    pub fn read(&self, name: &str, revision: u64) -> Result<(Stamp, Vec<u8>)> {
-        let file = self.file(name)?.ok_or(Error::NotFound)?;
+    fn contents(&self, file: File) -> Result<(super::Identity, Vec<u8>)> {
         let meta = file.metadata()?;
         let mut bytes = Vec::new();
         file.take(MAX_FRAME as u64 + 1).read_to_end(&mut bytes)?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).map_err(|_| Error::Invalid)?;
+        mac.update(&bytes);
+        Ok((
+            super::Identity {
+                inode: (meta.dev(), meta.ino()),
+                tag: mac.finalize().into_bytes().into(),
+            },
+            bytes,
+        ))
+    }
+
+    pub fn backup(&self) -> Result<Option<super::Identity>> {
+        self.file(&self.previous)?
+            .map(|file| self.contents(file).map(|pair| pair.0))
+            .transpose()
+    }
+
+    pub fn read(&self, name: &str, revision: u64) -> Result<(Stamp, Vec<u8>)> {
+        let (identity, bytes) = self.contents(self.file(name)?.ok_or(Error::NotFound)?)?;
         let names = dialect::parse(&bytes)?.into_keys().collect();
         let stamp = Stamp {
             revision,
-            inode: (meta.dev(), meta.ino()),
+            inode: identity.inode,
             names,
-            digest: Sha256::digest(&bytes).into(),
+            tag: identity.tag,
         };
         Ok((stamp, bytes))
     }
@@ -141,7 +215,7 @@ impl<'a> Directory<'a> {
     }
 
     pub fn exchange(&self, binding: &Binding, next: &Stamp) -> Result<()> {
-        let fresh = Self::verified(self.path, binding)?;
+        let fresh = Self::verified(self.path, binding, self.key)?;
         fresh.checked(self.live, &binding.current)?;
         fresh.checked(&self.stage, next)?;
         fs::renameat_with(
@@ -156,7 +230,7 @@ impl<'a> Directory<'a> {
         checkpoint("exchange-synced");
         self.checked(self.live, next)?;
         self.rotate(binding)?;
-        Self::verified(self.path, binding)?.checked(self.live, next)?;
+        Self::verified(self.path, binding, self.key)?.checked(self.live, next)?;
         Ok(())
     }
 
@@ -202,5 +276,25 @@ impl<'a> Directory<'a> {
     pub fn sync(&self) -> Result<()> {
         crate::journal::sync(&self.dir, "service-directory")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_other_writers_even_when_the_owner_matches() {
+        let uid = rustix::process::geteuid().as_raw();
+        for mode in [0o702, 0o720] {
+            assert_eq!(verify_parent(mode, uid, uid), Err(Error::Invalid));
+        }
+        verify_parent(0o755, uid, uid).unwrap();
+    }
+
+    pub(in crate::managed) fn wrong_owner(dir: &mut Directory<'_>) {
+        dir.uid += 1;
+        assert!(matches!(dir.current(7), Err(Error::Invalid)));
+        dir.uid -= 1;
     }
 }
