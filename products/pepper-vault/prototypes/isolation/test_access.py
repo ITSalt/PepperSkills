@@ -162,7 +162,8 @@ class TargetComparisonTests(unittest.TestCase):
         answers = {1: control, 2: closed, os.getpid(): outside}
         native = SimpleNamespace(request_task=lambda helper, pid, kind: answers[pid])
         with patch.object(probe, "Stand", return_value=target), \
-                patch.object(probe, "native", native):
+                patch.object(probe, "native", native), \
+                patch.object(common, "elevated", return_value=False):
             records = probes.ask_targets(Path("nowhere"))
         decisions = {record["test"].removeprefix("isolation/access-"): record["decision"]
                      for record in records}
