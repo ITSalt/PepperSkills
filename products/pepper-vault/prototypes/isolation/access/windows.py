@@ -69,6 +69,7 @@ for spec in (
     (advapi32, "OpenProcessToken", w.BOOL, P, w.DWORD, P),
     (advapi32, "OpenThreadToken", w.BOOL, P, w.DWORD, w.BOOL, P),
     (advapi32, "GetTokenInformation", w.BOOL, P, ctypes.c_int, P, w.DWORD, P),
+    (advapi32, "AdjustTokenPrivileges", w.BOOL, P, w.BOOL, P, w.DWORD, P, P),
     (advapi32, "ConvertSidToStringSidW", w.BOOL, P, P),
     (advapi32, "ImpersonateNamedPipeClient", w.BOOL, P),
     (advapi32, "RevertToSelf", w.BOOL),
@@ -132,9 +133,9 @@ def token_sid(token):
         kernel32.LocalFree(ctypes.cast(text, P))
 
 
-def with_own_token(read):
+def with_own_token(read, access=0x8):  # TOKEN_QUERY
     token = P()
-    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 8, ctypes.byref(token)):
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), access, ctypes.byref(token)):
         raise failure()
     try:
         return read(token)
@@ -148,6 +149,24 @@ def own_sid():
 
 def elevated():
     return with_own_token(lambda token: bool(token_information(token, 20).raw[0]))
+
+
+def drop_privileges():
+    """Disable privileges such as backup, restore and debug, which override access lists.
+
+    Traverse checking (LUID 23) stays as every ordinary account has it.
+    """
+    def disable(token):
+        data = token_information(token, 3)  # A count, then LUID and attributes per privilege.
+        words = ctypes.cast(data, ctypes.POINTER(w.DWORD))
+        for index in range(words[0]):
+            if words[1 + index * 3] != 23:
+                words[3 + index * 3] = 0
+        if not advapi32.AdjustTokenPrivileges(token, False, data, 0, None, None):
+            raise failure()
+        if ctypes.get_last_error():  # Success may still report privileges left unchanged.
+            raise failure()
+    with_own_token(disable, 0x28)  # TOKEN_QUERY, TOKEN_ADJUST_PRIVILEGES
 
 
 def request_file(path, access):

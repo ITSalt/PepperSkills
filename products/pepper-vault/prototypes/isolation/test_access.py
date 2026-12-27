@@ -95,7 +95,7 @@ class DecisionTests(unittest.TestCase):
         for expected, outcome, elevated, decision in (
                 (GRANTED, GRANTED, False, "PASS"), (GRANTED, DENIED, False, "FAIL"),
                 (DENIED, DENIED, False, "PASS"), (DENIED, GRANTED, False, "FAIL"),
-                (DENIED, GRANTED, True, "BLOCKED"), (DENIED, DENIED, True, "PASS"),
+                (DENIED, GRANTED, True, "BLOCKED"), (DENIED, DENIED, True, "BLOCKED"),
                 (GRANTED, GRANTED, True, "PASS"),
                 (GRANTED, INCONCLUSIVE, False, "BLOCKED"),
                 (DENIED, INCONCLUSIVE, False, "BLOCKED")):
@@ -148,6 +148,7 @@ class StandTests(unittest.TestCase):
         if cls.controller.stdout.readline().strip() != b"READY":
             raise RuntimeError("The stand did not start")
         cls.stand = probe.Stand(cls.root)
+        probe.drop_privileges()
 
     @classmethod
     def stop(cls):

@@ -78,7 +78,9 @@ always inconclusive.
 
 - Screen and input checks on a hosted macOS runner. Its image grants `/bin/bash`
   Accessibility, PostEvent and ScreenCapture in advance.
-- A right granted to root or an elevated administrator when a refusal was expected.
+- Any answer to root or an elevated administrator when a refusal was expected.
+  On Windows the probe also disables the privileges of its own token, such as
+  backup and debug, so that the access lists decide.
 - A refused macOS task port. macOS refuses callers without the debugger
   entitlement whatever the target. The probe does not claim that entitlement.
 - Screen, input, clipboard and key store checks on Linux, which is not a target desktop.

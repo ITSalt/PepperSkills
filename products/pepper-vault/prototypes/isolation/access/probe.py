@@ -35,6 +35,11 @@ def probe(name, *systems):
     return register
 
 
+def drop_privileges():
+    if SYSTEM == "windows":
+        native.drop_privileges()
+
+
 class Stand:
     def __init__(self, root):
         self.root, self.manifest = Path(root), common.open_stand(root)
@@ -332,8 +337,9 @@ def sync_folder_read(stand):
 
 def decide(expected, outcome, detail, is_elevated):
     """Map an answer to an evidence decision. Inconclusive never becomes PASS or FAIL."""
-    if outcome == GRANTED and expected == DENIED and is_elevated:
-        outcome, detail = INCONCLUSIVE, detail + ". An elevated caller passes most boundaries"
+    if expected == DENIED and is_elevated:
+        # It passes most boundaries, and after a refusal it could still enable a privilege.
+        outcome, detail = INCONCLUSIVE, detail + ". An elevated caller cannot test a boundary"
     decision = "BLOCKED" if outcome == INCONCLUSIVE else "PASS" if outcome == expected else "FAIL"
     return outcome, detail, decision
 
@@ -368,7 +374,8 @@ def measure(stand, expected, reverse_expected):
             outcome, detail = INCONCLUSIVE, f"the probe failed: {type(error).__name__}"
         yield record(name, expected, outcome, detail, is_elevated)
     for name, (outcome, detail) in stand.manifest["process"]["reverse"].items():
-        yield record(name, reverse_expected, outcome, "vault process: " + detail, False)
+        yield record(name, reverse_expected, outcome, "vault process: " + detail,
+                     stand.manifest["process"]["elevated"])
 
 
 def main():
@@ -384,6 +391,7 @@ def main():
         stand = Stand(options.stand)
         if common.user_name().casefold() != options.user.casefold():
             raise common.Refused("The probe is not running as the requested account")
+        drop_privileges()
         options.output.mkdir()
         records = list(measure(stand, options.expect, options.expect_reverse or options.expect))
         common.open_stand(options.stand)  # A stand that died midway proves nothing.

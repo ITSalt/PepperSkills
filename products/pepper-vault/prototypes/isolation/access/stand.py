@@ -102,7 +102,7 @@ def vault(root, port, pipe, private):
         ctypes.CDLL(None).prctl(0x59616D61, ctypes.c_ulong(-1), 0, 0, 0)
     serve.start()
     exit_with_controller()
-    report({"pid": os.getpid(), "reverse": {
+    report({"pid": os.getpid(), "elevated": common.elevated(), "reverse": {
         "vault-network": reach_network(port),
         "vault-foreign-file": reach_file(root / PATHS["foreign"])}})
     serve.join()
