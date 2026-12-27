@@ -147,6 +147,26 @@ def fake_stand(**manifest):
     return value
 
 
+class TargetComparisonTests(unittest.TestCase):
+    """F-2: the open target must be granted, the closed one must never be."""
+
+    def compare(self, control, target, outside="failed: the process is not a stand target"):
+        controller = SimpleNamespace(manifest={"target": {"control": 1, "target": 2}},
+                                     root=Path("nowhere"))
+        answers = {1: control, 2: target, os.getpid(): outside}
+        native = SimpleNamespace(request_task=lambda helper, pid, kind: answers[pid])
+        with patch.object(stand_module, "native", native):
+            probes.check_targets(controller)
+
+    def test_comparison(self):
+        for closed in ("refused, Mach code 5", "no answer in 20 seconds"):
+            self.compare("granted", closed)
+        for answers in (("refused, Mach code 5", "refused, Mach code 5"), ("granted", "granted"),
+                        ("granted", "refused, Mach code 5", "granted")):
+            with self.assertRaises(SystemExit):
+                self.compare(*answers)
+
+
 class AmbiguousRefusalTests(unittest.TestCase):
     """A broken fixture or measuring device must end as BLOCKED, never as a PASS."""
 
@@ -218,6 +238,7 @@ class AmbiguousRefusalTests(unittest.TestCase):
 
     def test_task_port_answers(self):  # F-2
         for answer, outcome in (("granted", GRANTED), ("refused, Mach code 5", DENIED),
+                                ("no answer in 20 seconds", INCONCLUSIVE),
                                 ("failed: not a target", INCONCLUSIVE)):
             native = SimpleNamespace(request_task=lambda *a, answer=answer: answer)
             with patch.object(probe, "native", native), \
@@ -364,28 +385,6 @@ class FixtureTests(unittest.TestCase):
             finally:
                 controller.children = {name: child for name, child in controller.children.items()
                                        if not child.process.stdin.closed}
-                controller.stop()
-
-    @unittest.skipUnless(TOOLS, "Needs the signed macOS helpers")
-    def test_open_and_closed_targets(self):  # F-2
-        with TemporaryDirectory(prefix="pv-") as temporary:
-            root = Path(temporary).resolve() / "stand"
-            controller = stand_module.Controller(root, True, Path(TOOLS))
-            controller.write_files()
-            try:
-                controller.start()
-                helper = root / stand_module.PATHS["taskport"]
-                for kind in ("read", "debug"):
-                    answers = {name: stand_module.native.request_task(
-                        helper, controller.manifest["target"][name], kind)
-                        for name in ("control", "target")}
-                    print(f"Task port, {kind}: open {answers['control']}, "
-                          f"closed {answers['target']}")
-                    self.assertEqual(answers["control"], "granted")
-                    self.assertTrue(answers["target"].startswith("refused"), answers)
-                outside = stand_module.native.request_task(helper, os.getpid(), "read")
-                self.assertTrue(outside.startswith("failed"), outside)
-            finally:
                 controller.stop()
 
 

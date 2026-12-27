@@ -84,7 +84,10 @@ without a certificate.
 The helper refuses any process that is not one of these targets. A refusal counts
 only while the owner can still get the port of the control process with the same
 helper. Without developer mode macOS would ask a person for a password, so the
-stand checks the mode first and reports BLOCKED when it is off.
+stand checks the mode first and reports BLOCKED when it is off. A request without
+an answer in 20 seconds is stopped and also reported as BLOCKED. On a personal
+Mac a request for a closed target of the same account may open that dialog.
+`ci/probes.py` finally compares an open and a closed target of the same account.
 
 ## Results
 

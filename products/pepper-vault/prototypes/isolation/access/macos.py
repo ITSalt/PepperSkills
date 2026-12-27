@@ -47,8 +47,11 @@ def developer_mode():
 
 def request_task(helper, pid, kind):
     """Ask for a task port through the signed helper, which drops it at once."""
-    answer = subprocess.run([str(helper), kind, str(pid)], capture_output=True, text=True,
-                            stdin=subprocess.DEVNULL, timeout=20)
+    try:
+        answer = subprocess.run([str(helper), kind, str(pid)], capture_output=True, text=True,
+                                stdin=subprocess.DEVNULL, timeout=20)
+    except subprocess.TimeoutExpired:  # The helper has been stopped.
+        return "no answer in 20 seconds, macOS may be waiting for a person"
     return answer.stdout.strip() if answer.returncode == 0 else f"failed: {answer.stderr.strip()}"
 
 

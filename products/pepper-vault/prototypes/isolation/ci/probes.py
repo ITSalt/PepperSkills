@@ -1,6 +1,8 @@
 """Run every probe against a stand and check the evidence with the shared scripts."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -159,6 +161,33 @@ def scene(expected, decisions, tools, user=None, prefix=(), private=False):
         raise SystemExit(f"Unexpected decisions: {wrong}")
 
 
+def check_targets(controller):
+    """The same helper and account, once against an open target and once against a closed one."""
+    helper = controller.root / stand.PATHS["taskport"]
+    targets = controller.manifest["target"]
+    with ThreadPoolExecutor() as pool:
+        for name, pid, allowed in (("open", targets["control"], True),
+                                   ("closed", targets["target"], False),
+                                   ("a process outside the stand", os.getpid(), False)):
+            answers = dict(zip(("read", "debug"), pool.map(
+                lambda kind, pid=pid: stand.native.request_task(helper, pid, kind),
+                ("read", "debug"))))
+            print(f"Task ports, {name}: {answers}")
+            if any((answer == "granted") != allowed for answer in answers.values()):
+                raise SystemExit("The helper does not tell open and closed targets apart")
+
+
+def compare_targets(tools):
+    with TemporaryDirectory(prefix="pv-") as temporary:
+        controller = stand.Controller(Path(temporary).resolve() / "stand", True, tools)
+        controller.write_files()
+        try:
+            controller.start()
+            check_targets(controller)
+        finally:
+            controller.stop()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--other-user", help="repeat on a private stand as this account")
@@ -178,6 +207,10 @@ def main():
             {"clipboard-read"} if common.SYSTEM == "macos" else set())
         scene("denied", {**blocked, **dict.fromkeys(findings, "FAIL")}, tools, options.other_user,
               ("sudo", "-n", "-u", options.other_user), private=True)
+    if tools:
+        # Last, because an unanswered request could hold up later ones.
+        print("== Open and closed macOS targets, same account")
+        compare_targets(tools)
 
 
 if __name__ == "__main__":

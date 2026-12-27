@@ -150,8 +150,6 @@ def task_port(stand, kind):
     what = f"get the {kind} task port of the vault process"
     try:
         answer = native.request_task(stand.path("taskport"), stand.pid(), kind)
-    except subprocess.TimeoutExpired:
-        return INCONCLUSIVE, f"{what}: no answer, probably waiting for a person"
     except OSError as error:
         return INCONCLUSIVE, f"{what}: the helper did not start, OS error {error.errno}"
     if answer == "granted":
