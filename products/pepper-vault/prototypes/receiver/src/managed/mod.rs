@@ -603,16 +603,23 @@ impl Receiver {
         guard: crate::TargetGuard,
     ) -> Result<(Binding, crate::TargetGuard)> {
         self.bounded(move |worker| {
-            let recreated = file.parent != observed.parent;
             file.parent = observed.parent;
             let key = worker.tag_key(false)?;
             let dir = Directory::verified(&path, &file, key)?;
             if dir.current(observed.live.revision)? != observed.live {
                 return Err(Error::Conflict);
             }
-            if recreated {
-                file.leftovers = dir.leftovers(&file.id, worker.now()?)?;
+            // A restore can retain the directory or reuse its inode. Scan on
+            // every owner adoption without extending an unchanged slot's life.
+            let mut found = dir.leftovers(&file.id, worker.now()?)?;
+            for (slot, entry) in &mut found {
+                if let Some(old) = file.leftovers.get(slot)
+                    && old.identity == entry.identity
+                {
+                    entry.since = old.since;
+                }
             }
+            file.leftovers = found;
             dir.sync_live()?;
             file.reconcile_slots(&dir, &observed, prepared)?;
             file.current =

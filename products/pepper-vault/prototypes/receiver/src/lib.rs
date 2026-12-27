@@ -42,8 +42,9 @@
 //! the live file and remove copies from any retired directories separately.
 //! MoveAsideAndRetry identifies an entry to move into private storage before
 //! observing again. Move the entry itself, never follow a symlink.
-//! Reconciliation of a recreated directory authorizes cleanup of old epoch
-//! slots after one day. ReconciledFile lists their names and deadlines.
+//! Each owner reconciliation scans for old epoch slots, including after
+//! in-place restores. It authorizes cleanup one day after first adoption
+//! of each unchanged slot. ReconciledFile lists their names and deadlines.
 //! Maintenance refuses to unlink a changed or replaced entry.
 //!
 //! Run receiver-maintain with the absolute journal directory at boot before

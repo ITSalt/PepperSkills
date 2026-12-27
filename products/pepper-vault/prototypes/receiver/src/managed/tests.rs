@@ -1344,3 +1344,53 @@ fn maintenance_preserves_edits_to_a_scheduled_leftover() {
     );
     assert_eq!(read(&slot), NEW);
 }
+
+fn check_restored_slot(recreate: bool) {
+    let f = Fixture::empty();
+    let r = f.receiver();
+    r.register_files(&[registration(&f.live(), &["app"])])
+        .unwrap();
+    let files = f.0.join("files");
+    let before = files.metadata().unwrap().ino();
+    if recreate {
+        fs::remove_dir_all(&files).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&files).unwrap();
+        create(&f.live(), INITIAL);
+    } else {
+        fs::write(f.live(), INITIAL).unwrap();
+    }
+    let after = files.metadata().unwrap().ino();
+    eprintln!("recreate={recreate}, directory inode {before} -> {after}");
+    let name = ".pv-0123456789abcdef0123456789abcdef-0-previous";
+    let slot = files.join(name);
+    create(&slot, NEW);
+
+    // Observation alone never authorizes cleanup.
+    r.observe_file("app", 7, NAMES).unwrap();
+    if before == after {
+        expire(f.receiver()).maintain().unwrap();
+        assert_eq!(read(&slot), NEW);
+    }
+    let report = r.reconcile_file("app", 7, NAMES).unwrap();
+    assert_eq!(report.cleanup, BTreeMap::from([(name.into(), START + DAY)]));
+    let mut early = f.receiver();
+    early.clock = || SystemTime::UNIX_EPOCH + Duration::from_secs(START + DAY - 1);
+    assert_eq!(
+        early.reconcile_file("app", 8, NAMES).unwrap().cleanup,
+        report.cleanup
+    );
+    early.maintain().unwrap();
+    assert_eq!(read(&slot), NEW);
+    expire(f.receiver()).maintain().unwrap();
+    assert!(!slot.exists());
+}
+
+#[test]
+fn restored_slot_in_place() {
+    check_restored_slot(false);
+}
+
+#[test]
+fn restored_slot_after_removal_and_recreation() {
+    check_restored_slot(true);
+}
