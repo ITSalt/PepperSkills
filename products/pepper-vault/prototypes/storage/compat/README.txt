@@ -79,7 +79,7 @@ use element-only or text-only content without namespaces.
 
 compare returns one record per changed leaf or added/removed subtree.
 Each contains an escaped JSON Pointer path, class and change (added,
-removed or changed). Classes describe the fixture field at that path.
+removed or changed). Classes describe the kind of difference.
 The only exceptions are exact report records listed in allowed.json.
 Reader agreement always ignores exceptions.
 
@@ -95,3 +95,17 @@ plain text. Group tags, previous parents, quality checks, custom icon
 names and modification times for icons and custom data appear only in
 4.1. Loss case names identify the mutation. Several cases can share a
 report class, for example entry-times and group-times both test metadata.
+
+Coverage updates
+----------------
+
+header-auth changes the IV and recomputes the public header digest, retaining
+the old HMAC. empty-values now uses non-whitespace inner end data, so a reader
+that starts XML at the beginning of that value fails. Historical records have
+distinct times, tags, icons and custom data. Repeated associations, icons,
+deleted objects and custom items include a separate group icon.
+
+String changes use the actual line endings and non-ASCII sequences, independent
+of the field name. A protection change takes precedence. A line ending change
+takes precedence over Unicode when both differ. Other String changes are value
+changes. Future XML in the corpus is classified as an extension.

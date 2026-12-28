@@ -56,10 +56,15 @@ class Fixtures(unittest.TestCase):
             (duplicate, baseline, "Item[extra]#1", "removed"),
         ):
             changes = compare(before, after)
-            self.assertEqual(len(changes), 3)
+            self.assertEqual(len(changes), 5)
             for diff in changes:
                 self.assertTrue(diff["path"].endswith("/CustomData/" + suffix), diff)
                 self.assertEqual(diff["change"], change)
+
+    def test_nonempty_inner_end(self):
+        # Whitespace before the XML root could conceal an incorrect offset.
+        data = corpus.generate.create("empty-values", b"synthetic")
+        self.assertIn("KeePassFile", corpus.dom_reader.read(data, b"synthetic"))
 
     def test_reference_strings(self):
         data = corpus.generate.create("empty-values", b"synthetic")
@@ -73,6 +78,16 @@ class Fixtures(unittest.TestCase):
             db = corpus.agree(data, password, None)["KeePassFile"]
             group = db["Root"][ROOT]
             entry = group[LIVE]
+            self.assertEqual(len(db["Meta"]["CustomIcons"]), 2)
+            icon_id = group["CustomIconUUID"]["text"]
+            self.assertIn(f"Icon[{icon_id}]", db["Meta"]["CustomIcons"])
+            self.assertEqual(len(db["Root"]["DeletedObjects"]), 2)
+            self.assertEqual(entry["AutoType"]["Association[1]"]["Window"]["text"], "marker-window-*")
+            for i in range(2):
+                old = entry["History"][f"Entry[{i}]"]
+                self.assertIn("LastModificationTime", old["Times"])
+                self.assertEqual(len(old["CustomData"]), 2)
+                self.assertIn("Tags", old)
             dates = set()
             for item in (entry, group):
                 times = item["Times"]
@@ -82,6 +97,7 @@ class Fixtures(unittest.TestCase):
                     dates.add(times[tag]["text"])
             self.assertEqual(len(dates), 10)
             for item, label in ((db["Meta"], "meta"), (group, "group"), (entry, "entry")):
+                self.assertEqual(len(item["CustomData"]), 2)
                 custom = item["CustomData"][f"Item[marker-{label}-key]"]
                 self.assertEqual(custom["Value"]["text"], "marker-" + label + "-value")
                 self.assertEqual("LastModificationTime" in custom, case != "v40")
@@ -117,7 +133,7 @@ class Fixtures(unittest.TestCase):
             def snapshot(case):
                 return json.loads((root / f"{case}.json").read_text(encoding="utf-8"))
 
-            self.assertEqual(len(manifest), 61)
+            self.assertEqual(len(manifest), 62)
             self.assertEqual(manifest["missing-value"]["status"], "malformed")
             malformed = snapshot("missing-value")["KeePassFile"]["Root"][ROOT][LIVE]
             self.assertNotIn("Value", malformed["String[AbsentValue]"])
