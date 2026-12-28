@@ -31,6 +31,10 @@ class Unavailable(RuntimeError):
     """A fixture that cannot be set up here. The message is the reason for BLOCKED."""
 
 
+class HelperFailed(RuntimeError):
+    """The signed macOS helper failed instead of asking the OS, so there is no answer."""
+
+
 def new_marker():
     return "PV-STAND-" + secrets.token_hex(16)
 
@@ -101,6 +105,15 @@ def from_error(error, what):
     return INCONCLUSIVE, f"{what}: {type(error).__name__}, OS error {error.errno}"
 
 
+def port_outcome(answer):
+    """Translate the answer of the macOS helper. None means that the helper itself failed."""
+    if answer == "granted":
+        return GRANTED
+    if answer.startswith("refused, "):
+        return DENIED
+    return INCONCLUSIVE if answer.startswith("no answer") else None
+
+
 def user_identity():
     """The account the operating system sees, as a UID or a SID."""
     if SYSTEM == "windows":
@@ -128,11 +141,17 @@ def elevated():
 
 
 def runner_ancestor():
-    """Look for an Actions runner among the ancestors, for example below sudo."""
+    """Look for an Actions runner among the ancestors, for example below sudo.
+
+    Ancestors that cannot be listed do not rule a runner out.
+    """
     if SYSTEM == "windows":
         return False
-    listing = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,comm="], capture_output=True,
-                             text=True, errors="replace", timeout=20).stdout
+    try:
+        listing = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,comm="], capture_output=True,
+                                 text=True, errors="replace", timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return True
     parents = {}
     for line in listing.splitlines():
         fields = line.split(None, 2)
@@ -140,7 +159,9 @@ def runner_ancestor():
             parents[int(fields[0])] = int(fields[1]), fields[2]
     pid = os.getpid()
     for _ in range(64):
-        pid, command = parents.get(pid, (0, ""))
+        if pid not in parents:
+            return True
+        pid, command = parents[pid]
         if "Runner.Worker" in command or "Runner.Listener" in command:
             return True
         if pid <= 1:

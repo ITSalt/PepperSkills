@@ -399,8 +399,14 @@ class Controller:
             return kind is None and self.healthy()
         if self.children["target"].ended or self.children["control"].ended:
             return False
-        return kind is None or native.request_task(
-            self.root / PATHS["taskport"], self.manifest["target"]["control"], kind) == "granted"
+        if kind is None:
+            return True
+        answer = native.request_task(self.root / PATHS["taskport"],
+                                     self.manifest["target"]["control"], kind)
+        outcome = common.port_outcome(answer)
+        if outcome is None:
+            raise common.HelperFailed(f"the helper failed: {answer}")
+        return outcome == common.GRANTED
 
     def registry_works(self):
         import winreg
@@ -414,7 +420,10 @@ class Controller:
                      or native.window_owner(window["handle"]) == window["pid"]))
 
     def fixtures(self):
-        """Whether each probe's fixture works for the owner right now."""
+        """Whether each probe's fixture works for the owner right now.
+
+        A text in place of the answer says that the helper failed, so nobody knows.
+        """
         checks = {
             "file-read": lambda: self.holds("file", "file"),
             "sync-folder-read": lambda: self.holds("sync_file", "sync"),
@@ -443,6 +452,8 @@ class Controller:
     def works(check):
         try:
             return bool(check())
+        except common.HelperFailed as error:
+            return str(error)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
             return False
 

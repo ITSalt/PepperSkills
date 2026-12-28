@@ -44,7 +44,10 @@ def developer_mode():
     """With developer mode off, a task port request would ask a person for a password."""
     answer = subprocess.run(["/usr/sbin/DevToolsSecurity", "-status"], capture_output=True,
                             stdin=subprocess.DEVNULL, timeout=20)
-    return b"enabled" in answer.stdout + answer.stderr
+    text = answer.stdout + answer.stderr
+    if b"enabled" not in text and b"disabled" not in text:
+        raise common.Unavailable("macOS did not tell whether developer mode is on")
+    return b"enabled" in text
 
 
 def request_task(helper, pid, kind):

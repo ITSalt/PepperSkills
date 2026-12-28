@@ -219,16 +219,21 @@ def ask_targets(place):
         for answer in answers:
             if name == "outside" and answer != "failed: the process is not a stand target":
                 raise SystemExit("The helper did not refuse a process outside the stand")
-            if name != "outside" and probe.port_outcome(answer) is None:
+            if name != "outside" and common.port_outcome(answer) is None:
                 raise SystemExit(f"The helper failed for the {name} target")
         return [(f"{name}-target-{kind}", f"process-{kind}",
-                 common.GRANTED if name == "open" else common.DENIED, probe.port_outcome(answer),
+                 common.GRANTED if name == "open" else common.DENIED, common.port_outcome(answer),
                  f"get the {kind} task port of the {name} target: {answer}", common.elevated())
                 for kind, answer in zip(KINDS, answers)]
 
     request("outside", os.getpid())
-    return probe.settle(target, request("open", pids["control"]) + request("closed",
-                                                                           pids["target"]))
+    answers = request("open", pids["control"]) + request("closed", pids["target"])
+    fixtures = probe.confirmation(target, answers)
+    for _, fixture, _, outcome, _, _ in answers:
+        # True and False are answers of the owner. Anything else is a failure to get one.
+        if outcome == common.DENIED and not isinstance(fixtures.get(fixture), bool):
+            raise SystemExit(f"The owner could not check {fixture}, or its helper failed")
+    return probe.settle(target, answers, fixtures)
 
 
 def check_targets(records):

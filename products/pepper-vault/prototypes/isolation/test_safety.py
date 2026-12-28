@@ -493,5 +493,62 @@ class ReuseTests(StandCase):
         self.assertEqual((self.root / "sync" / "note").read_bytes(), FOREIGN)
 
 
+class ConfirmationTests(unittest.TestCase):
+    """RB-43: without the owner's status only the results that need it are inconclusive."""
+
+    def decide(self, *status):
+        rounds = iter(status)
+
+        def last_status(root):
+            value = next(rounds, status[-1])
+            if isinstance(value, Exception):
+                raise value
+            return value
+        stand = probe.Stand.__new__(probe.Stand)
+        stand.root = Path("nowhere")
+        stand.manifest = {"owner": common.user_identity(), "runner": None,
+                          "process": {"elevated": False, "reverse": {}}}
+        clock = iter(range(1000))
+        answers = [("open", (SYSTEM,), lambda stand: (GRANTED, "allowed")),
+                   ("closed", (SYSTEM,), lambda stand: (DENIED, "refused"))]
+        with patch.object(probe, "PROBES", answers), \
+                patch.object(common, "elevated", return_value=False), \
+                patch.object(common, "last_status", last_status), \
+                patch.object(probe, "time", SimpleNamespace(
+                    monotonic=lambda: next(clock), sleep=lambda seconds: None)):
+            return [record["observed"] for record in probe.measure(stand, DENIED, DENIED)]
+
+    def test_unreadable_status(self):
+        for error in (PermissionError(13, ""), FileNotFoundError(2, ""), ValueError(), KeyError()):
+            self.assertEqual(self.decide(error), [GRANTED, "inconclusive"])
+
+    def test_status_that_becomes_readable(self):
+        working = {"closed": True}
+        self.assertEqual(self.decide(PermissionError(13, ""), (4, working), OSError(5, ""),
+                                     (6, working)), [GRANTED, DENIED])
+
+
+class UnansweredCallTests(unittest.TestCase):
+    """The same mistake elsewhere: a failed call must not count as an answer."""
+
+    def test_unknown_developer_mode(self):
+        for output, expected in ((b"currently enabled.", True), (b"currently disabled.", False)):
+            with patch.object(macos.subprocess, "run", return_value=SimpleNamespace(
+                    stdout=output, stderr=b"")):
+                self.assertEqual(macos.developer_mode(), expected)
+        with patch.object(macos.subprocess, "run", return_value=SimpleNamespace(
+                stdout=b"", stderr=b"error")), self.assertRaises(common.Unavailable):
+            macos.developer_mode()
+
+    @unittest.skipIf(SYSTEM == "windows", "Ancestors are read on POSIX only")
+    def test_unknown_ancestors_do_not_rule_out_a_runner(self):
+        for behaviour in ({"return_value": SimpleNamespace(stdout="")},
+                          {"side_effect": FileNotFoundError(2, "")},
+                          {"side_effect": subprocess.TimeoutExpired("ps", 20)}):
+            with patch.dict(os.environ, clear=True), \
+                    patch.object(common.subprocess, "run", **behaviour):
+                self.assertEqual(common.runner(), "unknown")
+
+
 if __name__ == "__main__":
     unittest.main()

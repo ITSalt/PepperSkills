@@ -132,8 +132,8 @@ Mac a request for a closed target of the same account may open that dialog.
 Each request has its own record, `isolation/access-open-target-*` and
 `isolation/access-closed-target-*`. The open target must be granted. The closed
 one is PASS when refused and BLOCKED when unanswered. A helper that fails instead
-of asking macOS stops the run. On the hosted image macOS issues both ports for the
-open target without a prompt and leaves the requests for the closed one without an
+of asking macOS stops the run, also when it fails during the owner's check. On the
+hosted image macOS issues both ports for the open target without a prompt and leaves the requests for the closed one without an
 answer. Another account gets an explicit refusal.
 
 ## Results
@@ -153,7 +153,8 @@ Only an explicit refusal by the OS counts as `denied`. A missing fixture can
 look the same, so the stand owner checks every fixture once a second. After its
 last request the probe waits for a complete round of these checks. A refusal
 whose fixture did not pass becomes `inconclusive`, as does any other error, an
-unexpected answer or a failure of the probe. These cases are always inconclusive.
+unexpected answer or a failure of the probe. If the account cannot read the owner's
+checks, only the refusals become `inconclusive`. These cases are always inconclusive.
 
 - Screen and input checks on a hosted or unidentified macOS runner. The hosted
   image grants `/bin/bash` Accessibility, PostEvent and ScreenCapture in advance.

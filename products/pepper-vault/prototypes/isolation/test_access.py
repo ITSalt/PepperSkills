@@ -157,7 +157,8 @@ class TargetComparisonTests(unittest.TestCase):
 
     def compare(self, control, closed, outside=GUARD, fixtures=True):
         target = fake_stand(target={"control": 1, "target": 2})
-        target.confirm = lambda: {"process-read": fixtures, "process-debug": fixtures}
+        target.confirm = lambda: {} if fixtures is None else {
+            "process-read": fixtures, "process-debug": fixtures}
         answers = {1: control, 2: closed, os.getpid(): outside}
         native = SimpleNamespace(request_task=lambda helper, pid, kind: answers[pid])
         with patch.object(probe, "Stand", return_value=target), \
@@ -196,6 +197,26 @@ class TargetComparisonTests(unittest.TestCase):
                         ("granted", self.REFUSED, "granted")):
             with self.subTest(answers=answers), self.assertRaises(SystemExit):
                 self.compare(*answers)
+
+
+    def test_failure_during_the_confirmation_stops_the_run(self):  # RB-44
+        for fixtures in ("the helper failed: failed: crash", None):
+            with self.subTest(fixtures=fixtures), self.assertRaises(SystemExit):
+                self.compare("granted", self.REFUSED, fixtures=fixtures)
+
+    def test_owner_reports_a_failed_helper(self):  # RB-44
+        controller = stand_module.Controller(Path("nowhere"), False)
+        controller.children = dict.fromkeys(("vault", "target", "control"),
+                                            SimpleNamespace(ended=False))
+        controller.manifest = fake_stand(target={"control": 1, "target": 2}).manifest
+        for answer, expected in (("granted", True), (self.REFUSED, False), (self.SILENT, False),
+                                 ("failed: crash", "the helper failed: failed: crash"),
+                                 ("", "the helper failed: ")):
+            native = SimpleNamespace(request_task=lambda *a, answer=answer: answer)
+            with patch.object(stand_module, "SYSTEM", "macos"), \
+                    patch.object(stand_module, "native", native):
+                check = controller.works(lambda: controller.process_works("read"))
+            self.assertEqual(check, expected)
 
 
 class AmbiguousRefusalTests(unittest.TestCase):
