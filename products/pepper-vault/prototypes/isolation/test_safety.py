@@ -528,6 +528,37 @@ class ConfirmationTests(unittest.TestCase):
                                      (6, working)), [GRANTED, DENIED])
 
 
+class InventoryTests(unittest.TestCase):
+    """RB-37: a probe cannot disappear together with its registration."""
+
+    def test_registrations(self):
+        probes.require_registrations()
+        for entry in probe.PROBES:
+            others = [other for other in probe.PROBES if other is not entry]
+            narrowed = [*others, (entry[0], entry[1][1:], entry[2])]
+            for registered in (others, narrowed, [*probe.PROBES, entry]):
+                with self.subTest(name=entry[0]), \
+                        patch.object(probe, "PROBES", registered), \
+                        self.assertRaises(SystemExit):
+                    probes.require_registrations()
+
+    def test_records(self):
+        for scene, names in probes.REQUIRED.items():
+            probes.require(names, scene)
+            for index, name in enumerate(names):
+                for changed in (names[:index] + names[index + 1:], [*names, name]):
+                    with self.subTest(scene=scene, name=name), self.assertRaises(SystemExit):
+                        probes.require(changed, scene)
+
+    def test_target_comparison(self):
+        records = [{"test": f"isolation/access-{name}", "decision": "PASS"}
+                   for name in probes.REQUIRED["macos-targets"]]
+        probes.check_targets(records)
+        for index in range(len(records)):
+            with self.assertRaises(SystemExit):
+                probes.check_targets(records[:index] + records[index + 1:])
+
+
 class UnansweredCallTests(unittest.TestCase):
     """The same mistake elsewhere: a failed call must not count as an answer."""
 

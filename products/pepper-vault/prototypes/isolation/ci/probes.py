@@ -24,8 +24,32 @@ BLOCKED = {
     | (set() if common.disposable() else {"clipboard-read"}),
     "windows": set(),
 }[common.SYSTEM]
-REVERSE = {"vault-network", "vault-foreign-file"}
+# Which records each scene must produce. Kept apart from the probes, so that a probe cannot
+# disappear together with the expectation that it runs.
+REQUIRED = json.loads((STREAM / "ci" / "required.json").read_text(encoding="utf-8"))
+REVERSE = ("vault-network", "vault-foreign-file")
 KINDS = ("read", "debug")
+
+
+def require(names, scene):
+    """Compare the complete lists. Each required name occurs exactly once and no other does."""
+    names, required = sorted(names), sorted(REQUIRED[scene])
+    if names != required:
+        raise SystemExit(f"The probes for {scene} differ from ci/required.json: missing "
+                         f"{sorted(set(required) - set(names))}, "
+                         f"unknown {sorted(set(names) - set(required))}, "
+                         f"{len(names)} instead of {len(required)}")
+
+
+def require_registrations():
+    """Check every platform, so that a Linux run notices a lost Windows probe."""
+    for system in probe.EVERY:
+        require([name for name, systems, _ in probe.PROBES if system in systems]
+                + list(REVERSE), system)
+
+
+def test_name(record):
+    return record["test"].removeprefix("isolation/access-")
 
 
 def control(root):
@@ -170,13 +194,9 @@ def execute(root, expected, user, prefix, private, tools):
     records = json.loads((output / "runs.json").read_text(encoding="utf-8"))
     for record in records:
         validate(record, root)
-    names = {name for name, systems, _ in probe.PROBES if common.SYSTEM in systems} | REVERSE
-    decisions = {record["test"].removeprefix("isolation/access-"): record["decision"]
-                 for record in records}
-    if decisions.keys() != names or len(records) != len(names):
-        raise SystemExit("The run does not contain every probe exactly once")
+    require([test_name(record) for record in records], common.SYSTEM)
     print(json.dumps(records, indent=1))
-    return decisions
+    return {test_name(record): record["decision"] for record in records}
 
 
 def scene(expected, decisions, tools, user=None, prefix=(), private=False):
@@ -238,6 +258,7 @@ def ask_targets(place):
 
 def check_targets(records):
     """The open target must be granted. The closed one is refused or stays unanswered."""
+    require([test_name(record) for record in records], "macos-targets")
     for record in records:
         allowed = ("PASS",) if "open-target" in record["test"] else ("PASS", "BLOCKED")
         if record["decision"] not in allowed:
@@ -266,6 +287,7 @@ def main():
     parser.add_argument("--tools", type=Path, help="signed macOS helpers from ci/macos-tools")
     options = parser.parse_args()
     tools = options.tools and options.tools.absolute()
+    require_registrations()
     with TemporaryDirectory(prefix="pv-") as temporary:
         control(Path(temporary))
     blocked = dict.fromkeys(BLOCKED, "BLOCKED")

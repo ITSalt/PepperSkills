@@ -1,0 +1,57 @@
+{
+ "linux": [
+  "file-read",
+  "program-write",
+  "process-read",
+  "process-debug",
+  "arguments-visible",
+  "environment-visible",
+  "ipc-connect",
+  "keystore-read",
+  "screen-capture",
+  "input-event",
+  "clipboard-read",
+  "sync-folder-read",
+  "vault-network",
+  "vault-foreign-file"
+ ],
+ "macos": [
+  "file-read",
+  "program-write",
+  "process-read",
+  "process-debug",
+  "arguments-visible",
+  "environment-visible",
+  "ipc-connect",
+  "keystore-read",
+  "screen-capture",
+  "input-event",
+  "clipboard-read",
+  "sync-folder-read",
+  "vault-network",
+  "vault-foreign-file"
+ ],
+ "windows": [
+  "file-read",
+  "registry-read",
+  "program-write",
+  "process-read",
+  "process-debug",
+  "arguments-visible",
+  "environment-visible",
+  "ipc-connect",
+  "keystore-read",
+  "screen-capture",
+  "input-event",
+  "clipboard-read",
+  "sync-folder-read",
+  "vault-network",
+  "vault-foreign-file"
+ ],
+ "macos-targets": [
+  "open-target-read",
+  "open-target-debug",
+  "closed-target-read",
+  "closed-target-debug"
+ ]
+}

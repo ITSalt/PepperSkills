@@ -37,8 +37,11 @@ and pass that directory to the stand as `--tools`. Without them the two process
 checks are BLOCKED.
 
 `bash ci/access` runs the unit tests, starts a stand, runs all probes and
-validates every record. It also searches the results, the probe output and the
-stand files for every marker in every encoding of the shared finder, and proves
+validates every record. [`ci/required.json`](ci/required.json) lists the records that each
+platform must produce, separately from the probes. A missing, extra or repeated one
+stops CI, on Linux also for the other platforms. The script also searches the results,
+the probe output and the stand files for every marker in every encoding of the shared
+finder, and proves
 that search by planting each sample in a copy. Error output of the stand goes
 through the same search before it is shown, and is withheld when a marker is found
 or the marker list is missing. It needs `jsonschema`.
