@@ -2,3 +2,6 @@
 set -euo pipefail
 bash ../../scripts/check.sh "isolation"
 bash ci/access
+"${PYTHON:-python3}" -B -m unittest macos.test_stand
+# Install the boundary stand, measure it without and with the protection, remove it.
+bash macos/run "$(mktemp -d)/results"

@@ -200,6 +200,7 @@ def execute(root, expected, user, prefix, private, tools):
 
 
 def scene(expected, decisions, tools, user=None, prefix=(), private=False):
+    """Run one scene and return its decisions. With None no particular ones are required."""
     # The per-user temporary directory of macOS is closed to other accounts.
     with TemporaryDirectory(prefix="pv-", dir="/tmp" if prefix else None) as temporary:
         root = Path(temporary).resolve()
@@ -216,9 +217,10 @@ def scene(expected, decisions, tools, user=None, prefix=(), private=False):
                 subprocess.run([*prefix, "rm", "-rf", str(root / "shared" / "results")],
                                cwd=root, check=True)
     wrong = {name: value for name, value in actual.items()
-             if value != decisions.get(name, "PASS")}
+             if decisions is not None and value != decisions.get(name, "PASS")}
     if wrong:
         raise SystemExit(f"Unexpected decisions: {wrong}")
+    return actual
 
 
 def ask_targets(place):
