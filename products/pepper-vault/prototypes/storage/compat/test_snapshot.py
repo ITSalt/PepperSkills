@@ -11,7 +11,7 @@ class Contract(unittest.TestCase):
         expected = [
             {"path": "/History/Entry[0]/Binary[a~1b~0c]", "class": "history-attachment",
              "change": "removed"},
-            {"path": "/Meta/FutureMeta", "class": "unknown-meta", "change": "removed"},
+            {"path": "/Meta/FutureMeta", "class": "extension", "change": "removed"},
             {"path": "/Meta/Tags", "class": "tags", "change": "added"},
         ]
         self.assertEqual(ALLOWED, [])
@@ -21,6 +21,15 @@ class Contract(unittest.TestCase):
             dict(item, change="removed" if item["change"] == "added" else "added")
             for item in expected
         ])
+
+    def test_value_losses_are_independent_of_field_name(self):
+        for name in ("Notes", "PlainLines", "Arbitrary"):
+            def snapshot(value):
+                return {f"String[{name}]": {"Value": {"text": value}}}
+
+            for after, category in (("a雪", "newlines"), ("a\n", "unicode"), ("b雪\n", "value")):
+                diff, = compare(snapshot("a雪\n"), snapshot(after))
+                self.assertEqual(diff["class"], category)
 
     def test_nested_binary_content_and_protection(self):
         before = {"Binary[name]": {"content": {"sha256": "a"}}, "@Protected": "True"}

@@ -1,0 +1,240 @@
+KDBX codec trials on synthetic snapshots
+========================================
+
+Decision
+--------
+
+Take openvireo-kdbx 1.2.2 with the guards in this experiment into input-limit
+and isolation testing. Keep production writes disabled. No unguarded codec
+qualified. OpenVireo preserved all existing semantic values on the writable
+references, including empty values, both kinds of line breaks, protection,
+ordered history, binary flags and repeated metadata. Eight inputs produced
+verified ciphertext. The other six stayed read-only. The two alternatives
+did not cover the writable set. This is a Linux experiment. It establishes
+neither desktop nor mobile interoperability.
+
+Reproduction
+------------
+
+Run the storage check from the product root with bash scripts/check.sh storage.
+For a standalone run, from the storage directory after the dependency check,
+run cargo build --locked and python3 compat/matrix.py. Use the Linux fixture
+dependencies in README.txt. The automated test uses Cargo's actual binary
+path. The measured environment was Ubuntu 24.04.5 x86_64, CPython 3.12 and
+Rust 1.101.0. The keepassxc row uses the pinned synthetic file in README.txt.
+All other inputs are fresh randomized synthetic files. No file paths or
+passwords go to the codec via process arguments. No real vaults are supported.
+
+Each cell starts with the same bytes agreed by both fixture readers for that
+row. Open, read the live protected Password by UUID, then ask to save the
+unchanged snapshot against the SHA-256 revision returned by open. A failed
+open exposes no entry. A refused save returns no bytes. The two independent
+Python parsing paths must agree on the saved result. They share OpenSSL and
+libargon2 bindings, separate from all three Rust codecs.
+
+case           keepass        neotales        openvireo
+rich           xml-extension  unsupported     xml-extension
+v40            loss           loss            saved:18
+v41            loss           unsupported     saved:17
+keepassxc      loss           loss            saved:3
+no-bin         loss           unsupported     saved:4
+empty          loss           unsupported     saved:17
+empty-values   loss           open            saved:17
+keyfile        loss           unsupported     saved:17
+public         public         unsupported     public
+file           outer-extension unsupported    outer-extension
+inflated       loss           unsupported     saved:17
+M              profile        unsupported     profile
+I              profile        unsupported     profile
+P              profile        unsupported     profile
+
+open and unsupported are native open failures. loss means the wrapper
+discarded a candidate serialization after a semantic discrepancy. The other
+refusals precede serialization. rich has unknown XML. public has nonempty
+outer ID 12. file uses a legacy alignment comment and no compression. The
+three cost boundary files have higher KDF settings. The prototype declines
+to reduce them to the fixed test profile. The v40 trial produces a separate
+4.1 byte string and gives no authority to upgrade a source in place.
+
+saved:N reports the raw count from compare with no exceptions. For the
+generated v41 case we assume exact default additions to absent recycle-bin
+metadata and boolean case changes preserve the synthetic data. The root group's
+two tri-state booleans become lowercase. The sparse trash group gains eight
+defaults (folder icon, expansion, inherited search and auto-type, nil last
+entry, empty notes and sequence, epoch times). Its discarded entry gains seven
+(default icon, empty colours, tags, override and history, epoch times). The
+empty History container holds indentation. Times have zero usage and disabled
+expiry. v40 additionally changes the format version. policy.expected_save
+predicts the result from the input. An exact snapshot is also accepted.
+No missing input value, extra change or substitution of a different default
+is permitted. allowed.json remains empty. A repeat generation of v41 from
+the first save has zero differences. This assumption is limited to fixture
+trials and needs broader client verification before any product decision.
+
+Client-written snapshots
+------------------------
+
+The old prediction assumed a sparse recycle bin directly below the root,
+absent History and fixed indentation. It refused a KeePassXC 2.8.0 save
+even though open succeeded. The guard now follows nested groups and checks
+the bin UUID before applying sparse defaults. A nil UUID needs no bin.
+A dangling or ambiguous non-nil reference refuses save with recycle-bin.
+Removing an existing bin or changing its UUID still fails comparison.
+Group boolean spelling is predicted at every depth. Live entries may gain
+an absent empty History. Existing containers must survive. Only XML spaces,
+tabs and line breaks in empty History and DeletedObjects are ignored.
+Whitespace in leaf values, including notes, remains significant.
+
+The keepassxc row has three raw differences. One empty History gains
+indentation. The live entry and its newest revision both change tag
+separators. KeePassXC 2.8.0 src/core/Entry.cpp splits on commas, semicolons
+and tabs and writes commas. OpenVireo src/xml/read.rs splits on commas
+and semicolons and write.rs emits semicolons. For entry Tags only, the
+guard predicts comma to semicolon conversion for a plain comma list of
+nonempty tokens made of word characters, internal spaces, dots, colons and
+hyphens. It preserves order, spelling and multiplicity. A bare comma in
+that grammar is a delimiter. Group tags, mixed separators, quoted or escaped
+separators and other ambiguous spellings require exact preservation. A
+rewrite of these forms can still fail with loss after a successful open.
+
+The no-bin row has four raw differences, two boolean spellings and indentation
+in History and DeletedObjects. For both new rows we manually reopened input
+and output with the verified 2.8.0 CLI. With QT_HASH_SEED=0 for stable export
+ordering, the two XML exports matched byte for byte within each pair.
+We also edited the no-bin username in KeePassXC and repeated the trial.
+The only raw change was indentation in DeletedObjects. The exports matched.
+The two fixture readers still check the underlying data independently of
+the client's import behavior. Android was not exercised.
+
+Interface and checks
+--------------------
+
+compat/adapter.py is the sole trial interface. Instantiate Adapter with a
+candidate name. open(bytes, password_bytes, optional_key_file_bytes) freezes
+the snapshot. read_entry(uuid_bytes, field_name) returns the requested field.
+copy(revision) returns the original encrypted bytes. save(revision) returns
+a checked new snapshot. A stale revision, failed reopen or close prevents
+reuse. The revision identifies immutable input, with no filesystem replacement,
+locking, rollback protection or revision registry. close drops references
+without promising memory erasure. src/main.rs is a private test transport for
+the raw libraries. Never call the transport as a guarded writer.
+
+Before any read result, reader.py verifies the header and every block MAC
+including the final empty block and rejects trailing data. The adapter also
+requires native open. The preflight examines the original fields, including
+dictionary types and duplicates, XML children by parent, attributes and
+inner header IDs before native model conversion can hide extensions.
+Nonempty public data blocks copy and write. Both outer end forms read.
+Unsupported versions, KDFs and ciphers fail open. Unknown XML, inner fields,
+outer extensions and nonstandard costs can never authorize a save.
+
+No profile arguments are exposed. Each candidate save targets KDBX 4.1,
+AES-256-CBC, GZip, Argon2id 0x13, salt 32 bytes, M=67108864 bytes, I=3, P=4.
+The readers validate the actual cipher, KDF and version. policy.py checks
+encoded types, widths, compression and exact costs, plus absence of ID 12.
+Tests compare fingerprints of salt, master seed, IV and inner key across
+input and two independent saves. They also cover a changed IV with a new
+public SHA-256 and the old HMAC, body and final MAC damage, truncation, wrong
+password, missing key file, future version, misplaced elements, attributes,
+unknown inner and outer fields, stale revisions and a substituted field.
+The limits, isolation and fuzzing experiments are separate. The test readers
+process deliberately large trusted fixtures and must never handle user input.
+
+Sources and dependencies
+------------------------
+
+The format reference is https://keepass.info/help/kb/kdbx.html . Source
+locations below are relative to the pinned source packages. Cargo.lock
+records all 147 external package versions, archive checksums and dependency
+edges for the joint graph. Run cargo tree --locked --target all -p NAME for
+each candidate. Counts below include target-specific transitive dependencies,
+exclude the candidate itself and overlap. The storage stream owns the pins.
+The license and OSV gate checks every resolved package before compilation.
+
+keepass 0.18.9, MIT, 91 dependencies, save_kdbx4 enabled
+https://github.com/sseemayer/keepass-rs
+VCS 4abbda8b4c2610695b421f5101098000c1fd349f marked dirty in the crate.
+Use the registry archive as the exact source, SHA-256
+e303e46dcd05900df6faee121650bfcdaf993aa8dbcd7eda87096cdcd4b45bbb
+
+* src/format/kdbx4/dump.rs and src/config.rs use getrandom for the seed, IV,
+  stream key and KDF salt. parse.rs checks header and block authentication
+  and returns errors on unknown outer IDs. Some typed reads assume valid
+  lengths. The preflight checks field widths and the probe catches unwinds.
+  This does not cover aborts, memory exhaustion or reliable key erasure.
+* src/format/xml_db/entry.rs converts fields through a hash map, walks history
+  by index and emits either a custom or a built-in icon. The typed XML model
+  has no general extension store. src/db/types/history.rs inserts new history
+  at the front without enforcing metadata limits. The trial makes no edits.
+* Observed losses include MasterKeyChangeForceOnce and built-in IconID on
+  group, live entry and history alongside a custom icon. Field order varied.
+  Reject the output. A post-check detects these losses but cannot repair them.
+
+neotales-keepass 0.1.0, MIT, 66 dependencies, default features
+https://github.com/neotales/rs-keepass
+VCS 47c65601c2b93b9918f84a01949ea975be58b9ca (keepass)
+SHA-256 3e3788611be9df12b25e5d9183b5749471a652c74ec521ebe0628c3b9580df77
+
+* src/file.rs preflights block framing and verifies header and block MACs
+  before decryption. encode_kdbx4_parts draws all four fresh values. Override
+  recommended() costs of two passes and one lane. The experiment raises the
+  binary and decompressed budgets for the large reference.
+* src/xml.rs appends history in order, serializes history and tracks unknown
+  elements and attributes as lossless-save refusals. The probe respects
+  can_save_losslessly(). Lines 1346-1351 reject timestamps on group or entry
+  custom items. src/wire.rs rejects a nonempty inner end at line 1328.
+* The 4.0 save added previous-parent fields and different sparse defaults.
+  It failed comparison. Removing timestamps to open the 4.1 set would lose
+  data. No workaround is assumed.
+
+openvireo-kdbx 1.2.2, MIT OR Apache-2.0, 85 dependencies, default features
+https://github.com/openvireo/openvireo-core
+VCS f3ba085f0f8a625228f8dcaf49c93e5253db6090 (crates/ov-kdbx)
+SHA-256 5b9f50462df2b0680c2a36683f2ee4c57102e85c9cd00c9613f9c29494636567
+
+* src/lib.rs read and src/crypto.rs verify header and block MACs before
+  decryption. The native block loop stops at the zero block. The wrapper
+  additionally requires EOF. gunzip uses read_to_end and the native KDF
+  caps differ from the product limits. These remain gates for later trials.
+* write draws master seed, IV and stream key via openvireo-crypto primitives.
+  src/header.rs serializes the model salt unchanged. Replace the entire KDF
+  with fixed costs and fresh getrandom bytes on every save. Entropy errors
+  abort. The wrapper checks the actual output and does not trust defaults.
+* src/xml/read.rs and write.rs retain ordered fields, history, attachments
+  and unknown children on several containers. Some nested parsers such as
+  read_times ignore unknown children. read_inner skips unknown IDs. Typed
+  dictionaries may omit unknown keys. The preflight refuses such extensions.
+  The post-check rejects lossy normalization. src/model.rs Group::new,
+  Entry::new and Times::at explain the additional defaults above.
+* openvireo-crypto pulls in curve25519-dalek 4.1.3 via ed25519-dalek and
+  x25519-dalek. RUSTSEC-2026-0620 is excepted only for this synthetic KDBX
+  path, which performs no curve operations. See advisory-exceptions.json.
+  chrono 0.4.46 via keepass reports RUSTSEC-2026-0543 as informational.
+
+KeePassXC fallback probe
+------------------------
+
+https://github.com/keepassxreboot/keepassxc
+2.7.11, commit 01e5b6ee1d3e8fdef203505c645962696cb8d97c, GPL v2 or v3
+per COPYING. The codeload tar.gz for this commit was 13,719,592 bytes,
+SHA-256 a0b41382d22070fd23390345c60c82db8208afb331717ac43c0c703571c83859.
+The extracted tree occupied 41 MiB on disk, about 1.2 MiB for src/format,
+core, crypto and streams together. These are source sizes only.
+
+From the extracted root, the minimal translation-unit probe was
+g++ -std=c++17 -Isrc -c src/format/Kdbx4Writer.cpp -o ../writer.o
+G++ 13.3 stopped in KeePass2.h at missing QSharedPointer. No Qt development
+headers or CMake executable were available. There is no binary size result.
+CMakeLists.txt requires Qt5 (Core, Network, Concurrent, Gui, Svg, Widgets,
+Test and LinguistTools, plus platform components), Botan, zlib and minizip.
+It also checks Argon2 and zxcvbn. A Rust integration would need a maintained
+C++ boundary, Qt object lifetimes and build tooling, native packaging on each
+platform and repeated compatibility and licensing checks on upstream changes.
+
+src/format/Kdbx4Writer.cpp refreshes seed, IV and stream key, calls setKey
+to randomize the KDF seed in src/core/Database.cpp, writes public data if
+present and checks write errors. Kdbx4Reader.cpp checks the header HMAC and
+uses HmacBlockStream. KdbxXmlReader.cpp appends history, checks UUIDs and
+skips unfamiliar elements with warnings. The same refusal policy would be
+necessary. No full bridge was attempted because one guarded Rust path
+qualified for further testing.

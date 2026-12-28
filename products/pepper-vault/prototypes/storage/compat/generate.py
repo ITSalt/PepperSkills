@@ -34,7 +34,7 @@ REMOVALS = {
     "group-custom": ("group", "CustomData"),
     "entry-custom": ("entry", "CustomData"),
     "auto-type": ("entry", "AutoType"),
-    "association": ("entry", "AutoType/Association"),
+    "association": ("entry", "AutoType/Association[2]"),
     "foreground": ("entry", "ForegroundColor"),
     "background": ("entry", "BackgroundColor"),
     "override": ("entry", "OverrideURL"),
@@ -48,7 +48,8 @@ REMOVALS = {
 LOSS_CLASSES = {case: case for case in BASE_LOSSES}
 LOSS_CLASSES.update(dict.fromkeys(REMOVALS, "metadata"))
 LOSS_CLASSES.update({"group-tags": "tags", "plain-newlines": "newlines",
-                     "empty-plain": "xml", "empty-protected": "xml"})
+                     "empty-plain": "value", "empty-protected": "value",
+                     "unknown-entry": "extension", "unknown-meta": "extension"})
 LOSSES = tuple(LOSS_CLASSES)
 
 
@@ -83,11 +84,13 @@ def payload(case, minor, stream_key):
         return b64(pack("<Q", 63840000000 + offset))
 
     def custom(parent, label, offset):
-        item = node(node(parent, "CustomData"), "Item")
-        node(item, "Key", f"marker-{label}-key")
-        node(item, "Value", f"marker-{label}-value")
-        if minor:
-            node(item, "LastModificationTime", timestamp(offset))
+        data = node(parent, "CustomData")
+        for i, name in enumerate((label, label + "-second")):
+            item = node(data, "Item")
+            node(item, "Key", f"marker-{name}-key")
+            node(item, "Value", f"marker-{name}-value")
+            if minor:
+                node(item, "LastModificationTime", timestamp(offset + i))
 
     def times(parent, offset):
         item = node(parent, "Times")
@@ -123,12 +126,19 @@ def payload(case, minor, stream_key):
     for key in ("Title", "UserName", "Password", "URL", "Notes"):
         node(protection, "Protect" + key, str(key == "Password"))
     custom(meta, "meta", 8)
-    icon = node(node(meta, "CustomIcons"), "Icon")
+    icons = node(meta, "CustomIcons")
+    icon = node(icons, "Icon")
     node(icon, "UUID", uid("icon"))
     node(icon, "Data", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
     if minor:
         node(icon, "Name", "marker-icon")
         node(icon, "LastModificationTime", timestamp(9))
+    second = node(icons, "Icon")
+    node(second, "UUID", uid("group-icon"))
+    node(second, "Data", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=")
+    if minor:
+        node(second, "Name", "marker-group-icon")
+        node(second, "LastModificationTime", timestamp(15))
     if case != "unknown-meta" and (case == "rich" or case in LOSSES):
         node(node(meta, "FutureMeta", flag="marker-attribute"), "Child", "marker-meta")
     root = node(document, "Root")
@@ -137,6 +147,7 @@ def payload(case, minor, stream_key):
     node(group, "Name", "marker-root")
     node(group, "Notes", "marker-group-notes")
     node(group, "IconID", "48")
+    node(group, "CustomIconUUID", uid("group-icon"))
     node(group, "IsExpanded", "True")
     node(group, "DefaultAutoTypeSequence", "{USERNAME}{TAB}{PASSWORD}")
     node(group, "EnableAutoType", "True")
@@ -163,6 +174,9 @@ def payload(case, minor, stream_key):
     association = node(auto, "Association")
     node(association, "Window", "marker-window")
     node(association, "KeystrokeSequence", "{USERNAME}{ENTER}")
+    association = node(auto, "Association")
+    node(association, "Window", "marker-window-*")
+    node(association, "KeystrokeSequence", "{PASSWORD}{TAB}")
     if case != "tags":
         node(entry, "Tags", "marker-alpha;marker-beta")
     if minor:
@@ -210,11 +224,24 @@ def payload(case, minor, stream_key):
     if case != "attachment":
         attach(entry, "marker-current.bin")
     history = node(entry, "History")
-    for label in ("old", "recent"):
+    revisions = () if case == "no-bin" else (("old", 1), ("recent", 11))
+    for label, offset in revisions:
         if label == "recent" and case == "history":
             continue
         prior = node(history, "Entry")
         node(prior, "UUID", entry.findtext("UUID"))
+        times(prior, offset)
+        custom(prior, label, offset + 4)
+        node(prior, "IconID", str(offset))
+        node(prior, "CustomIconUUID", uid("icon"))
+        node(prior, "Tags", "marker-" + label)
+        node(prior, "ForegroundColor", "#123456")
+        node(prior, "BackgroundColor", "#654321")
+        node(prior, "OverrideURL", "urn:marker:" + label)
+        if minor:
+            node(prior, "QualityCheck", "True")
+            node(prior, "PreviousParentGroup", uid("trash"))
+        string(prior, "Title", "marker-title-" + label)
         string(prior, "Password", "marker-" + label, True)
         if label == "old" and case != "history-attachment":
             attach(prior, "marker-archived.bin")
@@ -230,10 +257,23 @@ def payload(case, minor, stream_key):
         if case == "empty-values":
             string(discarded, "Password", "", True)
     deleted = node(root, "DeletedObjects")
+    other = node(deleted, "DeletedObject")
+    node(other, "UUID", uid("deleted-second"))
+    node(other, "DeletionTime", timestamp(40))
     if case != "deleted":
         obj = node(deleted, "DeletedObject")
         node(obj, "UUID", uid("deleted"))
         node(obj, "DeletionTime", b64(pack("<Q", 63840000000)))
+
+    if case == "no-bin":
+        meta.find("RecycleBinEnabled").text = "False"
+        meta.find("RecycleBinUUID").text = b64(bytes(16))
+        meta.find("LastSelectedGroup").text = uid("root")
+        group.remove(trash)
+        group.remove(group.find("Tags"))
+        entry.remove(entry.find("PreviousParentGroup"))
+        entry.find("Tags").clear()
+        deleted.clear()
 
     if case in REMOVALS:
         scope, selector = REMOVALS[case]
@@ -262,7 +302,7 @@ def payload(case, minor, stream_key):
 
 
 def create(case, password):
-    minor = int(case != "v40")
+    minor = 2 if case == "future-version" else int(case != "v40")
     salt, seed, iv, stream = urandom(32), urandom(32), urandom(16), urandom(64)
     options = dict(M=64*MIB, I=3, P=4)
     for key, limit in [("M", 512*MIB), ("I", 10), ("P", 8)]:
@@ -275,13 +315,21 @@ def create(case, password):
               + field(2, bytes(16) if case == "unknown-cipher" else AES)
               + field(3, pack("<I", compressed)) + field(4, seed)
               + field(7, iv) + field(11, kdf))
+    if case == "outer-extension":
+        header += field(42, b"marker-outer")
     if case == "public":
         header += field(12, variants(marker=b"synthetic-public"))
     end = field(0, b'' if case == "empty" else b'\r\n\r\n')
     prefix, binaries, xml = payload(case, minor, stream)
+    if case == "inner-extension":
+        prefix += field(42, b"marker-inner")
+    if case == "attribute":
+        xml = xml.replace(b"<Times>", b'<Times future="marker">', 1)
+    if case == "misplaced":
+        xml = xml.replace(b"<Times>", b"<Times><Name>marker</Name>", 1)
     prefix += b"".join(field(3, blob) for blob in binaries[:-1])
     last = binaries[-1]
-    trailer = field(0, b"\r\n\r\n" if case == "empty-values" else b"") + xml
+    trailer = field(0, b"marker-inner-end" if case == "empty-values" else b"") + xml
     size = len(prefix) + 5 + len(last) + len(trailer)
     extra = int(case.endswith("-over"))
     if not compressed:
@@ -311,6 +359,10 @@ def create(case, password):
         number = pack("<Q", index)
         length = pack("<I", len(block))
         result.extend(mac(number, number + length + block) + length + block)
+    if case == "header-auth":
+        # Change the IV, updating only the public digest. Leave the MAC untouched.
+        result[header.index(field(7, iv)) + 5] ^= 1
+        result[len(header):len(header)+32] = sha256(result[:len(header)]).digest()
     if case == "corrupt":
         result[len(header) + 64 + 36] ^= 1
     if case == "truncated":

@@ -5,7 +5,19 @@ from pathlib import Path
 ALLOWED = json.loads(Path(__file__).with_name("allowed.json").read_text())
 
 
-def category(path):
+def category(path, before, after):
+    if path[-1:] == ["@Protected"]:
+        return "protection"
+    if any(key.startswith("String[") for key in path):
+        if path[-1] == "text" and isinstance(before, str) and isinstance(after, str):
+            def endings(text):
+                return [ch for ch in text if ch in "\r\n"]
+
+            if endings(before) != endings(after):
+                return "newlines"
+            if [c for c in before if not c.isascii()] != [c for c in after if not c.isascii()]:
+                return "unicode"
+        return "value"
     if any(key.startswith("Binary[") for key in path):
         return "history-attachment" if "History" in path else "attachment"
     if sum(key.startswith("Group[") for key in path) == 2:
@@ -17,9 +29,8 @@ def category(path):
         ("RecycleBinUUID", "recycle"),
         ("RecycleBinEnabled", "recycle"),
         ("IconID", "icon"), ("Tags", "tags"), ("@Protected", "protection"),
-        ("String[Notes]", "unicode"), ("String[Multiline]", "newlines"),
-        ("String[PlainLines]", "newlines"), ("LastTopVisibleEntry", "uuid"),
-        ("FutureEntry", "unknown-entry"), ("FutureMeta", "unknown-meta"),
+        ("LastTopVisibleEntry", "uuid"),
+        ("FutureEntry", "extension"), ("FutureMeta", "extension"),
         ("field-order", "order"), ("Meta", "metadata"), ("header", "header")
     ]:
         if key in path:
@@ -39,7 +50,7 @@ def compare(before, after, allowed=ALLOWED):
                 walk(a.get(key, missing), b.get(key, missing), path + [key])
         elif type(a) != type(b) or a != b:
             pointer = ''.join('/' + p.replace('~', '~0').replace('/', '~1') for p in path)
-            diff = dict(path=pointer, **{"class": category(path)},
+            diff = dict(path=pointer, **{"class": category(path, a, b)},
                         change="added" if a is missing else "removed" if b is missing else "changed")
             if diff not in allowed:
                 differences.append(diff)
