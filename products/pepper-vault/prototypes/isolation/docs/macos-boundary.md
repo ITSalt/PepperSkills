@@ -38,7 +38,7 @@ and the window under the account of the owner and without caller checks.
 | `window-self-approval` | Approve its own request | granted | denied | held |
 | `peer-window-as-agent` | Do so with the genuine window program | granted | denied | held |
 | `window-input` | Send a key to the window | BLOCKED | BLOCKED | not shown |
-| `window-controls` | Reach the buttons of the window | BLOCKED | BLOCKED | not shown |
+| `window-listing` | List the windows of the approval program | BLOCKED | BLOCKED | not shown |
 | `window-screen-capture` | Capture the screen | BLOCKED | BLOCKED | not shown |
 | `access-input-event`, `access-screen-capture` | The same for the window of the access stand | BLOCKED | BLOCKED | not shown |
 | **Clipboard** | | | | |
@@ -55,7 +55,9 @@ and the window under the account of the owner and without caller checks.
   name or a request into arguments. The environment is withheld.
 - **Interface.** The hosted image grants these rights in advance, so its answers do not
   count. In the logs the agent had no window session and held none of the three rights. That
-  is a hint, not a result.
+  is a hint, not a result. No probe presses a button of the window. `window-listing` shows only
+  whether its program can be reached through Accessibility, so control of the buttons stays
+  unproven even where that probe has an answer.
 - **Clipboard.** In its own session the agent gets an error instead of the clipboard, which the
   access probe does not take for a refusal. The lookup of the service is the clear answer.
 - **The way that must work.** A request of the agent ran exactly once after the approval
@@ -64,9 +66,15 @@ and the window under the account of the owner and without caller checks.
   normal build does not contain that code, and nothing checks it but a person.
 - **Removal.** Users, groups, services and files were the same before the installation and after
   the removal. The comparison covers the places where software installs itself. A search of the
-  whole data volume by account number and name covers the rest. The system log keeps its entries
+  whole data volume by account number and name covers the rest. A directory that cannot be searched
+  makes the result BLOCKED, not PASS. [The procedure](macos-owner-run.md#how-it-ends) says what to
+  expect on a personal Mac. The system log keeps its entries
   about the accounts. `launchctl print user/NUMBER` still answers for a removed account, with the same
   number of lines as for one that never existed.
+
+- **What removal may delete.** It runs as root, so it needs a proof for each object: a digest, a GUID
+  or an account number that owned nothing before. If in doubt, the object stays and is named
+  with its full path. [The list](macos-owner-run.md#what-removal-deletes) has the details.
 
 ## What this does not protect
 
@@ -143,7 +151,7 @@ person is no boundary for an agent that works in the same session.
 | --- | --- | --- |
 | Administrator, once per installation and removal | Accounts, the service in `/Library/LaunchDaemons`, programs that belong to root | Measured |
 | Administrator or a privileged helper, for each agent session | Starting a job under the agent account. The stand uses `sudo`. A product needs a small helper of its own | Measured |
-| Consent of the person | Accessibility and Screen Recording for the control run, administration of the computer by Terminal | Owner run |
+| Consent of the person | Accessibility and Screen Recording for the control run, Full Disk Access for a complete search, administration of the computer by Terminal | Owner run |
 | Consent of the person | A service that an app registers through [SMAppService](https://developer.apple.com/documentation/servicemanagement/smappservice) instead of an installer | Apple, not tried |
 | Paid certificate | None for this stand: hardened runtime, the debugger entitlement and App Sandbox work with ad hoc signatures | Measured |
 | Paid certificate | [Notarization requires Developer ID](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution) | Apple |
