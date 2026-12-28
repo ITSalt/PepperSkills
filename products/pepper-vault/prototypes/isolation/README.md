@@ -70,7 +70,8 @@ Each test ID starts with `isolation/access-`.
 A run must never lose what a person copied. Only a GitHub-hosted runner, which is
 discarded afterwards, lets the stand replace an occupied clipboard.
 
-- **Windows.** The stand checks and writes while it holds the clipboard open, and
+- **Windows.** A failed system call is not an empty clipboard. When any call fails, the
+  stand neither writes nor clears. It checks and writes while it holds the clipboard open, and
   adds a private format as its mark. It clears the clipboard only while that mark
   is still there. If the clipboard is occupied, or changes right after the write,
   the check is BLOCKED. Clear the clipboard before the run.

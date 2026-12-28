@@ -6,6 +6,8 @@ with a token. Any other program empties the clipboard first, which removes the t
 Foreign content is never read, not even to identify it.
 
 `api` offers held(), formats(), empty(), store(kind, data), load(kind) and sequence().
+Each raises OSError when the system call behind it fails. Nothing here writes or clears
+after such a failure, because an unanswered question about the content has no answer.
 """
 from access import common
 

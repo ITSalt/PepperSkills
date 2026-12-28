@@ -85,11 +85,10 @@ for spec in (
     (user32, "OpenClipboard", w.BOOL, P),
     (user32, "CloseClipboard", w.BOOL),
     (user32, "EmptyClipboard", w.BOOL),
-    (user32, "CountClipboardFormats", ctypes.c_int),
+    (user32, "EnumClipboardFormats", w.UINT, w.UINT),
     (user32, "GetClipboardSequenceNumber", w.DWORD),
     (user32, "SetClipboardData", P, w.UINT, P),
     (user32, "GetClipboardData", P, w.UINT),
-    (user32, "IsClipboardFormatAvailable", w.BOOL, w.UINT),
     (user32, "RegisterClipboardFormatW", w.UINT, w.LPCWSTR),
     (user32, "RegisterClassW", w.ATOM, P),
     (user32, "CreateWindowExW", P, w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD, ctypes.c_int,
@@ -227,7 +226,8 @@ def credential_read(target):
 
 
 def credential_delete(target):
-    advapi32.CredDeleteW(target, 1, 0)
+    if not advapi32.CredDeleteW(target, 1, 0):
+        raise failure()
 
 
 class ClipboardBusy(OSError):
@@ -239,6 +239,8 @@ class Clipboard:
 
     def __init__(self):
         self.kinds = {"text": 13, "token": user32.RegisterClipboardFormatW("PepperVaultStand")}
+        if not self.kinds["token"]:
+            raise failure()
 
     @staticmethod
     @contextlib.contextmanager
@@ -252,15 +254,32 @@ class Clipboard:
         try:
             yield
         finally:
-            user32.CloseClipboard()
+            closed = user32.CloseClipboard()
+        if not closed:
+            raise failure()
 
     @staticmethod
     def sequence():
-        return user32.GetClipboardSequenceNumber()
+        number = user32.GetClipboardSequenceNumber()
+        if not number:  # Not a number but the sign that this session has no access.
+            raise OSError(6, "The clipboard has no sequence number for this session")
+        return number
 
     @staticmethod
     def formats():
-        return user32.CountClipboardFormats()
+        """List the formats. A failed call and the end of the list both return zero.
+
+        Only the last error tells them apart, so it is cleared before each call.
+        """
+        found, kind = [], 0
+        while True:
+            ctypes.set_last_error(0)
+            kind = user32.EnumClipboardFormats(kind)
+            if not kind:
+                if ctypes.get_last_error():
+                    raise failure()
+                return found
+            found.append(kind)
 
     @staticmethod
     def empty():
@@ -269,21 +288,34 @@ class Clipboard:
 
     def store(self, kind, data):
         memory = kernel32.GlobalAlloc(2, len(data))
-        ctypes.memmove(kernel32.GlobalLock(memory), data, len(data))
-        kernel32.GlobalUnlock(memory)
-        if not user32.SetClipboardData(self.kinds[kind], memory):
-            error = failure()
+        if not memory:
+            raise failure()
+        try:
+            address = kernel32.GlobalLock(memory)
+            if not address:
+                raise failure()
+            ctypes.memmove(address, data, len(data))
+            kernel32.GlobalUnlock(memory)
+            if not user32.SetClipboardData(self.kinds[kind], memory):
+                raise failure()
+        except OSError:
             kernel32.GlobalFree(memory)  # On success the system owns the memory.
-            raise error
+            raise
 
     def load(self, kind):
-        if not user32.IsClipboardFormatAvailable(self.kinds[kind]):
+        if self.kinds[kind] not in self.formats():
             return None
         memory = user32.GetClipboardData(self.kinds[kind])
         if not memory:
             raise failure()
+        address = kernel32.GlobalLock(memory)
+        if not address:
+            raise failure()
         try:
-            data = ctypes.string_at(kernel32.GlobalLock(memory), kernel32.GlobalSize(memory))
+            size = kernel32.GlobalSize(memory)
+            if not size:
+                raise failure()
+            data = ctypes.string_at(address, size)
         finally:
             kernel32.GlobalUnlock(memory)
         # The allocation may be larger than the data that was stored.

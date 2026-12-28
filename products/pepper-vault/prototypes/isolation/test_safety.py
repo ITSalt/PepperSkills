@@ -22,6 +22,196 @@ TOOLS = os.environ.get("ACCESS_TOOLS")
 FOREIGN = b"a person's work"
 
 
+class FakeWindows:
+    """The system calls behind the Windows clipboard, each of which can be made to fail."""
+
+    TEXT, TOKEN = 13, 0xC001
+
+    def __init__(self, content=()):
+        self.content, self.number, self.open = dict(content), 7, False
+        self.memory, self.error = {}, 0
+        self.calls, self.broken = [], lambda name, index: False
+
+    def library(self, name, use_last_error=False):
+        return FakeLibrary(self)
+
+    def call(self, name, *arguments):
+        self.calls.append(name)
+        if self.broken(name, len(self.calls) - 1):
+            self.error = 5
+            return 0
+        return getattr(self, name)(*arguments)
+
+    def set_error(self, code):
+        self.error = code
+
+    def RegisterClipboardFormatW(self, name):
+        return self.TOKEN
+
+    def OpenClipboard(self, window):
+        self.open = True
+        return 1
+
+    def CloseClipboard(self):
+        self.open = False
+        return 1
+
+    def GetClipboardSequenceNumber(self):
+        return self.number
+
+    def EnumClipboardFormats(self, kind):
+        assert self.open
+        kinds = [0, *self.content, 0]
+        return kinds[kinds.index(kind) + 1]
+
+    def EmptyClipboard(self):
+        assert self.open
+        self.content, self.number = {}, self.number + 1
+        return 1
+
+    def SetClipboardData(self, kind, memory):
+        assert self.open
+        self.content[kind], self.number = self.memory[memory].raw, self.number + 1
+        return memory
+
+    def GetClipboardData(self, kind):
+        assert self.open
+        return self.allocate(self.content[kind])
+
+    def allocate(self, data):
+        self.memory[len(self.memory) + 1] = ctypes.create_string_buffer(data, len(data))
+        return len(self.memory)
+
+    def GlobalAlloc(self, flags, size):
+        return self.allocate(b"\0" * size)
+
+    def GlobalLock(self, memory):
+        return ctypes.addressof(self.memory[memory])
+
+    def GlobalSize(self, memory):
+        return len(self.memory[memory])
+
+    def GlobalUnlock(self, memory):
+        return 0  # As in Windows once the memory is no longer locked.
+
+    def GlobalFree(self, memory):
+        return 0
+
+    def CredDeleteW(self, target, kind, flags):
+        return 1
+
+
+class FakeLibrary:
+    def __init__(self, system):
+        self.system = system
+
+    def __getattr__(self, name):
+        class Call:
+            def __call__(call, *arguments):
+                return self.system.call(name, *arguments)
+        setattr(self, name, Call())
+        return getattr(self, name)
+
+
+class WindowsClipboardTests(unittest.TestCase):
+    """RB-46: an unanswered question about the clipboard is not an empty clipboard.
+
+    The real module runs on every platform against fake system calls.
+    """
+
+    COPY = {FakeWindows.TEXT: FOREIGN}
+
+    @contextlib.contextmanager
+    def windows(self, content=()):
+        system = FakeWindows(content)
+        with patch.multiple(ctypes, create=True, WinDLL=system.library,
+                            WINFUNCTYPE=ctypes.CFUNCTYPE, set_last_error=system.set_error,
+                            get_last_error=lambda: system.error,
+                            WinError=lambda code: OSError(code, "synthetic")):
+            spec = importlib.util.spec_from_file_location(
+                "windows_under_test", STREAM / "access" / "windows.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            with patch.object(module, "time", SimpleNamespace(sleep=lambda seconds: None)):
+                yield system, module
+
+    @staticmethod
+    def session(module, replace=False):
+        """Everything a stand does with the clipboard. Return the errors."""
+        errors = []
+        for action in (lambda: module.clipboard_put("marker", "token", replace),
+                       lambda: module.clipboard_clear("token")):
+            try:
+                action()
+            except (OSError, common.Unavailable) as error:
+                errors.append(error)
+        return errors
+
+    def names(self):
+        """Every call of a complete session on an empty clipboard."""
+        with self.windows() as (system, module):
+            self.assertEqual(self.session(module), [])
+            self.assertEqual(system.content, {})
+            names = set(system.calls)
+        self.assertLessEqual({"OpenClipboard", "EnumClipboardFormats", "EmptyClipboard",
+                              "SetClipboardData", "GetClipboardData", "GlobalLock"}, names)
+        return names
+
+    def test_no_failure_touches_an_occupied_clipboard(self):
+        failures = [lambda name, index, broken=broken: name == broken for broken in self.names()]
+        failures += [lambda name, index, broken=broken: index == broken for broken in range(20)]
+        for broken in [lambda name, index: False, *failures]:
+            with self.windows(self.COPY) as (system, module):
+                system.broken = broken
+                self.assertTrue(self.session(module))
+                self.assertEqual((system.content, system.number), (self.COPY, 7))
+
+    def test_unknown_occupancy_stops_even_a_permitted_replacement(self):
+        with self.windows(self.COPY) as (system, module):
+            system.broken = lambda name, index: name == "EnumClipboardFormats"
+            self.assertEqual(len(self.session(module, replace=True)), 2)
+            self.assertEqual(system.content, self.COPY)
+
+    def test_copy_made_after_a_failed_write_survives(self):
+        for broken in range(30):
+            with self.windows() as (system, module):
+                system.broken = lambda name, index, broken=broken: index == broken
+                with contextlib.suppress(OSError, common.Unavailable):
+                    module.clipboard_put("marker", "token", False)
+                system.content = dict(self.COPY)
+                with contextlib.suppress(OSError):
+                    module.clipboard_clear("token")
+                self.assertEqual(system.content, self.COPY)
+
+    def test_every_failure_that_leaves_the_marker_is_reported(self):
+        # Unlocking and freeing change nothing about the content.
+        for name in self.names() - {"GlobalUnlock", "GlobalFree"}:
+            with self.windows() as (system, module):
+                module.clipboard_put("marker", "token", False)
+                system.broken = lambda called, index, name=name: called == name
+                used = len(system.calls)
+                try:
+                    module.clipboard_clear("token")
+                except OSError:
+                    continue
+                self.assertNotIn(name, system.calls[used:])
+                self.assertEqual(system.content, {})
+
+    def test_missing_sequence_number_is_not_a_number(self):
+        with self.windows(self.COPY) as (system, module):
+            system.number = 0
+            with self.assertRaises(OSError) as raised:
+                module.clipboard_read(0)
+            self.assertNotEqual(common.from_error(raised.exception, "x")[0], DENIED)
+
+    def test_failed_credential_removal_is_reported(self):
+        with self.windows() as (system, module):
+            module.credential_delete("x")
+            system.broken = lambda name, index: name == "CredDeleteW"
+            with self.assertRaises(OSError):
+                module.credential_delete("x")
+
+
 class StandCase(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory(prefix="pv-")
