@@ -1,4 +1,5 @@
 [workspace]
+members = ["windows/native"]
 resolver = "3"
 
 [package]
