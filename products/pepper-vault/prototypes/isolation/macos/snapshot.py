@@ -6,6 +6,7 @@ former stand accounts. `find FILE NUMBER...` only searches, in /Library. On an i
 it must find something, which shows that the search works.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -36,6 +37,14 @@ def listing(place, depth):
     return found
 
 
+def second_level(place):
+    found = []
+    for upper in os.scandir(place):
+        if upper.is_dir(follow_symlinks=False):
+            found += [path.path for path in os.scandir(upper) if path.is_dir(follow_symlinks=False)]
+    return found
+
+
 def take(host, places=None):
     members = host.run("/usr/bin/dscl", ".", "-list", "/Groups", "GroupMembership").stdout
     return {"users": host.accounts("Users"), "groups": host.accounts("Groups"),
@@ -59,10 +68,17 @@ def traces(host, numbers, places=(VOLUME,)):
     tests = [part for number in numbers for option in ("-uid", "-gid")
              for part in ("-o", option, str(number))]
     tests += [part for name in NAMES for part in ("-o", "-iname", name)]
-    answer = host.run("/usr/bin/find", "-x", *places, "(", *tests[1:], ")", "-print",
-                      timeout=1200, check=False)
-    # Files disappear while find runs, so its exit code says little.
-    found = [f"file: {path}" for path in answer.stdout.splitlines()]
+    def find(place, *depth):
+        # Files disappear while find runs, so its exit code says little.
+        return host.run("/usr/bin/find", "-x", place, *depth, "(", *tests[1:], ")", "-print",
+                        timeout=600, check=False).stdout.splitlines()
+    # The two upper levels first, then everything below each directory of the second one.
+    found = [path for place in places for path in find(place, "-maxdepth", "2")]
+    with ThreadPoolExecutor(4) as pool:
+        for paths in pool.map(lambda place: find(place, "-mindepth", "1"),
+                              [path for place in places for path in second_level(place)]):
+            found += paths
+    found = [f"file: {path}" for path in found]
     for number in numbers:
         for pid in host.processes(number):
             name = host.run("/bin/ps", "-o", "comm=", "-p", str(pid), check=False).stdout.strip()
@@ -89,6 +105,9 @@ def main():
         return 0 if found else 1
     found = differences(json.loads(options.file.read_text(encoding="utf-8")), take(host))
     found += traces(host, options.numbers)
+    for number in options.numbers:
+        if host.loaded(f"user/{number}"):
+            print(f"Note: launchd still answers for the domain user/{number}", file=sys.stderr)
     print("\n".join(found) or "Before and after are the same: users, groups, services, files")
     return 1 if found else 0
 

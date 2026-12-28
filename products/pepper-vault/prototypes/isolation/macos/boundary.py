@@ -369,8 +369,9 @@ class Measurement:
         Hosted runners only. macOS creates a container in the home directory and does not let
         every program remove it again.
         """
-        container = Path.home() / "Library" / "Containers" / "local.pv-boundary.core"
-        if container.exists():
+        container, scripts = (Path.home() / "Library" / name / "local.pv-boundary.core"
+                              for name in ("Containers", "Application Scripts"))
+        if container.exists() or scripts.exists():
             raise SystemExit("The sandbox container exists already")
         with TemporaryDirectory(prefix="pv-", dir="/tmp") as temporary, \
                 socket.create_server(("127.0.0.1", 0)) as listener:
@@ -400,6 +401,7 @@ class Measurement:
                                 "disk access on hosted runners")
                     process.stdin.close()
         shutil.rmtree(container)
+        scripts.rmdir()  # macOS creates it empty, next to the container.
 
     # Everything
 

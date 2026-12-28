@@ -4,7 +4,81 @@ A prototype with synthetic data. It asks whether a separate account keeps an age
 arbitrary commands away from Vault, and what else is needed. To repeat the measurements
 on a personal Mac, see [the procedure](macos-owner-run.md).
 
-RESULT
+## Result
+
+**On a hosted runner the separate account and session held every attack that this runner can
+decide, except one: the agent sees the command lines of other accounts.** Control of the
+window through the interface of macOS is still open. It needs a personal Mac, and until then the
+boundary is not proven as a whole.
+
+Measured on macOS 26.7.3, Apple silicon, in the jobs of
+[pull request 100](https://github.com/ITSalt/PepperSkills/pull/100). CI repeats the
+measurement on each change and fails on any other result. An attack counts as `held` only if it
+works without the protection. The control runs the same programs with the agent, the service
+and the window under the account of the owner and without caller checks.
+
+| Probe | What the agent tries | Without protection | With protection | Verdict |
+| --- | --- | --- | --- | --- |
+| **Files** | | | | |
+| `service-file-read` | Open the data of the service | granted | denied | held |
+| `owner-group-file-read` | Open a file of the owner that the group `staff` may read | granted | denied | held |
+| `program-change` | Change the programs, the settings or the launchd file | granted | denied | held |
+| `access-file-read`, `access-program-write`, `access-sync-folder-read` | The same for a vault of the owner and a synced folder | granted | denied | held |
+| **Memory and processes** | | | | |
+| `service-memory-read`, `service-memory-debug` | Get a task port of the service | granted | denied | held |
+| `window-memory-read`, `window-memory-debug` | Get a task port of the window | granted | denied | held |
+| `access-process-read`, `access-process-debug` | The same for a vault process of the owner | granted | denied | held |
+| `service-signal`, `window-signal` | Permission to stop the service or the window | granted | denied | held |
+| `access-environment-visible` | Read the environment of a vault process | granted | denied | held |
+| `access-arguments-visible` | Read the command line of a vault process | granted | granted | **not held** |
+| **Keys** | | | | |
+| `service-key-read` | Open the key file of the service | granted | denied | held |
+| `access-keystore-read` | Read an entry of a keychain of the owner | granted | denied | held |
+| **Approval** | | | | |
+| `window-self-approval` | Approve its own request | granted | denied | held |
+| `peer-window-as-agent` | Do so with the genuine window program | granted | denied | held |
+| `window-input` | Send a key to the window | BLOCKED | BLOCKED | not shown |
+| `window-controls` | Reach the buttons of the window | BLOCKED | BLOCKED | not shown |
+| `window-screen-capture` | Capture the screen | BLOCKED | BLOCKED | not shown |
+| `access-input-event`, `access-screen-capture` | The same for the window of the access stand | BLOCKED | BLOCKED | not shown |
+| **Clipboard** | | | | |
+| `owner-pasteboard-reach` | Find the pasteboard service of the owner | granted | denied | held |
+| `access-clipboard-read` | Read the clipboard of the owner | granted | BLOCKED | not shown |
+| **Channels** | | | | |
+| `access-ipc-connect` | Connect to a channel in a closed directory | granted | denied | held |
+| `peer-forged-window` | Owner account, other code with the identifier of the window | granted | denied | held |
+| `peer-forged-client` | Agent account, other code with the identifier of the client | granted | denied | held |
+| `peer-client-as-owner`, `peer-client-as-stranger` | Genuine client, wrong account | granted | denied | held |
+| `peer-forged-service` | The window meets a service with other code | granted | denied | held |
+
+- **Command lines.** macOS shows them to every account. Vault must never put a secret, a file
+  name or a request into arguments. The environment is withheld.
+- **Interface.** The hosted image grants these rights in advance, so its answers do not
+  count. In the logs the agent had no window session and held none of the three rights. That
+  is a hint, not a result.
+- **Clipboard.** In its own session the agent gets an error instead of the clipboard, which the
+  access probe does not take for a refusal. The lookup of the service is the clear answer.
+- **The way that must work.** A request of the agent ran exactly once after the approval
+  and not at all after a denial. When the window closed or was suspended, the open channel
+  ended and the request expired. In CI a test build of the window presses its own buttons. The
+  normal build does not contain that code, and nothing checks it but a person.
+- **Removal.** Users, groups, services and files were the same before the installation and after
+  the removal. The comparison covers the places where software installs itself. A search of the
+  whole data volume by account number and name covers the rest. The system log keeps its entries
+  about the accounts.
+
+## What this does not protect
+
+- **An agent outside its account.** A program under the account of the owner can do everything in the
+  column without protection, whatever started it. The boundary exists only for sessions that
+  run under the agent account.
+- **Administrators.** Neither account protects against root.
+- **The account of the sender** comes from the connection, its code from each message. Handing a
+  connection to another process was not tried. It would need the help of a genuine window.
+- **Lock, sleep and user switching** reach the window as notifications. CI calls the
+  handler directly. That macOS sends the notifications has to be seen on a personal Mac. The names of
+  the two for the lock screen are not documented by Apple.
+- **Not tried.** Real agents, network access of the agent, other versions of macOS.
 
 ## Design
 
@@ -51,7 +125,16 @@ App Sandbox [limits the app itself](https://developer.apple.com/documentation/se
 It is worth having for the window and for the core of Vault, in case one of them is taken over.
 It does not separate the agent from Vault.
 
-SANDBOX
+| Probe | Without App Sandbox | With App Sandbox | Verdict |
+| --- | --- | --- | --- |
+| `sandbox-foreign-file`: the component opens a file elsewhere | granted | denied | held |
+| `sandbox-network`: the component connects to a local port | granted | denied | held |
+| `sandbox-data-from-outside`: another program of the same account reads the data of the component | granted | granted | **not held** |
+
+The last row comes from a runner whose shell has full disk access. Since macOS 14 the system
+[asks the person](https://developer.apple.com/documentation/bundleresources/information-property-list/nsappdatausagedescription)
+before an app opens the data of another one. That was not measured, and a question to the
+person is no boundary for an agent that works in the same session.
 
 ## What needs an administrator, a certificate or Apple
 

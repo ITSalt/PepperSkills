@@ -456,6 +456,25 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(sorted(names), ["a", "b"])
 
 
+    @unittest.skipIf(sys.platform == "win32", "find")
+    def test_every_level_is_searched_once(self):
+        with TemporaryDirectory() as temporary:
+            names = ["pvboundary_0", "a/pvboundary_1", "a/b/pvboundary_2", "a/b/c/d/PvBoundary_3"]
+            for name in names:
+                (Path(temporary) / name).mkdir(parents=True)
+
+            class Host(stand.Host):
+                def run(self, *command, **options):
+                    # GNU find has -xdev in place of -x.
+                    command = [command[0], *command[2:3], "-xdev", *command[3:]]
+                    return subprocess.run(command, capture_output=True, text=True)
+
+                def loaded(self, target):
+                    return False
+            found = snapshot.traces(Host(), [], [temporary])
+        self.assertEqual(sorted(found), sorted(f"file: {temporary}/{name}" for name in names))
+
+
 class CommandTests(unittest.TestCase):
     def test_a_command_with_options_reaches_the_agent(self):
         seen = []
