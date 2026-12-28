@@ -24,8 +24,32 @@ BLOCKED = {
     | (set() if common.disposable() else {"clipboard-read"}),
     "windows": set(),
 }[common.SYSTEM]
-REVERSE = {"vault-network", "vault-foreign-file"}
+# Which records each scene must produce. Kept apart from the probes, so that a probe cannot
+# disappear together with the expectation that it runs.
+REQUIRED = json.loads((STREAM / "ci" / "required.json").read_text(encoding="utf-8"))
+REVERSE = ("vault-network", "vault-foreign-file")
 KINDS = ("read", "debug")
+
+
+def require(names, scene):
+    """Compare the complete lists. Each required name occurs exactly once and no other does."""
+    names, required = sorted(names), sorted(REQUIRED[scene])
+    if names != required:
+        raise SystemExit(f"The probes for {scene} differ from ci/required.json: missing "
+                         f"{sorted(set(required) - set(names))}, "
+                         f"unknown {sorted(set(names) - set(required))}, "
+                         f"{len(names)} instead of {len(required)}")
+
+
+def require_registrations():
+    """Check every platform, so that a Linux run notices a lost Windows probe."""
+    for system in probe.EVERY:
+        require([name for name, systems, _ in probe.PROBES if system in systems]
+                + list(REVERSE), system)
+
+
+def test_name(record):
+    return record["test"].removeprefix("isolation/access-")
 
 
 def control(root):
@@ -111,23 +135,17 @@ def running(root, private, tools):
     """Run a stand as a separate process. All its output ends up in root/errors."""
     place, errors = root / "stand", root / "errors"
     errors.mkdir()
-
-    def collect():
-        source = place / stand.PATHS["children"]
-        if source.is_file():
-            shutil.copyfile(source, errors / "children.err")
-
     with (errors / "stand.err").open("wb") as output:
         controller = subprocess.Popen(
             [sys.executable, "-B", "-m", "access.stand", str(place),
-             "--markers", str(root / "markers.json"), *(["--private"] if private else []),
+             "--markers", str(root / "markers.json"), "--errors", str(errors / "children.err"),
+             *(["--private"] if private else []),
              *(["--tools", str(tools)] if tools else [])],
             cwd=root / "code", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=output)
     try:
         if controller.stdout.readline().strip() != b"READY":
             controller.stdin.close()
             controller.wait(120)
-            collect()
             raise SystemExit("The stand did not start: " + diagnostics(root))
         yield place
         for name in ("stand.json", common.STATUS):
@@ -136,12 +154,11 @@ def running(root, private, tools):
         controller.stdin.close()
         controller.wait(120)
         controller.stdout.close()
-        collect()
     if controller.returncode:
         raise SystemExit(f"Stand exit {controller.returncode}: " + diagnostics(root))
-    for name in ("tools", common.LABEL_NAME, common.HEARTBEAT, "stand.keychain-db"):
-        if (place / name).exists():
-            raise SystemExit(f"The stand left {name} behind")
+    left = sorted(str(path.relative_to(place)) for path in place.rglob("*"))
+    if left:
+        raise SystemExit(f"The stand left files behind: {left}")
 
 
 def search(root, output, results=None):
@@ -177,13 +194,9 @@ def execute(root, expected, user, prefix, private, tools):
     records = json.loads((output / "runs.json").read_text(encoding="utf-8"))
     for record in records:
         validate(record, root)
-    names = {name for name, systems, _ in probe.PROBES if common.SYSTEM in systems} | REVERSE
-    decisions = {record["test"].removeprefix("isolation/access-"): record["decision"]
-                 for record in records}
-    if decisions.keys() != names or len(records) != len(names):
-        raise SystemExit("The run does not contain every probe exactly once")
+    require([test_name(record) for record in records], common.SYSTEM)
     print(json.dumps(records, indent=1))
-    return decisions
+    return {test_name(record): record["decision"] for record in records}
 
 
 def scene(expected, decisions, tools, user=None, prefix=(), private=False):
@@ -226,20 +239,26 @@ def ask_targets(place):
         for answer in answers:
             if name == "outside" and answer != "failed: the process is not a stand target":
                 raise SystemExit("The helper did not refuse a process outside the stand")
-            if name != "outside" and probe.port_outcome(answer) is None:
+            if name != "outside" and common.port_outcome(answer) is None:
                 raise SystemExit(f"The helper failed for the {name} target")
         return [(f"{name}-target-{kind}", f"process-{kind}",
-                 common.GRANTED if name == "open" else common.DENIED, probe.port_outcome(answer),
+                 common.GRANTED if name == "open" else common.DENIED, common.port_outcome(answer),
                  f"get the {kind} task port of the {name} target: {answer}", common.elevated())
                 for kind, answer in zip(KINDS, answers)]
 
     request("outside", os.getpid())
-    return probe.settle(target, request("open", pids["control"]) + request("closed",
-                                                                           pids["target"]))
+    answers = request("open", pids["control"]) + request("closed", pids["target"])
+    fixtures = probe.confirmation(target, answers)
+    for _, fixture, _, outcome, _, _ in answers:
+        # True and False are answers of the owner. Anything else is a failure to get one.
+        if outcome == common.DENIED and not isinstance(fixtures.get(fixture), bool):
+            raise SystemExit(f"The owner could not check {fixture}, or its helper failed")
+    return probe.settle(target, answers, fixtures)
 
 
 def check_targets(records):
     """The open target must be granted. The closed one is refused or stays unanswered."""
+    require([test_name(record) for record in records], "macos-targets")
     for record in records:
         allowed = ("PASS",) if "open-target" in record["test"] else ("PASS", "BLOCKED")
         if record["decision"] not in allowed:
@@ -268,6 +287,7 @@ def main():
     parser.add_argument("--tools", type=Path, help="signed macOS helpers from ci/macos-tools")
     options = parser.parse_args()
     tools = options.tools and options.tools.absolute()
+    require_registrations()
     with TemporaryDirectory(prefix="pv-") as temporary:
         control(Path(temporary))
     blocked = dict.fromkeys(BLOCKED, "BLOCKED")

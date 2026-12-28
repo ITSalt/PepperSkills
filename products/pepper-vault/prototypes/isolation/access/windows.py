@@ -2,6 +2,7 @@
 import contextlib
 import ctypes
 from ctypes import wintypes as w
+import os
 import time
 
 from access import clipboard
@@ -54,6 +55,7 @@ P = ctypes.c_void_p
 for spec in (
     (kernel32, "CreateFileW", P, w.LPCWSTR, w.DWORD, w.DWORD, P, w.DWORD, w.DWORD, P),
     (kernel32, "CloseHandle", w.BOOL, P),
+    (kernel32, "SetFileInformationByHandle", w.BOOL, P, ctypes.c_int, P, w.DWORD),
     (kernel32, "OpenProcess", P, w.DWORD, w.BOOL, w.DWORD),
     (kernel32, "GetCurrentProcess", P),
     (kernel32, "GetCurrentThread", P),
@@ -85,11 +87,10 @@ for spec in (
     (user32, "OpenClipboard", w.BOOL, P),
     (user32, "CloseClipboard", w.BOOL),
     (user32, "EmptyClipboard", w.BOOL),
-    (user32, "CountClipboardFormats", ctypes.c_int),
+    (user32, "EnumClipboardFormats", w.UINT, w.UINT),
     (user32, "GetClipboardSequenceNumber", w.DWORD),
     (user32, "SetClipboardData", P, w.UINT, P),
     (user32, "GetClipboardData", P, w.UINT),
-    (user32, "IsClipboardFormatAvailable", w.BOOL, w.UINT),
     (user32, "RegisterClipboardFormatW", w.UINT, w.LPCWSTR),
     (user32, "RegisterClassW", w.ATOM, P),
     (user32, "CreateWindowExW", P, w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD, ctypes.c_int,
@@ -185,6 +186,38 @@ def request_file(path, access):
     kernel32.CloseHandle(handle)
 
 
+def open_object(path, remove=False, alone=False):
+    """Open a file, a directory or a link itself and return a descriptor.
+
+    With `remove` it can be read and deleted. With `alone` nobody else can have it open, so
+    nobody can write to it, move it or replace it until the descriptor is closed.
+    """
+    import msvcrt
+    access = 0x80000000 | 0x00010000 if remove else 0x80  # GENERIC_READ, DELETE or attributes
+    for attempt in range(20):
+        handle = kernel32.CreateFileW(path, access, 0 if alone else READ_CONTROL_SHARE, None,
+                                      OPEN_EXISTING, BACKUP_SEMANTICS | 0x00200000, None)
+        if handle != INVALID:
+            break
+        if ctypes.get_last_error() != 32 or attempt == 19:  # A scanner lets go of it soon.
+            raise failure()
+        time.sleep(0.1)
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        kernel32.CloseHandle(handle)
+        raise
+
+
+def remove_object(descriptor):
+    """Delete the opened object itself, whatever its name is now. A directory must be empty."""
+    import msvcrt
+    delete = ctypes.c_ubyte(1)  # FILE_DISPOSITION_INFO
+    if not kernel32.SetFileInformationByHandle(msvcrt.get_osfhandle(descriptor), 4,
+                                               ctypes.byref(delete), 1):
+        raise failure()
+
+
 def request_process(pid, access):
     handle = kernel32.OpenProcess(access, False, pid)
     if not handle:
@@ -227,11 +260,19 @@ def credential_read(target):
 
 
 def credential_delete(target):
-    advapi32.CredDeleteW(target, 1, 0)
+    if not advapi32.CredDeleteW(target, 1, 0):
+        raise failure()
 
 
 class ClipboardBusy(OSError):
     """Another program holds the clipboard open. The system reports it as access denied."""
+
+
+def unlock(memory):
+    """Unlock global memory. Zero is the normal answer and also the sign of a failure."""
+    ctypes.set_last_error(0)
+    if not kernel32.GlobalUnlock(memory) and ctypes.get_last_error():
+        raise failure()
 
 
 class Clipboard:
@@ -239,6 +280,8 @@ class Clipboard:
 
     def __init__(self):
         self.kinds = {"text": 13, "token": user32.RegisterClipboardFormatW("PepperVaultStand")}
+        if not self.kinds["token"]:
+            raise failure()
 
     @staticmethod
     @contextlib.contextmanager
@@ -252,15 +295,32 @@ class Clipboard:
         try:
             yield
         finally:
-            user32.CloseClipboard()
+            closed = user32.CloseClipboard()
+        if not closed:
+            raise failure()
 
     @staticmethod
     def sequence():
-        return user32.GetClipboardSequenceNumber()
+        number = user32.GetClipboardSequenceNumber()
+        if not number:  # Not a number but the sign that this session has no access.
+            raise OSError(6, "The clipboard has no sequence number for this session")
+        return number
 
     @staticmethod
     def formats():
-        return user32.CountClipboardFormats()
+        """List the formats. A failed call and the end of the list both return zero.
+
+        Only the last error tells them apart, so it is cleared before each call.
+        """
+        found, kind = [], 0
+        while True:
+            ctypes.set_last_error(0)
+            kind = user32.EnumClipboardFormats(kind)
+            if not kind:
+                if ctypes.get_last_error():
+                    raise failure()
+                return found
+            found.append(kind)
 
     @staticmethod
     def empty():
@@ -269,23 +329,38 @@ class Clipboard:
 
     def store(self, kind, data):
         memory = kernel32.GlobalAlloc(2, len(data))
-        ctypes.memmove(kernel32.GlobalLock(memory), data, len(data))
-        kernel32.GlobalUnlock(memory)
-        if not user32.SetClipboardData(self.kinds[kind], memory):
-            error = failure()
-            kernel32.GlobalFree(memory)  # On success the system owns the memory.
-            raise error
+        if not memory:
+            raise failure()
+        try:
+            address = kernel32.GlobalLock(memory)
+            if not address:
+                raise failure()
+            ctypes.memmove(address, data, len(data))
+            unlock(memory)
+            if not user32.SetClipboardData(self.kinds[kind], memory):
+                raise failure()
+        except OSError:
+            # On success the system owns the memory. A failure to free it changes nothing: the
+            # operation ends here either way.
+            kernel32.GlobalFree(memory)
+            raise
 
     def load(self, kind):
-        if not user32.IsClipboardFormatAvailable(self.kinds[kind]):
+        if self.kinds[kind] not in self.formats():
             return None
         memory = user32.GetClipboardData(self.kinds[kind])
         if not memory:
             raise failure()
+        address = kernel32.GlobalLock(memory)
+        if not address:
+            raise failure()
         try:
-            data = ctypes.string_at(kernel32.GlobalLock(memory), kernel32.GlobalSize(memory))
+            size = kernel32.GlobalSize(memory)
+            if not size:
+                raise failure()
+            data = ctypes.string_at(address, size)
         finally:
-            kernel32.GlobalUnlock(memory)
+            unlock(memory)
         # The allocation may be larger than the data that was stored.
         return data if kind == "text" else data.rstrip(b"\0")
 

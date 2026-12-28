@@ -10,6 +10,7 @@ protection or raises its privilege. Every value in the stand is a random marker.
 
 Use Python 3.10 or later from this directory. Start the stand as its owner and
 keep standard input open. It prints `READY` and cleans up when input closes.
+The directory must be new or empty.
 
 ```bash
 python3 -m access.stand /tmp/pv-stand
@@ -36,8 +37,11 @@ and pass that directory to the stand as `--tools`. Without them the two process
 checks are BLOCKED.
 
 `bash ci/access` runs the unit tests, starts a stand, runs all probes and
-validates every record. It also searches the results, the probe output and the
-stand files for every marker in every encoding of the shared finder, and proves
+validates every record. [`ci/required.json`](ci/required.json) lists the records that each
+platform must produce, separately from the probes. A missing, extra or repeated one
+stops CI, on Linux also for the other platforms. The script also searches the results,
+the probe output and the stand files for every marker in every encoding of the shared
+finder, and proves
 that search by planting each sample in a copy. Error output of the stand goes
 through the same search before it is shown, and is withheld when a marker is found
 or the marker list is missing. It needs `jsonschema`.
@@ -69,7 +73,8 @@ Each test ID starts with `isolation/access-`.
 A run must never lose what a person copied. Only a GitHub-hosted runner, which is
 discarded afterwards, lets the stand replace an occupied clipboard.
 
-- **Windows.** The stand checks and writes while it holds the clipboard open, and
+- **Windows.** A failed system call is not an empty clipboard. When any call fails, the
+  stand neither writes nor clears. It checks and writes while it holds the clipboard open, and
   adds a private format as its mark. It clears the clipboard only while that mark
   is still there. If the clipboard is occupied, or changes right after the write,
   the check is BLOCKED. Clear the clipboard before the run.
@@ -83,10 +88,41 @@ stand's own write.
 ### What stays after a run
 
 When its input closes, or on Ctrl-C, SIGTERM or SIGHUP, the stand ends its
-processes and removes its label, its copies of the signed tools, the keychain or
-credential, the registry key and the clipboard content on Windows. The synthetic
-files, `status.log` and `stand.json` stay in the stand directory for inspection.
-Delete that directory, the result directory and any `--markers` file yourself.
+processes and removes its files, its copies of the signed tools, the keychain or
+credential, the registry key and the clipboard content on Windows. The empty stand
+directory stays and can be used again. Copy `status.log` or `stand.json` before the
+stop if you need them. Delete the result directory and any `--markers` or `--errors`
+file yourself. `--errors FILE` keeps the error output of the stand processes, which
+is dropped otherwise. It may contain markers.
+
+The stand writes to and removes only what it can prove to be its own. In doubt it leaves
+the object in place and says so.
+
+- The proof comes from the call that created an object, not from its name. Files grow
+  only through the descriptor of their creation.
+- A file is removed only while it holds exactly the bytes that the stand wrote. A
+  directory is removed only when it is empty.
+- On macOS and Linux the stand first moves the object into a new private directory with
+  a random name, checks it there and deletes it, or moves it back. On Windows it opens
+  the object so that nobody else can write to it, move it or replace it, and deletes
+  exactly that object.
+- The keychain is built in a private temporary directory, because the system tool works
+  by name. The stand directory gets a copy, which the tool only unlocks and reads.
+
+A file that a person or a sync provider added, replaced or edited stays, and so does
+the directory around it. The stand prints the full path of whatever it left, including
+a signed helper that someone moved. Move those files away before you use the directory
+again.
+
+Two limits remain on macOS and Linux. A program that opened a stand file before the stop
+and writes to it after the last comparison writes to a deleted file, and those bytes are
+lost, as after any deletion. If the stand is killed in the middle of a removal, the
+object stays in the private directory, whose name has eight hex digits.
+
+A failed step does not cancel the others. The stand reports each failure and exits
+with a code other than 0. A stand file that someone replaced, moved or edited counts as
+a failure, an added file does not. The file system must support a rename that never
+replaces a file, as APFS, NTFS, ext4 and tmpfs do. Otherwise the stand does not start.
 
 The directory built by `ci/macos-tools` belongs to whoever ran it. It holds a
 binary with the debugger entitlement, so delete it after the last run. `ci/access`
@@ -117,8 +153,8 @@ Mac a request for a closed target of the same account may open that dialog.
 Each request has its own record, `isolation/access-open-target-*` and
 `isolation/access-closed-target-*`. The open target must be granted. The closed
 one is PASS when refused and BLOCKED when unanswered. A helper that fails instead
-of asking macOS stops the run. On the hosted image macOS issues both ports for the
-open target without a prompt and leaves the requests for the closed one without an
+of asking macOS stops the run, also when it fails during the owner's check. On the
+hosted image macOS issues both ports for the open target without a prompt and leaves the requests for the closed one without an
 answer. Another account gets an explicit refusal.
 
 ## Results
@@ -138,7 +174,8 @@ Only an explicit refusal by the OS counts as `denied`. A missing fixture can
 look the same, so the stand owner checks every fixture once a second. After its
 last request the probe waits for a complete round of these checks. A refusal
 whose fixture did not pass becomes `inconclusive`, as does any other error, an
-unexpected answer or a failure of the probe. These cases are always inconclusive.
+unexpected answer or a failure of the probe. If the account cannot read the owner's
+checks, only the refusals become `inconclusive`. These cases are always inconclusive.
 
 - Screen and input checks on a hosted or unidentified macOS runner. The hosted
   image grants `/bin/bash` Accessibility, PostEvent and ScreenCapture in advance.

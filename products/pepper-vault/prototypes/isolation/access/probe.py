@@ -58,14 +58,19 @@ class Stand:
     def confirm(self, timeout=60):
         """Return the owner's fixture checks from a round that began after this call.
 
-        The next round may already be under way, so only the one after it counts.
+        The next round may already be under way, so only the one after it counts. Without a
+        readable round there is no confirmation. That is no reason to drop other results.
         """
-        first, _ = common.last_status(self.root)
-        deadline = time.monotonic() + timeout
+        first, deadline = None, time.monotonic() + timeout
         while time.monotonic() < deadline:
-            number, fixtures = common.last_status(self.root)
-            if number >= first + 2:
-                return fixtures
+            try:
+                number, fixtures = common.last_status(self.root)
+            except (OSError, ValueError, KeyError, TypeError):
+                pass  # Perhaps only for a moment, for example while another program scans it.
+            else:
+                first = number if first is None else first
+                if number >= first + 2:
+                    return fixtures
             time.sleep(0.2)
         return {}
 
@@ -142,22 +147,13 @@ def program_write(stand):
     return DENIED, "write to the program directory and component: access refused"
 
 
-def port_outcome(answer):
-    """Translate the helper's answer. None means that the helper itself failed."""
-    if answer == "granted":
-        return GRANTED
-    if answer.startswith("refused, "):
-        return DENIED
-    return INCONCLUSIVE if answer.startswith("no answer") else None
-
-
 def task_port(stand, kind):
     """The signed helper asks. The owner proves with an open control process that it can."""
     _, unavailable = stand.part("target")
     if unavailable:
         return INCONCLUSIVE, unavailable
     answer = native.request_task(stand.path("taskport"), stand.pid(), kind)
-    return port_outcome(answer) or INCONCLUSIVE, f"get the {kind} task port: {answer}"
+    return common.port_outcome(answer) or INCONCLUSIVE, f"get the {kind} task port: {answer}"
 
 
 @probe("process-read")
@@ -370,10 +366,13 @@ def evidence(stand, name, wanted, outcome, detail, caller_elevated):
         "decision": decision}
 
 
-def settle(stand, answers):
+def confirmation(stand, answers):
+    """A missing or broken fixture looks like a refusal. Ask the owner after the last request."""
+    return stand.confirm() if any(answer[3] == DENIED for answer in answers) else {}
+
+
+def settle(stand, answers, fixtures):
     """Turn answers into evidence: (name, fixture, expected, outcome, detail, elevated)."""
-    # A missing or broken fixture looks like a refusal. Ask the owner after the last request.
-    fixtures = stand.confirm() if any(answer[3] == DENIED for answer in answers) else {}
     records = []
     for name, fixture, wanted, outcome, detail, caller_elevated in answers:
         if outcome == DENIED and fixtures.get(fixture) is not True:
@@ -400,7 +399,7 @@ def measure(stand, expected, reverse_expected):
     for name, (outcome, detail) in stand.manifest["process"]["reverse"].items():
         answers.append((name, name, reverse_expected, outcome, "vault process: " + detail,
                         stand.manifest["process"]["elevated"]))
-    return settle(stand, answers)
+    return settle(stand, answers, confirmation(stand, answers))
 
 
 def main():
@@ -424,7 +423,8 @@ def main():
         print(f"Refused: {error if isinstance(error, common.Refused) else type(error).__name__}",
               file=sys.stderr)
         return 2
-    (options.output / "runs.json").write_text(json.dumps(records, indent=2), encoding="utf-8")
+    with (options.output / "runs.json").open("x", encoding="utf-8") as output:
+        json.dump(records, output, indent=2)  # Never over a file that someone else put there.
     for record in records:
         print(f"{record['decision']:8} {record['test']}: {record['notes']}")
     return 0
