@@ -12,7 +12,7 @@ use crate::{
 };
 pub(super) use dialect::validate;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const DAY: u64 = 86_400;
 
@@ -37,9 +37,23 @@ pub struct FileObservation {
     live: Stamp,
     parent: (u64, u64),
     previous: Option<Identity>,
+    stage: Option<Identity>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+/// Local owner report. Each reserved filename maps to its Unix expiry time.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReconciledFile {
+    pub revision: u64,
+    pub cleanup: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Leftover {
+    identity: Identity,
+    since: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Identity {
     inode: (u64, u64),
     tag: [u8; 32],
@@ -97,6 +111,8 @@ pub(super) struct Binding {
     current: Stamp,
     previous: Option<Version>,
     pending: Option<Version>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    leftovers: BTreeMap<String, Leftover>,
 }
 
 impl Binding {
@@ -162,20 +178,32 @@ impl Binding {
         dialect::encode(&frame.values)
     }
 
+    fn inspect_stage(&self, dir: &Directory) -> Result<Option<Identity>> {
+        let stage = dir.slot_identity(&dir.stage)?;
+        if let (Some(identity), Some(next)) = (&stage, &self.pending)
+            && *identity != self.current.identity()
+            && *identity != next.stamp.identity()
+        {
+            return Err(dir.move_aside(&dir.stage));
+        }
+        Ok(stage)
+    }
+
     // A crash can leave the old live inode in the staging slot. Only complete
     // housekeeping for an observed exchange. Never replay an exchange or ACK.
     fn recover(&mut self, dir: &Directory, prepared: bool) -> Result<bool> {
         if let Some(next) = &self.pending {
+            let staged = self.inspect_stage(dir)?.is_some();
             if dir.current(next.stamp.revision)? == next.stamp {
                 dir.sync()?;
-                if dir.exists(&dir.stage)? {
+                if staged {
                     dir.rotate(self)?;
                 } else {
                     dir.checked(&dir.previous, &self.current)?;
                 }
                 self.finish(Outcome::Applied)?;
             } else if dir.current(self.revision())? == self.current {
-                if dir.exists(&dir.stage)? {
+                if staged {
                     dir.checked(&dir.stage, &next.stamp)?;
                     dir.remove(&dir.stage)?;
                 }
@@ -202,7 +230,11 @@ impl Binding {
         observed: &FileObservation,
         prepared: bool,
     ) -> Result<()> {
-        let staged = dir.exists(&dir.stage)?;
+        let stage = self.inspect_stage(dir)?;
+        if stage != observed.stage {
+            return Err(Error::Conflict);
+        }
+        let staged = stage.is_some();
         let exchanged = if let Some(next) = &self.pending {
             if staged {
                 let old_live = dir.read(&dir.stage, self.revision())?.0 == self.current;
@@ -221,7 +253,7 @@ impl Binding {
         };
         // Check again immediately before touching either slot. A changed
         // backup needs another observation, even if the live file matches.
-        if dir.backup()? != observed.previous {
+        if dir.slot_identity(&dir.previous)? != observed.previous {
             return Err(Error::Conflict);
         }
         if (!exchanged || staged)
@@ -258,6 +290,43 @@ impl Binding {
         }
         Ok(false)
     }
+
+    fn expire_leftovers(&mut self, dir: &Directory, now: u64) -> Result<bool> {
+        let mut result = Ok(());
+        let before = self.leftovers.len();
+        self.leftovers.retain(|slot, old| {
+            if now >= old.since && now - old.since < DAY {
+                return true;
+            }
+            match dir.remove_leftover(slot, &old.identity) {
+                Ok(()) => false,
+                Err(error) => {
+                    result = Err(error);
+                    true
+                }
+            }
+        });
+        result.map(|_| self.leftovers.len() != before)
+    }
+}
+
+fn slot_epoch(slot: &str) -> Result<&str> {
+    let mut parts = slot.split('-');
+    let prefix = parts.next();
+    let epoch = parts.next().ok_or(Error::Invalid)?;
+    if prefix != Some(".pv")
+        || epoch.len() != 32
+        || !epoch.bytes().all(|c| c.is_ascii_hexdigit())
+        || parts
+            .next()
+            .and_then(|index| index.parse::<usize>().ok())
+            .is_none()
+        || !matches!(parts.next(), Some("stage" | "previous"))
+        || parts.next().is_some()
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(epoch)
 }
 
 impl Receiver {
@@ -265,20 +334,7 @@ impl Receiver {
     /// explicit confirmation of each reserved slot in the dedicated directory.
     /// No trustworthy creation time remains, so unlink immediately.
     pub fn discard_orphan(&self, registration: &FileRegistration<'_>, slot: &str) -> Result<()> {
-        let mut parts = slot.split('-');
-        if parts.next() != Some(".pv")
-            || !parts.next().is_some_and(|epoch| {
-                epoch.len() == 32 && epoch.bytes().all(|c| c.is_ascii_hexdigit())
-            })
-            || parts
-                .next()
-                .and_then(|index| index.parse::<usize>().ok())
-                .is_none()
-            || !matches!(parts.next(), Some("stage" | "previous"))
-            || parts.next().is_some()
-        {
-            return Err(Error::Invalid);
-        }
+        slot_epoch(slot)?;
         let path = registration.target.path;
         if !path.starts_with('/') || path.rsplit('/').next() == Some(slot) {
             return Err(Error::Invalid);
@@ -320,6 +376,7 @@ impl Receiver {
                 current,
                 previous: None,
                 pending: None,
+                leftovers: BTreeMap::new(),
             });
         }
         journal.initialize(&state, "registered")
@@ -496,8 +553,12 @@ impl Receiver {
             // the observed exchange before an overdue deletion can run.
             save(&file, "recovered")?;
         }
-        if file.expire(&dir, self.now()?)? {
+        let now = self.now()?;
+        if file.expire(&dir, now)? {
             save(&file, "expired")?;
+        }
+        if file.expire_leftovers(&dir, now)? {
+            save(&file, "cleaned")?;
         }
         Ok(())
     }
@@ -520,10 +581,12 @@ impl Receiver {
         let file = file.clone();
         let observed = self.bounded(move |worker| {
             let dir = Directory::open(&path, file.uid, &file.id, worker.tag_key(false)?)?;
+            let stage = file.inspect_stage(&dir)?;
             Ok(FileObservation {
+                stage,
                 live: dir.current(expected_revision)?,
                 parent: dir.id,
-                previous: dir.backup()?,
+                previous: dir.slot_identity(&dir.previous)?,
             })
         })?;
         observed.live.inventory(names)?;
@@ -537,8 +600,8 @@ impl Receiver {
         observed: FileObservation,
         revision: u64,
         prepared: bool,
-        guard: std::fs::File,
-    ) -> Result<(Binding, std::fs::File)> {
+        guard: crate::TargetGuard,
+    ) -> Result<(Binding, crate::TargetGuard)> {
         self.bounded(move |worker| {
             file.parent = observed.parent;
             let key = worker.tag_key(false)?;
@@ -546,6 +609,17 @@ impl Receiver {
             if dir.current(observed.live.revision)? != observed.live {
                 return Err(Error::Conflict);
             }
+            // A restore can retain the directory or reuse its inode. Scan on
+            // every owner adoption without extending an unchanged slot's life.
+            let mut found = dir.leftovers(&file.id, worker.now()?)?;
+            for (slot, entry) in &mut found {
+                if let Some(old) = file.leftovers.get(slot)
+                    && old.identity == entry.identity
+                {
+                    entry.since = old.since;
+                }
+            }
+            file.leftovers = found;
             dir.sync_live()?;
             file.reconcile_slots(&dir, &observed, prepared)?;
             file.current =
@@ -612,7 +686,7 @@ impl Receiver {
         alias: &str,
         expected_revision: u64,
         names: &[&str],
-    ) -> Result<u64> {
+    ) -> Result<ReconciledFile> {
         let guard = self.guard_for(alias, std::time::Duration::ZERO)?;
         let (_, mut state) = self.open()?;
         let (path, target) = state.resolve(alias)?;
@@ -626,6 +700,11 @@ impl Receiver {
         let file = target.file.take().ok_or(Error::Invalid)?;
         let observed = self.observe_file(alias, expected_revision, names)?;
         let (file, _guard) = self.adopt(path.to_owned(), file, observed, revision, false, guard)?;
+        let cleanup = file
+            .leftovers
+            .iter()
+            .map(|(slot, old)| (slot.clone(), old.since.saturating_add(DAY)))
+            .collect();
         let (journal, mut latest) = self.open()?;
         let (_, target) = latest.resolve(alias)?;
         target.sequence = target.next()?;
@@ -633,6 +712,6 @@ impl Receiver {
         target.file = Some(file);
         target.plans.clear();
         journal.commit(&latest, "reconciled")?;
-        Ok(revision)
+        Ok(ReconciledFile { revision, cleanup })
     }
 }

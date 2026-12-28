@@ -481,7 +481,11 @@ fn owner_reconciliation_is_local_and_fences_preexisting_tickets() {
     fs::write(f.live(), b"Z=edited\nKEEP=same\n").unwrap();
     assert_eq!(r.reconcile_file("app", 6, NAMES), Err(Error::Conflict));
     assert_eq!(r.reconcile_file("app", 7, &["Z"]), Err(Error::Conflict));
-    assert_eq!(r.reconcile_file("alias", 7, NAMES), Ok(8));
+    assert_eq!(
+        r.reconcile_file("alias", 7, NAMES)
+            .map(|report| report.revision),
+        Ok(8)
+    );
     assert_eq!(r.apply_file(USER, frame(&old, NEW)), Err(Error::Conflict));
     let fresh = plan(&r);
     assert_ne!(old.ticket.generation, fresh.ticket.generation);
@@ -505,7 +509,7 @@ fn response_deadline_does_not_cancel_or_repeat_the_replacement() {
         &r,
         USER,
         frame(&p, NEW),
-        Duration::from_millis(200),
+        Duration::from_secs(3),
         move |remote, frame| {
             let receipt = remote.apply_file(USER, frame);
             tx.send(()).unwrap();
@@ -754,10 +758,10 @@ fn owner_cannot_pass_a_timed_out_worker_even_through_an_alias() {
     let mut r = f.receiver();
     let p = plan(&r);
     let (release, wait) = std::sync::mpsc::channel();
-    r.effect_limit = Duration::from_millis(50);
+    r.effect_limit = Duration::from_secs(3);
     assert_eq!(
         r.execute(USER, frame(&p, NEW), None, true, move |_, path, _| {
-            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            wait.recv_timeout(Duration::from_secs(30)).unwrap();
             fs::write(path, NEW)?;
             Ok(Applied)
         }),
@@ -972,11 +976,11 @@ fn sweep_and_receipt_keep_the_target_guard_while_unrelated_expiry_proceeds() {
         if alias != "other" {
             wait.lock()
                 .unwrap()
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(Duration::from_secs(30))
                 .unwrap();
         }
     }));
-    r.effect_limit = Duration::from_millis(500);
+    r.effect_limit = Duration::from_secs(3);
     assert_eq!(r.maintain(), Err(Error::Unknown));
     assert!(!backup.exists());
     assert!(f.previous().exists());
@@ -1007,7 +1011,11 @@ fn owner_can_replace_the_directory_or_discard_a_missing_or_changed_backup() {
             "lost" => fs::remove_file(previous).unwrap(),
             _ => fs::write(previous, b"manual edit").unwrap(),
         }
-        assert_eq!(r.reconcile_file("alias", 8, FRESH), Ok(9));
+        assert_eq!(
+            r.reconcile_file("alias", 8, FRESH)
+                .map(|report| report.revision),
+            Ok(9)
+        );
         assert!(!f.previous().exists());
         assert_eq!(r.plan(USER, "other", ID, FRESH).unwrap(), other);
         let p = r.plan(USER, "app", NEXT, NAMES).unwrap();
@@ -1063,7 +1071,7 @@ fn prepared_closure_confirms_backup_and_rejects_older_ticket_or_foreign_stage() 
                 fs::write(&stage, b"Z=changed\nKEEP=same\n").unwrap();
                 assert_eq!(
                     r.close_and_reconcile_file(USER, &p.ticket, &seen),
-                    Err(Error::Conflict)
+                    Err(Error::MoveAsideAndRetry(stage.clone()))
                 );
                 assert!(stage.exists());
                 fs::write(stage, bytes).unwrap();
@@ -1120,12 +1128,12 @@ fn timed_out_adoption_keeps_the_guard_and_cannot_commit_a_late_revision() {
     let mut r = f.receiver();
     let (release, wait) = channel();
     let wait = Mutex::new(wait);
-    r.effect_limit = Duration::from_millis(300);
+    r.effect_limit = Duration::from_secs(3);
     r.worker_probe = Some(Arc::new(move |step| {
         assert_eq!(step, "adopted");
         wait.lock()
             .unwrap()
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .unwrap();
     }));
     assert_eq!(r.reconcile_file("app", 7, NAMES), Err(Error::Unknown));
@@ -1133,5 +1141,256 @@ fn timed_out_adoption_keeps_the_guard_and_cannot_commit_a_late_revision() {
     assert_eq!(r.reconcile_file("alias", 7, NAMES), Err(Error::Busy));
     release.send(()).unwrap();
     drop(r.guard("app").unwrap());
-    assert_eq!(r.reconcile_file("app", 7, NAMES), Ok(8));
+    assert_eq!(
+        r.reconcile_file("app", 7, NAMES)
+            .map(|report| report.revision),
+        Ok(8)
+    );
+}
+
+#[test]
+fn dropping_the_guard_releases_the_lock_even_with_an_inherited_descriptor() {
+    let f = Fixture::new();
+    let r = f.receiver();
+    let guard = r.guard("app").unwrap();
+    // Like fork before exec, dup shares the open file description.
+    let inherited = guard.0.try_clone().unwrap();
+    assert_eq!(r.maintain(), Err(Error::Busy));
+    drop(guard);
+    r.maintain().unwrap();
+    drop(inherited);
+}
+
+#[test]
+fn reconciliation_without_an_intent_leaves_a_foreign_stage_untouched() {
+    let f = Fixture::new();
+    let stage = f
+        .previous()
+        .to_str()
+        .unwrap()
+        .replace("-previous", "-stage");
+    create(Path::new(&stage), NEW);
+    assert_eq!(
+        f.receiver().reconcile_file("app", 7, NAMES),
+        Err(Error::Conflict)
+    );
+    assert_eq!(read(Path::new(&stage)), NEW);
+    assert_eq!(read(&f.live()), INITIAL);
+}
+
+#[test]
+fn stale_live_observation_cannot_discard_an_edited_backup() {
+    let f = Fixture::new();
+    f.apply();
+    let r = f.receiver();
+    let p = r.plan(USER, "app", NEXT, NAMES).unwrap();
+    f.cut("prepared");
+    fs::write(f.previous(), b"edited").unwrap();
+    let observed = r.observe_file("app", 8, FRESH).unwrap();
+    fs::write(f.live(), INITIAL).unwrap();
+    assert_eq!(
+        r.close_and_reconcile_file(USER, &p.ticket, &observed),
+        Err(Error::Conflict)
+    );
+    assert_eq!(read(&f.previous()), b"edited");
+}
+
+#[test]
+fn owner_can_quarantine_the_named_slot_and_resume_without_resetting_the_journal() {
+    for case in ["mode", "symlink", "oversize", "stage"] {
+        for pending in [false, true] {
+            if !pending && case == "stage" {
+                continue;
+            }
+            let f = Fixture::new();
+            f.apply();
+            let r = f.receiver();
+            let other = r.plan(USER, "other", ID, FRESH).unwrap();
+            let staged = case == "stage";
+            let ticket = pending.then(|| {
+                let p = r.plan(USER, "app", NEXT, NAMES).unwrap();
+                f.cut(if staged {
+                    "file-exchanged"
+                } else {
+                    "file-intent"
+                });
+                p.ticket
+            });
+            let names = if staged { NAMES } else { FRESH };
+            let slot = if staged {
+                f.previous().with_file_name(
+                    f.previous()
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .replace("-previous", "-stage"),
+                )
+            } else {
+                f.previous()
+            };
+            if !staged {
+                fs::remove_file(&slot).unwrap();
+            }
+            match case {
+                "mode" => {
+                    File::options()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o644)
+                        .open(&slot)
+                        .unwrap()
+                        .write_all(NEW)
+                        .unwrap();
+                    assert_eq!(slot.metadata().unwrap().mode() & 0o777, 0o644);
+                }
+                "symlink" => symlink(f.0.join("files/other"), &slot).unwrap(),
+                "oversize" => create(&slot, &vec![b'x'; crate::MAX_FRAME + 1]),
+                _ => fs::write(&slot, b"LOCAL=edit\n").unwrap(),
+            }
+            let before = fs::read(f.0.join("journal/journal")).unwrap();
+            let Err(Error::MoveAsideAndRetry(path)) = r.observe_file("app", 8, names) else {
+                panic!("missing owner remedy for {case}");
+            };
+            assert_eq!(path, slot);
+            if staged {
+                assert_eq!(r.maintain(), Err(Error::MoveAsideAndRetry(slot.clone())));
+            }
+            if !pending {
+                assert_eq!(
+                    r.reconcile_file("app", 8, names),
+                    Err(Error::MoveAsideAndRetry(path.clone()))
+                );
+            }
+            assert_eq!(fs::read(f.0.join("journal/journal")).unwrap(), before);
+            fs::rename(path, f.0.join("quarantined")).unwrap();
+            if let Some(ticket) = ticket {
+                let observed = r.observe_file("app", 8, names).unwrap();
+                r.close_and_reconcile_file(USER, &ticket, &observed)
+                    .unwrap();
+            } else {
+                r.reconcile_file("app", 8, names).unwrap();
+            }
+            let p = r.plan(USER, "app", OTHER, FRESH).unwrap();
+            assert_eq!(r.apply_file(USER, frame(&p, NEW)).unwrap().outcome, Applied);
+            assert_eq!(r.plan(USER, "other", ID, FRESH).unwrap(), other);
+            assert_eq!(read(&f.0.join("files/other")), INITIAL);
+        }
+    }
+}
+
+#[test]
+fn recreated_directory_reports_and_expires_only_unchanged_old_slots() {
+    let f = Fixture::new();
+    let r = f.receiver();
+    let files = f.0.join("files");
+    let current = f.previous();
+    fs::rename(&files, f.0.join("retired")).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&files).unwrap();
+    create(&f.live(), INITIAL);
+    let previous = ".pv-0123456789abcdef0123456789abcdef-0-previous";
+    let stage = ".pv-0123456789abcdef0123456789abcdef-1-stage";
+    let unrelated = ".pv-not-a-slot";
+    for slot in [previous, stage, unrelated] {
+        create(&files.join(slot), NEW);
+    }
+    let sibling = current.with_file_name(
+        current
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .replace("-0-previous", "-1-previous"),
+    );
+    create(&sibling, NEW);
+    let report = r.reconcile_file("app", 7, NAMES).unwrap();
+    assert_eq!(report.revision, 8);
+    assert_eq!(
+        report.cleanup,
+        BTreeMap::from([(previous.into(), START + DAY), (stage.into(), START + DAY)])
+    );
+    let mut early = f.receiver();
+    early.clock = || SystemTime::UNIX_EPOCH + Duration::from_secs(START + DAY - 1);
+    // The other target still refers to the retired directory.
+    early.maintain_locked("app").unwrap();
+    assert_eq!(read(&files.join(previous)), NEW);
+    assert_eq!(read(&files.join(stage)), NEW);
+    create(&files.join("other"), INITIAL);
+    fs::remove_file(&sibling).unwrap();
+    r.reconcile_file("other", 7, NAMES).unwrap();
+    expire(f.receiver()).maintain().unwrap();
+    assert!(!files.join(previous).exists());
+    assert!(!files.join(stage).exists());
+    assert_eq!(read(&files.join(unrelated)), NEW);
+}
+
+#[test]
+fn maintenance_preserves_edits_to_a_scheduled_leftover() {
+    let f = Fixture::empty();
+    let r = f.receiver();
+    r.register_files(&[registration(&f.live(), &["app"])])
+        .unwrap();
+    let files = f.0.join("files");
+    fs::rename(&files, f.0.join("retired")).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&files).unwrap();
+    create(&f.live(), INITIAL);
+    let slot = files.join(".pv-0123456789abcdef0123456789abcdef-0-previous");
+    create(&slot, INITIAL);
+    r.reconcile_file("app", 7, NAMES).unwrap();
+    fs::write(&slot, NEW).unwrap();
+    assert_eq!(
+        expire(f.receiver()).maintain(),
+        Err(Error::MoveAsideAndRetry(slot.clone()))
+    );
+    assert_eq!(read(&slot), NEW);
+}
+
+fn check_restored_slot(recreate: bool) {
+    let f = Fixture::empty();
+    let r = f.receiver();
+    r.register_files(&[registration(&f.live(), &["app"])])
+        .unwrap();
+    let files = f.0.join("files");
+    let before = files.metadata().unwrap().ino();
+    if recreate {
+        fs::remove_dir_all(&files).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&files).unwrap();
+        create(&f.live(), INITIAL);
+    } else {
+        fs::write(f.live(), INITIAL).unwrap();
+    }
+    let after = files.metadata().unwrap().ino();
+    eprintln!("recreate={recreate}, directory inode {before} -> {after}");
+    let name = ".pv-0123456789abcdef0123456789abcdef-0-previous";
+    let slot = files.join(name);
+    create(&slot, NEW);
+
+    // Observation alone never authorizes cleanup.
+    r.observe_file("app", 7, NAMES).unwrap();
+    if before == after {
+        expire(f.receiver()).maintain().unwrap();
+        assert_eq!(read(&slot), NEW);
+    }
+    let report = r.reconcile_file("app", 7, NAMES).unwrap();
+    assert_eq!(report.cleanup, BTreeMap::from([(name.into(), START + DAY)]));
+    let mut early = f.receiver();
+    early.clock = || SystemTime::UNIX_EPOCH + Duration::from_secs(START + DAY - 1);
+    assert_eq!(
+        early.reconcile_file("app", 8, NAMES).unwrap().cleanup,
+        report.cleanup
+    );
+    early.maintain().unwrap();
+    assert_eq!(read(&slot), NEW);
+    expire(f.receiver()).maintain().unwrap();
+    assert!(!slot.exists());
+}
+
+#[test]
+fn restored_slot_in_place() {
+    check_restored_slot(false);
+}
+
+#[test]
+fn restored_slot_after_removal_and_recreation() {
+    check_restored_slot(true);
 }

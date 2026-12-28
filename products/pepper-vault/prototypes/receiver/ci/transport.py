@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 
-from ssh_client import Client, encode, registration
+from ssh_client import Client, command, encode, registration
 
 MARKER = "PV_SYNTHETIC_" + uuid.uuid4().hex
 
@@ -178,6 +178,26 @@ class Pipes(Client):
         )
 
 
+def pipe_binding_checks(root, client):
+    # Bypass the client-side ID check while keeping a valid registration digest.
+    with client.launch(command("plan", client.target)) as proc:
+        out, err = proc.communicate(encode(dict(preview(), target_id="other")), timeout=15)
+        assert proc.returncode == 0 and out == encode({"error": "NotFound"}) and not err
+
+    # Both peers agree on the new config, but the journal still binds the old path.
+    config = root / "target.json"
+    original = config.read_bytes()
+    changed = dict(client.target, path=client.target["path"] + ".new")
+    try:
+        config.write_bytes(encode(changed))
+        with client.launch(command("apply", changed)) as proc:
+            out, err = proc.communicate(timeout=15)
+            assert proc.returncode != 0 and not out and not err
+    finally:
+        config.write_bytes(original)
+    print("PASS server target ID and journal path binding")
+
+
 def local(binary):
     with tempfile.TemporaryDirectory(dir=binary.parent) as temp:
         root = Path(temp).resolve()
@@ -197,6 +217,7 @@ def local(binary):
             (directory / "target.json").write_bytes(target)
             (directory / "known_hosts").write_text("pv-test synthetic\n")
             clients.append(Pipes(directory, None, number))
+        pipe_binding_checks(root, clients[0])
         registration_checks(clients[0])
         cuts(root, live, clients[0], lambda pid: None)
         competing(live, clients, lambda: None)

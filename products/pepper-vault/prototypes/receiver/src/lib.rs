@@ -40,6 +40,12 @@
 //! Owner reconciliation also adopts a verified replacement directory and
 //! discards an edited backup in its reserved slot. Inspect these along with
 //! the live file and remove copies from any retired directories separately.
+//! MoveAsideAndRetry identifies an entry to move into private storage before
+//! observing again. Move the entry itself, never follow a symlink.
+//! Each owner reconciliation scans for old epoch slots, including after
+//! in-place restores. It authorizes cleanup one day after first adoption
+//! of each unchanged slot. ReconciledFile lists their names and deadlines.
+//! Maintenance refuses to unlink a changed or replaced entry.
 //!
 //! Run receiver-maintain with the absolute journal directory at boot before
 //! serving requests and on a persistent service-manager timer as the same UID.
@@ -78,7 +84,7 @@ mod managed;
 #[cfg(target_os = "linux")]
 pub mod transport;
 #[cfg(target_os = "linux")]
-pub use managed::{FileObservation, FileRegistration};
+pub use managed::{FileObservation, FileRegistration, ReconciledFile};
 #[cfg(test)]
 mod tests;
 
@@ -95,6 +101,16 @@ const PLAN_SECONDS: u64 = 300;
 const PLAN_LIMIT: usize = 16;
 const HISTORY: usize = 64;
 
+// A child spawned on another thread can inherit the open file description
+// until exec. Closing our descriptor alone would leave its flock held.
+struct TargetGuard(File);
+
+impl Drop for TargetGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -102,6 +118,9 @@ pub enum Error {
     Invalid,
     InvalidValue(String),
     OrphanedFiles,
+    /// Stop writers, move this entry (never its referent) to private
+    /// storage outside the service directory, then observe and retry.
+    MoveAsideAndRetry(PathBuf),
     MissingJournal,
     Unavailable,
     NotFound,
@@ -505,11 +524,11 @@ impl Receiver {
 
     // Lock files use the first registered alias, shared by all aliases of
     // this path. Never wait for a file worker while holding the journal lock.
-    fn guard(&self, alias: &str) -> Result<File> {
+    fn guard(&self, alias: &str) -> Result<TargetGuard> {
         self.guard_for(alias, self.effect_limit)
     }
 
-    fn guard_for(&self, alias: &str, limit: Duration) -> Result<File> {
+    fn guard_for(&self, alias: &str, limit: Duration) -> Result<TargetGuard> {
         let (_, state) = self.open()?;
         let path = state.aliases.get(alias).ok_or(Error::NotFound)?;
         let key = state
@@ -527,7 +546,7 @@ impl Receiver {
         let start = Instant::now();
         loop {
             match lock.try_lock() {
-                Ok(()) => return Ok(lock),
+                Ok(()) => return Ok(TargetGuard(lock)),
                 Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < limit => {
                     std::thread::sleep(Duration::from_millis(2))
                 }
