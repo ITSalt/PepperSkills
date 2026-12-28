@@ -164,3 +164,18 @@ class Lifetime(TestCase):
             print("failed reopen" if failed else "close", before, after, flush=True)
             self.assertGreater(before[1], 0)
             self.assertEqual(after, [0, 0])
+
+    def test_memory_counts_across_read_boundary(self):
+        from memory_trial import count_region
+        markers = {"raw": bytes(range(32)), "short": b"control"}
+        data = b"x" * ((1 << 20) - 20) + markers["short"] + markers["raw"]
+        counts = dict.fromkeys(markers, 0)
+        count_region(BytesIO(data), 0, len(data), markers, counts)
+        self.assertEqual(counts, {"raw": 1, "short": 1})
+        with self.assertRaisesRegex(RuntimeError, "incomplete"):
+            count_region(BytesIO(data), 0, len(data) + 1, markers, counts)
+
+    def test_missing_memory_control_fails(self):
+        from memory_trial import count_mappings
+        with self.assertRaisesRegex(RuntimeError, "missing positive control"):
+            count_mappings(BytesIO(b"absent"), ["0-6 rw-p 0 00:00 0"], {"control": b"marker"})

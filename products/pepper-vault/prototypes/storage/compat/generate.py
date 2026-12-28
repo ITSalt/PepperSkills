@@ -13,9 +13,15 @@ MIB = 1 << 20
 AES = bytes.fromhex("31c1f2e6bf714350be5805216afc5aff")
 ARGON = bytes.fromhex("9e298b1956db4773b23dfc3ec6f0a1e6")
 KEY = sha256(b"fixture-key-component").digest()
-KEYFILE = (f'<KeyFile><Meta><Version>2.0</Version></Meta><Key><Data '
-           f'Hash="{sha256(KEY).hexdigest()[:8].upper()}">{KEY.hex().upper()}'
-           '</Data></Key></KeyFile>').encode()
+
+
+def key_file(component):
+    return (f'<KeyFile><Meta><Version>2.0</Version></Meta><Key><Data '
+            f'Hash="{sha256(component).hexdigest()[:8].upper()}">{component.hex().upper()}'
+            '</Data></Key></KeyFile>').encode()
+
+
+KEYFILE = key_file(KEY)
 BASE_LOSSES = ("uuid", "protection", "unicode", "newlines", "history", "attachment",
                "metadata", "tags", "recycle", "deleted", "history-attachment",
                "unknown-entry", "unknown-meta", "order", "icon")
@@ -71,7 +77,8 @@ def variants(**items):
     ) + b'\0'
 
 
-def payload(case, minor, stream_key):
+def payload(case, minor, stream_key, *, notes="marker-group-notes",
+            password="marker-password", history_title="marker-title-old"):
     def uid(name):
         return b64(sha256(name.encode()).digest()[:16])
 
@@ -145,7 +152,7 @@ def payload(case, minor, stream_key):
     group = node(root, "Group")
     node(group, "UUID", uid("root"))
     node(group, "Name", "marker-root")
-    node(group, "Notes", "marker-group-notes")
+    node(group, "Notes", notes)
     node(group, "IconID", "48")
     node(group, "CustomIconUUID", uid("group-icon"))
     node(group, "IsExpanded", "True")
@@ -199,7 +206,7 @@ def payload(case, minor, stream_key):
         string(entry, "EmptyPlain", "")
     if case == "missing-value":
         node(node(entry, "String"), "Key", "AbsentValue")
-    string(entry, "Password", "marker-password", case != "protection")
+    string(entry, "Password", password, case != "protection")
     string(entry, "URL", "urn:marker:url")
     string(entry, "Notes", "marker-notes" + ("" if case == "unicode" else " 雪🫑e\u0301"))
     string(entry, "Multiline", "marker-first" + ("" if case == "newlines" else "\r\n") +
@@ -249,7 +256,7 @@ def payload(case, minor, stream_key):
         if minor:
             node(prior, "QualityCheck", "True")
             node(prior, "PreviousParentGroup", uid("trash"))
-        string(prior, "Title", "marker-title-" + label)
+        string(prior, "Title", history_title if label == "old" else "marker-title-" + label)
         string(prior, "Password", "marker-" + label, True)
         if label == "old" and case != "history-attachment":
             attach(prior, "marker-archived.bin")
@@ -309,7 +316,7 @@ def payload(case, minor, stream_key):
     return field(1, pack("<I", 3)) + field(2, stream_key), binaries, xml
 
 
-def create(case, password):
+def create(case, password, *, key_component=KEY, markers=None):
     minor = 2 if case == "future-version" else int(case != "v40")
     salt, seed, iv, stream = urandom(32), urandom(32), urandom(16), urandom(64)
     options = dict(M=64*MIB, I=3, P=4)
@@ -328,7 +335,7 @@ def create(case, password):
     if case == "public":
         header += field(12, variants(marker=b"synthetic-public"))
     end = field(0, b'' if case == "empty" else b'\r\n\r\n')
-    prefix, binaries, xml = payload(case, minor, stream)
+    prefix, binaries, xml = payload(case, minor, stream, **(markers or {}))
     if case == "inner-extension":
         prefix += field(42, b"marker-inner")
     if case == "attribute":
@@ -353,7 +360,7 @@ def create(case, password):
     raw = b"".join([prefix, pack("<BI", 3, length), last, bytes(length-len(last)), trailer])
     if compressed:
         raw = gzip.compress(raw, compresslevel=1)
-    component = sha256(password).digest() + (KEY if case == "keyfile" else b'')
+    component = sha256(password).digest() + (key_component if case == "keyfile" else b'')
     transformed = derive(sha256(component).digest(), salt, options["M"], options["I"], options["P"])
     encrypted = cipher(raw, sha256(seed + transformed).digest(), iv, encrypt=True)
     base = sha512(seed + transformed + b'\x01').digest()

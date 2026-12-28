@@ -5,9 +5,9 @@ Decision and scope
 ------------------
 
 Keep production use disabled. See adapter-report.txt for the revised
-recommendation, dependency risks and fallback. Only deterministic
-synthetic trials were run. No timed fuzz campaigns were performed on any
-candidate. Crash and corruption coverage is incomplete.
+recommendation, dependency risks and fallback. Only synthetic trials were run.
+No fuzzing was performed. The recommendation remains withdrawn pending
+fuzzing results. Crash and corruption coverage is incomplete.
 
 Use worker.trial(data, password, keyfile) for one bounded OpenVireo open
 and trial serialization. The parent sends two little-endian u32-sized
@@ -78,17 +78,57 @@ The 256 MiB expanded input passes, but reserialization exceeds the expanded
 budget. The one-unit excess cases fail before derive for file and KDF
 settings and before invoking the native codec for inflated data.
 
-Lifetime.test_synthetic_references observes two specific CPython objects
-in the synthetic keyfile case, the first derived key and the live decoded
-password field. After collection it subtracts the observer list, iteration
-variable and getrefcount argument. Extra references measured on CPython 3.12
+Process memory after close
+--------------------------
 
-event                 key   field
-open                    0       1
-close                   0       0
-open again              0       1
-failed reopen           0       0
+On Linux with parent access to child procfs memory, run from storage
 
-The observer itself keeps both objects alive. These counts cannot establish
-erasure of their contents, independent copies, native allocations or freed
-pages. The caller still owns its inputs. The worker exits after each trial.
+    cargo build --locked --release --features memory-trial
+    export KDBX_PROBE="$PWD/target/release/pepper-vault-storage"
+    cd compat
+    python3 -B -m unittest -v test_memory
+
+The stream check covers chunk boundaries, short reads and a missing
+control. The live observation runs separately because procfs access
+varies by host and the codec needs an instrumented build.
+
+The parent generates a fresh KDBX 4.1 fixture with a protected password,
+group notes, an old history title, a master password and a v2 XML key
+file. It records the raw 32-byte Argon2id output during generation. Each
+child starts a new executable and receives only the usual stdin frame
+of master password, key file and encrypted database. The search values
+stay in the parent. A separate random environment value serves as the
+positive control. A missing control or incomplete read fails the trial.
+
+The adapter pauses inside worker._evaluate after OpenVireo open and trial
+serialization. It pauses again after close, return from _evaluate and
+gc.collect(), so the caller's input locals have also gone out of scope.
+The native open command runs separately on the same frame. It pauses
+after ov_kdbx::read and again after the model, composite key and request
+have dropped, just before returning the empty reply. The feature adds
+checkpoints only. Normal codec children exit too early to sample this way.
+
+The parent counts exact contiguous byte matches in each readable mapping
+except kernel vvar pages, including stacks, native heaps and freed blocks
+that remain mapped. Three runs with fresh markers gave these same counts
+on this host. Counts can change with allocation patterns and build options.
+
+value                       adapter           codec
+                          open  closed     open  dropped
+protected password           3       3        1        0
+group notes                  9       9        1        0
+old history title           10      10        2        1
+master password              2       1        2        1
+raw Argon2id output          0       0        1        1
+complete XML key file        2       1        2        1
+decoded key file bytes       0       0        1        0
+positive control             2       2        1        1
+
+The reference-count test checks object ownership on close and failed
+reopen. It misses separate copies and bytes left in released allocations.
+Here all three adapter plaintext counts survived close. Even the raw
+derived key remained visible in the codec after drop. Zero means no exact
+match at that checkpoint. This cannot detect fragments, other encodings,
+registers or copies outside the sampled mappings. Only process exit
+releases the entire address space. Keep one worker per trial and let each
+codec exit. Neither close nor process exit promises physical erasure.
