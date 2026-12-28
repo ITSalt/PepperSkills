@@ -24,6 +24,7 @@ PLACES = {"/Library": 1, "/Library/LaunchDaemons": 9, "/Library/LaunchAgents": 9
           "/private/var/db/dslocal/nodes/Default/groups": 1,
           "/usr/local/bin": 1, str(Path("/") / "Users"): 1}
 VOLUME = "/System/Volumes/Data"
+UNUSED = 64123
 NAMES = ("*pvboundary*", "*pv-boundary*")
 
 
@@ -105,9 +106,11 @@ def main():
         return 0 if found else 1
     found = differences(json.loads(options.file.read_text(encoding="utf-8")), take(host))
     found += traces(host, options.numbers)
-    for number in options.numbers:
-        if host.loaded(f"user/{number}"):
-            print(f"Note: launchd still answers for the domain user/{number}", file=sys.stderr)
+    # Not a difference by itself. The answer for a number that nobody ever used tells more.
+    for number in (*options.numbers, UNUSED):
+        answer = host.run("/bin/launchctl", "print", f"user/{number}", check=False)
+        print(f"Note: launchd on the domain user/{number}: code {answer.returncode}, "
+              f"{len(answer.stdout.splitlines())} lines", file=sys.stderr)
     print("\n".join(found) or "Before and after are the same: users, groups, services, files")
     return 1 if found else 0
 
