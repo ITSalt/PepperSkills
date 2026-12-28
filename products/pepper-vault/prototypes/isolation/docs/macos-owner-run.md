@@ -16,6 +16,7 @@ without administrator rights, and nobody can log in to them.
 | Service | `/Library/LaunchDaemons/local.pv-boundary.service.plist` |
 | Everything else | `/Library/PvBoundaryStand` |
 | Created by macOS for the accounts | Their directories in `/private/var/folders` |
+| Written by commands of the agent | Its own files in `/tmp`, `/var/tmp` and the shared user directory. `remove` deletes them. The snapshot names files of the agent in any other place |
 
 Nothing is installed if any of these names is already in use. The stand never touches
 the clipboard of a personal Mac, the login keychain or files outside these places.
@@ -44,7 +45,8 @@ This builds the programs, installs the unprotected and the protected stand in tu
 measures both and removes each. `sudo` asks for your password. macOS may also ask whether
 Terminal may administer the computer. The access probe opens a small test window.
 
-Terminal tells you what to do in the window `Pepper Vault boundary stand`. A request
+Several windows open and close by themselves. Do not touch them until Terminal asks you to.
+It then tells you what to do in the window `Pepper Vault boundary stand`. A request
 expires after two minutes.
 
 1. Press Allow.

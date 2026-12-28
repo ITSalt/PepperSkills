@@ -21,6 +21,8 @@ class FakeHost(stand.Host):
     def __init__(self, base):
         self.root, self.daemons = base / "PvBoundaryStand", base / "LaunchDaemons"
         self.folders = base / "folders"
+        self.shared = (base / "tmp", base / "missing")
+        self.shared[0].mkdir()
         self.daemons.mkdir()
         (self.folders / "zz").mkdir(parents=True)
         self.records = {kind: {name: {"GeneratedUID": f"SYSTEM-{name}", number: value}
@@ -31,7 +33,7 @@ class FakeHost(stand.Host):
         self.jobs, self.running, self.killed = set(), {900: OWNER}, []
         self.owners, self.calls, self.fail_at = {}, 0, None
         self.extra_groups, self.password_works = set(), False
-        self.pause, self.exit_code, self.restarts = 0, None, []
+        self.pause, self.exit_code, self.restarts, self.late = 0, None, [], []
 
     def step(self):
         """Every change of the system counts, so that a test can fail each one in turn."""
@@ -80,7 +82,10 @@ class FakeHost(stand.Host):
         return self.password_works
 
     def processes(self, uid):
-        return [pid for pid, owner in self.running.items() if owner == uid]
+        found = [pid for pid, owner in self.running.items() if owner == uid]
+        if not found and self.late:
+            self.running[self.late.pop()] = uid  # Seen only by the next look.
+        return found
 
     def loaded(self, target):
         return target in self.jobs
@@ -247,9 +252,9 @@ class RemovalTests(StandCase):
     def test_a_restarted_helper_ends_too(self):
         self.install()
         self.host.running[901] = self.accounts()[stand.AGENT_USER]["number"]
-        self.host.restarts = [903, 902]
+        self.host.restarts, self.host.late = [903, 902], [904]
         self.assertEqual(self.remove(), [])
-        self.assertEqual(self.host.killed, [901, 902, 903])
+        self.assertEqual(sorted(self.host.killed), [901, 902, 903, 904])
         self.assert_clean()
 
     def test_a_wrong_journal_does_not_end_processes_of_the_owner(self):
@@ -317,13 +322,30 @@ class RemovalTests(StandCase):
         number = self.accounts()[stand.AGENT_USER]["number"]
         (self.host.root / "agent/cache/deep").mkdir(parents=True)
         (self.host.root / "agent/cache/deep/file").write_bytes(b"x")
-        for name, uid in (("agent", number), ("somebody", OWNER)):
-            path = self.host.folders / "zz" / name
-            path.mkdir()
-            self.host.owners[path] = uid
+        places = self.host.folders / "zz", self.host.shared[0]
+        for place in places:
+            for name, uid in (("agent", number), ("somebody", OWNER)):
+                (place / name).mkdir()
+                (place / name / "file").write_bytes(b"x")
+                self.host.owners[place / name] = uid
+        link = places[1] / "link"
+        link.symlink_to(places[1] / "somebody")
+        self.host.owners[link] = number
         self.assertEqual(self.remove(), [])
-        self.assertEqual([path.name for path in (self.host.folders / "zz").iterdir()],
-                         ["somebody"])
+        for place in places:
+            self.assertEqual([path.name for path in place.iterdir()], ["somebody"])
+            self.assertTrue((place / "somebody/file").exists())
+
+    def test_files_of_others_in_a_shared_directory_of_the_agent(self):
+        self.install()
+        path = self.host.shared[0] / "agent"
+        path.mkdir()
+        self.host.owners[path] = self.accounts()[stand.AGENT_USER]["number"]
+        (path / "letter.txt").write_bytes(b"of a person")
+        self.host.owners[path / "letter.txt"] = OWNER
+        self.assertTrue(any("another account" in text for text in self.remove()))
+        self.assertTrue((path / "letter.txt").exists())
+        self.assertIn(stand.AGENT_USER, self.host.records["Users"])
 
     def test_one_failure_does_not_stop_the_others(self):
         self.install()

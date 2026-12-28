@@ -406,6 +406,8 @@ class Measurement:
     # Everything
 
     def measure(self):
+        if not self.robot:
+            print("Do not touch the windows of the stand until you are asked to.", flush=True)
         for scene in SCENES:
             print(f"== Boundary stand: {scene}", flush=True)
             with self.installed(scene):

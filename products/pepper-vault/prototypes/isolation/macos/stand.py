@@ -48,6 +48,7 @@ class Host:
     root = Path("/Library/PvBoundaryStand")
     daemons = Path("/Library/LaunchDaemons")
     folders = Path("/private/var/folders")
+    shared = (Path("/private/tmp"), Path("/private/var/tmp"), Path("/") / "Users" / "Shared")
     pause = 0.1
 
     def run(self, *command, timeout=60, check=True):
@@ -445,10 +446,24 @@ class Stand:
         self.daemon.unlink()
 
     def remove_folders(self, uid):
-        """The per-user directories of macOS: /var/folders/XX/YYYY."""
-        for path in self.host.folders.glob("*/*"):
-            if not path.is_symlink() and self.host.owner(path) == uid:
-                shutil.rmtree(path)
+        """The per-user directories of macOS, /var/folders/XX/YYYY, and shared directories.
+
+        Only root and the account itself can move its entries there, and it has no process left.
+        """
+        found = list(self.host.folders.glob("*/*"))
+        for place in self.host.shared:
+            if place.is_dir():
+                found += place.iterdir()
+        for path in found:
+            if self.host.owner(path) != uid:
+                continue
+            if path.is_symlink() or not path.is_dir():
+                path.unlink()
+                continue
+            foreign = self.foreign(path, uid)
+            if foreign:
+                raise Failure(f"files of another account stay: {foreign}")
+            shutil.rmtree(path)
 
     def remove_directory(self, name):
         path, uid = self.root / name, self.journal["directories"][name]
