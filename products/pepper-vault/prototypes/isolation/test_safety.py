@@ -39,7 +39,7 @@ class FakeWindows:
         self.calls.append(name)
         if self.broken(name, len(self.calls) - 1):
             self.error = 5
-            return 0
+            return arguments[0] if name == "GlobalFree" else 0  # Freeing succeeds with zero.
         return getattr(self, name)(*arguments)
 
     def set_error(self, code):
@@ -158,7 +158,8 @@ class WindowsClipboardTests(unittest.TestCase):
         return names
 
     def test_no_failure_touches_an_occupied_clipboard(self):
-        failures = [lambda name, index, broken=broken: name == broken for broken in self.names()]
+        names = self.names() | {"GlobalFree"}
+        failures = [lambda name, index, broken=broken: name == broken for broken in names]
         failures += [lambda name, index, broken=broken: index == broken for broken in range(20)]
         for broken in [lambda name, index: False, *failures]:
             with self.windows(self.COPY) as (system, module):
@@ -183,18 +184,51 @@ class WindowsClipboardTests(unittest.TestCase):
                     module.clipboard_clear("token")
                 self.assertEqual(system.content, self.COPY)
 
-    def test_every_failure_that_leaves_the_marker_is_reported(self):
-        # Unlocking and freeing change nothing about the content.
-        for name in self.names() - {"GlobalUnlock", "GlobalFree"}:
+    def fail_each_call(self, prepare, act):
+        """Let each call of an operation fail in turn. Return the names of the failed calls."""
+        failed = []
+        for turn in range(100):
             with self.windows() as (system, module):
-                module.clipboard_put("marker", "token", False)
-                system.broken = lambda called, index, name=name: called == name
-                used = len(system.calls)
+                prepare(module)
+                start = len(system.calls)
+                system.broken = lambda name, index, turn=turn, start=start: index == start + turn
+                before = dict(system.content), system.number
+                error = None
                 try:
-                    module.clipboard_clear("token")
-                except OSError:
-                    continue
-                self.assertNotIn(name, system.calls[used:])
+                    act(module)
+                except (OSError, common.Unavailable) as raised:
+                    error = raised
+                calls = system.calls[start:]
+                if turn >= len(calls):
+                    return failed
+                failed.append(calls[turn])
+                if calls[turn] == "OpenClipboard":
+                    continue  # Asked again until it answers. Only an open clipboard is touched.
+                with self.subTest(turn=turn, call=calls[turn]):
+                    self.assertIsNotNone(error)
+                    self.assertFalse({"EmptyClipboard", "SetClipboardData"}
+                                     & set(calls[turn + 1:]))
+                    if not {"EmptyClipboard", "SetClipboardData"} & set(calls[:turn]):
+                        self.assertEqual((system.content, system.number), before)
+        self.fail("The operation never ends")
+
+    def test_each_failed_call_ends_the_operation(self):  # F-5
+        def put(module):
+            module.clipboard_put("marker", "token", False)
+
+        def clear(module):
+            module.clipboard_clear("token")
+        failed = self.fail_each_call(lambda module: None, put)
+        failed += self.fail_each_call(put, clear)
+        self.assertEqual(set(failed), self.names())
+
+    def test_failure_to_free_memory_after_another_failure(self):  # F-5
+        for name in ("GlobalLock", "GlobalUnlock", "SetClipboardData"):
+            with self.windows() as (system, module):
+                system.broken = lambda called, index, name=name: called in (name, "GlobalFree")
+                with self.assertRaises(OSError):
+                    module.clipboard_put("marker", "token", False)
+                self.assertEqual(system.calls[-2:], ["GlobalFree", "CloseClipboard"])
                 self.assertEqual(system.content, {})
 
     def test_missing_sequence_number_is_not_a_number(self):

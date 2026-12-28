@@ -234,6 +234,13 @@ class ClipboardBusy(OSError):
     """Another program holds the clipboard open. The system reports it as access denied."""
 
 
+def unlock(memory):
+    """Unlock global memory. Zero is the normal answer and also the sign of a failure."""
+    ctypes.set_last_error(0)
+    if not kernel32.GlobalUnlock(memory) and ctypes.get_last_error():
+        raise failure()
+
+
 class Clipboard:
     """The primitives behind access.clipboard."""
 
@@ -295,11 +302,13 @@ class Clipboard:
             if not address:
                 raise failure()
             ctypes.memmove(address, data, len(data))
-            kernel32.GlobalUnlock(memory)
+            unlock(memory)
             if not user32.SetClipboardData(self.kinds[kind], memory):
                 raise failure()
         except OSError:
-            kernel32.GlobalFree(memory)  # On success the system owns the memory.
+            # On success the system owns the memory. A failure to free it changes nothing: the
+            # operation ends here either way.
+            kernel32.GlobalFree(memory)
             raise
 
     def load(self, kind):
@@ -317,7 +326,7 @@ class Clipboard:
                 raise failure()
             data = ctypes.string_at(address, size)
         finally:
-            kernel32.GlobalUnlock(memory)
+            unlock(memory)
         # The allocation may be larger than the data that was stored.
         return data if kind == "text" else data.rstrip(b"\0")
 
