@@ -822,17 +822,19 @@ class CleanupFailureTests(StandCase):
                     path.rmdir() if path.is_dir() else path.unlink()
 
     def test_exit_code(self):
-        script = ("import os, sys\n"
+        script = ("import os, tempfile\n"
                   "from access import owned, stand\n"
                   "module, name = (owned.native, 'remove_object') if owned.native else "
                   "(os, 'unlink')\n"
                   "real, calls = getattr(module, name), []\n"
                   "def remove(*arguments, **options):\n"
-                  "    calls.append(1)\n"
+                  "    if options or owned.native:\n"  # Not a call of the tempfile module.
+                  "        calls.append(1)\n"
                   "    if len(calls) == 1:\n"  # The label goes first.
                   "        raise PermissionError(13, 'synthetic')\n"
                   "    return real(*arguments, **options)\n"
                   "setattr(module, name, remove)\n"
+                  "tempfile.gettempdir()\n"  # Creates and deletes a file of its own.
                   "stand.main()\n")
         with subprocess.Popen([sys.executable, "-B", "-c", script, str(self.root)], cwd=STREAM,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,

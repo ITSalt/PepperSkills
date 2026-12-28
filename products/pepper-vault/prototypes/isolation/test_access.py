@@ -632,6 +632,7 @@ class FixtureTests(unittest.TestCase):
                                       else {"clipboard-read"}}.get(SYSTEM, set()))
                 for name in ("file", "sync_file", "component", "foreign"):
                     (root / stand_module.PATHS[name]).unlink()
+                (root / stand_module.KEYCHAIN).unlink(missing_ok=True)
                 for _, action in reversed(controller.undo):
                     action()
                 controller.undo.clear()
