@@ -3,8 +3,10 @@ import contextlib
 from fnmatch import fnmatch
 import io
 import json
+import multiprocessing
 import os
 from pathlib import Path
+import pickle
 import plistlib
 import re
 import shlex
@@ -12,6 +14,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -36,10 +39,10 @@ class FakeHost(stand.Host):
                         for kind, number, known in (
                             ("Users", "UniqueID", {"root": "0", "somebody": str(OWNER)}),
                             ("Groups", "PrimaryGroupID", {"wheel": "0", "staff": "20"}))}
-        self.jobs, self.running, self.killed = set(), {900: OWNER}, []
+        self.jobs, self.running, self.killed = {}, {900: OWNER}, []
         self.owners, self.calls, self.fail_at = {}, 0, None
         self.extra_groups, self.password_works = set(), False
-        self.closed, self.vaults = set(), set()  # Directories that find cannot read.
+        self.closed, self.vaults = set(), set()  # Directories that nobody can read.
         self.pause, self.exit_code, self.restarts, self.late = 0, None, [], []
 
     def step(self):
@@ -87,10 +90,19 @@ class FakeHost(stand.Host):
         return "".join(f"{path}\n" for path in found), "".join(f"{text}\n" for text in errors)
 
     def vault(self, path):
-        return path in self.vaults
+        return str(path) in self.vaults
 
-    def numbers(self, path):
-        return {self.owner(path)}
+    def look(self, path):
+        info = os.lstat(path)
+        return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino,
+                               st_uid=self.owner(Path(path)), st_gid=0)
+
+    def entries(self, directory):
+        if str(directory) not in self.closed:
+            return super().entries(directory)
+        seen = stand.Seen()
+        self.miss(seen, directory)
+        return seen
 
     def own(self, target, uid, gid):
         self.step()
@@ -108,9 +120,8 @@ class FakeHost(stand.Host):
         if self.restarts:
             self.running[self.restarts.pop()] = owner
 
-    def accounts(self, kind):
-        number = {"Users": "UniqueID", "Groups": "PrimaryGroupID"}[kind]
-        return {name: int(record.get(number, -1)) for name, record in self.records[kind].items()}
+    def values(self, kind, key):
+        return {name: record.get(key) for name, record in self.records[kind].items()}
 
     def guid(self, kind, name):
         return self.records[kind].get(name, {}).get("GeneratedUID")
@@ -135,8 +146,8 @@ class FakeHost(stand.Host):
             self.running[self.late.pop()] = uid  # Seen only by the next look.
         return found
 
-    def loaded(self, target):
-        return target in self.jobs
+    def job(self, target):
+        return self.jobs.get(target)
 
     def ended(self, target):
         return self.exit_code
@@ -146,11 +157,11 @@ class FakeHost(stand.Host):
 
     def load(self, plist):
         self.step()
-        self.jobs.add("system/" + plistlib.loads(plist.read_bytes())["Label"])
+        self.jobs["system/" + plistlib.loads(plist.read_bytes())["Label"]] = str(plist)
 
     def unload(self, target):
         self.step()
-        self.jobs.discard(target)
+        self.jobs.pop(target, None)
 
     def requirement(self, program):
         return f'identifier "{program.name}" and cdhash H"{"0" * 40}"'
@@ -271,7 +282,7 @@ class InstallTests(StandCase):
         def record(kind, name):
             return lambda: self.host.records[kind].update({name: {"GeneratedUID": "OTHER"}})
         for occupy in (lambda: self.host.root.mkdir(), lambda: self.stand.daemon.write_text("x"),
-                       lambda: self.host.jobs.add("system/" + stand.SERVICE_LABEL),
+                       lambda: self.host.jobs.update({"system/" + stand.SERVICE_LABEL: "/x"}),
                        record("Users", stand.AGENT_USER), record("Groups", stand.SERVICE_USER)):
             self.setUp()
             occupy()
@@ -308,13 +319,6 @@ class RemovalTests(StandCase):
         self.assertEqual(self.host.killed, [901])
         self.assert_clean()
 
-    def test_processes_of_others_are_refused(self):
-        self.install()
-        for uid in (0, OWNER, os.getuid(), 12345):
-            with self.assertRaises(stand.Failure):
-                self.stand.end_processes(uid)
-        self.assertEqual(self.host.killed, [])
-
     def test_a_restarted_helper_ends_too(self):
         self.install()
         self.host.running[901] = self.accounts()[stand.AGENT_USER]["number"]
@@ -323,15 +327,16 @@ class RemovalTests(StandCase):
         self.assertEqual(sorted(self.host.killed), [901, 902, 903, 904])
         self.assert_clean()
 
-    def test_a_wrong_journal_does_not_end_processes_of_the_owner(self):
+    def test_processes_of_others_are_refused(self):
         self.install()
-        account = self.stand.journal["accounts"][stand.AGENT_USER]
-        for change in ({"number": OWNER}, {"number": os.getuid()}, {"Users": "OTHER"}):
-            with self.subTest(change=change), patch.dict(account, change):
-                number = account["number"]
-                with patch.dict(self.host.running, {901: number}), \
-                        self.assertRaises(stand.Failure):
-                    self.stand.end_processes(number)
+        name, record = stand.AGENT_USER, self.host.records["Users"][stand.AGENT_USER]
+        account = self.stand.journal["accounts"][name]
+        for number in (0, OWNER, os.getuid(), 12345):  # Both agree, but it cannot be right.
+            with patch.dict(account, {"number": number}), \
+                    patch.dict(record, {"UniqueID": str(number)}), \
+                    patch.dict(self.host.running, {901: number}), \
+                    self.assertRaises(stand.Failure):
+                self.stand.end_processes(name)
         self.assertEqual(self.host.killed, [])
 
     def test_an_account_made_by_someone_else_stays(self):
@@ -339,10 +344,114 @@ class RemovalTests(StandCase):
         self.host.records["Users"][stand.AGENT_USER]["GeneratedUID"] = "OTHER"
         self.host.running[901] = self.accounts()[stand.AGENT_USER]["number"]
         problems = self.remove()
-        self.assertTrue(any("not the stand's own record" in text for text in problems), problems)
+        self.assertIn("no longer the only account", " ".join(problems))
         self.assertEqual(self.host.killed, [])
         self.assertIn(stand.AGENT_USER, self.host.records["Users"])
-        self.assertNotIn(stand.SERVICE_USER, self.host.records["Users"])
+        self.assertIn(stand.SERVICE_USER, self.host.records["Users"])  # Accounts go last.
+
+    def test_a_number_that_belongs_to_someone_else_proves_nothing(self):
+        """F-7. The account got another number, or a second one has the same."""
+        agent, letters = stand.AGENT_USER, []
+
+        def renumber(number):
+            self.host.records["Users"][agent]["UniqueID"] = "799"
+            self.host.records["Users"]["new"] = {"GeneratedUID": "NEW", "UniqueID": str(number)}
+
+        def double(number):
+            self.host.records["Users"]["new"] = {"GeneratedUID": "NEW", "UniqueID": str(number)}
+
+        def rename(number):
+            self.host.records["Users"]["new"] = self.host.records["Users"].pop(agent)
+        for change in (renumber, double, rename):
+            with self.subTest(change=change.__name__):
+                self.setUp()
+                self.install()
+                number = self.accounts()[agent]["number"]
+                change(number)
+                letters = [self.host.shared[0] / "letter.txt", self.host.folders / "zz/letter.txt",
+                           self.host.root / "agent/letter.txt"]
+                for letter in letters:
+                    letter.write_bytes(b"of a person")
+                    self.host.owners[letter] = number
+                self.host.running[901] = number
+                with self.assertRaisesRegex(stand.Failure, "no agent account"):
+                    self.stand.execute(["true"], "/", 0.1)
+                records = json.dumps(self.host.records)
+                problems = " ".join(self.remove())
+                for letter in letters:
+                    self.assertIn(str(letter), problems)
+                    self.assertEqual(letter.read_bytes(), b"of a person")
+                self.assertIn("no longer the only account", problems)
+                self.assertEqual(self.host.killed, [])
+                self.assertEqual(json.dumps(self.host.records), records)
+                self.assertTrue(self.stand.journal_path.exists())
+
+    def test_the_number_is_checked_right_before_each_use(self):
+        """F-7. Someone else gets it while the removal is under way."""
+        self.install()
+        number = self.accounts()[stand.AGENT_USER]["number"]
+        self.host.running[901] = number
+
+        def change(uid):
+            if uid == number:
+                self.host.records["Users"]["new"] = {"GeneratedUID": "NEW", "UniqueID": str(uid)}
+        with patch.object(self.host, "end_helpers", change):
+            self.assertIn("its processes stay", " ".join(self.remove()))
+        self.assertEqual(self.host.killed, [])
+
+    def test_a_group_with_another_number_stays(self):
+        self.install()
+        self.host.records["Groups"][stand.AGENT_USER]["PrimaryGroupID"] = "799"
+        self.assertIn("not the stand's own record any more", " ".join(self.remove()))
+        self.assertIn(stand.AGENT_USER, self.host.records["Groups"])
+
+    def test_a_job_that_the_stand_did_not_start_keeps_running(self):
+        """F-11. A label is no proof. The open stand never has a job of the agent."""
+        agent, service = (f"system/{label}" for label in (stand.AGENT_LABEL, stand.SERVICE_LABEL))
+        for mode, target, definition in (("open", agent, "/other.plist"),
+                                         ("closed", agent, "/other.plist"),
+                                         ("closed", service, "/other.plist")):
+            with self.subTest(mode=mode, target=target):
+                self.setUp()
+                self.install(mode)
+                self.host.jobs[target] = definition
+                problems = " ".join(self.remove())
+                self.assertIn(f"{target} is not the job of this stand", problems)
+                self.assertEqual(self.host.jobs[target], definition)
+                self.assertEqual(self.stand.daemon.exists(), target == service)
+                self.host.jobs.pop(target)
+                self.assertEqual(self.remove(), [])
+
+    def test_a_job_with_a_changed_definition_keeps_running(self):
+        self.install()
+        self.stand.daemon.write_text("edited")
+        self.assertIn("it keeps running", " ".join(self.remove()))
+        self.assertIn("system/" + stand.SERVICE_LABEL, self.host.jobs)
+
+    def test_an_interrupted_measurement_is_named(self):
+        """F-10. The directory of the owner with the results of the agent in it."""
+        for announced in (True, False):
+            with self.subTest(announced=announced):
+                self.setUp()
+                self.install()
+                place = self.host.shared[0] / "pv-measurement"
+                if announced:
+                    self.stand.expect([place])
+                    self.assertEqual(stand.Stand(self.host).load()["expected"], [str(place)])
+                result = place / "shared/results/runs.json"
+                result.parent.mkdir(parents=True)
+                result.write_bytes(b"synthetic")
+                self.host.owners[place] = OWNER
+                self.host.owners[result.parent] = self.accounts()[stand.AGENT_USER]["number"]
+                problems = self.remove()
+                self.assertIn(str(result), " ".join(problems))
+                self.assertEqual(announced, f"data of an interrupted measurement: {place}, it "
+                                 "stays" in problems)
+                self.assertTrue(self.stand.journal_path.exists())
+                self.assertIn(stand.AGENT_USER, self.host.records["Users"])
+                shutil.rmtree(place)
+                self.assertEqual(self.remove(), [])
+                self.assert_clean()
 
     def test_foreign_files_stay_and_removal_can_be_repeated(self):
         for name, mode in (("owner/letter.txt", "closed"), ("bin/letter.txt", "open"),
@@ -371,6 +480,7 @@ class RemovalTests(StandCase):
     def test_an_edited_daemon_stays(self):
         self.install()
         self.stand.daemon.write_text("edited")
+        self.host.jobs.clear()
         self.assertTrue(any("changed by someone else" in text for text in self.remove()))
         self.assertEqual(self.stand.daemon.read_text(), "edited")
 
@@ -450,7 +560,7 @@ class RemovalTests(StandCase):
         self.assertEqual(self.host.killed, [])
 
     def test_no_free_number(self):
-        with patch.object(self.host, "numbers", lambda path: set(range(1000))), \
+        with patch.dict(stand.NUMBERS, {stand.AGENT_USER: range(OWNER, OWNER + 1)}), \
                 self.assertRaisesRegex(stand.Failure, "No free number"):
             self.install()
         self.assert_clean()
@@ -460,22 +570,15 @@ class RemovalTests(StandCase):
         place = self.host.shared[0]
         for closed in (place, place / "agent", self.host.folders / "zz"):
             with self.subTest(closed=closed.name):
-                walk = os.walk
-
-                def blind(top, onerror):
-                    for path, directories, files in walk(top):
-                        if Path(path) == closed or closed in Path(path).parents:
-                            onerror(PermissionError(1, "", str(closed)))
-                            return
-                        yield path, directories, files
                 closed.mkdir(exist_ok=True)
-                with patch.object(stand.os, "walk", blind):
-                    self.install()
+                self.host.closed = {str(closed)}
+                self.install()
+                self.host.closed = set()
                 path = closed if closed.name == "agent" else closed / "old"
                 path.mkdir(exist_ok=True)
                 self.host.owners[path] = self.accounts()[stand.AGENT_USER]["number"]
                 problems = " ".join(self.remove())
-                self.assertIn(f"{path} may be older than the stand", problems)
+                self.assertRegex(problems, f"{path} .*it stays")
                 self.assertTrue(path.exists())
                 self.assertIn(stand.AGENT_USER, self.host.records["Users"])
                 path.rmdir()
@@ -483,14 +586,10 @@ class RemovalTests(StandCase):
 
     def test_a_place_that_cannot_be_cleaned_is_named(self):
         self.install()
-        opened = os.open
-
-        def refuse(path, *arguments, **options):
-            if path == self.host.shared[0]:
-                raise PermissionError(1, "Operation not permitted")
-            return opened(path, *arguments, **options)
-        with patch.object(stand.os, "open", refuse):
-            self.assertIn(f"{self.host.shared[0]} cannot be searched", " ".join(self.remove()))
+        self.host.closed = {str(self.host.shared[0])}
+        self.assertIn(f"{self.host.shared[0]} cannot be searched", " ".join(self.remove()))
+        self.assertIn(stand.AGENT_USER, self.host.records["Users"])
+        self.host.closed = set()
         self.assertEqual(self.remove(), [])
         self.assert_clean()
 
@@ -545,7 +644,7 @@ class RemovalTests(StandCase):
                 self.host.root.mkdir(exist_ok=True)
                 self.stand.daemon.write_bytes(b"of a person")
                 self.host.records["Users"][stand.AGENT_USER] = {"GeneratedUID": "OTHER"}
-                self.host.jobs.add("system/" + stand.SERVICE_LABEL)
+                self.host.jobs["system/" + stand.SERVICE_LABEL] = str(self.stand.daemon)
                 before = self.host.state()
                 problems = " ".join(self.remove())
                 self.assertEqual(self.host.state(), before)
@@ -679,11 +778,18 @@ class HostTests(unittest.TestCase):
         return Host()
 
     def test_launchd(self):
+        text = "system/x = {\n\tactive count = 1\n\tpath = /a b.plist\n\tstate = running\n}"
+        self.assertEqual(self.host(0, text).job("system/x"), "/a b.plist")
         self.assertTrue(self.host(0, "state = running").loaded("system/x"))
         for code, text in ((113, ""), (3, 'Could not find service "x" in domain for system')):
             self.assertFalse(self.host(code, text).loaded("system/x"))
         with self.assertRaisesRegex(stand.Failure, "did not tell"):
             self.host(5, "Input/output error").loaded("system/x")
+
+    def test_unfinished_records(self):
+        """An interrupted installation leaves a name without a number."""
+        self.assertEqual(self.host(0, "", "root   0\nx\nlonger_name 700\n").accounts("Users"),
+                         {"root": 0, "x": None, "longer_name": 700})
 
     def test_the_directory_service(self):
         self.assertEqual(self.host(0, "GeneratedUID: AB-1").guid("Users", "x"), "AB-1")
@@ -695,11 +801,8 @@ class HostTests(unittest.TestCase):
             self.host(1, "other", "x 700").guid("Users", "x")
 
 
-class ProcedureTests(StandCase):
-    """The documented procedure of the owner as a whole, on the imaginary Mac.
-
-    F-3, F-4, F-5: the commands and names are those of the document.
-    """
+class MacCase(StandCase):
+    """The modules as programs and the documented procedure, on the imaginary Mac."""
     TEXT = (Path(__file__).parents[1] / "docs/macos-owner-run.md").read_text(encoding="utf-8")
 
     def setUp(self):
@@ -733,6 +836,8 @@ class ProcedureTests(StandCase):
                 patch.object(sys, "platform", "darwin"),
                 patch.object(os, "geteuid", lambda: 0),
                 patch.object(stand.signal, "signal"),
+                patch.object(stand.time, "sleep"),  # The imaginary launchd never needs time.
+                patch.object(boundary, "TEMPORARY", self.host.shared[0]),
                 patch.dict(os.environ, {"SUDO_UID": str(OWNER)})):
             patched.start()
             self.addCleanup(patched.stop)
@@ -773,6 +878,91 @@ class ProcedureTests(StandCase):
                 self.fail(f"unknown command in the document: {line}")
         return answers
 
+    def execute(self, root, expected, user, prefix, private, tools):
+        """Leave what the access stand and the access probe leave while they work."""
+        owner = self.host.accounts("Users")[stand.AGENT_USER] if prefix else OWNER
+        self.host.owners[root] = OWNER
+        for name, uid in (("stand/vault.bin", OWNER), ("tmp/pv-1/stand.keychain-db", OWNER),
+                          ("shared/results/runs.json", owner)):
+            path = root / name
+            path.parent.mkdir(parents=True)
+            self.host.owners[path.parent] = uid
+            path.write_bytes(b"synthetic")
+            self.host.step()
+        shutil.rmtree(root / "stand")
+        return dict.fromkeys(boundary.ATTACKS, "PASS")
+
+    def owner_run(self, during=lambda: None):
+        """Play `macos/run` with the documented directory. Return its error, output and records.
+
+        Everything is real but the answers of the probes and the programs of macOS.
+        """
+        line, = self.blocks("Run")
+        command, script, target = line.split()
+        self.assertEqual((command, script, target[:2]), ("bash", "macos/run", "~/"))
+        self.output, case = self.home / target[2:], self
+        self.assertFalse(any(fnmatch(self.output.name, name) for name in snapshot.NAMES))
+
+        def run(*command, check=True, cwd=None, **options):
+            command = [str(part) for part in command]
+            if command[0] == "sudo":
+                with patch.object(Path, "cwd", return_value=Path(cwd or os.getcwd())):
+                    answer = self.python(*command[len(boundary.SUDO):])
+            else:
+                self.assertEqual(command[:2], ["/usr/bin/id", "-u"])
+                answer = subprocess.CompletedProcess(
+                    command, 0, str(self.host.accounts("Users")[command[2]]), "")
+            if check and answer.returncode:
+                raise SystemExit(f"{command[-1]} ended with {answer.returncode}: {answer.stderr}")
+            return answer
+
+        def delete(command, **options):
+            self.assertEqual(command[-3:-1], ["rm", "-rf"])
+            shutil.rmtree(command[-1])
+            self.host.step()
+
+        def rights(self, scene):
+            if scene == "closed":
+                case.assertIn("uid=", self.as_agent("closed", "/usr/bin/id"))
+                during()
+                self.records += [item for item in complete(False, False)
+                                 if item["test"] != "isolation/removal"]
+        text, error = io.StringIO(), None
+        with contextlib.ExitStack() as patches:
+            for name in ("probe_peers", "probe_forged_service", "flows", "search"):
+                patches.enter_context(
+                    patch.object(boundary.Measurement, name, lambda *_: None))
+            for patched in (
+                    patch.object(boundary, "run", run),
+                    patch.object(boundary.Measurement, "probe_rights", rights),
+                    patch.object(boundary.common, "runner", return_value=None),
+                    patch.object(boundary.common, "elevated", return_value=False),
+                    patch.object(boundary.native, "developer_mode", return_value=True,
+                                 create=True),
+                    patch.object(boundary.probes, "validate"),
+                    patch.object(boundary.probes, "execute", self.execute),
+                    patch.object(boundary.probes, "subprocess", SimpleNamespace(run=delete)),
+                    patch.object(sys, "argv", [
+                        "boundary", "--build", str(self.build), "--tools", str(self.build),
+                        "--output", str(self.output)]),
+                    contextlib.redirect_stdout(text)):
+                patches.enter_context(patched)
+            try:
+                boundary.main()
+            except SystemExit as stop:
+                error = stop
+        if not self.output.joinpath("runs.json").exists():
+            return error, text.getvalue(), None
+        self.assertEqual(sorted(path.name for path in self.output.iterdir()),
+                         ["runs.json", "table.md"])
+        records = json.loads((self.output / "runs.json").read_text())
+        shutil.rmtree(self.output)
+        return error, text.getvalue(), {item["test"]: item for item in records}
+
+
+class ProcedureTests(MacCase):
+    """F-3, F-4, F-5: the commands and names are those of the document."""
+
     def test_by_hand(self):
         answers = self.by_hand("Install and remove by hand")
         self.assertEqual({name: answer.returncode for name, answer in answers.items()},
@@ -790,53 +980,6 @@ class ProcedureTests(StandCase):
         self.assertEqual(self.by_hand("After an interrupted run")
                          ["macos.stand remove"].returncode, 0)
         self.assert_clean()
-
-    def owner_run(self, during=lambda: None):
-        """Play `macos/run` with the documented directory. Return its error, output and files."""
-        line, = self.blocks("Run")
-        command, script, target = line.split()
-        self.assertEqual((command, script, target[:2]), ("bash", "macos/run", "~/"))
-        output, case = self.home / target[2:], self
-        self.assertFalse(any(fnmatch(output.name, name) for name in snapshot.NAMES))
-
-        def run(*command, check=True, cwd=None, **options):
-            command = [str(part) for part in command]
-            if command[0] == "sudo":
-                with patch.object(Path, "cwd", return_value=Path(cwd or os.getcwd())):
-                    answer = self.python(*command[len(boundary.SUDO):])
-            else:
-                self.assertEqual(command[:2], ["/usr/bin/id", "-u"])
-                answer = subprocess.CompletedProcess(
-                    command, 0, str(self.host.accounts("Users")[command[2]]), "")
-            if check and answer.returncode:
-                raise SystemExit(f"{command[-1]} ended with {answer.returncode}")
-            return answer
-
-        def measure(self):
-            with self.installed("closed"):
-                case.assertIn("uid=", self.as_agent("closed", "/usr/bin/id"))
-                during()
-            self.records += [item for item in complete(False, False)
-                             if item["test"] != "isolation/removal"]
-        text, error = io.StringIO(), None
-        with patch.object(boundary, "run", run), \
-                patch.object(boundary.Measurement, "measure", measure), \
-                patch.object(boundary.common, "runner", return_value=None), \
-                patch.object(boundary.common, "elevated", return_value=False), \
-                patch.object(boundary.native, "developer_mode", return_value=True, create=True), \
-                patch.object(boundary.probes, "validate"), \
-                patch.object(sys, "argv", ["boundary", "--build", str(self.build), "--tools",
-                                           str(self.build), "--output", str(output)]), \
-                contextlib.redirect_stdout(text):
-            try:
-                boundary.main()
-            except SystemExit as stop:
-                error = stop
-        self.assertEqual(sorted(path.name for path in output.iterdir()),
-                         ["runs.json", "table.md"])
-        records = json.loads((output / "runs.json").read_text())
-        shutil.rmtree(output)
-        return error, text.getvalue(), {item["test"]: item for item in records}
 
     def test_a_clean_run_succeeds(self):
         """All 48 records of a personal Mac, and nothing left."""
@@ -880,12 +1023,252 @@ class ProcedureTests(StandCase):
         self.assertIn(f"closed to the stand as well: {closed}", text)
         self.assertEqual(records["isolation/removal"]["decision"], "PASS")
 
+    def test_a_gap_before_the_installation_is_a_gap(self):
+        """F-5. The directory can be read again when the comparison comes."""
+        closed = self.home / "closed"
+        closed.mkdir()
+        self.host.closed = {str(closed)}
+        error, text, records = self.owner_run(self.host.closed.clear)
+        self.assertIn("not proven", str(error))
+        self.assertIn(f"Not searched: {closed} (before the installation)", text)
+        self.assertEqual(records["isolation/removal"]["decision"], "BLOCKED")
+
+    def test_another_object_at_an_old_path_is_a_leftover(self):
+        """F-9. Only the same object is older than the stand."""
+        old, aside = self.home / "pvboundary.log", self.home / "aside.log"
+
+        def replace():
+            old.rename(aside)
+            old.write_bytes(b"x")
+        for change in (replace, lambda: self.host.owners.update({old: OWNER + 1})):
+            old.write_bytes(b"of a person")
+            self.host.owners.pop(old, None)
+            error, text, records = self.owner_run(change)
+            self.assertIn("not proven", str(error))
+            self.assertIn(f"file: {old}", text)
+            self.assertNotIn(f"older than the stand: {old}", text)
+            self.assertEqual(records["isolation/removal"]["decision"], "FAIL")
+        self.assertEqual(aside.read_bytes(), b"of a person")
+
     def test_the_snapshot_never_overwrites(self):
         target = self.home / "file"
         target.write_bytes(b"of a person")
-        with self.assertRaises(SystemExit):
-            self.python("macos.snapshot", "take", target)
+        answer = self.python("macos.snapshot", "take", target)
+        self.assertEqual(answer.returncode, snapshot.INCOMPLETE)
         self.assertEqual(target.read_bytes(), b"of a person")
+
+
+def interrupted(step):
+    """Kill a whole run after this step, then remove. Return what is wrong with the result.
+
+    The run is a process that ends at once, so no clean-up of any kind happens. The imaginary
+    part of the Mac comes back through a pipe, its files are on the disk.
+    """
+    case = InterruptionTests("test_every_step_of_the_run")
+    case.setUp()
+    try:
+        return case.interrupt(step)
+    finally:
+        case.doCleanups()
+
+
+@unittest.skipIf(sys.platform != "linux", "forks, and tests nothing of macOS")
+class InterruptionTests(MacCase):
+    PARTS = ("records", "jobs", "running", "owners")
+
+    def paths(self):
+        return {str(path) for path in self.host.root.parent.rglob("*")}
+
+    def interrupt(self, step):
+        files, records = self.paths(), json.dumps(self.host.records)
+        reader, writer = os.pipe()
+        child = os.fork()
+        if not child:
+            code = 1
+            try:
+                count, act = [0], self.host.step
+
+                def tick(*_):
+                    count[0] += 1
+                    if count[0] == step:
+                        with open(writer, "wb") as output:
+                            pickle.dump({part: getattr(self.host, part) for part in self.PARTS},
+                                        output)
+                        os._exit(9)
+
+                def after(function):
+                    def call(*arguments, **options):
+                        result = function(*arguments, **options)
+                        tick()
+                        return result
+                    return call
+                self.host.step = lambda: (act(), tick())
+                # Changes of files count as well. The step comes after each of them.
+                for name in ("mkdir", "rmdir", "unlink", "replace", "fchmod", "fsync"):
+                    setattr(os, name, after(getattr(os, name)))
+                opened = os.open
+                create = after(opened)
+                os.open = lambda path, flags, *arguments, **options: (
+                    create if flags & os.O_CREAT else opened)(path, flags, *arguments, **options)
+                # The snapshot changes nothing but its own file.
+                snapshot.take = lambda host: {}
+                snapshot.compare = lambda *_: 0
+                error, text, _ = self.owner_run()
+                code = 0 if error is None else print(error, text, file=sys.stderr) or 1
+            finally:
+                os._exit(code)
+        os.close(writer)
+        with open(reader, "rb") as source:
+            data = source.read()
+        code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+        if code != 9:
+            return None if code == 0 else f"step {step}: the run failed"
+        for part, value in pickle.loads(data).items():
+            setattr(self.host, part, value)
+        answer = self.python("macos.stand", "remove")
+        # The document names the result directory. Everything else has to be gone or named.
+        left = [path for path in sorted(self.paths() - files)
+                if not Path(path).is_relative_to(self.output_of_run())]
+        # A name counts for what is in it, but not the name of a directory of the system.
+        silent = [path for path in left if not any(
+            str(place) in answer.stderr for place in (Path(path), *Path(path).parents)
+            if str(place) in left)]
+        changed = json.dumps(self.host.records) != records or bool(self.host.jobs)
+        if silent:
+            return f"step {step}: not named: {silent} in {answer.stderr}"
+        if bool(left or changed) != (answer.returncode == 1):
+            return f"step {step}: code {answer.returncode}, {left}, {changed}, {answer.stderr}"
+        if changed and str(self.host.root) not in answer.stderr:
+            return f"step {step}: the accounts are not explained: {answer.stderr}"
+        data = [path for path in self.host.shared[0].iterdir() if path.name.startswith("pv-")]
+        for path in data:  # Of a measurement. The owner has looked at it.
+            shutil.rmtree(path)
+        if data:
+            answer = self.python("macos.stand", "remove")
+            if answer.returncode or self.host.root.exists():
+                return f"step {step}: the second removal: {answer.stderr}"
+        return ""
+
+    def output_of_run(self):
+        return self.home / self.blocks("Run")[0].split("~/")[1]
+
+    def test_every_step_of_the_run(self):
+        """F-10. A kill at any step leaves nothing behind that removal does not name."""
+        with multiprocessing.get_context("fork").Pool(min(8, os.cpu_count())) as pool:
+            for step, wrong in enumerate(pool.imap(interrupted, range(1, 9999), 4), 1):
+                if wrong is None:  # The run came to its end before this step.
+                    break
+                self.assertEqual(wrong, "")
+            pool.terminate()
+        self.assertGreater(step, 300)
+
+
+class ToolHost(FakeHost):
+    """The same Mac, but the real code reads the output of its tools."""
+    values, processes, job = stand.Host.values, stand.Host.processes, stand.Host.job
+    vault, entries = stand.Host.vault, stand.Host.entries
+    calls, fail, failed = 0, None, None
+
+    def answer(self, *command):
+        done = subprocess.CompletedProcess(command, 0, "", "")
+        if command[0] == "/usr/bin/find":
+            return super().run(*command)
+        if command[0] == "/bin/launchctl":
+            done.returncode, done.stderr = 113, "Could not find service"
+        elif command[0] == "/bin/ps":
+            done.stdout = "".join(f"{pid} {uid} {uid}\n" for pid, uid in self.running.items())
+        elif command[4] != "GroupMembership":
+            done.stdout = "".join(f"{name}  {value}\n" for name, value in FakeHost.values(
+                self, command[3][1:], command[4]).items())
+        else:
+            done.stdout = "wheel  root\nstaff  root somebody\n"
+        return done
+
+    def run(self, *command, check=True, **options):
+        self.busy = True  # What the imaginary tools do themselves is no call of the snapshot.
+        try:
+            answer = self.answer(*command)
+        finally:
+            self.busy = False
+        if self.count(" ".join(command)):
+            if self.fail == "raise":
+                raise stand.Failure("injected")
+            answer = subprocess.CompletedProcess(command, 5, "", "")
+        if check and answer.returncode:
+            raise stand.Failure("the tool failed")
+        return answer
+
+    busy = False
+
+    def count(self, what):
+        self.calls += not self.busy
+        if self.busy or self.calls != self.fail_at:
+            return False
+        self.failed = what
+        return True
+
+
+class BlindTests(MacCase):
+    """F-5, F-8: every system call of the snapshot fails once. The result is never clean."""
+
+    def setUp(self):
+        super().setUp()
+        self.host.__class__ = ToolHost
+        (self.home / "deep/deeper").mkdir(parents=True)
+        (self.home / "pvboundary.old").write_bytes(b"of a person")
+        self.file = self.work / "before.json"
+
+        def guard(name):
+            call = getattr(os, name)
+
+            def guarded(path, *arguments, **options):
+                if self.host.count(f"{name} {path}"):
+                    raise self.error(1, "injected")
+                return call(path, *arguments, **options)
+            return patch.object(os, name, guarded)
+        self.guards = [guard("lstat"), guard("listdir")]
+
+    def attempt(self, action, step, error, fail):
+        """Fail one call of an action. Return whether there was such a call."""
+        self.error = error
+        self.host.calls, self.host.fail_at, self.host.fail, self.host.failed = 0, step, fail, None
+        with self.guards[0], self.guards[1]:
+            answer = self.python("macos.snapshot", action, self.file,
+                                 *(["401", "700"] if action == "compare" else []))
+        self.host.fail_at = None
+        return answer, self.host.failed
+
+    def check(self, action, after):
+        for error, fail in ((PermissionError, "raise"), (FileNotFoundError, "code")):
+            for step in range(1, 9999):
+                answer, failed = self.attempt(action, step, error, fail)
+                if not failed:
+                    break
+                with self.subTest(failed=failed, error=error.__name__):
+                    after(answer)
+            self.assertGreater(step, 20)
+            self.assertEqual(answer.returncode, 0, answer.stderr)
+            if action == "take":
+                self.file.unlink()
+
+    def test_compare(self):
+        self.assertEqual(self.python("macos.snapshot", "take", self.file).returncode, 0)
+
+        def never_clean(answer):
+            self.assertNotEqual(answer.returncode, 0)
+            self.assertNotIn("are the same", answer.stdout)
+        self.check("compare", never_clean)
+
+    def test_take(self):
+        def noticed(answer):
+            if answer.returncode:
+                self.assertFalse(self.file.exists())  # The run stops here.
+                return
+            later = self.python("macos.snapshot", "compare", self.file, "401", "700")
+            self.file.unlink()
+            self.assertNotEqual(later.returncode, 0)
+            self.assertNotIn("are the same", later.stdout)
+        self.check("take", noticed)
 
 
 class ResultTests(unittest.TestCase):
@@ -950,21 +1333,22 @@ class ResultTests(unittest.TestCase):
 
 class SnapshotTests(unittest.TestCase):
     def test_differences(self):
-        before = {"users": {"a": 1}, "files": ["x", "y"]}
+        before = {"a": 1, "b": [1, 2], "c": None}
         self.assertEqual(snapshot.differences(before, before), [])
-        found = snapshot.differences(before, {"users": {"a": 2}, "files": ["x", "z"]})
-        self.assertEqual(len(found), 4)
+        self.assertEqual(snapshot.differences(before, {"a": 1, "b": [1, 3], "d": 0}),
+                         ["new: d 0", "missing: c None", "changed: b [1, 2] [1, 3]"])
 
     def test_depth(self):
         with TemporaryDirectory() as temporary:
             (Path(temporary) / "a/b/c").mkdir(parents=True)
-            names = [Path(path).name for path in snapshot.listing(temporary, 2)[0]]
-            self.assertEqual(sorted(names), ["a", "b"])
-
+            for depth, names in ((1, "a"), (2, "ab"), (None, "abc")):
+                found = stand.Host().tree(temporary, depth).found
+                self.assertEqual(sorted(Path(path).name for path in found), list(names))
 
     @unittest.skipIf(sys.platform == "win32", "find")
     def test_every_level_is_searched_once(self):
         with TemporaryDirectory() as temporary:
+            temporary = str(Path(temporary).resolve())
             names = ["pvboundary_0", "a/pvboundary_1", "a/b/pvboundary_2", "a/b/c/d/PvBoundary_3"]
             for name in names:
                 (Path(temporary) / name).mkdir(parents=True)
@@ -977,27 +1361,76 @@ class SnapshotTests(unittest.TestCase):
 
                 def loaded(self, target):
                     return False
-            found, lost = snapshot.traces(Host(), [], [temporary])
-        self.assertEqual(sorted(found), sorted(f"file: {temporary}/{name}" for name in names))
-        self.assertEqual(lost, set())
+            seen = snapshot.traces(Host(), [], [temporary])
+        self.assertEqual(sorted(seen.found), sorted(f"file: {temporary}/{name}" for name in names))
+        self.assertEqual(seen.gaps, set())
+
+    def test_a_directory_that_goes_does_not_hide_the_others(self):
+        """F-8. It disappears between its name and the look at it."""
+        with TemporaryDirectory() as temporary:
+            names = [Path(temporary) / "upper" / name for name in "abc"]
+            for path in names:
+                path.mkdir(parents=True)
+
+            class Host(stand.Host):
+                def look(self, path):
+                    if Path(path) == names[1] and names[1].exists():
+                        names[1].rmdir()
+                    return super().look(path)
+            seen = Host().tree(temporary, 2)
+            self.assertEqual({path for path in map(Path, seen.found) if path in names},
+                             {names[0], names[2]})
+            self.assertEqual(seen.gaps, set())
+
+    def test_an_error_is_not_the_answer_that_a_file_is_gone(self):
+        class Host(stand.Host):
+            def look(self, path):
+                if Path(path).name == "a":
+                    raise PermissionError(1, "")
+                return super().look(path)
+        with TemporaryDirectory() as temporary:
+            for name in "ab":
+                (Path(temporary) / name).mkdir()
+            seen = Host().tree(temporary)
+            self.assertEqual((list(seen.found), seen.gaps),
+                             ([f"{temporary}/b"], {f"{temporary}/a"}))
+
+    def test_all_files_of_a_scene_are_in_its_place(self):
+        """F-10. The access stand makes its keychain in the temporary directory."""
+        seen = []
+
+        def start(*_, env, **options):
+            seen.append(env and env["TMPDIR"])
+            raise InterruptedError
+        with TemporaryDirectory() as temporary, \
+                patch.object(boundary.probes.subprocess, "Popen", start):
+            place = Path(temporary).resolve() / "pv-1"
+            for name in (place, None):
+                with self.assertRaises((InterruptedError, UnboundLocalError)):
+                    boundary.probes.scene("granted", None, None, place=name)
+            self.assertFalse(place.exists())
+        self.assertEqual(seen, [f"{place}/tmp", None])
 
     def test_an_incomplete_search_is_noticed(self):
         """F-5. Only a file that is gone is no gap."""
-        cases = (("find: /a/b: Permission denied\n", 1, {"/a/b"}),
-                 ("find: /a: b: Operation not permitted\n", 1, {"/a: b"}),
-                 ("find: /a/b: No such file or directory\n", 1, set()),
-                 ("find: fts_read: Input/output error\n", 1, {"/a"}),
-                 ("", 1, {"/a"}), ("", -9, {"/a"}), ("", 0, set()))
-        for errors, code, wanted in cases:
-            with self.subTest(errors=errors, code=code):
-                answer = subprocess.CompletedProcess([], code, "", errors)
-                self.assertEqual(snapshot.failures("/a", answer), wanted)
-
-        class Slow(stand.Host):
-            def run(self, *command, **options):
-                raise subprocess.TimeoutExpired(command, 1)
         with TemporaryDirectory() as temporary:
-            self.assertEqual(snapshot.search(Slow(), ["-print"], [temporary]), ([], {temporary}))
+            there = f"{temporary}/a: b"
+            Path(there).mkdir()
+            cases = ((f"find: {there}: Permission denied\n", 1, {there}),
+                     (f"find: {there}: No such file or directory\n", 1, {there}),
+                     (f"find: {temporary}/x: No such file or directory\n", 1, set()),
+                     ("find: fts_read: Input/output error\n", 1, {"/a"}),
+                     ("", 1, {"/a"}), ("", -9, {"/a"}), ("", 0, set()))
+            for errors, code, wanted in cases:
+                with self.subTest(errors=errors, code=code):
+                    answer = subprocess.CompletedProcess([], code, "/found\n", errors)
+                    seen = snapshot.read_answer(stand.Host(), "/a", answer)
+                    self.assertEqual((seen.gaps, set(seen.found)), (wanted, {"/found"}))
+
+            class Slow(stand.Host):
+                def run(self, *command, **options):
+                    raise subprocess.TimeoutExpired(command, 1)
+            self.assertEqual(snapshot.search(Slow(), ["-print"], [temporary]).gaps, {temporary})
 
     @unittest.skipIf(sys.platform == "win32" or not hasattr(os, "geteuid") or not os.geteuid(),
                      "needs file modes that hold")
@@ -1005,8 +1438,8 @@ class SnapshotTests(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             closed = Path(temporary) / "closed"
             closed.mkdir(mode=0)
-            self.assertEqual(snapshot.listing(temporary, 9), ([str(closed)], [str(closed)]))
-            self.assertEqual(snapshot.second_level(temporary), ([], [str(closed)]))
+            seen = stand.Host().tree(temporary)
+            self.assertEqual((list(seen.found), seen.gaps), ([str(closed)], {str(closed)}))
             closed.chmod(0o700)
 
 

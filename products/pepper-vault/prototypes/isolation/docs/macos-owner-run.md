@@ -17,6 +17,7 @@ without administrator rights, and nobody can log in to them.
 | Everything else | `/Library/PvBoundaryStand` |
 | Created by macOS for the accounts | Their directories in `/private/var/folders` |
 | Written by commands of the agent | Its own files in `/tmp`, `/var/tmp` and the shared user directory |
+| Data of the measurement | A directory `/private/tmp/pv-…` at a time. The measurement deletes it |
 | The results, which stay | The directory that you name, below `~/vault-mac-results` |
 
 Nothing is installed if any of these names is already in use. The stand never touches
@@ -30,9 +31,14 @@ doubt, the object stays, `remove` prints its full path and ends with code 1.
 | Object | Proof |
 | --- | --- |
 | Programs, settings, launchd file | The digest in the journal of the stand. A changed file stays |
-| Accounts | The GUID that the stand gave them |
-| Files that the agent wrote | They belong to its account number. The stand takes only numbers that own nothing in the cleaned directories before the installation. A directory that could not be searched then is not cleaned |
+| Accounts | The GUID and the number that the stand gave them |
+| Processes and files of the agent | Its account number, if the account still has it and no other account does. The stand takes only numbers that own nothing in the cleaned directories before the installation. A directory that could not be searched then is not cleaned |
+| Jobs of launchd | The file that defines the job, with its digest in the journal. Another job with the same label keeps running |
+| Data of an interrupted measurement | None is needed, `remove` only names it |
 | Anything else in these places | None, it stays |
+
+The accounts and the journal go last, and only if nothing else is left. So `remove` can be
+repeated until it has nothing more to say.
 
 Without its journal the stand proves nothing. `remove` then deletes nothing at all, not even
 its settings, and lists what it found.
@@ -85,15 +91,16 @@ remove their container again. The other 48 have to be complete.
 | Record `removal` | Exit code | Meaning |
 | --- | --- | --- |
 | PASS | 0 | Everything was searched and nothing is left. Other results may still differ from a hosted runner, they are listed |
-| BLOCKED | 1 | Nothing was found, but some directories could not be searched. Terminal names each as `Not searched`. Nothing is proven until they are searched |
+| BLOCKED | 1 | Nothing was found, but something could not be searched, before the installation or after the removal. Terminal names each as `Not searched`. That proves nothing, so repeat the run when the cause is gone |
 | FAIL | 1 | Something is left, or changed during the run. Terminal names it |
 
-- Without Full Disk Access expect BLOCKED.
+- Without Full Disk Access expect BLOCKED. If macOS also closes a part of `/private/var/folders`,
+  the run stops earlier, because `remove` names what it cannot search and keeps the accounts.
 - Data vaults are the one exception. macOS closes these directories to every program without an
   entitlement of Apple, with Full Disk Access as well. The stand cannot have written there either,
   so they are only noted.
 - What had such a name or number before the installation is noted as older than the stand. It is
-  not counted, and it stays.
+  not counted, and it stays. If you replace or move such a file during the run, it counts as left.
 - Another program that installs itself during the run shows up as a difference too.
 
 ## Install and remove by hand
@@ -123,9 +130,16 @@ rm -rf "$work"
 sudo python3 -B -m macos.stand remove
 ```
 
-It can be repeated. If it names a file of yours, move that file away and run it again. If it says
-that there is no journal, look at what it lists and decide yourself. An empty
-`/Library/PvBoundaryStand` can go with `sudo rmdir /Library/PvBoundaryStand`.
+It can be repeated. What to do depends on what it says:
+
+| Message | What to do |
+| --- | --- |
+| A file of yours | Move it away and run `remove` again |
+| `data of an interrupted measurement` | Look into the directory that it names. It holds synthetic data, some of it under the agent account. Delete it with `sudo rm -rf` and its full path, then run `remove` again |
+| `has the number`, `no longer the only account` | The files may be of another account. Find out whose they are. Once they are gone or have another owner, and the account has its number for itself again, run `remove` again |
+| `is not the job of this stand` | Something else uses this label. Find out what it is before you stop it |
+| `was changed`, `incomplete` | An interrupted installation can leave a part of a file. Delete it if it is not yours, then run `remove` again |
+| `no journal` | Look at what it lists and decide yourself. An empty `/Library/PvBoundaryStand` can go with `sudo rmdir /Library/PvBoundaryStand` |
 
 Then delete two things that a killed run cannot delete itself: the directory that it named
 after `Building in`, and `before.json` in the result directory.

@@ -66,15 +66,16 @@ and the window under the account of the owner and without caller checks.
   normal build does not contain that code, and nothing checks it but a person.
 - **Removal.** Users, groups, services and files were the same before the installation and after
   the removal. The comparison covers the places where software installs itself. A search of the
-  whole data volume by account number and name covers the rest. A directory that cannot be searched
-  makes the result BLOCKED, not PASS. [The procedure](macos-owner-run.md#how-it-ends) says what to
-  expect on a personal Mac. The system log keeps its entries
-  about the accounts. `launchctl print user/NUMBER` still answers for a removed account, with the same
-  number of lines as for one that never existed.
-
-- **What removal may delete.** It runs as root, so it needs a proof for each object: a digest, a GUID
-  or an account number that owned nothing before. If in doubt, the object stays and is named
-  with its full path. [The list](macos-owner-run.md#what-removal-deletes) has the details.
+  whole data volume by account number and name covers the rest. A directory that could not be
+  searched, before the installation or after the removal, makes the result BLOCKED, not PASS.
+  [The procedure](macos-owner-run.md#how-it-ends) says what to expect on a personal Mac. The
+  system log keeps its entries about the accounts. `launchctl print user/NUMBER` still answered
+  for a removed account, with the same number of lines as for one that never existed.
+- **What removal may delete.** It runs as root, so it needs a proof for each object: a digest, a
+  GUID, or an account number that owned nothing before and that no other account has now. If in
+  doubt, the object stays and is named with its full path.
+  [The list](macos-owner-run.md#what-removal-deletes) has the details. A test on an imaginary Mac
+  kills the whole run after each step. Everything is then either removed or named.
 
 ## What this does not protect
 
