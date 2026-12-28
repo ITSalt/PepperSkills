@@ -31,6 +31,7 @@ PLACES = {"/Library": 1, "/Library/LaunchDaemons": 9, "/Library/LaunchAgents": 9
 VOLUME = "/System/Volumes/Data"
 NAMES = ("*pvboundary*", "*pv-boundary*")
 LEFT, INCOMPLETE = 1, 3
+VERSION = 2  # The format of the file. Another number for every change.
 
 
 def read_answer(host, place, answer):
@@ -173,12 +174,14 @@ def traces(host, numbers, places, known=()):
 def take(host):
     """Everything that the comparison needs. What cannot be seen now is a gap later as well."""
     state, old = facts(host), earlier(host, [VOLUME])
-    return {"facts": state.found, "earlier": old.found, "gaps": {**state.gaps, **old.gaps},
-            "vaults": sorted(state.vaults | old.vaults)}
+    return {"version": VERSION, "facts": state.found, "earlier": old.found,
+            "gaps": {**state.gaps, **old.gaps}, "vaults": sorted(state.vaults | old.vaults)}
 
 
 def compare(host, before, numbers):
     """The only place that decides. Print the verdict and return the exit code."""
+    if before.get("version") != VERSION:
+        raise stand.Failure("the file is from another version of the stand, compare with that one")
     state = facts(host)
     left = differences(before["facts"], state.found)
     seen = traces(host, numbers, [VOLUME], before["earlier"])

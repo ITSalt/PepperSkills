@@ -13,6 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -43,6 +44,7 @@ class FakeHost(stand.Host):
         self.owners, self.calls, self.fail_at = {}, 0, None
         self.extra_groups, self.password_works = set(), False
         self.closed, self.vaults = set(), set()  # Directories that nobody can read.
+        self.mounts, self.older = set(), set()  # Other volumes. What is older than the stand.
         self.pause, self.exit_code, self.restarts, self.late = 0, None, [], []
 
     def step(self):
@@ -77,6 +79,8 @@ class FakeHost(stand.Host):
         found, errors = [], []
         for path in (Path(place), *sorted(Path(place).rglob("*"))):
             level = len(path.relative_to(place).parts)
+            if level and self.device(path.parent) != self.device(Path(place)):
+                continue
             if str(path) in self.closed:
                 errors.append(f"find: {path}: Operation not permitted")
             if any(str(above) in self.closed for above in path.parents):
@@ -95,8 +99,13 @@ class FakeHost(stand.Host):
 
     def look(self, path):
         info = os.lstat(path)
-        return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino,
-                               st_uid=self.owner(Path(path)), st_gid=0)
+        return SimpleNamespace(st_mode=info.st_mode, st_dev=self.device(Path(path)),
+                               st_ino=info.st_ino, st_uid=self.owner(Path(path)), st_gid=0,
+                               st_birthtime=1 if Path(path) in self.older else 2)
+
+    def device(self, path):
+        """The volume that a path is on. An imaginary one is named after its mount point."""
+        return next((str(place) for place in (path, *path.parents) if place in self.mounts), "")
 
     def entries(self, directory):
         if str(directory) not in self.closed:
@@ -719,9 +728,152 @@ class RemovalTests(StandCase):
                 self.remove()
             self.assertEqual(self.host.state(), before)
 
+    def test_a_journal_of_another_version(self):
+        """F-13. A complete journal with other keys. Nothing may change before it is refused."""
+        self.install()
+        path = self.stand.journal_path
+        journal = stand.unsealed(path.read_bytes())
+        older = {key: value for key, value in journal.items()
+                 if key not in ("version", "searched", "expected")}
+        for other in (older, {**journal, "version": stand.JOURNAL + 1}):
+            path.write_bytes(stand.sealed(other))
+            before, calls, data = self.host.state(), self.host.calls, path.read_bytes()
+            new = stand.Stand(self.host)
+            for action in (new.remove, new.remove, new.confirm, lambda: new.expect(["/x"]),
+                           lambda: new.execute(["true"], "/", 1)):
+                with self.assertRaisesRegex(stand.Failure, "Check out the version that installed"):
+                    action()
+                self.assertEqual((self.host.state(), self.host.calls, path.read_bytes()),
+                                 (before, calls, data))
+        path.write_bytes(stand.sealed(journal))
+        self.assertEqual(self.remove(), [])
+        self.assert_clean()
+
     def test_nothing_installed(self):
         with self.assertRaisesRegex(stand.Failure, "not installed"):
             self.remove()
+
+
+class VolumeTests(StandCase):
+    """F-12. Removal touches only what the search before the installation could see."""
+
+    def setUp(self):
+        super().setUp()
+        self.number = stand.NUMBERS[stand.AGENT_USER][0]
+        tmp, folders = self.host.shared[0], self.host.folders
+        self.levels = (tmp, folders, tmp / "one", folders / "one", tmp / "one/two",
+                       folders / "one/two", folders / "one/two/three")
+
+    def letter(self, place, name="letter.txt"):
+        """A file of a person whose account is gone. The agent gets its number."""
+        place.mkdir(parents=True, exist_ok=True)
+        path = place / name
+        path.write_bytes(b"of a person")
+        self.host.owners[path] = self.number
+        return path
+
+    def each_level(self):
+        for index in range(len(self.levels)):
+            with self.subTest(level=index):
+                self.setUp()
+                yield self.levels[index]
+
+    def agent_file(self):
+        """Something to clean in a place without any doubt."""
+        path = self.host.root / "agent/own"
+        path.write_bytes(b"x")
+        self.host.owners[path] = self.number
+        return path
+
+    def assert_stays(self, letter, place, reason):
+        self.assertEqual(self.accounts()[stand.AGENT_USER]["number"], self.number)
+        own, problems = self.agent_file(), " ".join(self.remove())
+        self.assertRegex(problems, f"{place}[^ ]* {reason}")
+        self.assertEqual(letter.read_bytes(), b"of a person")
+        self.assertFalse(own.exists())
+        self.assertIn(stand.AGENT_USER, self.host.records["Users"])
+
+    accounts = RemovalTests.accounts
+
+    def test_a_volume_that_is_there_all_the_time(self):
+        for place in self.each_level():
+            letter = self.letter(place)
+            self.host.mounts = {place}
+            self.install()
+            self.assert_stays(letter, place, "cannot be searched: another volume")
+            letter.unlink()
+            self.assertTrue(self.remove())  # Still a gap.
+            self.host.mounts = set()
+            self.assertEqual(self.remove(), [])
+
+    def test_a_volume_that_appears_after_the_installation(self):
+        for place in self.each_level():
+            place.mkdir(parents=True, exist_ok=True)
+            self.install()
+            letter = self.letter(place)
+            self.host.mounts = {place}
+            self.assert_stays(letter, place, "cannot be searched: another volume")
+
+    def test_a_volume_that_goes_before_the_removal(self):
+        """What it covered can be seen now. Nobody searched that before the installation."""
+        for place in self.each_level():
+            place.mkdir(parents=True, exist_ok=True)
+            self.host.mounts = {place}
+            self.install()
+            self.host.mounts = set()
+            letter = self.letter(place)
+            self.assert_stays(letter, place, "(was not searched before|has the number)")
+            letter.unlink()
+            self.assertEqual(self.remove(), [])
+
+    def test_a_volume_inside_a_directory_of_the_agent(self):
+        """The agent owns the directory above. The volume is new, or it is gone again."""
+        for before in (False, True):
+            with self.subTest(before=before):
+                self.setUp()
+                top = self.host.shared[0] / "agent"
+                place = top / "deep/mounted"
+                place.mkdir(parents=True)
+                self.host.mounts = {place} if before else set()
+                self.install()
+                self.host.owners[top] = self.number
+                letter = self.letter(place)
+                self.host.mounts = set() if before else {place}
+                self.assert_stays(letter, place, "was not searched before" if before
+                                  else "is on another volume")
+
+    def test_a_volume_in_the_directory_of_the_stand(self):
+        for name in ("agent", "agent/mounted", "service", "io", "bin"):
+            with self.subTest(name=name):
+                self.setUp()
+                self.install()
+                place = self.host.root / name
+                letter = self.letter(place, "out" if name == "io" else "letter.txt")
+                self.host.mounts = {place}
+                if name == "io":  # The next command of the agent does not replace it either.
+                    with self.assertRaisesRegex(stand.Failure, f"{letter} .*it stays"):
+                        self.stand.execute(["true"], "/", 0.1)
+                problems = " ".join(self.remove())
+                self.assertRegex(problems, f"{place} is on another volume, it stays")
+                self.assertEqual(letter.read_bytes(), b"of a person")
+
+    def test_an_older_object_that_was_moved_here(self):
+        """Its old place was never searched, the new one was."""
+        self.install()
+        for place in (self.host.shared[0], self.host.folders / "zz",
+                      self.host.root / "agent"):
+            letter = self.letter(place)
+            self.host.older.add(letter)
+            self.assertRegex(" ".join(self.remove()), f"{letter} is older than the stand")
+            self.assertEqual(letter.read_bytes(), b"of a person")
+            letter.unlink()
+        self.assertEqual(self.remove(), [])
+
+    def test_a_place_that_the_journal_does_not_have(self):
+        self.install()
+        self.host.shared += (self.host.root.parent / "more",)
+        letter = self.letter(self.host.shared[-1])
+        self.assert_stays(letter, letter, "was not searched before")
 
 
 class AgentTests(StandCase):
@@ -812,6 +964,7 @@ class MacCase(StandCase):
         self.home, private = base / "home", self.host.folders / "td/person/T"
         self.work = private / "tmp.AbCdEf"
         self.home.mkdir()
+        self.keep, self.runs = False, 0
         self.work.mkdir(parents=True)
         self.host.owners.update({self.home: OWNER, self.host.folders / "td/person": OWNER})
         self.before = self.host.state()
@@ -894,15 +1047,19 @@ class MacCase(StandCase):
         return dict.fromkeys(boundary.ATTACKS, "PASS")
 
     def owner_run(self, during=lambda: None):
-        """Play `macos/run` with the documented directory. Return its error, output and records.
+        """Play the documented lines. Return the error, the output and the records of the run.
 
         Everything is real but the answers of the probes and the programs of macOS.
         """
-        line, = self.blocks("Run")
-        command, script, target = line.split()
-        self.assertEqual((command, script, target[:2]), ("bash", "macos/run", "~/"))
-        self.output, case = self.home / target[2:], self
-        self.assertFalse(any(fnmatch(self.output.name, name) for name in snapshot.NAMES))
+        make, line = self.blocks("Run")
+        self.assertEqual(make, "mkdir -p ~/vault-mac-results")
+        start, form = re.fullmatch(r"bash macos/run ~/(.+/)\$\(date \+(\S+)\)", line).groups()
+        self.runs, case = self.runs + 1, self  # One second later than the last one.
+        self.output = self.home / (start + time.strftime(form, time.gmtime(self.runs)))
+        self.results().mkdir(exist_ok=True)
+        self.assertEqual(self.output.parent, self.results())
+        for path in (self.output, self.output.parent):
+            self.assertFalse(any(fnmatch(path.name, name) for name in snapshot.NAMES))
 
         def run(*command, check=True, cwd=None, **options):
             command = [str(part) for part in command]
@@ -953,12 +1110,17 @@ class MacCase(StandCase):
             except SystemExit as stop:
                 error = stop
         if not self.output.joinpath("runs.json").exists():
+            shutil.rmtree(self.results())
             return error, text.getvalue(), None
         self.assertEqual(sorted(path.name for path in self.output.iterdir()),
                          ["runs.json", "table.md"])
         records = json.loads((self.output / "runs.json").read_text())
-        shutil.rmtree(self.output)
+        if not self.keep:
+            shutil.rmtree(self.results())
         return error, text.getvalue(), {item["test"]: item for item in records}
+
+    def results(self):
+        return self.home / "vault-mac-results"
 
 
 class ProcedureTests(MacCase):
@@ -1000,6 +1162,43 @@ class ProcedureTests(MacCase):
         self.assertIsNone(error, text)
         self.assertIn(f"older than the stand: {self.home}/pv-boundary-results", text)
         self.assertEqual(old.read_bytes(), b"of a person")
+
+    def test_a_blocked_run_can_be_repeated(self):
+        """F-14. The same lines again, and the results of the first run stay."""
+        self.keep, closed = True, self.home / "closed"
+        closed.mkdir()
+        self.host.closed = {str(closed)}
+        for decision in ("BLOCKED", "PASS"):
+            error, text, records = self.owner_run()
+            self.assertEqual(error is None, decision == "PASS", text)
+            self.assertEqual(records["isolation/removal"]["decision"], decision)
+            self.host.closed = set()
+        kept = [json.loads((path / "runs.json").read_text())[-1]["decision"]
+                for path in sorted(self.results().iterdir())]
+        self.assertEqual(kept, ["BLOCKED", "PASS"])
+
+    def test_a_run_with_another_volume(self):
+        """F-12. The whole run keeps the old file on it and is no success."""
+        place = self.host.folders / "mounted"
+        place.mkdir()
+        self.host.mounts = {place}
+        old = place / "letter.txt"
+        old.write_bytes(b"of a person")
+        self.host.owners[old] = stand.NUMBERS[stand.AGENT_USER][0]
+        error, _, _ = self.owner_run()
+        self.assertRegex(str(error), f"{place} .*another volume")
+        self.assertEqual(old.read_bytes(), b"of a person")
+
+    def test_a_snapshot_of_another_version(self):
+        """F-13. Its keys may mean something else."""
+        target = self.work / "before.json"
+        self.python("macos.snapshot", "take", target)
+        state = json.loads(target.read_text())
+        for version in (None, 1, state["version"] + 1):
+            target.write_text(json.dumps({**state, "gaps": [], "version": version}))
+            answer = self.python("macos.snapshot", "compare", target, "401", "700")
+            self.assertEqual(answer.returncode, snapshot.INCOMPLETE)
+            self.assertIn("another version", answer.stderr)
 
     def test_a_leftover_ends_with_an_error(self):
         error, text, records = self.owner_run(
@@ -1129,7 +1328,7 @@ class InterruptionTests(MacCase):
         answer = self.python("macos.stand", "remove")
         # The document names the result directory. Everything else has to be gone or named.
         left = [path for path in sorted(self.paths() - files)
-                if not Path(path).is_relative_to(self.output_of_run())]
+                if not Path(path).is_relative_to(self.results())]
         # A name counts for what is in it, but not the name of a directory of the system.
         silent = [path for path in left if not any(
             str(place) in answer.stderr for place in (Path(path), *Path(path).parents)
@@ -1149,9 +1348,6 @@ class InterruptionTests(MacCase):
             if answer.returncode or self.host.root.exists():
                 return f"step {step}: the second removal: {answer.stderr}"
         return ""
-
-    def output_of_run(self):
-        return self.home / self.blocks("Run")[0].split("~/")[1]
 
     def test_every_step_of_the_run(self):
         """F-10. A kill at any step leaves nothing behind that removal does not name."""

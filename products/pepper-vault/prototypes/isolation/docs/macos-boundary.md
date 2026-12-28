@@ -72,8 +72,11 @@ and the window under the account of the owner and without caller checks.
   system log keeps its entries about the accounts. `launchctl print user/NUMBER` still answered
   for a removed account, with the same number of lines as for one that never existed.
 - **What removal may delete.** It runs as root, so it needs a proof for each object: a digest, a
-  GUID, or an account number that owned nothing before and that no other account has now. If in
-  doubt, the object stays and is named with its full path.
+  GUID, or an account number that owned nothing before and that no other account has now. The
+  number counts only on the volume of the stand, in a place that was searched completely before the
+  installation, and for an object that is not older than the stand. One function does the search
+  before the installation and the one that removal uses. If in doubt, the object stays and is
+  named with its full path.
   [The list](macos-owner-run.md#what-removal-deletes) has the details. A test on an imaginary Mac
   kills the whole run after each step. Everything is then either removed or named.
 

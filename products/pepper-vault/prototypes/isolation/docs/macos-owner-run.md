@@ -32,7 +32,7 @@ doubt, the object stays, `remove` prints its full path and ends with code 1.
 | --- | --- |
 | Programs, settings, launchd file | The digest in the journal of the stand. A changed file stays |
 | Accounts | The GUID and the number that the stand gave them |
-| Processes and files of the agent | Its account number, if the account still has it and no other account does. The stand takes only numbers that own nothing in the cleaned directories before the installation. A directory that could not be searched then is not cleaned |
+| Processes and files of the agent | Its account number, if the account still has it and no other account does. The stand takes only numbers that own nothing in the cleaned directories before the installation. A directory that could not be searched then, another volume and a file older than the stand are not cleaned |
 | Jobs of launchd | The file that defines the job, with its digest in the journal. Another job with the same label keeps running |
 | Data of an interrupted measurement | None is needed, `remove` only names it |
 | Anything else in these places | None, it stays |
@@ -54,6 +54,10 @@ its settings, and lists what it found.
     a working control the table says `not shown`, whatever the agent was refused.
   - Full Disk Access. Without it macOS keeps some directories even from root, and the search for
     leftovers stays incomplete.
+- No other volume may be mounted in the directories that are cleaned later. This should print
+  nothing: `mount | grep -E ' on /(private/(tmp|var/(tmp|folders))|Users/Shared)'`. Otherwise eject
+  the volumes that it lists. macOS also starts some downloaded programs from such a volume, which
+  goes when you quit the program.
 - `DevToolsSecurity -status` should report that developer mode is enabled. If it is off, the
   memory checks are BLOCKED, because macOS would ask for a password in the middle of the run.
   `sudo DevToolsSecurity -enable` turns it on.
@@ -63,8 +67,12 @@ its settings, and lists what it found.
 From `products/pepper-vault/prototypes/isolation`:
 
 ```bash
-bash macos/run ~/vault-mac-results
+mkdir -p ~/vault-mac-results
+bash macos/run ~/vault-mac-results/$(date +%Y-%m-%d-%H%M%S)
 ```
+
+Every run needs a new directory. This one is named after the time. So the same two lines work
+again after a failed or BLOCKED run, and the results of the earlier runs stay next to it.
 
 This builds the programs, installs the unprotected and the protected stand in turn,
 measures both and removes each. `sudo` asks for your password. macOS may also ask whether
@@ -95,7 +103,10 @@ remove their container again. The other 48 have to be complete.
 | FAIL | 1 | Something is left, or changed during the run. Terminal names it |
 
 - Without Full Disk Access expect BLOCKED. If macOS also closes a part of `/private/var/folders`,
-  the run stops earlier, because `remove` names what it cannot search and keeps the accounts.
+  or another volume is mounted in a cleaned directory, the run stops earlier, because `remove`
+  names what it cannot search and keeps the accounts. Follow
+  [the table below](#after-an-interrupted-run), then repeat the run.
+- The search covers the data volume of macOS. Other volumes are not searched.
 - Data vaults are the one exception. macOS closes these directories to every program without an
   entitlement of Apple, with Full Disk Access as well. The stand cannot have written there either,
   so they are only noted.
@@ -137,6 +148,9 @@ It can be repeated. What to do depends on what it says:
 | A file of yours | Move it away and run `remove` again |
 | `data of an interrupted measurement` | Look into the directory that it names. It holds synthetic data, some of it under the agent account. Delete it with `sudo rm -rf` and its full path, then run `remove` again |
 | `has the number`, `no longer the only account` | The files may be of another account. Find out whose they are. Once they are gone or have another owner, and the account has its number for itself again, run `remove` again |
+| `another volume` | It may hold files of yours. Eject it, or quit the program that macOS started from it, and run `remove` again |
+| `was not searched before the installation`, `is older than the stand` | It has the number of the agent, but may be of an account that you once removed. Look at it, move it away or delete it, then run `remove` again |
+| `from another version of the stand`, `from an early version` | Nothing was changed. `git reflog` shows what was checked out when you installed. Check for other volumes [as before a run](#before-the-run), because earlier versions do not. Then check that version out, run `remove` there and return |
 | `is not the job of this stand` | Something else uses this label. Find out what it is before you stop it |
 | `was changed`, `incomplete` | An interrupted installation can leave a part of a file. Delete it if it is not yours, then run `remove` again |
 | `no journal` | Look at what it lists and decide yourself. An empty `/Library/PvBoundaryStand` can go with `sudo rmdir /Library/PvBoundaryStand` |

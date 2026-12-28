@@ -10,8 +10,9 @@ The journal names every object before it is created. Removal deletes an object o
 
 - a file by its digest in the journal,
 - an account by the GUID and the number that the stand gave it,
-- what a stand account wrote by its number, which owned nothing in these places before and which
-  no other account has now,
+- what a stand account wrote by its number, which no other account has now. This counts only on
+  the volume of the stand, in a place that was searched completely before the installation, and
+  for an object that is not older than the stand,
 - a job by its definition, a file with its digest in the journal.
 
 Without a journal there is no proof, and nothing is deleted. Whatever stays is reported with its
@@ -38,6 +39,7 @@ CHANNELS = (SERVICE_LABEL + ".agent", SERVICE_LABEL + ".approval")
 SERVICE_USER, AGENT_USER = "pvboundary_service", "pvboundary_agent"
 # Each account gets the first number from here on that nothing uses.
 NUMBERS = {SERVICE_USER: range(400, 499), AGENT_USER: range(700, 799)}
+JOURNAL = 3  # The format. Another number for every change, removal must never guess a key.
 OUTPUT = ("io/out", "io/err", "io/status")
 PROGRAMS = {"service": "{mode}/service", "window": "{mode}/window", "client": "common/client",
             "probe": "common/probe", "target": "common/target",
@@ -299,8 +301,13 @@ class Stand:
             raise Failure("The stand is not installed") from None
         journal = unsealed(data)
         if journal is None:
-            raise Failure(f"{self.journal_path} is damaged or was changed, so it proves nothing. "
+            raise Failure(f"{self.journal_path} is damaged, was changed or is from an early "
+                          "version of the stand, so it proves nothing. "
                           f"Nothing was done, {self.root} stays")
+        if journal.get("version") != JOURNAL:
+            raise Failure(f"{self.journal_path} is from another version of the stand. Nothing was "
+                          "done, everything stays. Check out the version that installed it and "
+                          "use its remove")
         self.journal = journal
         return journal
 
@@ -340,9 +347,9 @@ class Stand:
         if found:
             raise Failure("Already there, remove it first: " + ", ".join(found))
         self.root.mkdir(mode=0o755)
-        self.journal = {"id": str(uuid.uuid4()), "mode": mode, "owner": owner, "accounts": {},
-                        "directories": {}, "files": {}, "daemon": None, "agent": None,
-                        "unsearched": [], "expected": []}
+        self.journal = {"version": JOURNAL, "id": str(uuid.uuid4()), "mode": mode, "owner": owner,
+                        "accounts": {}, "directories": {}, "files": {}, "daemon": None,
+                        "agent": None, "searched": [], "unsearched": [], "expected": []}
         try:
             self.root.chmod(0o755)
             self.save()
@@ -359,6 +366,7 @@ class Stand:
     def build_up(self, build, mode, owner, forged_service):
         if mode == "closed":
             before = self.search()
+            self.journal["searched"] = [str(place) for place in self.places()]
             self.journal["unsearched"] = sorted({*before.gaps, *before.vaults})
             self.save()
             used = {number for info in before.found.values()
@@ -402,16 +410,42 @@ class Stand:
                 return name
         raise Failure("The owner has no local account")
 
+    def places(self):
+        return (self.host.folders, *self.host.shared)
+
     def search(self):
-        """Look at all places that removal cleans by number.
+        """Look at all places that removal cleans by number, before the installation and then.
 
         A removed account leaves files behind, and macOS gives its number away again. So a
-        number proves something only if it owned nothing here before the installation.
+        number proves something only if it owned nothing here before the installation. Another
+        volume that is mounted in a place, or as a place, is a gap both times.
         """
-        seen = Seen()
-        for place in (self.host.folders, *self.host.shared):
-            seen.add(self.host.tree(place))
+        seen, volume = Seen(), self.host.look(self.root).st_dev
+        for place in self.places():
+            try:
+                same = self.host.look(place).st_dev == volume
+            except OSError as error:
+                self.host.miss(seen, place, error)
+                continue
+            if not same:
+                seen.gaps[str(place)] = "another volume is mounted there"
+                continue
+            part = self.host.tree(place)
+            part.gaps.update({path: "another volume is mounted there"
+                              for path, info in part.found.items() if info.st_dev != volume})
+            seen.add(part)
         return seen
+
+    def doubt(self, path, info):
+        """Why an object may not be from the stand, although it has the number, or None."""
+        root, above = self.host.look(self.root), {str(path), *map(str, path.parents)}
+        if info.st_dev != root.st_dev:
+            return "is on another volume"
+        if str(self.root) not in above and (above.isdisjoint(self.journal["searched"])
+                                            or not above.isdisjoint(self.journal["unsearched"])):
+            return "was not searched before the installation"
+        # For example moved here from a place that nobody searched.
+        return "is older than the stand" if info.st_birthtime < root.st_birthtime else None
 
     def number(self, name):
         """Return the number of a stand account, or None if it may be that of someone else.
@@ -679,16 +713,12 @@ class Stand:
         Only root and the account itself can move its entries there, and it has no process left.
         Afterwards everything that still has this number is named, however deep it is.
         """
-        number, unsearched = self.journal["accounts"][name]["number"], self.journal["unsearched"]
-        kept, places = [], [*map(str, self.host.shared)]
-        places += [path for path, info in self.host.entries(self.host.folders).found.items()
-                   if stat.S_ISDIR(info.st_mode)]
-        for place in places:
-            if place in unsearched or os.path.dirname(place) in unsearched:
-                continue
-            for path, info in sorted(self.host.entries(place).found.items()):
-                if info.st_uid == number and self.number(name) == number:
-                    kept += self.clear(Path(path), number)
+        number, kept = self.journal["accounts"][name]["number"], []
+        for path, info in sorted(self.search().found.items()):
+            above = Path(path).parent
+            if ((above in self.host.shared or above.parent == self.host.folders)
+                    and info.st_uid == number and self.number(name) == number):
+                kept += self.clear(Path(path), number)
         left, named = self.search(), "; ".join(kept)
         kept += [f"{path} has the number {number} of {name}, it stays"
                  for path, info in sorted(left.found.items())
@@ -701,9 +731,9 @@ class Stand:
     def clear(self, path, uid, at=None):
         """Delete a file or a directory. Return a reason for each path that stays.
 
-        What a stand account wrote goes by its number, which owned nothing here before the
-        installation. The owner is checked for every single object. Without a number, and for
-        the files that the stand itself wrote, only the journal counts.
+        What a stand account wrote goes by its number, unless there is a doubt. Both are checked
+        for every single object. Without a number, and for the files that the stand itself
+        wrote, only the journal counts.
         """
         target = path if at is None else path.name
         try:
@@ -714,9 +744,9 @@ class Stand:
                 return []
             if found.st_uid != uid:
                 return [f"{path} belongs to another account, it stays"]
-            if (str(path) in self.journal["unsearched"]
-                    or found.st_dev != self.host.look(path.parent).st_dev):
-                return [f"{path} may be older than the stand, it stays"]
+            doubt = self.doubt(path, found)
+            if doubt:
+                return [f"{path} {doubt}, it stays"]
             if not stat.S_ISDIR(found.st_mode):
                 os.unlink(target, dir_fd=at)
                 return []
@@ -744,6 +774,8 @@ class Stand:
         path = self.root / name
         uid = self.number({"service": SERVICE_USER, "agent": AGENT_USER}.get(name))
         try:
+            if self.host.look(path).st_dev != self.host.look(self.root).st_dev:
+                raise Failure(f"{path} is on another volume, it stays")
             descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW)
         except FileNotFoundError:
             return
@@ -768,8 +800,8 @@ class Stand:
         """Delete one file in the directory of the stand, and only with proof."""
         name, target = str(path.relative_to(self.root)), path if at is None else path.name
         if name in OUTPUT:  # The agent writes them. Only the stand can give it a file there.
-            agent = self.number(AGENT_USER)
-            if agent is None or self.host.look(path).st_uid != agent:
+            agent, found = self.number(AGENT_USER), self.host.look(path)
+            if agent is None or found.st_uid != agent or self.doubt(path, found):
                 raise Failure(f"{path} is not from the stand, it stays")
         else:
             wanted = (self.journal["agent"] if name == "agent.plist"
