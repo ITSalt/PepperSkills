@@ -423,7 +423,8 @@ def main():
         print(f"Refused: {error if isinstance(error, common.Refused) else type(error).__name__}",
               file=sys.stderr)
         return 2
-    (options.output / "runs.json").write_text(json.dumps(records, indent=2), encoding="utf-8")
+    with (options.output / "runs.json").open("x", encoding="utf-8") as output:
+        json.dump(records, output, indent=2)  # Never over a file that someone else put there.
     for record in records:
         print(f"{record['decision']:8} {record['test']}: {record['notes']}")
     return 0

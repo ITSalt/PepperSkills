@@ -2,6 +2,7 @@
 import contextlib
 import ctypes
 from ctypes import wintypes as w
+import os
 import time
 
 from access import clipboard
@@ -54,6 +55,7 @@ P = ctypes.c_void_p
 for spec in (
     (kernel32, "CreateFileW", P, w.LPCWSTR, w.DWORD, w.DWORD, P, w.DWORD, w.DWORD, P),
     (kernel32, "CloseHandle", w.BOOL, P),
+    (kernel32, "SetFileInformationByHandle", w.BOOL, P, ctypes.c_int, P, w.DWORD),
     (kernel32, "OpenProcess", P, w.DWORD, w.BOOL, w.DWORD),
     (kernel32, "GetCurrentProcess", P),
     (kernel32, "GetCurrentThread", P),
@@ -182,6 +184,38 @@ def request_file(path, access):
     if handle == INVALID:
         raise failure()
     kernel32.CloseHandle(handle)
+
+
+def open_object(path, remove=False, alone=False):
+    """Open a file, a directory or a link itself and return a descriptor.
+
+    With `remove` it can be read and deleted. With `alone` nobody else can have it open, so
+    nobody can write to it, move it or replace it until the descriptor is closed.
+    """
+    import msvcrt
+    access = 0x80000000 | 0x00010000 if remove else 0x80  # GENERIC_READ, DELETE or attributes
+    for attempt in range(20):
+        handle = kernel32.CreateFileW(path, access, 0 if alone else READ_CONTROL_SHARE, None,
+                                      OPEN_EXISTING, BACKUP_SEMANTICS | 0x00200000, None)
+        if handle != INVALID:
+            break
+        if ctypes.get_last_error() != 32 or attempt == 19:  # A scanner lets go of it soon.
+            raise failure()
+        time.sleep(0.1)
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        kernel32.CloseHandle(handle)
+        raise
+
+
+def remove_object(descriptor):
+    """Delete the opened object itself, whatever its name is now. A directory must be empty."""
+    import msvcrt
+    delete = ctypes.c_ubyte(1)  # FILE_DISPOSITION_INFO
+    if not kernel32.SetFileInformationByHandle(msvcrt.get_osfhandle(descriptor), 4,
+                                               ctypes.byref(delete), 1):
+        raise failure()
 
 
 def request_process(pid, access):

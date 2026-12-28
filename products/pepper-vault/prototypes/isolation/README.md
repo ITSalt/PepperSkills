@@ -95,16 +95,34 @@ stop if you need them. Delete the result directory and any `--markers` or `--err
 file yourself. `--errors FILE` keeps the error output of the stand processes, which
 is dropped otherwise. It may contain markers.
 
-The stand removes only what it can prove to be its own: the very object it created,
-with nothing in it but what the stand wrote. It never deletes a directory with its
-content. A file that a person or a sync provider added, replaced or edited stays, and
-so does the directory around it. The stand names what it left. Move those files away
-before you use the directory again. The proof comes right before the removal, but no
-system call joins the two, so do not edit the stand's own files while it stops.
+The stand writes to and removes only what it can prove to be its own. In doubt it leaves
+the object in place and says so.
+
+- The proof comes from the call that created an object, not from its name. Files grow
+  only through the descriptor of their creation.
+- A file is removed only while it holds exactly the bytes that the stand wrote. A
+  directory is removed only when it is empty.
+- On macOS and Linux the stand first moves the object into a new private directory with
+  a random name, checks it there and deletes it, or moves it back. On Windows it opens
+  the object so that nobody else can write to it, move it or replace it, and deletes
+  exactly that object.
+- The keychain is built in a private temporary directory, because the system tool works
+  by name. The stand directory gets a copy, which the tool only unlocks and reads.
+
+A file that a person or a sync provider added, replaced or edited stays, and so does
+the directory around it. The stand prints the full path of whatever it left, including
+a signed helper that someone moved. Move those files away before you use the directory
+again.
+
+Two limits remain on macOS and Linux. A program that opened a stand file before the stop
+and writes to it after the last comparison writes to a deleted file, and those bytes are
+lost, as after any deletion. If the stand is killed in the middle of a removal, the
+object stays in the private directory, whose name has eight hex digits.
 
 A failed step does not cancel the others. The stand reports each failure and exits
-with a code other than 0. A stand file that someone replaced or edited counts as a
-failure, an added file does not.
+with a code other than 0. A stand file that someone replaced, moved or edited counts as
+a failure, an added file does not. The file system must support a rename that never
+replaces a file, as APFS, NTFS, ext4 and tmpfs do. Otherwise the stand does not start.
 
 The directory built by `ci/macos-tools` belongs to whoever ran it. It holds a
 binary with the debugger entitlement, so delete it after the last run. `ci/access`

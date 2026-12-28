@@ -5,10 +5,19 @@ set -euo pipefail
 destination=$1
 mkdir "$destination"
 cargo build --locked --bins
-cp target/debug/access-target "$destination/target-open"
-cp target/debug/access-target "$destination/target-closed"
-cp target/debug/access-taskport "$destination/taskport"
+# cp and codesign replace files by name, so they work in a new private directory. The results
+# are then created in the destination, which fails if someone else has put a file there.
+staged=$(mktemp -d)
+trap 'rm -rf "$staged"' EXIT
+cp target/debug/access-target "$staged/target-open"
+cp target/debug/access-target "$staged/target-closed"
+cp target/debug/access-taskport "$staged/taskport"
 sign() { codesign --force --sign - "$@"; }
-sign --entitlements access/entitlements/target.plist "$destination/target-open"
-sign --options runtime "$destination/target-closed"
-sign --options runtime --entitlements access/entitlements/debugger.plist "$destination/taskport"
+sign --entitlements access/entitlements/target.plist "$staged/target-open"
+sign --options runtime "$staged/target-closed"
+sign --options runtime --entitlements access/entitlements/debugger.plist "$staged/taskport"
+set -o noclobber
+for name in target-open target-closed taskport; do
+    cat "$staged/$name" > "$destination/$name"
+    chmod +x "$destination/$name"
+done

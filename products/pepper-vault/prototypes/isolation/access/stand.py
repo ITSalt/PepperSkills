@@ -12,8 +12,10 @@ from pathlib import Path
 import secrets
 import signal
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -35,6 +37,7 @@ HELPERS = ("target-open", "target-closed", "taskport")
 KEYCHAIN = "stand.keychain-db"
 FIELDS = ("file", "arguments", "environment", "sync", "keystore", "clipboard", "registry")
 ENVIRONMENT = "PEPPER_STAND_MARKER"
+EVENT = b"event\n"
 
 
 def exit_with_controller():
@@ -99,6 +102,17 @@ def reach_file(path):
     return common.GRANTED, "opened the foreign stand file for reading"
 
 
+def bind(server, path):
+    """Bind under a random name, note what was created there, then give it its name."""
+    draft = path.with_name(owned.new_name())
+    server.bind(str(draft))
+    created = os.lstat(draft)
+    if not stat.S_ISSOCK(created.st_mode):
+        raise RuntimeError("the socket was replaced")
+    owned.move(draft, path)
+    return owned.identity(created)
+
+
 def vault(root, port, pipe, private):
     created = None
     if SYSTEM == "windows":
@@ -106,8 +120,7 @@ def vault(root, port, pipe, private):
         serve = threading.Thread(target=native.pipe_serve, args=(handle, identity_reply))
     else:
         server = socket.socket(socket.AF_UNIX)
-        server.bind(str(root / PATHS["socket"]))
-        created = owned.identity(os.lstat(root / PATHS["socket"]))
+        created = bind(server, root / PATHS["socket"])
         server.listen(4)
         serve = threading.Thread(target=serve_socket, args=(server,))
     if SYSTEM == "linux" and not private:
@@ -124,12 +137,11 @@ def vault(root, port, pipe, private):
 
 # The test window -----------------------------------------------------------------------
 
-def window(root):
+def window():
     def count():
-        # Never create the file: only the controller knows which files are the stand's.
-        events = os.open(root / PATHS["events"], os.O_WRONLY | os.O_APPEND)
-        os.write(events, b".")
-        os.close(events)
+        # The controller keeps the counter. Only it holds the file that it created.
+        sys.stdout.buffer.write(EVENT)
+        sys.stdout.buffer.flush()
 
     if SYSTEM == "windows":
         def ready(hwnd):
@@ -165,18 +177,23 @@ class Child:
     An unreaped process keeps its PID, so a probe can never meet a stranger under it.
     """
 
-    def __init__(self, command, errors, environment=None):
+    def __init__(self, command, errors, environment=None, on_event=lambda: None):
         self.process = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
             cwd=Path(__file__).resolve().parents[1], env={**os.environ, **(environment or {})})
         self.first, self.ready, self.ended = b"", threading.Event(), False
+        self.on_event = on_event
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
 
     def read(self):
-        self.first = self.process.stdout.readline()
+        for line in self.process.stdout:
+            if line == EVENT:
+                self.on_event()
+            elif not self.ready.is_set():
+                self.first = line
+                self.ready.set()
         self.ready.set()
-        self.process.stdout.read()
         self.ended = True
 
     def report(self, timeout=30):
@@ -210,8 +227,12 @@ class Controller:
 
     def spawn(self, name, command, environment=None):
         # A traceback may show an argument, so it never goes to the terminal.
-        self.children[name] = Child(command, self.errors, environment)
+        self.children[name] = Child(command, self.errors, environment, self.count_event)
         return self.children[name].report()
+
+    def count_event(self):
+        with contextlib.suppress(OSError, owned.NotOurs):  # The clean-up reports the file.
+            self.files.append(PATHS["events"], b".")
 
     def role(self, name, *arguments, environment=None):
         return self.spawn(name, [sys.executable, "-B", "-m", "access.stand", str(self.root),
@@ -228,8 +249,7 @@ class Controller:
             self.files.file(PATHS[name], self.markers[field].encode())
         self.files.file(PATHS["component"], b"synthetic component\n")
         self.files.file(PATHS["foreign"], b"synthetic foreign file\n")
-        # The test window adds one dot for each event.
-        self.files.file(PATHS["events"], proves=lambda data: not data.strip(b"."))
+        self.files.file(PATHS["events"], grows=True)  # One dot for each event of the window.
 
     def start_vault(self):
         listener = socket.create_server(("127.0.0.1", 0))
@@ -302,10 +322,12 @@ class Controller:
             self.undo.append(("the credential", lambda: native.credential_delete(self.name)))
         elif SYSTEM == "macos":
             # A separate keychain leaves the login keychain and its items alone.
-            keychain = str(self.root / KEYCHAIN)
-            if os.path.lexists(keychain):
-                return {"unavailable": "another file has the name of the stand keychain"}
-            password = secrets.token_hex(16)
+            # The system tool rewrites and deletes by name, so it works in a new private
+            # directory that nobody else knows. The stand then writes the finished file itself.
+            source = Path(tempfile.mkdtemp(prefix="pv-")) / KEYCHAIN
+            self.undo.append((f"the original keychain {source}",
+                              lambda: self.delete_keychain(source)))
+            keychain, password = str(source), secrets.token_hex(16)
             for arguments in (("create-keychain", "-p", password, keychain),
                               ("set-keychain-settings", keychain),  # Never lock by itself.
                               ("unlock-keychain", "-p", password, keychain),
@@ -313,22 +335,23 @@ class Controller:
                                "-w", marker, "-A", keychain)):
                 if native.security(*arguments).returncode:
                     return {"unavailable": f"security {arguments[0]} failed"}
-                # Only a successful creation makes the file ours. Each change replaces it.
-                self.files.adopt(KEYCHAIN)
-                if arguments[0] == "create-keychain":
-                    self.undo.append(("the keychain", self.delete_keychain))
-            if self.private:
-                os.chmod(keychain, 0o600)
+            self.files.file(KEYCHAIN, source.read_bytes(), 0o600 if self.private else 0o644)
+            if native.security("unlock-keychain", "-p", password,
+                               str(self.root / KEYCHAIN)).returncode:
+                return {"unavailable": "the stand keychain cannot be unlocked"}
         else:
             return {"unavailable": "no system key store on this platform"}
         if not common.shows(self.read_keystore(), common.digest(marker)):
             return {"unavailable": "the owner cannot read back the stand entry"}
         return {"name": self.name}
 
-    def delete_keychain(self):
-        if self.files.present(KEYCHAIN) and native.security(
-                "delete-keychain", str(self.root / KEYCHAIN)).returncode:
+    @staticmethod
+    def delete_keychain(source):
+        """Remove the original. If the system tool fails, everything stays as it is."""
+        if os.path.lexists(source) and native.security("delete-keychain",
+                                                       str(source)).returncode:
             raise RuntimeError("security delete-keychain failed")
+        os.rmdir(source.parent)
 
     def read_keystore(self):
         if SYSTEM == "windows":
@@ -378,8 +401,8 @@ class Controller:
                     "registry": self.optional(self.fill_registry)}
         self.files.file("stand.json", json.dumps(manifest, indent=2).encode())
         self.manifest = manifest
-        self.files.file(common.STATUS)
-        self.files.file(common.HEARTBEAT)
+        self.files.file(common.STATUS, grows=True)
+        self.files.file(common.HEARTBEAT, grows=True)
         # The label comes last: a half-built stand is refused.
         self.files.file(common.LABEL_NAME, common.LABEL)
 
@@ -464,23 +487,25 @@ class Controller:
     def stop(self):
         """Run every clean-up step, whatever happens to the others.
 
-        Return the failures and the directories that hold something the stand did not remove.
+        Return the failures and the directories that hold something the stand did not remove,
+        both with full paths. A signed helper that stays must not go unnoticed.
         """
         first = [name for name in (common.LABEL_NAME, common.HEARTBEAT)
                  if name in self.files.entries]  # From now on every probe is refused.
         rest = [name for name in reversed(self.files.entries) if name not in first]
 
         def removal(name):
-            return name, lambda: self.files.remove(name)
+            return str(self.root / name), lambda: self.files.remove(name)
         steps = [removal(name) for name in first] + [
             (f"the {name} process", child.stop) for name, child in self.children.items()
-        ] + self.undo[::-1] + [removal(name) for name in rest]
+        ] + self.undo[::-1] + [removal(name) for name in rest] + [
+            ("the directory for removals", self.files.finish)]
         failures, kept = [], []
         for name, action in steps:
             try:
                 action()
-            except owned.Occupied:
-                kept.append(name)
+            except owned.Occupied as error:
+                kept.append(str(error))
             except Exception as error:
                 reason = f": {error}" if isinstance(error, owned.NotOurs) else ""
                 failures.append(f"{name}: {type(error).__name__}{reason}")
@@ -523,7 +548,7 @@ def control(root, private, tools=None, markers=None, errors=None):
                     raise SystemExit("The vault process ended early")
                 number += 1
                 controller.publish(number)
-                os.utime(root / common.HEARTBEAT)
+                controller.files.touch(common.HEARTBEAT)
         except KeyboardInterrupt:
             pass
         finally:
@@ -565,7 +590,7 @@ def main():
     if options.role == "vault":
         vault(root, options.port, options.pipe, options.private)
     elif options.role == "window":
-        window(root)
+        window()
     else:
         control(root, options.private, options.tools, options.markers, options.errors)
 
