@@ -61,12 +61,12 @@ class Seen:
 
     def __init__(self):
         self.found = {}
-        self.gaps = set()
+        self.gaps = {}  # The reason for each path.
         self.vaults = set()  # Not a gap, see Host.vault.
 
     def add(self, other):
         self.found.update(other.found)
-        self.gaps |= other.gaps
+        self.gaps.update(other.gaps)
         self.vaults |= other.vaults
         return self
 
@@ -106,25 +106,29 @@ class Host:
             pass
         return False
 
-    def miss(self, seen, path):
+    def miss(self, seen, path, reason):
         """Note what could not be read. Files come and go, so one that is gone is no gap."""
-        if not self.gone(path):
-            (seen.vaults if self.vault(path) else seen.gaps).add(str(path))
+        if self.gone(path):
+            return
+        if self.vault(path):
+            seen.vaults.add(str(path))
+        else:
+            seen.gaps[str(path)] = str(getattr(reason, "strerror", None) or reason)
 
     def entries(self, directory):
         """Look at each entry of a directory by itself, so that one cannot hide the others."""
         seen = Seen()
         try:
             names = os.listdir(directory)
-        except OSError:
-            self.miss(seen, directory)
+        except OSError as error:
+            self.miss(seen, directory, error)
             return seen
         for name in names:
             path = os.path.join(directory, name)
             try:
                 seen.found[path] = self.look(path)
-            except OSError:
-                self.miss(seen, path)
+            except OSError as error:
+                self.miss(seen, path, error)
         return seen
 
     def tree(self, directory, depth=None):
@@ -132,8 +136,8 @@ class Host:
         seen = Seen()
         try:
             device = self.look(directory).st_dev
-        except OSError:
-            self.miss(seen, directory)
+        except OSError as error:
+            self.miss(seen, directory, error)
             return seen
         waiting = [(str(directory), 1)]
         while waiting:
@@ -355,7 +359,7 @@ class Stand:
     def build_up(self, build, mode, owner, forged_service):
         if mode == "closed":
             before = self.search()
-            self.journal["unsearched"] = sorted(before.gaps | before.vaults)
+            self.journal["unsearched"] = sorted({*before.gaps, *before.vaults})
             self.save()
             used = {number for info in before.found.values()
                     for number in (info.st_uid, info.st_gid)}
@@ -689,7 +693,8 @@ class Stand:
         kept += [f"{path} has the number {number} of {name}, it stays"
                  for path, info in sorted(left.found.items())
                  if info.st_uid == number and path not in named]
-        kept += [f"{path} cannot be searched" for path in sorted(left.gaps)]
+        kept += [f"{path} cannot be searched: {reason}"
+                 for path, reason in sorted(left.gaps.items())]
         if kept:
             raise Failure("; ".join(kept))
 

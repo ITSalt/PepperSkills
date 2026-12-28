@@ -91,7 +91,7 @@ remove their container again. The other 48 have to be complete.
 | Record `removal` | Exit code | Meaning |
 | --- | --- | --- |
 | PASS | 0 | Everything was searched and nothing is left. Other results may still differ from a hosted runner, they are listed |
-| BLOCKED | 1 | Nothing was found, but something could not be searched, before the installation or after the removal. Terminal names each as `Not searched`. That proves nothing, so repeat the run when the cause is gone |
+| BLOCKED | 1 | Nothing was found, but something could not be searched, before the installation or after the removal. Terminal names each as `Not searched`, with the time and the reason. That proves nothing, so repeat the run when the cause is gone |
 | FAIL | 1 | Something is left, or changed during the run. Terminal names it |
 
 - Without Full Disk Access expect BLOCKED. If macOS also closes a part of `/private/var/folders`,

@@ -38,40 +38,48 @@ def read_answer(host, place, answer):
     seen = stand.Seen()
     seen.found = dict.fromkeys(answer.stdout.splitlines())
     for line in answer.stderr.splitlines():
-        path = line.removeprefix("find: ").rpartition(": ")[0]
+        path, _, reason = line.removeprefix("find: ").rpartition(": ")
         if path.startswith("/"):
-            host.miss(seen, path)
+            host.miss(seen, path, reason)
         else:
-            seen.gaps.add(place)
+            seen.gaps[place] = line
     if answer.returncode not in (0, 1) or answer.returncode and not answer.stderr.strip():
-        seen.gaps.add(place)  # Without a clear reason it is the whole place.
+        seen.gaps[place] = f"find ended with {answer.returncode}"
     return seen
 
 
-def search(host, tests, places):
-    """Run find on the places, which have to exist."""
-    def find(place, *depth):
+def named(path):
+    return any(fnmatch(Path(path).name.lower(), name) for name in NAMES)
+
+
+def search(host, tests, numbers, places):
+    """Return the paths that find selects by these tests, or that have such a name or number.
+
+    The places have to exist. The program looks at the two upper levels itself, and find at
+    everything below each directory of the second one. Other volumes are mounted in some of
+    them. They are not a part of this one.
+    """
+    def find(place):
         try:
-            answer = host.run("/usr/bin/find", "-x", place, *depth, "(", *tests, ")", "-print",
-                              timeout=600, check=False)
+            answer = host.run("/usr/bin/find", "-x", place, "-mindepth", "1", "(", *tests, ")",
+                              "-print", timeout=600, check=False)
         except subprocess.TimeoutExpired:
             seen = stand.Seen()
-            seen.gaps.add(place)
+            seen.gaps[place] = "find did not finish"
             return seen
         return read_answer(host, place, answer)
     seen, below = stand.Seen(), []
-    # The two upper levels first, then everything below each directory of the second one. Other
-    # volumes are mounted in some of them. They are not a part of this one.
     for place in places:
         device = host.look(place).st_dev
         upper = host.tree(place, 2)
         below += [path for path, info in upper.found.items()
                   if stat.S_ISDIR(info.st_mode) and info.st_dev == device
                   and len(Path(path).relative_to(place).parts) == 2]
-        upper.found = {}
-        seen.add(upper).add(find(place, "-maxdepth", "2"))
+        upper.found = {path: None for path, info in upper.found.items()
+                       if named(path) or not {info.st_uid, info.st_gid}.isdisjoint(numbers)}
+        seen.add(upper)
     with ThreadPoolExecutor(4) as pool:
-        for part in pool.map(lambda place: find(place, "-mindepth", "1"), below):
+        for part in pool.map(find, below):
             seen.add(part)
     return seen
 
@@ -96,16 +104,15 @@ def earlier(host, places):
     These are paths with such a name, and files of removed accounts with a possible number.
     """
     possible = {number for numbers in stand.NUMBERS.values() for number in numbers}
-    seen = search(host, either(*NAMED, ("-nouser",), ("-nogroup",)), places)
+    seen = search(host, either(*NAMED, ("-nouser",), ("-nogroup",)), possible, places)
     paths, seen.found = seen.found, {}
     for path in paths:
         try:
             known = identity(host, path)
-        except OSError:
-            host.miss(seen, path)
+        except OSError as error:
+            host.miss(seen, path, error)
             continue
-        if (any(fnmatch(Path(path).name.lower(), name) for name in NAMES)
-                or not possible.isdisjoint(known[2:4])):
+        if named(path) or not possible.isdisjoint(known[2:4]):
             seen.found[path] = known
     return seen
 
@@ -141,7 +148,8 @@ def traces(host, numbers, places, known=()):
     A path from before the installation is only noted, if the same object is still there.
     """
     seen = search(host, either(*((option, str(number)) for number in numbers
-                                 for option in ("-uid", "-gid")), *NAMED), places)
+                                 for option in ("-uid", "-gid")), *NAMED),
+                  numbers, places)
     paths, seen.found = sorted(seen.found), {}
     for path in paths:
         try:
@@ -165,7 +173,7 @@ def traces(host, numbers, places, known=()):
 def take(host):
     """Everything that the comparison needs. What cannot be seen now is a gap later as well."""
     state, old = facts(host), earlier(host, [VOLUME])
-    return {"facts": state.found, "earlier": old.found, "gaps": sorted(state.gaps | old.gaps),
+    return {"facts": state.found, "earlier": old.found, "gaps": {**state.gaps, **old.gaps},
             "vaults": sorted(state.vaults | old.vaults)}
 
 
@@ -175,13 +183,14 @@ def compare(host, before, numbers):
     left = differences(before["facts"], state.found)
     seen = traces(host, numbers, [VOLUME], before["earlier"])
     left += seen.found
-    gaps = {*before["gaps"], *state.gaps, *seen.gaps}
+    gaps = {f"{path} ({when} {reason})" for when, missed in (
+        ("before the installation:", before["gaps"]), ("after the removal:", state.gaps),
+        ("after the removal:", seen.gaps)) for path, reason in missed.items()}
     for path in sorted({*before["vaults"], *state.vaults, *seen.vaults}):
         print(f"Note: a data vault of macOS, closed to the stand as well: {path}",
               file=sys.stderr)
-    for path in sorted(gaps):
-        when = " (before the installation)" if path in before["gaps"] else ""
-        print(f"Not searched: {path}{when}", file=sys.stderr)
+    for gap in sorted(gaps):
+        print(f"Not searched: {gap}", file=sys.stderr)
     if left:
         print("\n".join(left))
         return LEFT

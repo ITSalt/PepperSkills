@@ -64,11 +64,7 @@ class FakeHost(stand.Host):
     def find(self, place, *arguments):
         """Know the expressions that the snapshot uses, with the imaginary owners."""
         known = {number for kind in ("Users", "Groups") for number in self.accounts(kind).values()}
-        first, last = 0, 99
-        if arguments[0] == "-maxdepth":
-            last = int(arguments[1])
-        elif arguments[0] == "-mindepth":
-            first = int(arguments[1])
+        self.assert_depth(arguments[:2])
         words = arguments[arguments.index("(") + 1:arguments.index(")")]
         tests = shlex.join(words).replace("'", "").split(" -o ")
 
@@ -81,13 +77,18 @@ class FakeHost(stand.Host):
         found, errors = [], []
         for path in (Path(place), *sorted(Path(place).rglob("*"))):
             level = len(path.relative_to(place).parts)
-            if str(path) in self.closed and level <= last:
+            if str(path) in self.closed:
                 errors.append(f"find: {path}: Operation not permitted")
             if any(str(above) in self.closed for above in path.parents):
                 continue
-            if first <= level <= last and any(fits(path, test) for test in tests):
+            if level and any(fits(path, test) for test in tests):
                 found.append(str(path))
         return "".join(f"{path}\n" for path in found), "".join(f"{text}\n" for text in errors)
+
+    @staticmethod
+    def assert_depth(arguments):
+        if arguments != ("-mindepth", "1"):
+            raise AssertionError(f"unexpected depth {arguments}")
 
     def vault(self, path):
         return str(path) in self.vaults
@@ -101,7 +102,7 @@ class FakeHost(stand.Host):
         if str(directory) not in self.closed:
             return super().entries(directory)
         seen = stand.Seen()
-        self.miss(seen, directory)
+        self.miss(seen, directory, "Operation not permitted")
         return seen
 
     def own(self, target, uid, gid):
@@ -1030,7 +1031,7 @@ class ProcedureTests(MacCase):
         self.host.closed = {str(closed)}
         error, text, records = self.owner_run(self.host.closed.clear)
         self.assertIn("not proven", str(error))
-        self.assertIn(f"Not searched: {closed} (before the installation)", text)
+        self.assertIn(f"Not searched: {closed} (before the installation: ", text)
         self.assertEqual(records["isolation/removal"]["decision"], "BLOCKED")
 
     def test_another_object_at_an_old_path_is_a_leftover(self):
@@ -1363,7 +1364,29 @@ class SnapshotTests(unittest.TestCase):
                     return False
             seen = snapshot.traces(Host(), [], [temporary])
         self.assertEqual(sorted(seen.found), sorted(f"file: {temporary}/{name}" for name in names))
-        self.assertEqual(seen.gaps, set())
+        self.assertEqual(seen.gaps, {})
+
+    def test_the_upper_levels_do_not_depend_on_find(self):
+        """F-5. On a hosted Mac find reported errors for six top-level directories that existed."""
+        with TemporaryDirectory() as temporary:
+            temporary = str(Path(temporary).resolve())
+            (Path(temporary) / "a/b/c").mkdir(parents=True)
+            (Path(temporary) / "a/PvBoundary.log").touch()
+            asked = []
+
+            class Host(stand.Host):
+                def run(self, *command, **options):
+                    asked.append(command[2])
+                    return subprocess.CompletedProcess(command, 0, "", "")
+
+                def look(self, path):
+                    info = super().look(path)
+                    number = 700 if Path(path).name == "a" else 1
+                    return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev,
+                                           st_uid=number, st_gid=1)
+            seen = snapshot.search(Host(), ["-print"], [700], [temporary])
+        self.assertEqual(set(seen.found), {f"{temporary}/a", f"{temporary}/a/PvBoundary.log"})
+        self.assertEqual((asked, seen.gaps), ([f"{temporary}/a/b"], {}))
 
     def test_a_directory_that_goes_does_not_hide_the_others(self):
         """F-8. It disappears between its name and the look at it."""
@@ -1380,20 +1403,20 @@ class SnapshotTests(unittest.TestCase):
             seen = Host().tree(temporary, 2)
             self.assertEqual({path for path in map(Path, seen.found) if path in names},
                              {names[0], names[2]})
-            self.assertEqual(seen.gaps, set())
+            self.assertEqual(seen.gaps, {})
 
     def test_an_error_is_not_the_answer_that_a_file_is_gone(self):
         class Host(stand.Host):
             def look(self, path):
                 if Path(path).name == "a":
-                    raise PermissionError(1, "")
+                    raise PermissionError(1, "refused")
                 return super().look(path)
         with TemporaryDirectory() as temporary:
             for name in "ab":
                 (Path(temporary) / name).mkdir()
             seen = Host().tree(temporary)
             self.assertEqual((list(seen.found), seen.gaps),
-                             ([f"{temporary}/b"], {f"{temporary}/a"}))
+                             ([f"{temporary}/b"], {f"{temporary}/a": "refused"}))
 
     def test_all_files_of_a_scene_are_in_its_place(self):
         """F-10. The access stand makes its keychain in the temporary directory."""
@@ -1415,7 +1438,7 @@ class SnapshotTests(unittest.TestCase):
         """F-5. Only a file that is gone is no gap."""
         with TemporaryDirectory() as temporary:
             there = f"{temporary}/a: b"
-            Path(there).mkdir()
+            Path(there, "below").mkdir(parents=True)
             cases = ((f"find: {there}: Permission denied\n", 1, {there}),
                      (f"find: {there}: No such file or directory\n", 1, {there}),
                      (f"find: {temporary}/x: No such file or directory\n", 1, set()),
@@ -1425,12 +1448,13 @@ class SnapshotTests(unittest.TestCase):
                 with self.subTest(errors=errors, code=code):
                     answer = subprocess.CompletedProcess([], code, "/found\n", errors)
                     seen = snapshot.read_answer(stand.Host(), "/a", answer)
-                    self.assertEqual((seen.gaps, set(seen.found)), (wanted, {"/found"}))
+                    self.assertEqual((set(seen.gaps), set(seen.found)), (wanted, {"/found"}))
 
             class Slow(stand.Host):
                 def run(self, *command, **options):
                     raise subprocess.TimeoutExpired(command, 1)
-            self.assertEqual(snapshot.search(Slow(), ["-print"], [temporary]).gaps, {temporary})
+            self.assertEqual(snapshot.search(Slow(), ["-print"], [], [temporary]).gaps,
+                             {f"{there}/below": "find did not finish"})
 
     @unittest.skipIf(sys.platform == "win32" or not hasattr(os, "geteuid") or not os.geteuid(),
                      "needs file modes that hold")
@@ -1439,7 +1463,8 @@ class SnapshotTests(unittest.TestCase):
             closed = Path(temporary) / "closed"
             closed.mkdir(mode=0)
             seen = stand.Host().tree(temporary)
-            self.assertEqual((list(seen.found), seen.gaps), ([str(closed)], {str(closed)}))
+            self.assertEqual((list(seen.found), seen.gaps),
+                             ([str(closed)], {str(closed): "Permission denied"}))
             closed.chmod(0o700)
 
 
