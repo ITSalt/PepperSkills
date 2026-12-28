@@ -224,7 +224,8 @@ def payload(case, minor, stream_key):
     if case != "attachment":
         attach(entry, "marker-current.bin")
     history = node(entry, "History")
-    for label, offset in (("old", 1), ("recent", 11)):
+    revisions = () if case == "no-bin" else (("old", 1), ("recent", 11))
+    for label, offset in revisions:
         if label == "recent" and case == "history":
             continue
         prior = node(history, "Entry")
@@ -263,6 +264,16 @@ def payload(case, minor, stream_key):
         obj = node(deleted, "DeletedObject")
         node(obj, "UUID", uid("deleted"))
         node(obj, "DeletionTime", b64(pack("<Q", 63840000000)))
+
+    if case == "no-bin":
+        meta.find("RecycleBinEnabled").text = "False"
+        meta.find("RecycleBinUUID").text = b64(bytes(16))
+        meta.find("LastSelectedGroup").text = uid("root")
+        group.remove(trash)
+        group.remove(group.find("Tags"))
+        entry.remove(entry.find("PreviousParentGroup"))
+        entry.find("Tags").clear()
+        deleted.clear()
 
     if case in REMOVALS:
         scope, selector = REMOVALS[case]

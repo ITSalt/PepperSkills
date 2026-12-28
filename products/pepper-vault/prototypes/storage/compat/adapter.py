@@ -6,7 +6,7 @@ from struct import pack
 import subprocess
 
 import dom_reader
-from policy import expected_save, inspect_snapshot
+from policy import comparison_snapshot, expected_save, inspect_snapshot
 from snapshot import compare
 
 CANDIDATES = ("keepass", "neotales", "openvireo")
@@ -74,7 +74,8 @@ class Adapter:
         if any(a == b for a, b in zip(self._randoms, randoms, strict=True)):
             raise ValueError("reused-randomness")
         self.differences = compare(self._snapshot, actual, allowed=[])
-        if self.differences and actual != expected_save(self._snapshot):
+        predicted = expected_save(self._snapshot)
+        if self.differences and comparison_snapshot(actual) != predicted:
             raise ValueError("loss")
         return data
 

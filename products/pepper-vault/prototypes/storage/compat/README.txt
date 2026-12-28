@@ -8,7 +8,8 @@ libargon2.so.1, run
 
 Use an output directory dedicated to generated files. The command replaces
 files of the same name. Budget 150 MiB of disk and 2 GiB of RAM. Fresh seeds,
-salts and IVs change the ciphertext on each run. All semantic values and key
+salts and IVs change generated ciphertext on each run. The keepassxc reference
+is copied verbatim from this directory. All semantic values and key
 components are synthetic. Never use the fixture readers on untrusted files.
 They intentionally process even the over-limit cases to verify the corpus.
 
@@ -30,6 +31,34 @@ output including the inner header. M, I and P measure Argon2id memory in
 bytes, iterations and lanes respectively. The -over cases add one unit.
 M-over encodes the extra byte in the header. Argon2 takes whole KiB, so
 the adapter must check the byte limit before conversion.
+
+Client reference
+----------------
+
+keepassxc.kdbx is a synthetic v41 file last saved by keepassxc-cli 2.8.0.
+The Linux x86_64 AppImage came from the official release at
+https://github.com/keepassxreboot/keepassxc/releases/tag/2.8.0 .
+Before extracting it as an unprivileged user, we matched
+KeePassXC-2.8.0-1-x86_64.AppImage against its published .DIGEST file
+(SHA-256 3ab1bfbb422272334b48057e6bfc984c839375d9a1cd9350c4ea62ca0b55ca5f).
+To reproduce the edit in a scratch directory with compat on PYTHONPATH, run
+
+    python3 - <<'PY'
+    from pathlib import Path
+    import generate
+    data = generate.create("v41", b"synthetic-marker-passphrase-keepassxc")
+    Path("trial.kdbx").write_bytes(data)
+    PY
+    keepassxc-cli edit -u marker-xc-user trial.kdbx marker-title
+
+Enter synthetic-marker-passphrase-keepassxc at the prompt. Expect fresh
+ciphertext, timestamps and client metadata. The baseline starts after the
+edit. KeePassXC skips MasterKeyChangeForceOnce on import and stores entry
+tags with commas. It archives the prior username and writes an empty History
+for the discarded entry. Routine tests use the pinned file without KeePassXC.
+
+no-bin is a generated 4.1 reference with recycling disabled, a nil bin UUID,
+no bin group, no tags, and empty History and DeletedObjects containers.
 
 Snapshot v1
 -----------
@@ -116,4 +145,4 @@ Codec trials
 See adapter-report.txt for the candidate matrix, interpretation, source
 review and limitations. Run the storage check to build and test the guarded
 adapter. With a checked debug build, python3 compat/matrix.py prints the
-36 outcomes from freshly generated references. Use synthetic inputs only.
+42 outcomes for the 14 references. Use synthetic inputs only.

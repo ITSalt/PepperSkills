@@ -1,10 +1,9 @@
-"""Reproduce every reference cell with a fresh synthetic input."""
+"""Reproduce every reference cell with the same inputs as the corpus."""
 from base64 import b64decode
 from hashlib import sha256
 
 from adapter import Adapter, CANDIDATES
 import corpus
-import generate
 
 
 def trial(candidate, data, password, keyfile):
@@ -24,9 +23,7 @@ def trial(candidate, data, password, keyfile):
 
 def matrix():
     for case in corpus.GOOD:
-        password = f"synthetic-marker-passphrase-{case}".encode()
-        keyfile = generate.KEYFILE if case == "keyfile" else None
-        data = generate.create(case, password)
+        data, password, keyfile = corpus.fixture(case)
         corpus.agree(data, password, keyfile)
         digest = sha256(data).digest()
         results = [trial(candidate, data, password, keyfile) for candidate in CANDIDATES]

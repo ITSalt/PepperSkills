@@ -2,6 +2,7 @@
 from copy import deepcopy
 from hashlib import sha256
 from io import BytesIO
+import re
 
 import reader
 
@@ -118,35 +119,92 @@ def inspect_snapshot(data, password, keyfile=None, *, output=False):
     return snapshot, reason, fingerprints
 
 
-def expected_save(snapshot):
-    """Predict only explicit serialization defaults of the sparse trash fixture.
+NIL_UUID = "AAAAAAAAAAAAAAAAAAAAAA=="
 
-    Keep the raw comparison separately. Never erase an existing value, ignore a
-    changed path, or use candidate output to decide the expected value.
+
+def comparison_snapshot(snapshot):
+    """Ignore XML indentation only in empty, element-only containers.
+
+    Both readers already omit indentation around child elements. Retain the
+    original snapshots for raw diagnostics, including absent vs empty nodes.
     """
-    expected = deepcopy(snapshot)
+    def visit(node):
+        for name, value in node.items():
+            if not isinstance(value, dict):
+                continue
+            if (name in ("History", "DeletedObjects") and value.keys() == {"text"}
+                    and not value["text"].strip(" \t\r\n")):
+                value.clear()
+            else:
+                visit(value)
+
+    result = deepcopy(snapshot)
+    visit(result["KeePassFile"])
+    return result
+
+
+def _children(node, tag):
+    for key, child in node.items():
+        if key.startswith(tag + "["):
+            yield child
+
+
+def _groups(parent):
+    for group in _children(parent, "Group"):
+        yield group
+        yield from _groups(group)
+
+
+def _entry_tags(entry):
+    # KeePassXC serializes entry lists with commas. Predict just the delimiter
+    # substitution for plain tokens. Leave group tags and ambiguous text exact.
+    tags = entry.get("Tags", {})
+    raw = tags.get("text", "")
+    if "," in raw and re.fullmatch(r"[\w .:,-]+", raw):
+        parts = raw.split(",")
+        if all(part and part == part.strip() for part in parts):
+            tags["text"] = ";".join(parts)
+    for old in _children(entry.get("History", {}), "Entry"):
+        _entry_tags(old)
+
+
+def expected_save(snapshot):
+    """Predict serialization from the source alone, never from codec output."""
+    expected = comparison_snapshot(snapshot)
     expected["header"]["version"] = 0x40001
     doc = expected["KeePassFile"]
-    trash_key = "Group[" + doc["Meta"]["RecycleBinUUID"]["text"] + "]"
-    group, = (group for key, group in doc["Root"].items() if key.startswith("Group["))
-    for key in ("EnableSearching", "EnableAutoType"):
-        if key in group and group[key].get("text") in ("True", "False"):
-            group[key]["text"] = group[key]["text"].lower()
-    trash = group[trash_key]
+    bin_id = doc.get("Meta", {}).get("RecycleBinUUID", {}).get("text")
+    trash = None
+    for group in _groups(doc.get("Root", {})):
+        for key in ("EnableSearching", "EnableAutoType"):
+            if key in group and group[key].get("text") in ("True", "False"):
+                group[key]["text"] = group[key]["text"].lower()
+        for entry in _children(group, "Entry"):
+            _entry_tags(entry)
+            entry.setdefault("History", {})
+        if bin_id and bin_id != NIL_UUID and group.get("UUID", {}).get("text") == bin_id:
+            if trash is not None:
+                raise ValueError("recycle-bin")
+            trash = group
+
+    if not bin_id or bin_id == NIL_UUID:
+        return expected
+    if trash is None:
+        raise ValueError("recycle-bin")
+
+    # Only the identified recycle bin gets the sparse fixture defaults.
     times = {k: {"text": "APeRdw4AAAA="} for k in
              ("CreationTime", "LastAccessTime", "LastModificationTime", "ExpiryTime", "LocationChanged")}
     times.update(Expires={"text": "False"}, UsageCount={"text": "0"})
     for key, value in {
         "IconID": {"text": "48"}, "IsExpanded": {"text": "True"}, "Times": times,
         "Notes": {}, "DefaultAutoTypeSequence": {}, "EnableAutoType": {"text": "null"},
-        "EnableSearching": {"text": "null"}, "LastTopVisibleEntry": {"text": "AAAAAAAAAAAAAAAAAAAAAA=="},
+        "EnableSearching": {"text": "null"}, "LastTopVisibleEntry": {"text": NIL_UUID},
     }.items():
         trash.setdefault(key, value)
-    for key, entry in trash.items():
-        if key.startswith("Entry["):
-            for name in ("ForegroundColor", "BackgroundColor", "OverrideURL", "Tags"):
-                entry.setdefault(name, {})
-            entry.setdefault("Times", times)
-            entry.setdefault("IconID", {"text": "0"})
-            entry.setdefault("History", {"text": "\n\t\t\t\t\t"})
+    for entry in _children(trash, "Entry"):
+        for name in ("ForegroundColor", "BackgroundColor", "OverrideURL", "Tags"):
+            entry.setdefault(name, {})
+        entry.setdefault("Times", times)
+        entry.setdefault("IconID", {"text": "0"})
     return expected

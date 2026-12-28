@@ -133,7 +133,12 @@ class Fixtures(unittest.TestCase):
             def snapshot(case):
                 return json.loads((root / f"{case}.json").read_text(encoding="utf-8"))
 
-            self.assertEqual(len(manifest), 62)
+            self.assertEqual(len(manifest), 64)
+            self.assertEqual(manifest["keepassxc"]["status"], "reference")
+            self.assertEqual((root / "keepassxc.kdbx").read_bytes(),
+                             Path(__file__).with_name("keepassxc.kdbx").read_bytes())
+            self.assertEqual(manifest["no-bin"]["status"], "reference")
+            self.assertNotIn(TRASH, snapshot("no-bin")["KeePassFile"]["Root"][ROOT])
             self.assertEqual(manifest["missing-value"]["status"], "malformed")
             malformed = snapshot("missing-value")["KeePassFile"]["Root"][ROOT][LIVE]
             self.assertNotIn("Value", malformed["String[AbsentValue]"])

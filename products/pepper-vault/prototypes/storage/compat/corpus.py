@@ -8,11 +8,22 @@ import generate
 import reader
 from snapshot import compare
 
-GOOD = ("rich", "v40", "v41", "empty", "empty-values", "keyfile", "public", "file", "inflated", "M", "I", "P")
+GOOD = ("rich", "v40", "v41", "keepassxc", "no-bin", "empty", "empty-values",
+        "keyfile", "public", "file", "inflated", "M", "I", "P")
 OVER = ("file-over", "inflated-over", "M-over", "I-over", "P-over")
 BAD = {"header-auth": "authentication", "corrupt": "authentication", "truncated": "truncated", "wrong-key": "authentication",
        "unknown-kdf": "profile", "unknown-cipher": "profile", "dtd": "doctype",
        "external": "doctype"}
+
+
+def fixture(case):
+    password = f"synthetic-marker-passphrase-{case}".encode()
+    keyfile = generate.KEYFILE if case == "keyfile" else None
+    if case == "keepassxc":
+        data = Path(__file__).with_name("keepassxc.kdbx").read_bytes()
+    else:
+        data = generate.create(case, b"alternate-marker" if case == "wrong-key" else password)
+    return data, password, keyfile
 
 
 def agree(data, password, keyfile, error=None, metrics=None):
@@ -43,16 +54,14 @@ def build(directory):
     (directory / "marker.keyx").write_bytes(generate.KEYFILE)
     manifest = {}
     for case in (*GOOD, "missing-value", *generate.LOSSES, *OVER, *BAD):
-        password = f"synthetic-marker-passphrase-{case}"
-        keyfile = generate.KEYFILE if case == "keyfile" else None
-        data = generate.create(case, b"alternate-marker" if case == "wrong-key" else password.encode())
+        data, password, keyfile = fixture(case)
         (directory / f"{case}.kdbx").write_bytes(data)
-        record = dict(password=password, keyfile="marker.keyx" if keyfile else None,
+        record = dict(password=password.decode(), keyfile="marker.keyx" if keyfile else None,
                       status="quarantined")
         manifest[case] = record
         write_json(directory / "manifest.json", manifest)
         metrics = {}
-        result = agree(data, password.encode(), keyfile, BAD.get(case), metrics)
+        result = agree(data, password, keyfile, BAD.get(case), metrics)
         if metrics:
             record["metrics"] = metrics
         if case in BAD:
