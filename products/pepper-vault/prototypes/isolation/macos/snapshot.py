@@ -6,7 +6,7 @@ former stand accounts. `find FILE NUMBER...` only searches, in /Library. On an i
 it must find something, which shows that the search works.
 
 `compare` ends with 0 if nothing is left, with 1 if something is, and with 3 if it found nothing
-but could not search everything. It names what it could not search.
+but could not see everything, now or before the installation. It names what it could not see.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -14,6 +14,7 @@ from fnmatch import fnmatch
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 
@@ -28,81 +29,51 @@ PLACES = {"/Library": 1, "/Library/LaunchDaemons": 9, "/Library/LaunchAgents": 9
           "/private/var/db/dslocal/nodes/Default/groups": 1,
           "/usr/local/bin": 1, str(Path("/") / "Users"): 1}
 VOLUME = "/System/Volumes/Data"
-UNUSED = 64123
 NAMES = ("*pvboundary*", "*pv-boundary*")
 LEFT, INCOMPLETE = 1, 3
 
 
-def is_gone(error):
-    """Files come and go on a live system. Any other error hides a part of it."""
-    return isinstance(error, FileNotFoundError)
-
-
-def listing(place, depth):
-    """Return the paths, and the directories that could not be read."""
-    found, lost = [], []
-    for path, directories, files in os.walk(
-            place, onerror=lambda error: is_gone(error) or lost.append(str(error.filename))):
-        level = len(Path(path).relative_to(place).parts) + 1
-        found += [os.path.join(path, name) for name in directories + files]
-        if level >= depth:
-            directories.clear()
-    return found, lost
-
-
-def second_level(place):
-    """The directories to search one by one, and those that could not be read."""
-    found, lost, device = [], [], os.stat(place).st_dev
-    for upper in os.scandir(place):
-        try:
-            # Other volumes are mounted in some of them. They are not a part of this one.
-            if (upper.is_dir(follow_symlinks=False)
-                    and upper.stat(follow_symlinks=False).st_dev == device):
-                found += [path.path for path in os.scandir(upper)
-                          if path.is_dir(follow_symlinks=False)
-                          and path.stat(follow_symlinks=False).st_dev == device]
-        except OSError as error:
-            if not is_gone(error):
-                lost.append(upper.path)
-    return found, lost
-
-
-def failures(place, answer):
-    """Return the directories that find could not read. Without a clear reason it is the place."""
-    lost = set()
+def read_answer(host, place, answer):
+    """Turn an answer of find into what it saw and what it did not see."""
+    seen = stand.Seen()
+    seen.found = dict.fromkeys(answer.stdout.splitlines())
     for line in answer.stderr.splitlines():
-        path, _, reason = line.removeprefix("find: ").rpartition(": ")
-        if not path.startswith("/"):
-            lost.add(place)
-        elif reason != "No such file or directory":
-            lost.add(path)
+        path = line.removeprefix("find: ").rpartition(": ")[0]
+        if path.startswith("/"):
+            host.miss(seen, path)
+        else:
+            seen.gaps.add(place)
     if answer.returncode not in (0, 1) or answer.returncode and not answer.stderr.strip():
-        lost.add(place)
-    return lost
+        seen.gaps.add(place)  # Without a clear reason it is the whole place.
+    return seen
 
 
 def search(host, tests, places):
-    """Run find on the places. Return the paths, and the directories that were not searched."""
+    """Run find on the places, which have to exist."""
     def find(place, *depth):
         try:
             answer = host.run("/usr/bin/find", "-x", place, *depth, "(", *tests, ")", "-print",
                               timeout=600, check=False)
         except subprocess.TimeoutExpired:
-            return [], {place}
-        return answer.stdout.splitlines(), failures(place, answer)
-    found, lost, below = [], set(), []
-    # The two upper levels first, then everything below each directory of the second one.
+            seen = stand.Seen()
+            seen.gaps.add(place)
+            return seen
+        return read_answer(host, place, answer)
+    seen, below = stand.Seen(), []
+    # The two upper levels first, then everything below each directory of the second one. Other
+    # volumes are mounted in some of them. They are not a part of this one.
     for place in places:
-        directories, unread = second_level(place)
-        below += directories
-        paths, failed = find(place, "-maxdepth", "2")
-        found += paths
-        lost |= failed.union(unread)
+        device = host.look(place).st_dev
+        upper = host.tree(place, 2)
+        below += [path for path, info in upper.found.items()
+                  if stat.S_ISDIR(info.st_mode) and info.st_dev == device
+                  and len(Path(path).relative_to(place).parts) == 2]
+        upper.found = {}
+        seen.add(upper).add(find(place, "-maxdepth", "2"))
     with ThreadPoolExecutor(4) as pool:
-        for paths, failed in pool.map(lambda place: find(place, "-mindepth", "1"), below):
-            found += paths
-            lost |= failed
-    return found, lost
+        for part in pool.map(lambda place: find(place, "-mindepth", "1"), below):
+            seen.add(part)
+    return seen
 
 
 def either(*tests):
@@ -112,86 +83,109 @@ def either(*tests):
 NAMED = tuple(("-iname", name) for name in NAMES)
 
 
+def identity(host, path):
+    """A path says little. Another file at the same place differs in one of these."""
+    info = host.look(path)
+    return [info.st_dev, info.st_ino, info.st_uid, info.st_gid,
+            getattr(info, "st_birthtime", None)]
+
+
 def earlier(host, places):
-    """What would look like a trace although it is older than the stand.
+    """What would look like a trace although it is older than the stand: {path: identity}.
 
     These are paths with such a name, and files of removed accounts with a possible number.
     """
     possible = {number for numbers in stand.NUMBERS.values() for number in numbers}
-
-    def fits(path):
-        if any(fnmatch(Path(path).name.lower(), name) for name in NAMES):
-            return True
+    seen = search(host, either(*NAMED, ("-nouser",), ("-nogroup",)), places)
+    paths, seen.found = seen.found, {}
+    for path in paths:
         try:
-            return not possible.isdisjoint(host.numbers(Path(path)))
+            known = identity(host, path)
         except OSError:
-            return False
-    found, _ = search(host, either(*NAMED, ("-nouser",), ("-nogroup",)), places)
-    return sorted(filter(fits, found))
+            host.miss(seen, path)
+            continue
+        if (any(fnmatch(Path(path).name.lower(), name) for name in NAMES)
+                or not possible.isdisjoint(known[2:4])):
+            seen.found[path] = known
+    return seen
 
 
-def take(host):
-    """Return the state, and the directories that could not be read."""
+def facts(host):
+    """The state of the places where an installation would show, as {what: value}."""
+    seen = stand.Seen()
+    for kind in ("Users", "Groups"):
+        guids = host.values(kind, "GeneratedUID")
+        for name, number in host.accounts(kind).items():
+            seen.found[f"{kind}/{name}"] = [number, guids.get(name)]
     members = host.run("/usr/bin/dscl", ".", "-list", "/Groups", "GroupMembership").stdout
-    files, lost = [], set()
+    for name, *users in map(str.split, filter(str.strip, members.splitlines())):
+        seen.found[f"members of {name}"] = sorted(users)
     for place, depth in PLACES.items():
-        found, unread = listing(place, depth)
-        files += found
-        lost.update(unread)
-    return {"users": host.accounts("Users"), "groups": host.accounts("Groups"),
-            "members": sorted(members.splitlines()), "files": sorted(files)}, lost
+        files = host.tree(place, depth)
+        files.found = {f"file {path}": [info.st_uid, info.st_gid]
+                       for path, info in files.found.items()}
+        seen.add(files)
+    return seen
 
 
 def differences(before, after):
-    found = []
-    for part, old in before.items():
-        old, new = ({json.dumps(item) for item in (value.items() if isinstance(value, dict)
-                                                   else value)} for value in (old, after[part]))
-        found += [f"{part}: new {item}" for item in sorted(new - old)]
-        found += [f"{part}: missing {item}" for item in sorted(old - new)]
-    return found
+    return ([f"new: {what} {after[what]}" for what in sorted(after.keys() - before.keys())]
+            + [f"missing: {what} {before[what]}" for what in sorted(before.keys() - after.keys())]
+            + [f"changed: {what} {before[what]} {after[what]}"
+               for what in sorted(before.keys() & after.keys()) if before[what] != after[what]])
 
 
 def traces(host, numbers, places, known=()):
-    """Search the places, the processes and launchd.
+    """Search the places, the processes and launchd for what is left of the stand.
 
-    Return the traces, and the directories that were not searched. An empty list of traces means
-    something only if both are empty. Paths that were there before the stand are only noted.
+    A path from before the installation is only noted, if the same object is still there.
     """
-    paths, lost = search(host, either(*((option, str(number)) for number in numbers
-                                        for option in ("-uid", "-gid")), *NAMED), places)
-    for path in sorted(set(paths) & set(known)):
-        print(f"Note: older than the stand: {path}", file=sys.stderr)
-    found = [f"file: {path}" for path in paths if path not in known]
+    seen = search(host, either(*((option, str(number)) for number in numbers
+                                 for option in ("-uid", "-gid")), *NAMED), places)
+    paths, seen.found = sorted(seen.found), {}
+    for path in paths:
+        try:
+            old = path in known and identity(host, path) == known[path]
+        except OSError:
+            old = False
+        if old:
+            print(f"Note: older than the stand: {path}", file=sys.stderr)
+        else:
+            seen.found[f"file: {path}"] = None
     for number in numbers:
         for pid in host.processes(number):
             name = host.run("/bin/ps", "-o", "comm=", "-p", str(pid), check=False).stdout.strip()
-            found.append(f"process: {pid} {name}")
-    targets = [f"system/{label}" for label in (stand.SERVICE_LABEL, stand.AGENT_LABEL)]
-    return found + [f"launchd: {target}" for target in targets if host.loaded(target)], lost
+            seen.found[f"process: {pid} {name}"] = None
+    for label in (stand.SERVICE_LABEL, stand.AGENT_LABEL):
+        if host.loaded(f"system/{label}"):
+            seen.found[f"launchd: system/{label}"] = None
+    return seen
+
+
+def take(host):
+    """Everything that the comparison needs. What cannot be seen now is a gap later as well."""
+    state, old = facts(host), earlier(host, [VOLUME])
+    return {"facts": state.found, "earlier": old.found, "gaps": sorted(state.gaps | old.gaps),
+            "vaults": sorted(state.vaults | old.vaults)}
 
 
 def compare(host, before, numbers):
-    """Print the verdict and return the exit code."""
-    known = set(before.pop("earlier"))
-    after, unread = take(host)
-    found, lost = traces(host, numbers, [VOLUME], known)
-    found, lost = differences(before, after) + found, lost | unread
-    # Not a difference by itself. The answer for a number that nobody ever used tells more.
-    for number in (*numbers, UNUSED):
-        answer = host.run("/bin/launchctl", "print", f"user/{number}", check=False)
-        print(f"Note: launchd on the domain user/{number}: code {answer.returncode}, "
-              f"{len(answer.stdout.splitlines())} lines", file=sys.stderr)
-    vaults = {path for path in lost if host.vault(path)}
-    for path in sorted(vaults):
+    """The only place that decides. Print the verdict and return the exit code."""
+    state = facts(host)
+    left = differences(before["facts"], state.found)
+    seen = traces(host, numbers, [VOLUME], before["earlier"])
+    left += seen.found
+    gaps = {*before["gaps"], *state.gaps, *seen.gaps}
+    for path in sorted({*before["vaults"], *state.vaults, *seen.vaults}):
         print(f"Note: a data vault of macOS, closed to the stand as well: {path}",
               file=sys.stderr)
-    for path in sorted(lost - vaults):
-        print(f"Not searched: {path}", file=sys.stderr)
-    if found:
-        print("\n".join(found))
+    for path in sorted(gaps):
+        when = " (before the installation)" if path in before["gaps"] else ""
+        print(f"Not searched: {path}{when}", file=sys.stderr)
+    if left:
+        print("\n".join(left))
         return LEFT
-    if lost - vaults:
+    if gaps:
         print("Nothing found, but the search is incomplete, so this proves nothing")
         return INCOMPLETE
     print("Before and after are the same: users, groups, services, files")
@@ -207,18 +201,22 @@ def main():
     if sys.platform != "darwin" or os.geteuid():
         parser.error("this needs macOS and root")
     host = stand.Host()
-    if options.action == "take":
-        if os.path.lexists(options.file):
-            parser.error(f"{options.file} exists already")
-        state = {**take(host)[0], "earlier": earlier(host, [VOLUME])}
-        # It lists the accounts of the computer, so only root may read it.
-        stand.Stand.create(options.file, json.dumps(state).encode(), 0o600)
-        return 0
-    if options.action == "find":
-        found, _ = traces(host, options.numbers, [VOLUME + "/Library"])
-        print("\n".join(found))
-        return 0 if found else LEFT
-    return compare(host, json.loads(options.file.read_text(encoding="utf-8")), options.numbers)
+    try:
+        if options.action == "take":
+            state = json.dumps(take(host)).encode()
+            # It lists the accounts of the computer, so only root may read it.
+            stand.Stand.create(options.file, state, 0o600)
+            return 0
+        if options.action == "find":
+            found = traces(host, options.numbers, [VOLUME + "/Library"]).found
+            print("\n".join(found))
+            return 0 if found else LEFT
+        return compare(host, json.loads(options.file.read_text(encoding="utf-8")),
+                       options.numbers)
+    except (stand.Failure, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(f"Not searched: {options.action} stopped. {type(error).__name__}: {error}",
+              file=sys.stderr)
+        return INCOMPLETE
 
 
 if __name__ == "__main__":

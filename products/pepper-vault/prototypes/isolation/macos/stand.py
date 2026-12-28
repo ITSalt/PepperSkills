@@ -9,11 +9,13 @@ and runs everything as the owner, to show that the attacks work without the boun
 The journal names every object before it is created. Removal deletes an object only with proof:
 
 - a file by its digest in the journal,
-- an account by the GUID that the stand gave it,
-- what a stand account wrote by its number, which owned nothing in these places before.
+- an account by the GUID and the number that the stand gave it,
+- what a stand account wrote by its number, which owned nothing in these places before and which
+  no other account has now,
+- a job by its definition, a file with its digest in the journal.
 
 Without a journal there is no proof, and nothing is deleted. Whatever stays is reported with its
-full path.
+full path. The accounts and the journal go last, and only if nothing else is left.
 """
 import argparse
 import contextlib
@@ -50,6 +52,25 @@ class Failure(RuntimeError):
     """The stand cannot do what was asked. The message is for the person who runs it."""
 
 
+class Seen:
+    """What a look at the system found, and what it could not see.
+
+    Only an empty result without gaps means that nothing is there. Every search returns both in
+    this one object, so that a gap gets as far as the result does.
+    """
+
+    def __init__(self):
+        self.found = {}
+        self.gaps = set()
+        self.vaults = set()  # Not a gap, see Host.vault.
+
+    def add(self, other):
+        self.found.update(other.found)
+        self.gaps |= other.gaps
+        self.vaults |= other.vaults
+        return self
+
+
 class Host:
     """The system calls and places of the stand. Tests replace them."""
 
@@ -70,13 +91,59 @@ class Host:
     def own(self, target, uid, gid):
         os.chown(target, uid, gid)
 
-    def owner(self, path):
-        return path.lstat().st_uid
+    # Looking at files
 
-    def numbers(self, path):
-        """The account and the group that own this path."""
-        found = path.lstat()
-        return {found.st_uid, found.st_gid}
+    def look(self, path):
+        return os.lstat(path)
+
+    def gone(self, path):
+        """Whether the system says so. An error is no such answer."""
+        try:
+            self.look(path)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            pass
+        return False
+
+    def miss(self, seen, path):
+        """Note what could not be read. Files come and go, so one that is gone is no gap."""
+        if not self.gone(path):
+            (seen.vaults if self.vault(path) else seen.gaps).add(str(path))
+
+    def entries(self, directory):
+        """Look at each entry of a directory by itself, so that one cannot hide the others."""
+        seen = Seen()
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            self.miss(seen, directory)
+            return seen
+        for name in names:
+            path = os.path.join(directory, name)
+            try:
+                seen.found[path] = self.look(path)
+            except OSError:
+                self.miss(seen, path)
+        return seen
+
+    def tree(self, directory, depth=None):
+        """Look at everything below a directory on the same volume, down to this depth."""
+        seen = Seen()
+        try:
+            device = self.look(directory).st_dev
+        except OSError:
+            self.miss(seen, directory)
+            return seen
+        waiting = [(str(directory), 1)]
+        while waiting:
+            path, level = waiting.pop()
+            here = self.entries(path)
+            seen.add(here)
+            if level != depth:
+                waiting += [(name, level + 1) for name, info in here.found.items()
+                            if stat.S_ISDIR(info.st_mode) and info.st_dev == device]
+        return seen
 
     def vault(self, path):
         """Whether macOS keeps this directory from every program without an entitlement of Apple.
@@ -93,12 +160,16 @@ class Host:
 
     # Accounts, in the local directory only
 
+    def values(self, kind, key):
+        """Return {name: value or None} for one key of all local Users or Groups."""
+        lines = self.run("/usr/bin/dscl", ".", "-list", f"/{kind}", key).stdout.splitlines()
+        parts = [line.rsplit(None, 1) for line in lines if line.strip()]
+        return {part[0].strip(): part[1] if part[1:] else None for part in parts}
+
     def accounts(self, kind):
-        """Return {name: number} of all local Users or Groups."""
-        number = {"Users": "UniqueID", "Groups": "PrimaryGroupID"}[kind]
-        lines = self.run("/usr/bin/dscl", ".", "-list", f"/{kind}", number).stdout.splitlines()
-        return {name.strip(): int(value) for name, value in
-                (line.rsplit(None, 1) for line in lines if line.strip())}
+        """Return {name: number}. An unfinished record has None."""
+        key = {"Users": "UniqueID", "Groups": "PrimaryGroupID"}[kind]
+        return {name: value and int(value) for name, value in self.values(kind, key).items()}
 
     def guid(self, kind, name):
         answer = self.run("/usr/bin/dscl", ".", "-read", f"/{kind}/{name}", "GeneratedUID",
@@ -129,13 +200,20 @@ class Host:
 
     # launchd
 
-    def loaded(self, target):
+    def job(self, target):
+        """Return the file that defines a loaded job, or None if launchd does not have it."""
         answer = self.run("/bin/launchctl", "print", target, check=False)
-        if answer.returncode and answer.returncode != 113 and (
+        if not answer.returncode:
+            found = re.search(r"^\s*path = (.+)$", answer.stdout, re.M)
+            return found[1] if found else "unknown"
+        if answer.returncode != 113 and (
                 "Could not find service" not in answer.stdout + answer.stderr):
             raise Failure(f"launchd did not tell whether it has {target}, "
                           f"code {answer.returncode}")
-        return not answer.returncode
+        return None
+
+    def loaded(self, target):
+        return self.job(target) is not None
 
     def ended(self, target):
         """Return the exit code of a job that has run and stopped, otherwise None."""
@@ -228,7 +306,7 @@ class Stand:
         Only a complete one of this very stand shows where it came from.
         """
         draft = self.root / "journal.new"
-        if not os.path.lexists(draft):
+        if self.host.gone(draft):
             return
         with open(os.open(draft, os.O_RDONLY | NOFOLLOW | os.O_NONBLOCK), "rb") as source:
             journal = unsealed(source.read())
@@ -244,7 +322,7 @@ class Stand:
 
     def leftovers(self):
         """Everything that already has a name of the stand, whoever made it."""
-        found = [str(path) for path in (self.root, self.daemon) if os.path.lexists(path)]
+        found = [str(path) for path in (self.root, self.daemon) if not self.host.gone(path)]
         for kind in ("Users", "Groups"):
             found += [f"{kind}/{name}" for name in (SERVICE_USER, AGENT_USER)
                       if name in self.host.accounts(kind)]
@@ -260,7 +338,7 @@ class Stand:
         self.root.mkdir(mode=0o755)
         self.journal = {"id": str(uuid.uuid4()), "mode": mode, "owner": owner, "accounts": {},
                         "directories": {}, "files": {}, "daemon": None, "agent": None,
-                        "unsearched": []}
+                        "unsearched": [], "expected": []}
         try:
             self.root.chmod(0o755)
             self.save()
@@ -276,9 +354,11 @@ class Stand:
 
     def build_up(self, build, mode, owner, forged_service):
         if mode == "closed":
-            used, unsearched = self.used_numbers()
-            self.journal["unsearched"] = sorted(unsearched)
+            before = self.search()
+            self.journal["unsearched"] = sorted(before.gaps | before.vaults)
             self.save()
+            used = {number for info in before.found.values()
+                    for number in (info.st_uid, info.st_gid)}
             service, agent = (self.account(name, used) for name in (SERVICE_USER, AGENT_USER))
             programs = 0
         else:
@@ -318,25 +398,31 @@ class Stand:
                 return name
         raise Failure("The owner has no local account")
 
-    def used_numbers(self):
-        """Return the owners of everything in the places that removal cleans by number.
+    def search(self):
+        """Look at all places that removal cleans by number.
 
-        A removed account leaves files behind, and macOS gives its number away again. The
-        directories that could not be searched come second. What is in them stays unproven.
+        A removed account leaves files behind, and macOS gives its number away again. So a
+        number proves something only if it owned nothing here before the installation.
         """
-        used, unsearched = set(), set()
-
-        def failed(error):
-            if not isinstance(error, FileNotFoundError):  # Others work there at the same time.
-                unsearched.add(str(error.filename))
+        seen = Seen()
         for place in (self.host.folders, *self.host.shared):
-            for path, directories, files in os.walk(place, onerror=failed):
-                for name in directories + files:
-                    try:
-                        used |= self.host.numbers(Path(path, name))
-                    except OSError as error:
-                        failed(error)
-        return used, unsearched
+            seen.add(self.host.tree(place))
+        return seen
+
+    def number(self, name):
+        """Return the number of a stand account, or None if it may be that of someone else.
+
+        The live record needs the GUID and the number of the journal, and no other record may
+        have this number. Ask right before each use of the number.
+        """
+        account = self.journal["accounts"].get(name)
+        if not account:
+            return None
+        holders = [other for other, number in self.host.accounts("Users").items()
+                   if number == account["number"]]
+        if holders != [name] or self.host.guid("Users", name) != account["Users"]:
+            return None
+        return account["number"]
 
     def account(self, name, used):
         """Create a group and a user of the same number. Nobody can log in as this user."""
@@ -415,15 +501,16 @@ class Stand:
 
         `sudo -u` would leave it in the login session of the owner, clipboard included.
         """
-        number = self.load()["accounts"].get(AGENT_USER, {}).get("number")
+        self.load()
+        number = self.number(AGENT_USER)
         if number is None:
-            raise Failure("The open stand has no agent account")
+            raise Failure("The stand has no agent account of its own. The open one never has")
         if self.host.loaded(f"system/{AGENT_LABEL}"):
             raise Failure("Another command of the agent is running")
         output = {Path(name).name: self.root / name for name in OUTPUT}
         plist = self.root / "agent.plist"
         for path in (*output.values(), plist):  # Left by a command that was killed.
-            if os.path.lexists(path):
+            if not self.host.gone(path):
                 self.remove_file(path)
         job = plistlib.dumps({
             "Label": AGENT_LABEL, "UserName": AGENT_USER, "GroupName": AGENT_USER,
@@ -456,10 +543,19 @@ class Stand:
                                   "Can the agent enter the working directory?")
             return int(status), output["out"].read_bytes(), output["err"].read_bytes()
         finally:
-            self.host.unload(f"system/{AGENT_LABEL}")
-            self.end_processes(number)  # Whatever the command left running.
+            self.stop_job(AGENT_LABEL, plist, self.journal["agent"])
+            self.end_processes(AGENT_USER)  # Whatever the command left running.
             for path in made:
                 path.unlink(missing_ok=True)
+
+    def expect(self, paths):
+        """Note where a measurement is about to keep its data, before anything is there.
+
+        The measurement deletes the data itself. After an interruption removal only names it.
+        """
+        self.load()
+        self.journal["expected"] += map(str, paths)
+        self.save()
 
     def confirm(self):
         """Whether each file still holds what the stand wrote. Root can always read it."""
@@ -469,17 +565,14 @@ class Stand:
 
     # Removal
 
-    def end_processes(self, uid):
+    def end_processes(self, name):
         """End every process of a stand account, and never those of anyone else."""
-        accounts = self.journal["accounts"]
-        names = [name for name, account in accounts.items() if account["number"] == uid]
-        if not names or uid < 400 or uid in (os.getuid(), self.journal["owner"]):
-            raise Failure("not an account of the stand")
-        if self.host.guid("Users", names[0]) != accounts[names[0]]["Users"]:
-            raise Failure(f"{names[0]} is not the stand's own account")
         quiet = 0
         for _ in range(100):
-            running = self.host.processes(uid)
+            number = self.number(name)
+            if number not in NUMBERS[name] or number in (os.getuid(), self.journal["owner"]):
+                raise Failure(f"{name} is not the stand's own account, its processes stay")
+            running = self.host.processes(number)
             for pid in running:
                 with contextlib.suppress(ProcessLookupError):
                     self.host.kill(pid)
@@ -487,14 +580,14 @@ class Stand:
             if quiet == 3:  # launchd may have started a helper once more in between.
                 return
             time.sleep(self.host.pause)
-        raise Failure(f"processes of {names[0]} do not end")
+        raise Failure(f"processes of {name} do not end")
 
     def remove(self):
         """Undo everything in the journal. Return the problems, each step runs regardless.
 
-        After a problem the journal stays, so the command can be repeated.
+        After a problem the accounts and the journal stay, so the command can be repeated.
         """
-        if not os.path.lexists(self.journal_path):
+        if self.host.gone(self.journal_path):
             return self.unproven()
         self.load()
         problems = []
@@ -508,53 +601,66 @@ class Stand:
                                 else f"{what}: {type(error).__name__} {error}")
                 return False
         accounts = self.journal["accounts"]
-        attempt("agent job", self.stop_job, AGENT_LABEL)
-        if self.journal["daemon"]:
-            attempt("service", self.stop_job, SERVICE_LABEL)
+        attempt("agent job", self.stop_job, AGENT_LABEL, self.root / "agent.plist",
+                self.journal["agent"])
+        # The definition is the proof for the job, so it stays as long as the job does.
+        if attempt("service", self.stop_job, SERVICE_LABEL, self.daemon, self.journal["daemon"]):
             attempt(str(self.daemon), self.remove_daemon)
-        own = set()  # The numbers that still belong to an account of the stand.
-        busy = set()  # An account must outlive its processes and files.
-
-        def look(name, account):
-            if self.host.guid("Users", name) == account["Users"]:
-                own.add(account["number"])
-        for name, account in accounts.items():
-            number = account["number"]
-            if not (attempt(f"Users/{name}", look, name, account)
-                    and (number not in own
-                         or attempt(f"processes of {name}", self.end_domain, number))
-                    and attempt(f"temporary files of {name}", self.remove_temporary, number,
-                                number in own)):
-                busy.add(number)
+        for name in accounts:
+            attempt(f"processes of {name}", self.end_domain, name)
+            attempt(f"temporary files of {name}", self.remove_temporary, name)
         for name in reversed(list(self.journal["directories"])):
-            if not attempt(str(self.root / name), self.remove_directory, name, own):
-                busy.add(self.journal["directories"][name])
-        for name, account in accounts.items():
-            for kind in ("Users", "Groups"):
-                if account["number"] not in busy:
-                    attempt(f"{kind}/{name}", self.remove_account, kind, name, account[kind])
-        attempt(str(self.root), self.remove_root, bool(problems))
+            attempt(str(self.root / name), self.remove_directory, name)
+        for path in self.journal["expected"]:
+            attempt("data of an interrupted measurement", self.confirm_gone, path)
+        attempt(str(self.root), self.remove_files)
+        if not problems:
+            for name in accounts:
+                for kind in ("Users", "Groups"):
+                    attempt(f"{kind}/{name}", self.remove_account, kind, name)
+        if not problems:
+            attempt(str(self.root), self.finish)
+        if problems:
+            problems.append(f"{self.root} and its journal stay until nothing else is left"
+                            + "".join(f", the account {name} as well" for name in accounts))
         return problems
 
     def unproven(self):
         """Without a journal nothing shows who made these objects. Name them all."""
         found = self.leftovers()
-        if self.root.is_dir() and not self.root.is_symlink():
-            found += sorted(str(path) for path in self.root.iterdir())
+        if not self.root.is_symlink():
+            found += sorted(self.host.entries(self.root).found)
         if not found:
             raise Failure("The stand is not installed")
         return [f"{item}: no journal proves that it is from the stand, it stays"
                 for item in found]
 
-    def stop_job(self, label):
-        if self.host.loaded(f"system/{label}"):
-            self.host.unload(f"system/{label}")
+    def stop_job(self, label, plist, wanted):
+        """Stop a job only if its definition is the file that the stand wrote for it."""
+        running = self.host.job(f"system/{label}")
+        if running is None:
+            return
+        if not wanted or running != str(plist) or digest(plist.read_bytes()) != wanted:
+            raise Failure(f"system/{label} is not the job of this stand, it keeps running. "
+                          f"Its definition stays: {running}")
+        self.host.unload(f"system/{label}")
 
-    def end_domain(self, uid):
-        self.host.end_helpers(uid)
-        self.end_processes(uid)
+    def end_domain(self, name):
+        number = self.number(name)
+        if number is None:
+            number, users = self.journal["accounts"][name]["number"], self.host.accounts("Users")
+            # An interrupted installation may have made no complete account. Then all is well.
+            if (users.get(name) is not None or number in users.values()
+                    or self.host.processes(number)):
+                raise Failure(f"{name} is no longer the only account with the number {number}, "
+                              "so its processes and files may be of someone else and stay")
+            return
+        self.host.end_helpers(number)
+        self.end_processes(name)
 
     def remove_daemon(self):
+        if not self.journal["daemon"]:
+            return
         try:
             data = self.daemon.read_bytes()
         except FileNotFoundError:
@@ -563,72 +669,64 @@ class Stand:
             raise Failure("changed by someone else, it stays")
         self.daemon.unlink()
 
-    def remove_temporary(self, uid, own):
+    def remove_temporary(self, name):
         """The per-user directories of macOS, /var/folders/XX/YYYY, and shared directories.
 
         Only root and the account itself can move its entries there, and it has no process left.
+        Afterwards everything that still has this number is named, however deep it is.
         """
-        places, kept = list(self.host.shared), []
-        unsearched = set(self.journal["unsearched"])
-        try:
-            places += [Path(upper.path) for upper in os.scandir(self.host.folders)
-                       if upper.is_dir(follow_symlinks=False)]
-        except OSError as error:
-            kept.append(f"{self.host.folders} cannot be searched: {error.strerror}")
+        number, unsearched = self.journal["accounts"][name]["number"], self.journal["unsearched"]
+        kept, places = [], [*map(str, self.host.shared)]
+        places += [path for path, info in self.host.entries(self.host.folders).found.items()
+                   if stat.S_ISDIR(info.st_mode)]
         for place in places:
-            proven = own and not unsearched & {str(place), str(place.parent)}
-            try:
-                descriptor = os.open(place, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW)
-            except FileNotFoundError:
+            if place in unsearched or os.path.dirname(place) in unsearched:
                 continue
-            except OSError as error:
-                kept.append(f"{place} cannot be searched: {error.strerror}")
-                continue
-            try:
-                for path in sorted(place / name for name in os.listdir(descriptor)):
-                    with contextlib.suppress(FileNotFoundError):  # Of someone else, just gone.
-                        if self.host.owner(path) == uid:
-                            kept += self.clear(descriptor, path, uid) if proven else [
-                                f"{path} may be older than the stand or of another account, "
-                                "it stays"]
-            finally:
-                os.close(descriptor)
+            for path, info in sorted(self.host.entries(place).found.items()):
+                if info.st_uid == number and self.number(name) == number:
+                    kept += self.clear(Path(path), number)
+        left, named = self.search(), "; ".join(kept)
+        kept += [f"{path} has the number {number} of {name}, it stays"
+                 for path, info in sorted(left.found.items())
+                 if info.st_uid == number and path not in named]
+        kept += [f"{path} cannot be searched" for path in sorted(left.gaps)]
         if kept:
             raise Failure("; ".join(kept))
 
-    def clear(self, at, path, uid):
-        """Delete an entry of a directory. Return a reason for each path that stays.
+    def clear(self, path, uid, at=None):
+        """Delete a file or a directory. Return a reason for each path that stays.
 
         What a stand account wrote goes by its number, which owned nothing here before the
         installation. The owner is checked for every single object. Without a number, and for
         the files that the stand itself wrote, only the journal counts.
         """
+        target = path if at is None else path.name
         try:
-            found = os.stat(path.name, dir_fd=at, follow_symlinks=False)
+            found = self.host.look(path)
             if uid is None or (path.is_relative_to(self.root)
                                and str(path.relative_to(self.root)) in self.journal["files"]):
                 self.remove_file(path, at)
                 return []
-            if self.host.owner(path) != uid:
+            if found.st_uid != uid:
                 return [f"{path} belongs to another account, it stays"]
             if (str(path) in self.journal["unsearched"]
-                    or found.st_dev != os.fstat(at).st_dev):
+                    or found.st_dev != self.host.look(path.parent).st_dev):
                 return [f"{path} may be older than the stand, it stays"]
             if not stat.S_ISDIR(found.st_mode):
-                os.unlink(path.name, dir_fd=at)
+                os.unlink(target, dir_fd=at)
                 return []
-            descriptor = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW, dir_fd=at)
+            descriptor = os.open(target, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW, dir_fd=at)
             kept = None
             try:
                 os.fchmod(descriptor, 0o700)  # From here on nobody else can put anything in.
                 kept = [reason for name in sorted(os.listdir(descriptor))
-                        for reason in self.clear(descriptor, path / name, uid)]
+                        for reason in self.clear(path / name, uid, descriptor)]
             finally:
                 if kept != []:  # Whoever has a file in there must still reach it.
                     os.fchmod(descriptor, stat.S_IMODE(found.st_mode))
                 os.close(descriptor)
             if not kept:
-                os.rmdir(path.name, dir_fd=at)
+                os.rmdir(target, dir_fd=at)
             return kept
         except FileNotFoundError:
             return []
@@ -637,8 +735,9 @@ class Stand:
         except OSError as error:
             return [f"{path}: {error.strerror}, it stays"]
 
-    def remove_directory(self, name, own):
-        path, uid = self.root / name, self.journal["directories"][name]
+    def remove_directory(self, name):
+        path = self.root / name
+        uid = self.number({"service": SERVICE_USER, "agent": AGENT_USER}.get(name))
         try:
             descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW)
         except FileNotFoundError:
@@ -649,7 +748,7 @@ class Stand:
             os.fchmod(descriptor, 0o700)
             self.host.own(descriptor, 0, 0)
             kept = [reason for entry in sorted(os.listdir(descriptor)) for reason in
-                    self.clear(descriptor, path / entry, uid if uid in own else None)]
+                    self.clear(path / entry, uid, descriptor)]
             if kept:
                 raise Failure("; ".join(kept))
         except BaseException:  # Whoever has a file in there must still reach it.
@@ -664,8 +763,8 @@ class Stand:
         """Delete one file in the directory of the stand, and only with proof."""
         name, target = str(path.relative_to(self.root)), path if at is None else path.name
         if name in OUTPUT:  # The agent writes them. Only the stand can give it a file there.
-            agent = self.journal["accounts"].get(AGENT_USER, {}).get("number")
-            if agent is None or self.host.owner(path) != agent:
+            agent = self.number(AGENT_USER)
+            if agent is None or self.host.look(path).st_uid != agent:
                 raise Failure(f"{path} is not from the stand, it stays")
         else:
             wanted = (self.journal["agent"] if name == "agent.plist"
@@ -679,23 +778,30 @@ class Stand:
                     raise Failure(f"{path} was changed, it stays")
         os.unlink(target, dir_fd=at)
 
-    def remove_account(self, kind, name, guid):
-        found = self.host.guid(kind, name)
-        if found is None and name not in self.host.accounts(kind):
+    def confirm_gone(self, path):
+        if not self.host.gone(path):
+            raise Failure(f"{path}, it stays")
+
+    def remove_account(self, kind, name):
+        account, numbers = self.journal["accounts"][name], self.host.accounts(kind)
+        guid = self.host.guid(kind, name)
+        if guid is None and name not in numbers:
             return
-        if found != guid:
-            raise Failure("not the stand's own record, it stays")
+        if guid != account[kind] or numbers.get(name) not in (None, account["number"]):
+            raise Failure("not the stand's own record any more, it stays")
         self.host.delete_record(kind, name)
 
-    def remove_root(self, incomplete):
+    def remove_files(self):
+        """The files next to the journal. The directories that are still there were named."""
         kept = []
         for path in sorted(self.root.iterdir()):
-            # The directories that are still there have been reported.
             if path == self.journal_path or path.name in self.journal["directories"]:
                 continue
             try:
                 if path.name == "journal.new":
                     self.remove_draft()
+                elif path.name == "agent.plist" and self.host.loaded(f"system/{AGENT_LABEL}"):
+                    raise Failure(f"{path} defines a job that is still there, it stays")
                 else:
                     self.remove_file(path)
             except Failure as error:
@@ -704,9 +810,13 @@ class Stand:
                 kept.append(f"{path}: {error.strerror}, it stays")
         if kept:
             raise Failure("; ".join(kept))
-        if not incomplete:
-            self.journal_path.unlink()
-            self.root.rmdir()
+
+    def finish(self):
+        rest = sorted(str(path) for path in self.root.iterdir() if path != self.journal_path)
+        if rest:
+            raise Failure(f"not empty: {rest}")
+        self.journal_path.unlink()
+        self.root.rmdir()
 
 
 def main():
@@ -719,6 +829,8 @@ def main():
                          help="start a service with other code than the settings name")
     actions.add_parser("remove")
     actions.add_parser("confirm")
+    expect = actions.add_parser("expect", help="note where a measurement will keep its data")
+    expect.add_argument("paths", type=Path, nargs="+")
     execute = actions.add_parser("exec", help="run a command as the agent")
     execute.add_argument("--timeout", type=int, default=150)
     execute.add_argument("--directory", type=Path, default=Path.cwd(),
@@ -735,6 +847,8 @@ def main():
                           options.forged_service)
         elif options.action == "confirm":
             print(json.dumps(stand.confirm()))
+        elif options.action == "expect":
+            stand.expect(options.paths)
         elif options.action == "exec":
             code, output, errors = stand.execute(options.command, options.directory,
                                                  options.timeout)
