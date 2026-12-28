@@ -3,7 +3,7 @@
 fn synthetic_adapter_trials() {
     let python = std::env::var_os("PYTHON").unwrap_or_else(|| "python3".into());
     let status = std::process::Command::new(python)
-        .args(["-B", "-m", "unittest", "-v", "test_adapter"])
+        .args(["-B", "-m", "unittest", "-v", "test_adapter", "test_limits"])
         .env("KDBX_PROBE", env!("CARGO_BIN_EXE_pepper-vault-storage"))
         .current_dir("compat")
         .status()

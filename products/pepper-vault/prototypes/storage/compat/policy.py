@@ -2,7 +2,7 @@
 from copy import deepcopy
 from hashlib import sha256
 from io import BytesIO
-import re
+from struct import unpack_from
 
 import reader
 
@@ -58,20 +58,45 @@ def known_xml(node, parent=None):
                for c in node)
 
 
+FILE_LIMIT = 64 << 20
+INFLATED_LIMIT = 256 << 20
+
+
 def outer(data, output):
-    source = BytesIO(data)
-    reader.take(source, 8)  # reader checks signature and authenticates the entire header
-    version = int.from_bytes(reader.take(source, 4), "little")
+    if len(data) > FILE_LIMIT:
+        raise ValueError("file-limit")
+    view = memoryview(data)
+    if len(view) < 12:
+        raise ValueError("truncated")
+    if view[:8] != bytes.fromhex("03d9a29a67fb4bb5"):
+        raise ValueError("signature")
+    version = unpack_from("<I", view, 8)[0]
     if version not in ((0x40001,) if output else (0x40000, 0x40001)):
         raise ValueError("version")
-    pairs = list(reader.fields(source))
-    header = dict(pairs)
-    if len(header) != len(pairs) or not {0, 2, 3, 4, 7, 11} <= header.keys():
+    header = {}
+    pos = 12
+    while True:
+        if len(view) - pos < 5:
+            raise ValueError("truncated")
+        tag, length = unpack_from("<BI", view, pos)
+        pos += 5
+        if tag in header:
+            raise ValueError("header")
+        if length > len(view) - pos:
+            raise ValueError("truncated")
+        header[tag] = view[pos:pos + length]
+        pos += length
+        if not tag:
+            break
+    if not {0, 2, 3, 4, 7, 11} <= header.keys():
         raise ValueError("header")
     if header[0] not in (b"", b"\r\n\r\n") or len(header[4]) != 32 or len(header[7]) != 16:
         raise ValueError("header")
     if header[3] not in (bytes(4), b"\1\0\0\0"):
         raise ValueError("compression")
+    # This profile has a fixed set of fixed-width KDF parameters.
+    if len(header[11]) > 256:
+        raise ValueError("profile")
     params = BytesIO(header[11])
     if reader.take(params, 2) != b"\0\1":
         raise ValueError("dictionary")
@@ -85,8 +110,29 @@ def outer(data, output):
         values[name] = value
     if params.read() or values.keys() != types.keys():
         raise ValueError("profile")
-    # reader independently checks AES-256-CBC, Argon2id and V=19.
+    if (header[2] != bytes.fromhex("31c1f2e6bf714350be5805216afc5aff")
+            or values[b"$UUID"] != bytes.fromhex("9e298b1956db4773b23dfc3ec6f0a1e6")
+            or values[b"V"] != b"\x13\0\0\0"):
+        raise ValueError("profile")
     costs = tuple(int.from_bytes(values[k], "little") for k in (b"M", b"I", b"P"))
+    memory, iterations, lanes = costs
+    if not (1 <= lanes <= 8 and 1 <= iterations <= 10
+            and 8192 * lanes <= memory <= 512 << 20):
+        raise ValueError("kdf-limit")
+    # Walk the block envelope without allocating or deriving a key.
+    pos += 64
+    while True:
+        if len(view) - pos < 36:
+            raise ValueError("truncated")
+        length = unpack_from("<I", view, pos + 32)[0]
+        pos += 36
+        if length > len(view) - pos:
+            raise ValueError("truncated")
+        if not length:
+            break
+        pos += length
+    if pos != len(view):
+        raise ValueError("trailing data")
     reason = None
     if header.get(12) or (output and 12 in header):
         reason = "public"
@@ -100,20 +146,22 @@ def outer(data, output):
 def inspect_snapshot(data, password, keyfile=None, *, output=False):
     reason, fingerprints = outer(data, output)
 
-    def inspect(inner, root):
+    def inspect(inner, root, markup):
         nonlocal reason
         tags = [tag for tag, _ in inner]
         fields = dict(inner)
-        if (tags.count(1) != 1 or tags.count(2) != 1 or fields[1] != b"\3\0\0\0"
+        if tags.count(1) != 1 or tags.count(2) != 1:
+            raise ValueError("inner-header")
+        if (fields[1] != b"\3\0\0\0"
                 or fields[2][0] not in (32, 64) or set(tags) - {0, 1, 2, 3}
                 or any(value not in (b"\0", b"\1") for tag, value in inner if tag == 3)):
             reason = reason or "inner-extension"
         else:
             fingerprints.append(fields[2][1])
-        if root.tag != "KeePassFile" or not known_xml(root):
+        if markup or root.tag != "KeePassFile" or not known_xml(root):
             reason = reason or "xml-extension"
 
-    snapshot = reader.read(data, password, keyfile, inspect=inspect)
+    snapshot = reader.read(data, password, keyfile, inspect=inspect, limit=INFLATED_LIMIT)
     if output and reason:
         raise ValueError(reason)
     return snapshot, reason, fingerprints
@@ -160,7 +208,7 @@ def _entry_tags(entry):
     # substitution for plain tokens. Leave group tags and ambiguous text exact.
     tags = entry.get("Tags", {})
     raw = tags.get("text", "")
-    if "," in raw and re.fullmatch(r"[\w .:,-]+", raw):
+    if "," in raw and not any(c in raw for c in (';', '\t', '"', '\\')):
         parts = raw.split(",")
         if all(part and part == part.strip() for part in parts):
             tags["text"] = ";".join(parts)

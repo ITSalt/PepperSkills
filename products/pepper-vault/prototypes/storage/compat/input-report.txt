@@ -1,0 +1,94 @@
+Linux input trials
+==================
+
+Decision and scope
+------------------
+
+Keep production use disabled. See adapter-report.txt for the revised
+recommendation, dependency risks and fallback. Only deterministic
+synthetic trials were run. No timed fuzz campaigns were performed on any
+candidate. Crash and corruption coverage is incomplete.
+
+Use worker.trial(data, password, keyfile) for one bounded OpenVireo open
+and trial serialization. The parent sends two little-endian u32-sized
+components and the remaining bytes as one file on stdin. No path, key or
+plaintext field is returned. A successful response has read_only set to
+null or a refusal code. Failures use error. The private codec transport
+and direct fixture API have no independent process budget.
+
+The Linux prototype assumes 1 MiB per credential component, 2 GiB of
+virtual address space per process and 90 seconds wall time for the group.
+The codec inherits the address-space and zero core-file limits. This is
+a per-process budget. Aggregate RSS and OS isolation remain separate
+concerns. The timeout kills the worker process group. The parent maps an
+abnormal worker exit to panic and a handled allocation failure to memory.
+A native abort may instead surface as codec or panic. Tests inject a worker
+exception, a 256 MiB allocation under a 128 MiB cap and a deadline expiry.
+The parent verifies the source digest and opens another input afterwards.
+
+Input and write checks
+----------------------
+
+Check file size before freezing the input. Before deriving any key, walk
+outer fields and block lengths with remaining-byte checks, reject duplicate
+fields and KDF keys, require AES-256-CBC and Argon2id v19 and check M in
+bytes before KiB conversion. AES-KDF is unsupported. No rounds limit is
+assumed. The decompressed size is unavailable before KDF and authentication.
+Count all members, including the inner header, in at most 1 MiB reads up to
+the first excess byte. Only then rewind to materialize records. Repeated
+binary attachments are valid. Repeated inner stream IDs or keys fail.
+The XML parser rejects DTDs including external subsets in database and key
+XML. Comments and processing instructions in database XML block writing.
+
+For an otherwise writable snapshot, open attempts a complete in-memory save
+and discards it. This costs extra KDF work but catches predictable losses,
+reader mismatches, dangling recycle bins and output limits before editing.
+Actual save repeats the checks. A stale revision, a later close, new edits,
+randomness failure or reuse, nondeterministic serialization, changed output
+size, later reader disagreement, resource exhaustion or a codec failure
+can still prevent a write. This trial has no filesystem commit step.
+
+Measurements
+------------
+
+Run bash scripts/check.sh storage from the product directory. To reproduce
+the RSS samples, build with cargo build --locked --release in storage, set
+KDBX_PROBE to the absolute path of target/release/pepper-vault-storage,
+then run in compat with a fresh parent for each case
+
+    for name in file M I P inflated inflated-over; do
+        python3 -c 'import corpus,sys,worker; print(worker.trial(*corpus.fixture(sys.argv[1])))' "$name"
+    done
+
+Linux ru_maxrss in KiB for the Python worker and maximum completed child.
+These high-water marks can include inherited resident pages at fork. They
+are neither additive nor measurements of the KDF alone.
+
+case            worker    codec   result
+file            347336   347336   read-only outer-extension
+M               544512   542720   read-only profile
+I                85888    84352   read-only profile
+P                85632    84352   read-only profile
+inflated        313032   791396   read-only inflated-limit
+inflated-over   284732        0   rejected inflated-limit
+
+Each boundary opens. The 64 MiB fixture carries an alignment comment.
+The 512 MiB, 10-pass and 8-lane cases exceed the writer's fixed profile.
+The 256 MiB expanded input passes, but reserialization exceeds the expanded
+budget. The one-unit excess cases fail before derive for file and KDF
+settings and before invoking the native codec for inflated data.
+
+Lifetime.test_synthetic_references observes two specific CPython objects
+in the synthetic keyfile case, the first derived key and the live decoded
+password field. After collection it subtracts the observer list, iteration
+variable and getrefcount argument. Extra references measured on CPython 3.12
+
+event                 key   field
+open                    0       1
+close                   0       0
+open again              0       1
+failed reopen           0       0
+
+The observer itself keeps both objects alive. These counts cannot establish
+erasure of their contents, independent copies, native allocations or freed
+pages. The caller still owns its inputs. The worker exits after each trial.

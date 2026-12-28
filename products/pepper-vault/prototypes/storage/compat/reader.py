@@ -30,7 +30,26 @@ def fields(source):
             break
 
 
-def read(data, password, keyfile=None, *, metrics=None, inspect=None):
+class ProfileTree(ET.TreeBuilder):
+    markup = False
+
+    def doctype(self, name, pubid, system):
+        raise ValueError("doctype")
+
+    def comment(self, text):
+        self.markup = True
+
+    def pi(self, target, text):
+        self.markup = True
+
+
+def parse_xml(data):
+    builder = ProfileTree()
+    root = ET.fromstring(data, parser=ET.XMLParser(target=builder))
+    return root, builder.markup
+
+
+def read(data, password, keyfile=None, *, metrics=None, inspect=None, limit=None):
     source = BytesIO(data)
     if take(source, 8) != bytes.fromhex("03d9a29a67fb4bb5"):
         raise ValueError("signature")
@@ -50,7 +69,7 @@ def read(data, password, keyfile=None, *, metrics=None, inspect=None):
         raise ValueError("profile")
     components = sha256(password).digest()
     if keyfile:
-        element = ET.fromstring(keyfile).find("Key/Data")
+        element = parse_xml(keyfile)[0].find("Key/Data")
         key = bytes.fromhex(element.text)
         if sha256(key).hexdigest()[:8].upper() != element.get("Hash"):
             raise ValueError("keyfile")
@@ -83,9 +102,24 @@ def read(data, password, keyfile=None, *, metrics=None, inspect=None):
     stream = BytesIO(body)
     if header[3] == b'\x01\0\0\0':
         stream = gzip.GzipFile(fileobj=stream)
+    if limit is not None:
+        # Count authenticated output in bounded chunks before materializing
+        # any inner record. Include headers, attachments and all gzip members.
+        while stream.read(min(1 << 20, limit + 1 - stream.tell())):
+            if stream.tell() > limit:
+                raise ValueError("inflated-limit")
+        size = stream.tell()
+        stream.seek(0)
     binaries = []
     inner = []
-    for tag, value in fields(stream):
+    while True:
+        tag = take(stream, 1)[0]
+        length = unpack("<I", take(stream, 4))[0]
+        if limit is not None and length > size - stream.tell():
+            raise ValueError("truncated")
+        value = take(stream, length)
+        if not tag:
+            break
         if inspect is not None:
             # Keep only metadata for binary records and a fingerprint for the key.
             inner.append((tag, (len(value), sha256(value).digest()) if tag == 2 else
@@ -100,11 +134,9 @@ def read(data, password, keyfile=None, *, metrics=None, inspect=None):
                        salt=len(kdf[b"S"]), compression=int.from_bytes(header[3], "little"))
         for name in ("M", "I", "P"):
             metrics[name] = int.from_bytes(kdf[name.encode()], "little")
-    if b"<!DOCTYPE" in xml:
-        raise ValueError("doctype")
-    root = ET.fromstring(xml)
+    root, markup = parse_xml(xml)
     if inspect is not None:
-        inspect(inner, root)
+        inspect(inner, root, markup)
     protected = [el for el in root.iter() if el.get("Protected") == "True"]
     chunks = [b64decode(el.text or "") for el in protected]
     plain = BytesIO(cipher(b''.join(chunks), digest[:32], bytes(4)+digest[32:44], stream=True))
