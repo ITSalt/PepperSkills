@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -27,6 +28,7 @@ from macos import snapshot, stand
 
 VERSION = "macos-boundary-1"
 BIN = stand.Host.root / "bin"
+TEMPORARY = stand.Host.shared[0]
 SUDO = ("sudo", "env", f"PYTHONPATH={STREAM}", sys.executable, "-B", "-m")
 AGENT = (*SUDO, "macos.stand", "exec", "--timeout", "150", "--")
 USER, CODE = "refused: user", "refused: code -67050"  # errSecCSReqFailed
@@ -347,15 +349,28 @@ class Measurement:
 
     # The shared access probe
 
+    @staticmethod
+    def announce(*more):
+        """Name a new directory, and tell the stand before anything is there.
+
+        After an interruption the removal then names it, with everything in it.
+        """
+        path = TEMPORARY / f"pv-{secrets.token_hex(8)}"
+        manage("expect", path, *more)
+        return path
+
     def access(self):
         blocked = dict.fromkeys(probes.BLOCKED, "BLOCKED")
         strict = {**blocked, "clipboard-read": "BLOCKED", "arguments-visible": "FAIL"}
         print("== Access probe, open stand, account of the owner")
-        control = probes.scene("granted", blocked if self.robot else None, self.tools)
+        with self.installed("open"):
+            control = probes.scene("granted", blocked if self.robot else None, self.tools,
+                                   place=self.announce())
         with self.installed("closed"):
             print("== Access probe, closed stand, agent account in its own session")
             protected = probes.scene("denied", strict if self.robot else None, self.tools,
-                                     stand.AGENT_USER, AGENT, private=True)
+                                     stand.AGENT_USER, AGENT, private=True,
+                                     place=self.announce())
         for scene, decisions, good, bad in (("open", control, GRANTED, DENIED),
                                             ("closed", protected, DENIED, GRANTED)):
             for name in ATTACKS:
@@ -372,9 +387,9 @@ class Measurement:
         """
         container, scripts = (Path.home() / "Library" / name / "local.pv-boundary.core"
                               for name in ("Containers", "Application Scripts"))
-        if container.exists() or scripts.exists():
+        if os.path.lexists(container) or os.path.lexists(scripts):
             raise SystemExit("The sandbox container exists already")
-        with TemporaryDirectory(prefix="pv-", dir="/tmp") as temporary, \
+        with probes.new_directory(self.announce(container, scripts)) as temporary, \
                 socket.create_server(("127.0.0.1", 0)) as listener:
             foreign = Path(temporary).resolve() / "foreign.bin"
             foreign.write_bytes(b"synthetic")
@@ -423,7 +438,8 @@ class Measurement:
             self.probe_forged_service("closed")
         self.access()
         if self.robot:
-            self.sandbox()
+            with self.installed("open"):
+                self.sandbox()
 
     def search(self):
         """The search for traces must find an installed stand, or its silence means nothing."""

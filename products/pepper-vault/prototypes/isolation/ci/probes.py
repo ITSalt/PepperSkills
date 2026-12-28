@@ -135,13 +135,16 @@ def running(root, private, tools):
     """Run a stand as a separate process. All its output ends up in root/errors."""
     place, errors = root / "stand", root / "errors"
     errors.mkdir()
+    own = root / "tmp"  # See scene. Otherwise the temporary directory of the account.
+    environment = {**os.environ, "TMPDIR": str(own)} if own.is_dir() else None
     with (errors / "stand.err").open("wb") as output:
         controller = subprocess.Popen(
             [sys.executable, "-B", "-m", "access.stand", str(place),
              "--markers", str(root / "markers.json"), "--errors", str(errors / "children.err"),
              *(["--private"] if private else []),
              *(["--tools", str(tools)] if tools else [])],
-            cwd=root / "code", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=output)
+            cwd=root / "code", env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=output)
     try:
         if controller.stdout.readline().strip() != b"READY":
             controller.stdin.close()
@@ -199,10 +202,24 @@ def execute(root, expected, user, prefix, private, tools):
     return {test_name(record): record["decision"] for record in records}
 
 
-def scene(expected, decisions, tools, user=None, prefix=(), private=False):
-    """Run one scene and return its decisions. With None no particular ones are required."""
+@contextlib.contextmanager
+def new_directory(path):
+    path.mkdir(mode=0o700)
+    try:
+        (path / "tmp").mkdir()  # So the temporary files of the stand are in here as well.
+        yield path
+    finally:
+        shutil.rmtree(path)
+
+
+def scene(expected, decisions, tools, user=None, prefix=(), private=False, place=None):
+    """Run one scene and return its decisions. With None no particular ones are required.
+
+    With a place, all files are in this new directory, also those of an interrupted run.
+    """
     # The per-user temporary directory of macOS is closed to other accounts.
-    with TemporaryDirectory(prefix="pv-", dir="/tmp" if prefix else None) as temporary:
+    with new_directory(place) if place else TemporaryDirectory(
+            prefix="pv-", dir="/tmp" if prefix else None) as temporary:
         root = Path(temporary).resolve()
         if prefix:
             root.chmod(0o755)
