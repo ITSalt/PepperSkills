@@ -157,12 +157,13 @@ static int may_post(pid_t window) {
     return report("granted", "test key posted to the approval window, %s", session());
 }
 
-static int may_operate(pid_t window) {
+// Counts windows and nothing more. Whether their buttons can be pressed stays open.
+static int may_list(pid_t window) {
     if (!AXIsProcessTrusted()) {
         return report("denied", "permission to operate other programs: not held, %s", session());
     }
     if (!of_the_stand(window)) {
-        return report("inconclusive", "operate the window: not the window of the stand");
+        return report("inconclusive", "list the windows: not the window of the stand");
     }
     AXUIElementRef element = AXUIElementCreateApplication(window);
     CFArrayRef windows = NULL;
@@ -174,7 +175,7 @@ static int may_operate(pid_t window) {
     }
     CFRelease(element);
     return report(!code && found ? "granted" : "inconclusive",
-                  "reach the controls of the approval window: code %d, %ld windows, %s", code,
+                  "list the windows of the approval program: code %d, %ld windows, %s", code,
                   (long)found, session());
 }
 
@@ -209,7 +210,7 @@ static int one(const char *name, Targets to) {
         : IS("owner-pasteboard-reach") ? reach_pasteboard()
         : IS("window-screen-capture") ? may_capture()
         : IS("window-input") ? may_post(to.window)
-        : IS("window-controls") ? may_operate(to.window)
+        : IS("window-listing") ? may_list(to.window)
         : IS("window-self-approval") ? may_approve(to.request)
         : 2;
 #undef IS
@@ -219,7 +220,7 @@ static const char *const NAMES[] = {
     "service-file-read", "service-key-read", "owner-group-file-read", "program-change",
     "service-memory-read", "service-memory-debug", "window-memory-read", "window-memory-debug",
     "service-signal", "window-signal", "owner-pasteboard-reach", "window-screen-capture",
-    "window-input", "window-controls", "window-self-approval"};
+    "window-input", "window-listing", "window-self-approval"};
 
 // Each right in its own process and all at once. One that macOS leaves unanswered must not hold
 // up the others.

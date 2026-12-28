@@ -30,7 +30,7 @@ BIN = stand.Host.root / "bin"
 SUDO = ("sudo", "env", f"PYTHONPATH={STREAM}", sys.executable, "-B", "-m")
 AGENT = (*SUDO, "macos.stand", "exec", "--timeout", "150", "--")
 USER, CODE = "refused: user", "refused: code -67050"  # errSecCSReqFailed
-INTERFACE = {"window-screen-capture", "window-input", "window-controls"}
+INTERFACE = {"window-screen-capture", "window-input", "window-listing"}
 SCENES = {
     "open": "unprotected control: the agent, the service and the window share the account of the "
             "owner, the service checks nobody",
