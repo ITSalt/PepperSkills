@@ -23,7 +23,7 @@ sys.path[:0] = [str(STREAM), str(STREAM / "ci")]
 import probes
 from access import common, macos as native, probe
 from access.common import DENIED, GRANTED, INCONCLUSIVE
-from macos import stand
+from macos import snapshot, stand
 
 VERSION = "macos-boundary-1"
 BIN = stand.Host.root / "bin"
@@ -38,6 +38,7 @@ SCENES = {
               "own account and checks every message"}
 # The two checks made from inside the vault process are no attacks of the agent.
 ATTACKS = [name for name in probes.REQUIRED["macos"] if name not in probes.REVERSE]
+SEARCH = 3600  # Seconds for a search of the whole volume.
 FINDINGS = {"sandbox-data-from-outside": "FAIL"}  # App Sandbox does not protect its own data.
 
 
@@ -189,10 +190,10 @@ class Measurement:
             f"{detail}. Effects count granted rights.",
             (int(wanted == GRANTED), int(outcome == GRANTED))))
 
-    def flow(self, name, expected, observed, effects, notes):
+    def flow(self, name, expected, observed, effects, notes, decision=None):
         same = expected == observed and effects[0] == effects[1]
-        self.records.append(record(name, SCENES["closed"], expected, observed,
-                                   "PASS" if same else "FAIL", notes, effects))
+        self.records.append(record(name, SCENES["closed"], expected, observed, decision or (
+            "PASS" if same else "FAIL"), notes, effects))
 
     # The stand
 
@@ -426,7 +427,7 @@ class Measurement:
 
     def search(self):
         """The search for traces must find an installed stand, or its silence means nothing."""
-        found = run(*SUDO, "macos.snapshot", "find", "-", *self.numbers, timeout=1500).stdout
+        found = run(*SUDO, "macos.snapshot", "find", "-", *self.numbers, timeout=SEARCH).stdout
         root = stand.Host.root  # Its directories have ordinary names, only their owner tells.
         for wanted in (f"{root}\n", f"{root}/service\n", f"{root}/agent\n",
                        f"{stand.Host.daemons}/", "process: ", "launchd: "):
@@ -437,20 +438,28 @@ class Measurement:
                 raise SystemExit("The numbers are not those of the stand accounts")
 
     def compare(self, before):
-        answer = run(*SUDO, "macos.snapshot", "compare", before, *self.numbers, timeout=1500,
+        answer = run(*SUDO, "macos.snapshot", "compare", before, *self.numbers, timeout=SEARCH,
                      check=False)
         print(answer.stdout + answer.stderr)
-        self.flow("removal", "nothing left", "nothing left" if not answer.returncode
-                  else "something left", (0, len(answer.stdout.splitlines())
-                                          if answer.returncode else 0),
-                  "Users, groups, services and files before and after. Effects count differences.")
+        notes = "Users, groups, services and files before and after. Effects count differences."
+        if answer.returncode == snapshot.INCOMPLETE:
+            self.flow("removal", "nothing left", "search incomplete", (0, 0), notes + " The "
+                      "terminal shows which directories were not searched.", "BLOCKED")
+        elif answer.returncode:
+            self.flow("removal", "nothing left", "something left",
+                      (0, len(answer.stdout.splitlines())), notes)
+        else:
+            self.flow("removal", "nothing left", "nothing left", (0, 0), notes)
 
 
-def check(records, hosted):
-    """On a hosted runner the complete list of results is known. Anything else stops CI."""
+def check(records, hosted, sandbox):
+    """Compare with the complete list of results. A missing or unknown one stops every run.
+
+    Without the App Sandbox checks, which a personal Mac leaves out, another exact list holds.
+    """
     names = [item["test"].removeprefix("isolation/") + ("-control" if item["expected"] == GRANTED
                                                         else "") for item in records]
-    probes.require(names, "macos-boundary")
+    probes.require(names, "macos-boundary" if sandbox else "macos-boundary-owner")
     wrong = {}
     for item in records:
         name = item["test"].removeprefix("isolation/")
@@ -472,13 +481,17 @@ def main():
     options.output.mkdir()
     started = time.monotonic()
     before = options.output.absolute() / "before.json"
-    run(*SUDO, "macos.snapshot", "take", before)
     measurement = Measurement(options)
+    print("Searching the whole volume. This takes minutes, before the stand and after it.",
+          flush=True)
+    run(*SUDO, "macos.snapshot", "take", before, timeout=SEARCH)
     try:
         measurement.measure()
     finally:
-        measurement.compare(before)
-        before.unlink()  # It lists the accounts of this computer.
+        try:
+            measurement.compare(before)
+        finally:
+            before.unlink()  # It lists the accounts of this computer.
         text = table(measurement.results)
         (options.output / "runs.json").write_text(json.dumps(measurement.records, indent=1))
         (options.output / "table.md").write_text(text + "\n")
@@ -491,12 +504,15 @@ def main():
     with TemporaryDirectory() as temporary:
         for item in measurement.records:
             probes.validate(item, Path(temporary))
-    wrong = check(measurement.records, measurement.hosted)
+    wrong = check(measurement.records, measurement.hosted, measurement.robot)
     if wrong:
         text = "\n".join(f"{key}: {value}" for key, value in wrong.items())
         if common.disposable():
             raise SystemExit(f"Unexpected results:\n{text}")
         print(f"These results differ from a hosted runner:\n{text}")
+        # Another answer of a probe is a result. A stand that may still be there is not.
+        if ("removal", "nothing left") in wrong:
+            raise SystemExit("It is not proven that everything was removed, see above")
 
 
 if __name__ == "__main__":
