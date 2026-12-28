@@ -28,7 +28,7 @@ from macos import stand
 VERSION = "macos-boundary-1"
 BIN = stand.Host.root / "bin"
 SUDO = ("sudo", "env", f"PYTHONPATH={STREAM}", sys.executable, "-B", "-m")
-AGENT = (*SUDO, "macos.stand", "exec", "--")
+AGENT = (*SUDO, "macos.stand", "exec", "--timeout", "150", "--")
 USER, CODE = "refused: user", "refused: code -67050"  # errSecCSReqFailed
 INTERFACE = {"window-screen-capture", "window-input", "window-controls"}
 SCENES = {
@@ -41,9 +41,15 @@ ATTACKS = [name for name in probes.REQUIRED["macos"] if name not in probes.REVER
 FINDINGS = {"sandbox-data-from-outside": "FAIL"}  # App Sandbox does not protect its own data.
 
 
-def run(*command, timeout=600, check=True):
-    answer = subprocess.run([str(part) for part in command], stdin=subprocess.DEVNULL,
-                            capture_output=True, text=True, errors="replace", timeout=timeout)
+def run(*command, timeout=180, check=True):
+    started = time.monotonic()
+    try:
+        answer = subprocess.run([str(part) for part in command], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, errors="replace", timeout=timeout)
+    finally:
+        spent = time.monotonic() - started
+        if spent > 3:
+            print(f"   {spent:.0f} seconds: {' '.join(map(str, command[-4:]))}", flush=True)
     if check and answer.returncode:
         raise SystemExit(f"{command[-1]} ended with {answer.returncode}: "
                          f"{(answer.stdout + answer.stderr).strip()[-2000:]}")

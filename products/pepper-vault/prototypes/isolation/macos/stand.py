@@ -508,7 +508,7 @@ def main():
     actions.add_parser("remove")
     actions.add_parser("confirm")
     execute = actions.add_parser("exec", help="run a command as the agent")
-    execute.add_argument("--timeout", type=int, default=400)
+    execute.add_argument("--timeout", type=int, default=150)
     execute.add_argument("command", nargs="+")
     options = parser.parse_args()
     if sys.platform != "darwin" or os.geteuid():

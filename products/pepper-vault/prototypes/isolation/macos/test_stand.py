@@ -181,6 +181,12 @@ class InstallTests(StandCase):
                 self.assertEqual(self.remove(), [])
                 self.assert_clean()
 
+    def test_a_part_of_a_file_does_not_stay(self):
+        path = self.host.root.parent / "part"
+        with patch.object(Path, "chmod", side_effect=OSError(28, "")), self.assertRaises(OSError):
+            stand.Stand.create(path, b"x", 0o600)
+        self.assertFalse(path.exists())
+
     def test_names_that_exist_are_never_taken_over(self):
         def record(kind, name):
             return lambda: self.host.records[kind].update({name: {"GeneratedUID": "OTHER"}})
@@ -229,6 +235,17 @@ class RemovalTests(StandCase):
                 self.stand.end_processes(uid)
         self.assertEqual(self.host.killed, [])
 
+    def test_a_wrong_journal_does_not_end_processes_of_the_owner(self):
+        self.install()
+        account = self.stand.journal["accounts"][stand.AGENT_USER]
+        for change in ({"number": OWNER}, {"number": os.getuid()}, {"Users": "OTHER"}):
+            with self.subTest(change=change), patch.dict(account, change):
+                number = account["number"]
+                with patch.dict(self.host.running, {901: number}), \
+                        self.assertRaises(stand.Failure):
+                    self.stand.end_processes(number)
+        self.assertEqual(self.host.killed, [])
+
     def test_an_account_made_by_someone_else_stays(self):
         self.install()
         self.host.records["Users"][stand.AGENT_USER]["GeneratedUID"] = "OTHER"
@@ -248,7 +265,8 @@ class RemovalTests(StandCase):
                 letter = self.host.root / name
                 letter.write_bytes(b"of a person")
                 permissions = letter.parent.stat().st_mode
-                self.assertTrue(self.remove())
+                self.assertRegex(" ".join(self.remove()), "not from the stand, it stays")
+                self.assertTrue(self.stand.journal_path.exists())
                 self.assertEqual(letter.read_bytes(), b"of a person")
                 self.assertEqual(letter.parent.stat().st_mode, permissions)
                 letter.unlink()
