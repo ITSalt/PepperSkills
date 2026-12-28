@@ -63,7 +63,10 @@ def traces(host, numbers, places=(VOLUME,)):
                       timeout=1200, check=False)
     # Files disappear while find runs, so its exit code says little.
     found = [f"file: {path}" for path in answer.stdout.splitlines()]
-    found += [f"process: {pid}" for number in numbers for pid in host.processes(number)]
+    for number in numbers:
+        for pid in host.processes(number):
+            name = host.run("/bin/ps", "-o", "comm=", "-p", str(pid), check=False).stdout.strip()
+            found.append(f"process: {pid} {name}")
     targets = [f"system/{label}" for label in (stand.SERVICE_LABEL, stand.AGENT_LABEL)]
     return found + [f"launchd: {target}" for target in targets if host.loaded(target)]
 

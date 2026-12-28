@@ -31,6 +31,7 @@ class FakeHost(stand.Host):
         self.jobs, self.running, self.killed = set(), {900: OWNER}, []
         self.owners, self.calls, self.fail_at = {}, 0, None
         self.extra_groups, self.password_works = set(), False
+        self.pause, self.exit_code, self.restarts = 0, None, []
 
     def step(self):
         """Every change of the system counts, so that a test can fail each one in turn."""
@@ -53,7 +54,9 @@ class FakeHost(stand.Host):
 
     def kill(self, pid):
         self.killed.append(pid)
-        del self.running[pid]
+        owner = self.running.pop(pid)
+        if self.restarts:
+            self.running[self.restarts.pop()] = owner
 
     def accounts(self, kind):
         number = {"Users": "UniqueID", "Groups": "PrimaryGroupID"}[kind]
@@ -81,6 +84,12 @@ class FakeHost(stand.Host):
 
     def loaded(self, target):
         return target in self.jobs
+
+    def ended(self, target):
+        return self.exit_code
+
+    def end_helpers(self, uid):
+        self.step()
 
     def load(self, plist):
         self.step()
@@ -235,6 +244,14 @@ class RemovalTests(StandCase):
                 self.stand.end_processes(uid)
         self.assertEqual(self.host.killed, [])
 
+    def test_a_restarted_helper_ends_too(self):
+        self.install()
+        self.host.running[901] = self.accounts()[stand.AGENT_USER]["number"]
+        self.host.restarts = [903, 902]
+        self.assertEqual(self.remove(), [])
+        self.assertEqual(self.host.killed, [901, 902, 903])
+        self.assert_clean()
+
     def test_a_wrong_journal_does_not_end_processes_of_the_owner(self):
         self.install()
         account = self.stand.journal["accounts"][stand.AGENT_USER]
@@ -357,6 +374,12 @@ class AgentTests(StandCase):
         with self.assertRaisesRegex(stand.Failure, "did not finish"):
             self.stand.execute(["true"], "/", 0.2)
         self.assertNotIn("system/" + stand.AGENT_LABEL, self.host.jobs)
+
+    def test_a_job_that_never_ran_is_reported_at_once(self):
+        self.install()
+        self.host.exit_code = "78: EX_CONFIG"
+        with self.assertRaisesRegex(stand.Failure, "EX_CONFIG"):
+            self.stand.execute(["true"], "/", 60)
 
     def test_the_open_stand_has_no_agent(self):
         self.install("open")

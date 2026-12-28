@@ -41,13 +41,13 @@ ATTACKS = [name for name in probes.REQUIRED["macos"] if name not in probes.REVER
 FINDINGS = {"sandbox-data-from-outside": "FAIL"}  # App Sandbox does not protect its own data.
 
 
-def run(*command, timeout=180, check=True):
+def run(*command, timeout=180, check=True, cwd=None):
     """Run a command. Its output goes to files: a stuck child would keep a pipe open forever."""
     command, started = [str(part) for part in command], time.monotonic()
     with TemporaryFile() as output, TemporaryFile() as errors:
         try:
             code = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=output,
-                                  stderr=errors, timeout=timeout).returncode
+                                  stderr=errors, timeout=timeout, cwd=cwd).returncode
         finally:
             spent = time.monotonic() - started
             if spent > 3:
@@ -204,13 +204,17 @@ class Measurement:
                 self.numbers |= {int(run("/usr/bin/id", "-u", name).stdout)
                                  for name in (stand.SERVICE_USER, stand.AGENT_USER)}
             yield
+        except BaseException as error:
+            print(f"Stopped: {type(error).__name__} {error}", flush=True)
+            raise
         finally:
             manage("remove")
 
     @staticmethod
     def as_agent(scene, *command):
         """In the open scene the agent is just another program of the owner."""
-        answer = run(*(AGENT if scene == "closed" else ()), *command, check=False)
+        # The agent may be unable to enter the directory of the owner.
+        answer = run(*(AGENT if scene == "closed" else ()), *command, check=False, cwd="/")
         if answer.returncode == stand.FAILED:
             raise SystemExit(f"The stand could not run the agent: {answer.stderr}")
         return answer.stdout
@@ -419,7 +423,9 @@ class Measurement:
     def search(self):
         """The search for traces must find an installed stand, or its silence means nothing."""
         found = run(*SUDO, "macos.snapshot", "find", "-", *self.numbers, timeout=1500).stdout
-        for wanted in (str(stand.Host.root), str(stand.Host.daemons), "launchd: "):
+        root = stand.Host.root  # Its directories have ordinary names, only their owner tells.
+        for wanted in (f"{root}\n", f"{root}/service\n", f"{root}/agent\n",
+                       f"{stand.Host.daemons}/", "process: ", "launchd: "):
             if wanted not in found:
                 raise SystemExit(f"The search for traces misses {wanted}")
         for number in self.numbers:

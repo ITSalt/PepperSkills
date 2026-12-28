@@ -48,6 +48,7 @@ class Host:
     root = Path("/Library/PvBoundaryStand")
     daemons = Path("/Library/LaunchDaemons")
     folders = Path("/private/var/folders")
+    pause = 0.1
 
     def run(self, *command, timeout=60, check=True):
         answer = subprocess.run(command, capture_output=True, text=True, errors="replace",
@@ -103,11 +104,25 @@ class Host:
     def loaded(self, target):
         return not self.run("/bin/launchctl", "print", target, check=False).returncode
 
+    def ended(self, target):
+        """Return the exit code of a job that has run and stopped, otherwise None."""
+        text = self.run("/bin/launchctl", "print", target, check=False).stdout
+        found = re.search(r"^\s*last exit code = (.+)$", text, re.M)
+        running = re.search(r"^\s*state = running$", text, re.M)
+        return found[1] if found and not running and "never" not in found[1] else None
+
+    def end_helpers(self, uid):
+        """Ask launchd to stop what macOS runs for every account that was active.
+
+        The domain itself may stay known to launchd until the next start of the computer.
+        """
+        self.run("/bin/launchctl", "bootout", f"user/{uid}", check=False)
+
     def load(self, plist):
         self.run("/bin/launchctl", "bootstrap", "system", str(plist))
 
     def unload(self, target):
-        """Stop a job or a whole user domain and wait until launchd has forgotten it."""
+        """Stop a job and wait until launchd has forgotten it."""
         self.run("/bin/launchctl", "bootout", target, check=False)
         for _ in range(100):
             if not self.loaded(target):
@@ -328,7 +343,11 @@ class Stand:
                 if time.monotonic() > deadline:
                     raise Failure(f"The agent did not finish in {timeout} seconds")
                 time.sleep(0.1)
-                status = output["status"].read_text()
+                code = self.host.ended(f"system/{AGENT_LABEL}")
+                status = output["status"].read_text()  # After the look at the job.
+                if code is not None and not status:
+                    raise Failure(f"launchd did not run the command, exit code {code}. "
+                                  "Can the agent enter the working directory?")
             return int(status), output["out"].read_bytes(), output["err"].read_bytes()
         finally:
             self.host.unload(f"system/{AGENT_LABEL}")
@@ -352,14 +371,16 @@ class Stand:
             raise Failure("not an account of the stand")
         if self.host.guid("Users", names[0]) != accounts[names[0]]["Users"]:
             raise Failure(f"{names[0]} is not the stand's own account")
+        quiet = 0
         for _ in range(100):
             running = self.host.processes(uid)
-            if not running:
-                return
             for pid in running:
                 with contextlib.suppress(ProcessLookupError):
                     self.host.kill(pid)
-            time.sleep(0.1)
+            quiet = 0 if running else quiet + 1
+            if quiet == 3:  # launchd may have started a helper once more in between.
+                return
+            time.sleep(self.host.pause)
         raise Failure(f"processes of {names[0]} do not end")
 
     def remove(self):
@@ -411,10 +432,8 @@ class Stand:
             self.host.unload(f"system/{label}")
 
     def end_domain(self, uid):
+        self.host.end_helpers(uid)
         self.end_processes(uid)
-        if self.host.loaded(f"user/{uid}"):  # macOS starts helpers for every active account.
-            self.host.unload(f"user/{uid}")
-            self.end_processes(uid)
 
     def remove_daemon(self):
         try:
