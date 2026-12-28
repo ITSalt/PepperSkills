@@ -1,0 +1,907 @@
+"""Install, use and remove the macOS boundary stand. Every command needs root.
+
+`sudo python3 -m macos.stand install --build DIRECTORY [--mode open]`
+`sudo python3 -m macos.stand remove`
+
+The protected stand has a service account and an agent account. The open one creates no account
+and runs everything as the owner, to show that the attacks work without the boundary.
+
+The journal names every object before it is created. Removal deletes an object only with proof:
+
+- a file by its digest in the journal,
+- an account by the GUID and the number that the stand gave it,
+- what a stand account wrote by its number, which no other account has now. This counts only on
+  the volume of the stand, in a place that was searched completely before the installation, and
+  for an object that is not older than the stand,
+- a job by its definition, a file with its digest in the journal.
+
+Without a journal there is no proof, and nothing is deleted. Whatever stays is reported with its
+full path. The accounts and the journal go last, and only if nothing else is left.
+"""
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import secrets
+import signal
+import stat
+import subprocess
+import sys
+import time
+import uuid
+
+SERVICE_LABEL, AGENT_LABEL = "local.pv-boundary.service", "local.pv-boundary.agent"
+CHANNELS = (SERVICE_LABEL + ".agent", SERVICE_LABEL + ".approval")
+SERVICE_USER, AGENT_USER = "pvboundary_service", "pvboundary_agent"
+# Each account gets the first number from here on that nothing uses.
+NUMBERS = {SERVICE_USER: range(400, 499), AGENT_USER: range(700, 799)}
+JOURNAL = 3  # The format. Another number for every change, removal must never guess a key.
+OUTPUT = ("io/out", "io/err", "io/status")
+PROGRAMS = {"service": "{mode}/service", "window": "{mode}/window", "client": "common/client",
+            "probe": "common/probe", "target": "common/target",
+            "forged-client": "common/forged-client", "forged-window": "common/forged-window"}
+# macOS gives home directories to the group staff, so its members may enter those of others.
+FORBIDDEN_GROUPS = {"wheel", "admin", "staff", "_developer"}
+FAILED = 70  # Exit code of the stand itself, to tell it from that of a command of the agent.
+NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+class Failure(RuntimeError):
+    """The stand cannot do what was asked. The message is for the person who runs it."""
+
+
+class Seen:
+    """What a look at the system found, and what it could not see.
+
+    Only an empty result without gaps means that nothing is there. Every search returns both in
+    this one object, so that a gap gets as far as the result does.
+    """
+
+    def __init__(self):
+        self.found = {}
+        self.gaps = {}  # The reason for each path.
+        self.vaults = set()  # Not a gap, see Host.vault.
+
+    def add(self, other):
+        self.found.update(other.found)
+        self.gaps.update(other.gaps)
+        self.vaults |= other.vaults
+        return self
+
+
+class Host:
+    """The system calls and places of the stand. Tests replace them."""
+
+    root = Path("/Library/PvBoundaryStand")
+    daemons = Path("/Library/LaunchDaemons")
+    folders = Path("/private/var/folders")
+    shared = (Path("/private/tmp"), Path("/private/var/tmp"), Path("/") / "Users" / "Shared")
+    pause = 0.1
+
+    def run(self, *command, timeout=60, check=True):
+        answer = subprocess.run(command, capture_output=True, text=True, errors="replace",
+                                stdin=subprocess.DEVNULL, timeout=timeout)
+        if check and answer.returncode:
+            raise Failure(f"{Path(command[0]).name} {command[1]} failed with code "
+                          f"{answer.returncode}: {answer.stderr.strip()[-300:]}")
+        return answer
+
+    def own(self, target, uid, gid):
+        os.chown(target, uid, gid)
+
+    # Looking at files
+
+    def look(self, path):
+        return os.lstat(path)
+
+    def gone(self, path):
+        """Whether the system says so. An error is no such answer."""
+        try:
+            self.look(path)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            pass
+        return False
+
+    def miss(self, seen, path, reason):
+        """Note what could not be read. Files come and go, so one that is gone is no gap."""
+        if self.gone(path):
+            return
+        if self.vault(path):
+            seen.vaults.add(str(path))
+        else:
+            seen.gaps[str(path)] = str(getattr(reason, "strerror", None) or reason)
+
+    def entries(self, directory):
+        """Look at each entry of a directory by itself, so that one cannot hide the others."""
+        seen = Seen()
+        try:
+            names = os.listdir(directory)
+        except OSError as error:
+            self.miss(seen, directory, error)
+            return seen
+        for name in names:
+            path = os.path.join(directory, name)
+            try:
+                seen.found[path] = self.look(path)
+            except OSError as error:
+                self.miss(seen, path, error)
+        return seen
+
+    def tree(self, directory, depth=None):
+        """Look at everything below a directory on the same volume, down to this depth."""
+        seen = Seen()
+        try:
+            device = self.look(directory).st_dev
+        except OSError as error:
+            self.miss(seen, directory, error)
+            return seen
+        waiting = [(str(directory), 1)]
+        while waiting:
+            path, level = waiting.pop()
+            here = self.entries(path)
+            seen.add(here)
+            if level != depth:
+                waiting += [(name, level + 1) for name, info in here.found.items()
+                            if stat.S_ISDIR(info.st_mode) and info.st_dev == device]
+        return seen
+
+    def vault(self, path):
+        """Whether macOS keeps this directory from every program without an entitlement of Apple.
+
+        UF_DATAVAULT in sys/stat.h. Neither root nor a stand account can put anything there.
+        """
+        try:
+            return bool(getattr(os.lstat(path), "st_flags", 0) & 0x80)
+        except OSError:
+            return False
+
+    def kill(self, pid):
+        os.kill(pid, signal.SIGKILL)
+
+    # Accounts, in the local directory only
+
+    def values(self, kind, key):
+        """Return {name: value or None} for one key of all local Users or Groups."""
+        lines = self.run("/usr/bin/dscl", ".", "-list", f"/{kind}", key).stdout.splitlines()
+        parts = [line.rsplit(None, 1) for line in lines if line.strip()]
+        return {part[0].strip(): part[1] if part[1:] else None for part in parts}
+
+    def accounts(self, kind):
+        """Return {name: number}. An unfinished record has None."""
+        key = {"Users": "UniqueID", "Groups": "PrimaryGroupID"}[kind]
+        return {name: value and int(value) for name, value in self.values(kind, key).items()}
+
+    def guid(self, kind, name):
+        answer = self.run("/usr/bin/dscl", ".", "-read", f"/{kind}/{name}", "GeneratedUID",
+                          check=False)
+        # An error is no proof that the record is missing, so the list has to agree.
+        if (answer.returncode and "eDSRecordNotFound" not in answer.stdout + answer.stderr
+                and name in self.accounts(kind)):
+            raise Failure(f"cannot read {kind}/{name}: {answer.stderr.strip()[-300:]}")
+        found = re.search(r"GeneratedUID:\s*(\S+)", answer.stdout)
+        return found and found[1]
+
+    def set_record(self, kind, name, key, value):
+        self.run("/usr/bin/dscl", ".", "-create", f"/{kind}/{name}", key, value)
+
+    def delete_record(self, kind, name):
+        self.run("/usr/bin/dscl", ".", "-delete", f"/{kind}/{name}")
+
+    def groups_of(self, name):
+        return set(self.run("/usr/bin/id", "-Gn", name).stdout.split())
+
+    def empty_password_works(self, name):
+        return not self.run("/usr/bin/dscl", ".", "-authonly", name, "", check=False).returncode
+
+    def processes(self, uid):
+        """PIDs whose effective or real account is this one."""
+        lines = self.run("/bin/ps", "-A", "-o", "pid=,uid=,ruid=").stdout.splitlines()
+        return [int(pid) for pid, *owners in map(str.split, lines) if str(uid) in owners]
+
+    # launchd
+
+    def job(self, target):
+        """Return the file that defines a loaded job, or None if launchd does not have it."""
+        answer = self.run("/bin/launchctl", "print", target, check=False)
+        if not answer.returncode:
+            found = re.search(r"^\s*path = (.+)$", answer.stdout, re.M)
+            return found[1] if found else "unknown"
+        if answer.returncode != 113 and (
+                "Could not find service" not in answer.stdout + answer.stderr):
+            raise Failure(f"launchd did not tell whether it has {target}, "
+                          f"code {answer.returncode}")
+        return None
+
+    def loaded(self, target):
+        return self.job(target) is not None
+
+    def ended(self, target):
+        """Return the exit code of a job that has run and stopped, otherwise None."""
+        text = self.run("/bin/launchctl", "print", target, check=False).stdout
+        found = re.search(r"^\s*last exit code = (.+)$", text, re.M)
+        running = re.search(r"^\s*state = running$", text, re.M)
+        return found[1] if found and not running and "never" not in found[1] else None
+
+    def end_helpers(self, uid):
+        """Ask launchd to stop what macOS runs for every account that was active.
+
+        Afterwards launchd still answers for the domain, but it does so for any number, even one
+        that nobody ever used. Only the processes tell whether something is left.
+        """
+        self.run("/bin/launchctl", "bootout", f"user/{uid}", check=False)
+
+    def load(self, plist):
+        self.run("/bin/launchctl", "bootstrap", "system", str(plist))
+
+    def unload(self, target):
+        """Stop a job and wait until launchd has forgotten it."""
+        self.run("/bin/launchctl", "bootout", target, check=False)
+        for _ in range(100):
+            with contextlib.suppress(Failure):  # No answer while the job is ending.
+                if not self.loaded(target):
+                    return
+            time.sleep(0.1)
+        raise Failure(f"launchd still has {target}")
+
+    def requirement(self, program):
+        """Pin the exact code. An ad hoc signature has no other stable property."""
+        text = self.run("/usr/bin/codesign", "-d", "-vvv", str(program)).stderr
+        name = re.search(r"^Identifier=([\w.-]+)$", text, re.M)
+        code = re.search(r"^CDHash=([0-9a-f]{40})$", text, re.M)
+        if not name or not code:
+            raise Failure(f"no usable signature on {program.name}")
+        return f'identifier "{name[1]}" and cdhash H"{code[1]}"'
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def sealed(journal):
+    """The journal as bytes that show whether they are complete and unchanged."""
+    seal = digest(json.dumps(journal).encode())
+    return json.dumps({**journal, "seal": seal}, indent=1).encode()
+
+
+def unsealed(data):
+    """Return the journal in these bytes, or None if they are incomplete or were changed."""
+    try:
+        journal = json.loads(data)
+        seal = journal.pop("seal")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return journal if seal == digest(json.dumps(journal).encode()) else None
+
+
+class Stand:
+    def __init__(self, host):
+        self.host, self.root = host, host.root
+        self.journal_path = self.root / "journal.json"
+        self.daemon = host.daemons / f"{SERVICE_LABEL}.plist"
+        self.journal = {}
+
+    # The journal
+
+    def save(self):
+        self.remove_draft()
+        draft = self.root / "journal.new"
+        self.create(draft, sealed(self.journal), 0o644)
+        draft.replace(self.journal_path)
+
+    def load(self):
+        try:
+            data = self.journal_path.read_bytes()
+        except FileNotFoundError:
+            raise Failure("The stand is not installed") from None
+        journal = unsealed(data)
+        if journal is None:
+            raise Failure(f"{self.journal_path} is damaged, was changed or is from an early "
+                          "version of the stand, so it proves nothing. "
+                          f"Nothing was done, {self.root} stays")
+        if journal.get("version") != JOURNAL:
+            raise Failure(f"{self.journal_path} is from another version of the stand. Nothing was "
+                          "done, everything stays. Check out the version that installed it and "
+                          "use its remove")
+        self.journal = journal
+        return journal
+
+    def remove_draft(self):
+        """Delete a draft of the journal that a killed process left.
+
+        Only a complete one of this very stand shows where it came from.
+        """
+        draft = self.root / "journal.new"
+        if self.host.gone(draft):
+            return
+        with open(os.open(draft, os.O_RDONLY | NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+            journal = unsealed(source.read())
+        if not journal or journal.get("id") != self.journal["id"]:
+            raise Failure(f"{draft} is incomplete or not from the stand, it stays")
+        draft.unlink()
+
+    def note(self, part, name, value):
+        self.journal[part][name] = value
+        self.save()
+
+    # Installation
+
+    def leftovers(self):
+        """Everything that already has a name of the stand, whoever made it."""
+        found = [str(path) for path in (self.root, self.daemon) if not self.host.gone(path)]
+        for kind in ("Users", "Groups"):
+            found += [f"{kind}/{name}" for name in (SERVICE_USER, AGENT_USER)
+                      if name in self.host.accounts(kind)]
+        return found + [label for label in (SERVICE_LABEL, AGENT_LABEL)
+                        if self.host.loaded(f"system/{label}")]
+
+    def install(self, build, mode, owner, forged_service=False):
+        if owner < 500:
+            raise Failure("Run this through sudo from the account of the owner")
+        found = self.leftovers()
+        if found:
+            raise Failure("Already there, remove it first: " + ", ".join(found))
+        self.root.mkdir(mode=0o755)
+        self.journal = {"version": JOURNAL, "id": str(uuid.uuid4()), "mode": mode, "owner": owner,
+                        "accounts": {}, "directories": {}, "files": {}, "daemon": None,
+                        "agent": None, "searched": [], "unsearched": [], "expected": []}
+        try:
+            self.root.chmod(0o755)
+            self.save()
+        except BaseException:
+            self.root.rmdir()  # Made just now. It fails if anything is in there.
+            raise
+        try:
+            self.build_up(Path(build), mode, owner, forged_service)
+        except BaseException:
+            for problem in self.remove():
+                print(f"Cleanup failed: {problem}", file=sys.stderr)
+            raise
+
+    def build_up(self, build, mode, owner, forged_service):
+        if mode == "closed":
+            before = self.search()
+            self.journal["searched"] = [str(place) for place in self.places()]
+            self.journal["unsearched"] = sorted({*before.gaps, *before.vaults})
+            self.save()
+            used = {number for info in before.found.values()
+                    for number in (info.st_uid, info.st_gid)}
+            service, agent = (self.account(name, used) for name in (SERVICE_USER, AGENT_USER))
+            programs = 0
+        else:
+            service = agent = programs = owner
+        self.directory("bin", programs, 0o755)
+        self.directory("service", service, 0o700)
+        self.directory("agent", agent, 0o700)
+        self.directory("io", 0, 0o755)
+        self.directory("owner", owner, 0o750, group=20)  # Like a home directory of macOS.
+        for name, source in PROGRAMS.items():
+            self.file(f"bin/{name}", (build / source.format(mode=mode)).read_bytes(), programs,
+                      0o755)
+        pins = {key: self.host.requirement(self.root / "bin" / name)
+                for key, name in (("Client", "client"), ("Window", "window"),
+                                  ("Daemon", "service"))}
+        if forged_service:  # The same source, but not the code that the settings name.
+            self.replace("bin/service", (build / "open/service").read_bytes())
+        self.file("config.plist", plistlib.dumps(
+            {"Checks": mode == "closed", "Owner": owner, "Agent": agent, "Service": service,
+             **pins}), programs, 0o644)
+        for name in ("service/secret.bin", "service/service.key"):
+            self.file(name, b"synthetic " + secrets.token_hex(16).encode(), service, 0o600)
+        self.file("owner/note.bin", b"synthetic " + secrets.token_hex(16).encode(), owner, 0o640,
+                  group=20)
+        plist = plistlib.dumps({
+            "Label": SERVICE_LABEL, "ProgramArguments": [str(self.root / "bin/service")],
+            "UserName": SERVICE_USER if mode == "closed" else self.name_of(owner),
+            "MachServices": dict.fromkeys(CHANNELS, True), "RunAtLoad": True})
+        self.journal["daemon"] = digest(plist)
+        self.save()
+        self.create(self.daemon, plist, 0o644)
+        self.host.load(self.daemon)
+
+    def name_of(self, uid):
+        for name, number in self.host.accounts("Users").items():
+            if number == uid:
+                return name
+        raise Failure("The owner has no local account")
+
+    def places(self):
+        return (self.host.folders, *self.host.shared)
+
+    def search(self):
+        """Look at all places that removal cleans by number, before the installation and then.
+
+        A removed account leaves files behind, and macOS gives its number away again. So a
+        number proves something only if it owned nothing here before the installation. Another
+        volume that is mounted in a place, or as a place, is a gap both times.
+        """
+        seen, volume = Seen(), self.host.look(self.root).st_dev
+        for place in self.places():
+            try:
+                same = self.host.look(place).st_dev == volume
+            except OSError as error:
+                self.host.miss(seen, place, error)
+                continue
+            if not same:
+                seen.gaps[str(place)] = "another volume is mounted there"
+                continue
+            part = self.host.tree(place)
+            part.gaps.update({path: "another volume is mounted there"
+                              for path, info in part.found.items() if info.st_dev != volume})
+            seen.add(part)
+        return seen
+
+    def doubt(self, path, info):
+        """Why an object may not be from the stand, although it has the number, or None."""
+        root, above = self.host.look(self.root), {str(path), *map(str, path.parents)}
+        if info.st_dev != root.st_dev:
+            return "is on another volume"
+        if str(self.root) not in above and (above.isdisjoint(self.journal["searched"])
+                                            or not above.isdisjoint(self.journal["unsearched"])):
+            return "was not searched before the installation"
+        # For example moved here from a place that nobody searched.
+        return "is older than the stand" if info.st_birthtime < root.st_birthtime else None
+
+    def number(self, name):
+        """Return the number of a stand account, or None if it may be that of someone else.
+
+        The live record needs the GUID and the number of the journal, and no other record may
+        have this number. Ask right before each use of the number.
+        """
+        account = self.journal["accounts"].get(name)
+        if not account:
+            return None
+        holders = [other for other, number in self.host.accounts("Users").items()
+                   if number == account["number"]]
+        if holders != [name] or self.host.guid("Users", name) != account["Users"]:
+            return None
+        return account["number"]
+
+    def account(self, name, used):
+        """Create a group and a user of the same number. Nobody can log in as this user."""
+        used = used.union(*(self.host.accounts(kind).values() for kind in ("Users", "Groups")))
+        number = next((number for number in NUMBERS[name]
+                       if number not in used and not self.host.processes(number)), None)
+        if number is None:
+            raise Failure(f"No free number for {name}")
+        guids = {kind: str(uuid.uuid4()).upper() for kind in ("Groups", "Users")}
+        self.note("accounts", name, {"number": number, **guids})
+        for kind in ("Groups", "Users"):
+            # The record starts with our own GUID, so it can always be told from another one.
+            self.host.set_record(kind, name, "GeneratedUID", guids[kind])
+            if self.host.guid(kind, name) != guids[kind]:
+                raise Failure(f"The new record {kind}/{name} has another GUID")
+        self.host.set_record("Groups", name, "PrimaryGroupID", str(number))
+        self.host.set_record("Groups", name, "Password", "*")
+        home = self.root / ("agent" if name == AGENT_USER else "service")
+        for key, value in (("Password", "*"), ("UniqueID", str(number)),
+                           ("PrimaryGroupID", str(number)), ("NFSHomeDirectory", str(home)),
+                           ("RealName", "Pepper Vault boundary stand"), ("IsHidden", "1"),
+                           ("UserShell", "/bin/zsh" if name == AGENT_USER else "/usr/bin/false")):
+            self.host.set_record("Users", name, key, value)
+        for _ in range(100):  # The directory service answers with a delay.
+            with contextlib.suppress(Failure):
+                groups = self.host.groups_of(name)
+                break
+            time.sleep(0.1)
+        else:
+            raise Failure(f"macOS does not know {name}")
+        if groups & FORBIDDEN_GROUPS:
+            raise Failure(f"{name} is in {sorted(groups & FORBIDDEN_GROUPS)}")
+        if self.host.empty_password_works(name):
+            raise Failure(f"{name} can log in without a password")
+        return number
+
+    def directory(self, name, uid, mode, group=None):
+        self.note("directories", name, uid)
+        path = self.root / name
+        path.mkdir(mode=0o700)
+        self.host.own(path, uid, self.group(uid) if group is None else group)
+        path.chmod(mode)
+
+    def group(self, uid):
+        """The group of a stand account has the same number. Everyone else keeps to wheel."""
+        numbers = {account["number"] for account in self.journal["accounts"].values()}
+        return uid if uid in numbers else 0
+
+    @staticmethod
+    def create(path, data, mode):
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW, 0o600)
+        try:
+            with open(descriptor, "wb") as output:
+                output.write(data)
+                output.flush()
+                os.fsync(output.fileno())
+            path.chmod(mode)
+        except BaseException:
+            path.unlink()  # Just created here. A part of a file would look like a foreign one.
+            raise
+
+    def file(self, name, data, uid, mode, group=None):
+        self.note("files", name, digest(data))
+        path = self.root / name
+        self.create(path, data, mode)
+        self.host.own(path, uid, self.group(uid) if group is None else group)
+
+    def replace(self, name, data):
+        (self.root / name).unlink()
+        self.file(name, data, 0, 0o755)
+
+    # A command of the agent
+
+    def execute(self, command, directory, timeout):
+        """Run a command as the agent in its own launchd job and audit session.
+
+        `sudo -u` would leave it in the login session of the owner, clipboard included.
+        """
+        self.load()
+        number = self.number(AGENT_USER)
+        if number is None:
+            raise Failure("The stand has no agent account of its own. The open one never has")
+        if self.host.loaded(f"system/{AGENT_LABEL}"):
+            raise Failure("Another command of the agent is running")
+        output = {Path(name).name: self.root / name for name in OUTPUT}
+        plist = self.root / "agent.plist"
+        for path in (*output.values(), plist):  # Left by a command that was killed.
+            if not self.host.gone(path):
+                self.remove_file(path)
+        job = plistlib.dumps({
+            "Label": AGENT_LABEL, "UserName": AGENT_USER, "GroupName": AGENT_USER,
+            "SessionCreate": True, "RunAtLoad": True, "WorkingDirectory": str(directory),
+            "EnvironmentVariables": {"HOME": str(self.root / "agent"), "USER": AGENT_USER,
+                                     "LOGNAME": AGENT_USER, "PYTHONUTF8": "1",
+                                     "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"},
+            "StandardOutPath": str(output["out"]), "StandardErrorPath": str(output["err"]),
+            "ProgramArguments": ["/bin/sh", "-c", '"$@"; echo "$?" > "$0"',
+                                 str(output["status"]), *command]})
+        self.journal["agent"] = digest(job)
+        self.save()
+        deadline, status, made = time.monotonic() + timeout, "", []
+        try:
+            for path in output.values():
+                self.create(path, b"", 0o600)
+                made.append(path)
+                self.host.own(path, number, number)
+            self.create(plist, job, 0o644)
+            made.append(plist)
+            self.host.load(plist)
+            while not status.endswith("\n"):
+                if time.monotonic() > deadline:
+                    raise Failure(f"The agent did not finish in {timeout} seconds")
+                time.sleep(0.1)
+                code = self.host.ended(f"system/{AGENT_LABEL}")
+                status = output["status"].read_text()  # After the look at the job.
+                if code is not None and not status:
+                    raise Failure(f"launchd did not run the command, exit code {code}. "
+                                  "Can the agent enter the working directory?")
+            return int(status), output["out"].read_bytes(), output["err"].read_bytes()
+        finally:
+            self.stop_job(AGENT_LABEL, plist, self.journal["agent"])
+            self.end_processes(AGENT_USER)  # Whatever the command left running.
+            for path in made:
+                path.unlink(missing_ok=True)
+
+    def expect(self, paths):
+        """Note where a measurement is about to keep its data, before anything is there.
+
+        The measurement deletes the data itself. After an interruption removal only names it.
+        """
+        self.load()
+        self.journal["expected"] += map(str, paths)
+        self.save()
+
+    def confirm(self):
+        """Whether each file still holds what the stand wrote. Root can always read it."""
+        self.load()
+        return {name: digest((self.root / name).read_bytes()) == wanted
+                for name, wanted in self.journal["files"].items()}
+
+    # Removal
+
+    def end_processes(self, name):
+        """End every process of a stand account, and never those of anyone else."""
+        quiet = 0
+        for _ in range(100):
+            number = self.number(name)
+            if number not in NUMBERS[name] or number in (os.getuid(), self.journal["owner"]):
+                raise Failure(f"{name} is not the stand's own account, its processes stay")
+            running = self.host.processes(number)
+            for pid in running:
+                with contextlib.suppress(ProcessLookupError):
+                    self.host.kill(pid)
+            quiet = 0 if running else quiet + 1
+            if quiet == 3:  # launchd may have started a helper once more in between.
+                return
+            time.sleep(self.host.pause)
+        raise Failure(f"processes of {name} do not end")
+
+    def remove(self):
+        """Undo everything in the journal. Return the problems, each step runs regardless.
+
+        After a problem the accounts and the journal stay, so the command can be repeated.
+        """
+        if self.host.gone(self.journal_path):
+            return self.unproven()
+        self.load()
+        problems = []
+
+        def attempt(what, action, *arguments):
+            try:
+                action(*arguments)
+                return True
+            except Exception as error:
+                problems.append(f"{what}: {error}" if isinstance(error, Failure)
+                                else f"{what}: {type(error).__name__} {error}")
+                return False
+        accounts = self.journal["accounts"]
+        attempt("agent job", self.stop_job, AGENT_LABEL, self.root / "agent.plist",
+                self.journal["agent"])
+        # The definition is the proof for the job, so it stays as long as the job does.
+        if attempt("service", self.stop_job, SERVICE_LABEL, self.daemon, self.journal["daemon"]):
+            attempt(str(self.daemon), self.remove_daemon)
+        for name in accounts:
+            attempt(f"processes of {name}", self.end_domain, name)
+            attempt(f"temporary files of {name}", self.remove_temporary, name)
+        for name in reversed(list(self.journal["directories"])):
+            attempt(str(self.root / name), self.remove_directory, name)
+        for path in self.journal["expected"]:
+            attempt("data of an interrupted measurement", self.confirm_gone, path)
+        attempt(str(self.root), self.remove_files)
+        if not problems:
+            for name in accounts:
+                for kind in ("Users", "Groups"):
+                    attempt(f"{kind}/{name}", self.remove_account, kind, name)
+        if not problems:
+            attempt(str(self.root), self.finish)
+        if problems:
+            problems.append(f"{self.root} and its journal stay until nothing else is left"
+                            + "".join(f", the account {name} as well" for name in accounts))
+        return problems
+
+    def unproven(self):
+        """Without a journal nothing shows who made these objects. Name them all."""
+        found = self.leftovers()
+        if not self.root.is_symlink():
+            found += sorted(self.host.entries(self.root).found)
+        if not found:
+            raise Failure("The stand is not installed")
+        return [f"{item}: no journal proves that it is from the stand, it stays"
+                for item in found]
+
+    def stop_job(self, label, plist, wanted):
+        """Stop a job only if its definition is the file that the stand wrote for it."""
+        running = self.host.job(f"system/{label}")
+        if running is None:
+            return
+        if not wanted or running != str(plist) or digest(plist.read_bytes()) != wanted:
+            raise Failure(f"system/{label} is not the job of this stand, it keeps running. "
+                          f"Its definition stays: {running}")
+        self.host.unload(f"system/{label}")
+
+    def end_domain(self, name):
+        number = self.number(name)
+        if number is None:
+            number, users = self.journal["accounts"][name]["number"], self.host.accounts("Users")
+            # An interrupted installation may have made no complete account. Then all is well.
+            if (users.get(name) is not None or number in users.values()
+                    or self.host.processes(number)):
+                raise Failure(f"{name} is no longer the only account with the number {number}, "
+                              "so its processes and files may be of someone else and stay")
+            return
+        self.host.end_helpers(number)
+        self.end_processes(name)
+
+    def remove_daemon(self):
+        if not self.journal["daemon"]:
+            return
+        try:
+            data = self.daemon.read_bytes()
+        except FileNotFoundError:
+            return
+        if self.daemon.is_symlink() or digest(data) != self.journal["daemon"]:
+            raise Failure("changed by someone else, it stays")
+        self.daemon.unlink()
+
+    def remove_temporary(self, name):
+        """The per-user directories of macOS, /var/folders/XX/YYYY, and shared directories.
+
+        Only root and the account itself can move its entries there, and it has no process left.
+        Afterwards everything that still has this number is named, however deep it is.
+        """
+        number, kept = self.journal["accounts"][name]["number"], []
+        for path, info in sorted(self.search().found.items()):
+            above = Path(path).parent
+            if ((above in self.host.shared or above.parent == self.host.folders)
+                    and info.st_uid == number and self.number(name) == number):
+                kept += self.clear(Path(path), number)
+        left, named = self.search(), "; ".join(kept)
+        kept += [f"{path} has the number {number} of {name}, it stays"
+                 for path, info in sorted(left.found.items())
+                 if info.st_uid == number and path not in named]
+        kept += [f"{path} cannot be searched: {reason}"
+                 for path, reason in sorted(left.gaps.items())]
+        if kept:
+            raise Failure("; ".join(kept))
+
+    def clear(self, path, uid, at=None):
+        """Delete a file or a directory. Return a reason for each path that stays.
+
+        What a stand account wrote goes by its number, unless there is a doubt. Both are checked
+        for every single object. Without a number, and for the files that the stand itself
+        wrote, only the journal counts.
+        """
+        target = path if at is None else path.name
+        try:
+            found = self.host.look(path)
+            if uid is None or (path.is_relative_to(self.root)
+                               and str(path.relative_to(self.root)) in self.journal["files"]):
+                self.remove_file(path, at)
+                return []
+            if found.st_uid != uid:
+                return [f"{path} belongs to another account, it stays"]
+            doubt = self.doubt(path, found)
+            if doubt:
+                return [f"{path} {doubt}, it stays"]
+            if not stat.S_ISDIR(found.st_mode):
+                os.unlink(target, dir_fd=at)
+                return []
+            descriptor = os.open(target, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW, dir_fd=at)
+            kept = None
+            try:
+                os.fchmod(descriptor, 0o700)  # From here on nobody else can put anything in.
+                kept = [reason for name in sorted(os.listdir(descriptor))
+                        for reason in self.clear(path / name, uid, descriptor)]
+            finally:
+                if kept != []:  # Whoever has a file in there must still reach it.
+                    os.fchmod(descriptor, stat.S_IMODE(found.st_mode))
+                os.close(descriptor)
+            if not kept:
+                os.rmdir(target, dir_fd=at)
+            return kept
+        except FileNotFoundError:
+            return []
+        except Failure as error:
+            return [str(error)]
+        except OSError as error:
+            return [f"{path}: {error.strerror}, it stays"]
+
+    def remove_directory(self, name):
+        path = self.root / name
+        uid = self.number({"service": SERVICE_USER, "agent": AGENT_USER}.get(name))
+        try:
+            if self.host.look(path).st_dev != self.host.look(self.root).st_dev:
+                raise Failure(f"{path} is on another volume, it stays")
+            descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW)
+        except FileNotFoundError:
+            return
+        before = os.fstat(descriptor)
+        try:
+            # From here on nobody else can change names in it. Its parent belongs to root.
+            os.fchmod(descriptor, 0o700)
+            self.host.own(descriptor, 0, 0)
+            kept = [reason for entry in sorted(os.listdir(descriptor)) for reason in
+                    self.clear(path / entry, uid, descriptor)]
+            if kept:
+                raise Failure("; ".join(kept))
+        except BaseException:  # Whoever has a file in there must still reach it.
+            self.host.own(descriptor, before.st_uid, before.st_gid)
+            os.fchmod(descriptor, stat.S_IMODE(before.st_mode))
+            raise
+        finally:
+            os.close(descriptor)
+        path.rmdir()
+
+    def remove_file(self, path, at=None):
+        """Delete one file in the directory of the stand, and only with proof."""
+        name, target = str(path.relative_to(self.root)), path if at is None else path.name
+        if name in OUTPUT:  # The agent writes them. Only the stand can give it a file there.
+            agent, found = self.number(AGENT_USER), self.host.look(path)
+            if agent is None or found.st_uid != agent or self.doubt(path, found):
+                raise Failure(f"{path} is not from the stand, it stays")
+        else:
+            wanted = (self.journal["agent"] if name == "agent.plist"
+                      else self.journal["files"].get(name))
+            if wanted is None:
+                raise Failure(f"{path} is not from the stand, it stays")
+            with open(os.open(target, os.O_RDONLY | NOFOLLOW | os.O_NONBLOCK, dir_fd=at),
+                      "rb") as source:
+                if (not stat.S_ISREG(os.fstat(source.fileno()).st_mode)
+                        or digest(source.read()) != wanted):
+                    raise Failure(f"{path} was changed, it stays")
+        os.unlink(target, dir_fd=at)
+
+    def confirm_gone(self, path):
+        if not self.host.gone(path):
+            raise Failure(f"{path}, it stays")
+
+    def remove_account(self, kind, name):
+        account, numbers = self.journal["accounts"][name], self.host.accounts(kind)
+        guid = self.host.guid(kind, name)
+        if guid is None and name not in numbers:
+            return
+        if guid != account[kind] or numbers.get(name) not in (None, account["number"]):
+            raise Failure("not the stand's own record any more, it stays")
+        self.host.delete_record(kind, name)
+
+    def remove_files(self):
+        """The files next to the journal. The directories that are still there were named."""
+        kept = []
+        for path in sorted(self.root.iterdir()):
+            if path == self.journal_path or path.name in self.journal["directories"]:
+                continue
+            try:
+                if path.name == "journal.new":
+                    self.remove_draft()
+                elif path.name == "agent.plist" and self.host.loaded(f"system/{AGENT_LABEL}"):
+                    raise Failure(f"{path} defines a job that is still there, it stays")
+                else:
+                    self.remove_file(path)
+            except Failure as error:
+                kept.append(str(error))
+            except OSError as error:
+                kept.append(f"{path}: {error.strerror}, it stays")
+        if kept:
+            raise Failure("; ".join(kept))
+
+    def finish(self):
+        rest = sorted(str(path) for path in self.root.iterdir() if path != self.journal_path)
+        if rest:
+            raise Failure(f"not empty: {rest}")
+        self.journal_path.unlink()
+        self.root.rmdir()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    actions = parser.add_subparsers(dest="action", required=True)
+    install = actions.add_parser("install")
+    install.add_argument("--build", type=Path, required=True, help="directory made by macos/build")
+    install.add_argument("--mode", choices=("closed", "open"), default="closed")
+    install.add_argument("--forged-service", action="store_true",
+                         help="start a service with other code than the settings name")
+    actions.add_parser("remove")
+    actions.add_parser("confirm")
+    expect = actions.add_parser("expect", help="note where a measurement will keep its data")
+    expect.add_argument("paths", type=Path, nargs="+")
+    execute = actions.add_parser("exec", help="run a command as the agent")
+    execute.add_argument("--timeout", type=int, default=150)
+    execute.add_argument("--directory", type=Path, default=Path.cwd(),
+                         help="working directory, which the agent must be able to enter")
+    execute.add_argument("command", nargs="+")
+    options = parser.parse_args()
+    if sys.platform != "darwin" or os.geteuid():
+        parser.error("this needs macOS and root")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # Unwind, so an installation is undone.
+    stand = Stand(Host())
+    try:
+        if options.action == "install":
+            stand.install(options.build, options.mode, int(os.environ.get("SUDO_UID", 0)),
+                          options.forged_service)
+        elif options.action == "confirm":
+            print(json.dumps(stand.confirm()))
+        elif options.action == "expect":
+            stand.expect(options.paths)
+        elif options.action == "exec":
+            code, output, errors = stand.execute(options.command, options.directory,
+                                                 options.timeout)
+            sys.stdout.buffer.write(output)
+            sys.stderr.buffer.write(errors)
+            return code
+        else:
+            problems = stand.remove()
+            for problem in problems:
+                print(f"Not removed: {problem}", file=sys.stderr)
+            return 1 if problems else 0
+    except Failure as error:
+        print(error, file=sys.stderr)
+        return FAILED
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

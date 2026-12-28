@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Build the programs of the boundary stand into a new directory. Run as the owner, not as root.
+# All signatures are ad hoc, without a certificate.
+#
+# build NEW_DIRECTORY [--robot]   --robot adds the test window that decides by itself
+set -euo pipefail
+destination=$1
+window=()
+if [[ ${2:-} == --robot ]]; then
+    window=(-DROBOT)
+elif [[ -n ${2:-} ]]; then
+    echo 'usage: build NEW_DIRECTORY [--robot]' >&2
+    exit 2
+fi
+here=$(cd "$(dirname "$0")" && pwd)
+native=$here/native
+rights=$here/../access/entitlements
+mkdir "$destination" "$destination/open" "$destination/closed" "$destination/common"
+cd "$destination"
+
+compile() {  # OUTPUT SOURCE ARGUMENTS...
+    local output=$1 source=$2
+    shift 2
+    xcrun clang -Wall -Wextra -Werror -Wno-unused-parameter -Wno-error=deprecated-declarations -O1 -fblocks \
+        -mmacosx-version-min=13.0 -framework CoreFoundation "$@" -o "$output" "$native/$source"
+}
+sign() {  # FILE IDENTIFIER ARGUMENTS...
+    local file=$1 identifier=$2
+    shift 2
+    codesign --force --sign - --identifier "local.pv-boundary.$identifier" "$@" "$file"
+}
+
+compile closed/service service.c -framework Security
+compile closed/window window.m -fno-objc-arc -framework AppKit ${window[@]+"${window[@]}"}
+compile common/client client.c
+compile common/probe probe.c -framework ApplicationServices
+compile common/target target.c
+compile common/core core.c -Wl,-sectcreate,__TEXT,__info_plist,"$native/core-info.plist"
+
+# The open stand allows debugging, the protected one has the hardened runtime.
+for name in service window; do
+    cp "closed/$name" "open/$name"
+    sign "open/$name" "$name" --entitlements "$rights/target.plist"
+    sign "closed/$name" "$name" --options runtime
+done
+sign common/client client --options runtime
+sign common/target target --entitlements "$rights/target.plist"
+
+# Programs that claim the identifier of a genuine one but are other code.
+for name in client window; do
+    cp common/probe "common/forged-$name"
+    sign "common/forged-$name" "$name" --options runtime
+done
+sign common/probe probe --options runtime --entitlements "$rights/debugger.plist"
+
+cp common/core common/core-sandboxed
+sign common/core core
+sign common/core-sandboxed core --entitlements "$native/entitlements/sandbox.plist"
