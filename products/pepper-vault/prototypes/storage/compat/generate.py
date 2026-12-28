@@ -291,7 +291,7 @@ def payload(case, minor, stream_key):
 
 
 def create(case, password):
-    minor = int(case != "v40")
+    minor = 2 if case == "future-version" else int(case != "v40")
     salt, seed, iv, stream = urandom(32), urandom(32), urandom(16), urandom(64)
     options = dict(M=64*MIB, I=3, P=4)
     for key, limit in [("M", 512*MIB), ("I", 10), ("P", 8)]:
@@ -304,10 +304,18 @@ def create(case, password):
               + field(2, bytes(16) if case == "unknown-cipher" else AES)
               + field(3, pack("<I", compressed)) + field(4, seed)
               + field(7, iv) + field(11, kdf))
+    if case == "outer-extension":
+        header += field(42, b"marker-outer")
     if case == "public":
         header += field(12, variants(marker=b"synthetic-public"))
     end = field(0, b'' if case == "empty" else b'\r\n\r\n')
     prefix, binaries, xml = payload(case, minor, stream)
+    if case == "inner-extension":
+        prefix += field(42, b"marker-inner")
+    if case == "attribute":
+        xml = xml.replace(b"<Times>", b'<Times future="marker">', 1)
+    if case == "misplaced":
+        xml = xml.replace(b"<Times>", b"<Times><Name>marker</Name>", 1)
     prefix += b"".join(field(3, blob) for blob in binaries[:-1])
     last = binaries[-1]
     trailer = field(0, b"marker-inner-end" if case == "empty-values" else b"") + xml

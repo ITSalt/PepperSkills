@@ -30,7 +30,7 @@ def fields(source):
             break
 
 
-def read(data, password, keyfile=None, *, metrics=None):
+def read(data, password, keyfile=None, *, metrics=None, inspect=None):
     source = BytesIO(data)
     if take(source, 8) != bytes.fromhex("03d9a29a67fb4bb5"):
         raise ValueError("signature")
@@ -84,7 +84,12 @@ def read(data, password, keyfile=None, *, metrics=None):
     if header[3] == b'\x01\0\0\0':
         stream = gzip.GzipFile(fileobj=stream)
     binaries = []
+    inner = []
     for tag, value in fields(stream):
+        if inspect is not None:
+            # Keep only metadata for binary records and a fingerprint for the key.
+            inner.append((tag, (len(value), sha256(value).digest()) if tag == 2 else
+                          value[:1] if tag == 3 else value))
         if tag == 2:
             digest = sha512(value).digest()
         if tag == 3:
@@ -98,6 +103,8 @@ def read(data, password, keyfile=None, *, metrics=None):
     if b"<!DOCTYPE" in xml:
         raise ValueError("doctype")
     root = ET.fromstring(xml)
+    if inspect is not None:
+        inspect(inner, root)
     protected = [el for el in root.iter() if el.get("Protected") == "True"]
     chunks = [b64decode(el.text or "") for el in protected]
     plain = BytesIO(cipher(b''.join(chunks), digest[:32], bytes(4)+digest[32:44], stream=True))

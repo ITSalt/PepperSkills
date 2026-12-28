@@ -109,3 +109,11 @@ String changes use the actual line endings and non-ASCII sequences, independent
 of the field name. A protection change takes precedence. A line ending change
 takes precedence over Unicode when both differ. Other String changes are value
 changes. Future XML in the corpus is classified as an extension.
+
+Codec trials
+------------
+
+See adapter-report.txt for the candidate matrix, interpretation, source
+review and limitations. Run the storage check to build and test the guarded
+adapter. With a checked debug build, python3 compat/matrix.py prints the
+36 outcomes from freshly generated references. Use synthetic inputs only.

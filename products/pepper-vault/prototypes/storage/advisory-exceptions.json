@@ -1,0 +1,8 @@
+[
+  {
+    "id": "RUSTSEC-2026-0620",
+    "package": "curve25519-dalek",
+    "version": "4.1.3",
+    "reason": "Synthetic KDBX comparison only. openvireo-crypto brings in ed25519-dalek and x25519-dalek for unrelated keyset and envelope APIs. The KDBX path uses primitives for hashing, randomness and key derivation and performs no curve operations. Recheck before enabling any other API or shipping."
+  }
+]
