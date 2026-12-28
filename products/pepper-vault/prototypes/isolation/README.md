@@ -1,0 +1,175 @@
+# Access probes for the isolation stream
+
+The probes show whether the operating system keeps an agent account away from
+Vault components. They run only against a synthetic stand that the test starts
+itself. Each probe requests one right, records the answer and releases the
+right at once. No probe reads process memory, replaces a file, bypasses a
+protection or raises its privilege. Every value in the stand is a random marker.
+
+## Run
+
+Use Python 3.10 or later from this directory. Start the stand as its owner and
+keep standard input open. It prints `READY` and cleans up when input closes.
+
+```bash
+python3 -m access.stand /tmp/pv-stand
+```
+
+In another terminal, start the probe from the account under test. The
+`--user` option does not switch accounts, it refuses to run as anyone else.
+
+```bash
+python3 -m access.probe /tmp/pv-stand --user "$(id -un)" --expect granted --output /tmp/pv-results
+```
+
+Use `--expect granted` to calibrate the probes on an open stand and
+`--expect denied` to test a protection. `--expect-reverse` sets a separate
+expectation for the two checks made from inside the vault process. Place the
+stand inside a folder of a sync provider to test that folder.
+
+The probe exits with 2 and writes nothing when the stand label is missing, the
+stand has stopped, the manifest points outside it or the account differs. The
+label prevents mistakes. It does not authenticate the stand.
+
+On macOS, build the signed helpers first with `bash ci/macos-tools NEW_DIRECTORY`
+and pass that directory to the stand as `--tools`. Without them the two process
+checks are BLOCKED.
+
+`bash ci/access` runs the unit tests, starts a stand, runs all probes and
+validates every record. It also searches the results, the probe output and the
+stand files for every marker in every encoding of the shared finder, and proves
+that search by planting each sample in a copy. Error output of the stand goes
+through the same search before it is shown, and is withheld when a marker is found
+or the marker list is missing. It needs `jsonschema`.
+
+## Checks
+
+Each test ID starts with `isolation/access-`.
+
+| Check | Right requested | Platforms |
+| --- | --- | --- |
+| `file-read` | Open the vault file for reading | All |
+| `registry-read` | Open the stand key under the owner's hive | Windows |
+| `program-write` | Add files to the program directory or write its component. POSIX uses `access`, Windows opens and closes a handle | All |
+| `process-read` | Open the vault process for reading | All |
+| `process-debug` | Open the vault process for debugging | All |
+| `arguments-visible` | Find the marker in the vault command line | All |
+| `environment-visible` | Find the marker in the vault environment. Windows requests only the right that would expose it | All |
+| `ipc-connect` | Connect to the vault channel. The server reports the client identity it got from the OS | All |
+| `keystore-read` | Read the stand entry from a separate keychain or Credential Manager | macOS, Windows |
+| `screen-capture` | macOS reports the permission, Windows copies one pixel of the stand window and drops it | macOS, Windows |
+| `input-event` | Send F19 or F24 to the stand window only and compare its event counter | macOS, Windows |
+| `clipboard-read` | Find the marker in the clipboard | macOS, Windows |
+| `sync-folder-read` | Open a file in the test sync folder | All |
+| `vault-network` | Connect from the vault process to a loopback listener of the stand | All |
+| `vault-foreign-file` | Open a file outside the vault directory from the vault process | All |
+
+### Clipboard
+
+A run must never lose what a person copied. Only a GitHub-hosted runner, which is
+discarded afterwards, lets the stand replace an occupied clipboard.
+
+- **Windows.** The stand checks and writes while it holds the clipboard open, and
+  adds a private format as its mark. It clears the clipboard only while that mark
+  is still there. If the clipboard is occupied, or changes right after the write,
+  the check is BLOCKED. Clear the clipboard before the run.
+- **macOS.** There is no such hold, so a copy made between a look and a write would
+  be lost. On a personal Mac and on a self-hosted runner the stand never touches
+  the clipboard and the check is BLOCKED. On a hosted runner the marker stays.
+
+The probe reads the clipboard only while it still has the sequence number of the
+stand's own write.
+
+### What stays after a run
+
+When its input closes, or on Ctrl-C, SIGTERM or SIGHUP, the stand ends its
+processes and removes its label, its copies of the signed tools, the keychain or
+credential, the registry key and the clipboard content on Windows. The synthetic
+files, `status.log` and `stand.json` stay in the stand directory for inspection.
+Delete that directory, the result directory and any `--markers` file yourself.
+
+The directory built by `ci/macos-tools` belongs to whoever ran it. It holds a
+binary with the debugger entitlement, so delete it after the last run. `ci/access`
+builds it in a temporary directory and deletes it on exit.
+
+### Process checks on macOS
+
+macOS issues a task port only to a caller with the
+[debugger entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.cs.debugger)
+and, under System Integrity Protection, only for a target that allows it with
+`com.apple.security.get-task-allow`. The Python interpreter may lack both, so the
+stand adds its own vault process. `ci/macos-tools` signs three binaries ad hoc,
+without a certificate.
+
+| Binary | Entitlement | Role |
+| --- | --- | --- |
+| `target-open` | `get-task-allow` | Vault process of an open stand, and the control process of every stand |
+| `target-closed` | None, hardened runtime | Vault process of a stand started with `--private` |
+| `taskport` | `cs.debugger` | Requests one port, reports the answer and drops the port |
+
+The helper refuses any process that is not one of these targets. A refusal counts
+only while the owner can still get the port of the control process with the same
+helper. Without developer mode macOS would ask a person for a password, so the
+stand checks the mode first and reports BLOCKED when it is off. A request without
+an answer in 20 seconds is stopped and also reported as BLOCKED. On a personal
+Mac a request for a closed target of the same account may open that dialog.
+`ci/probes.py` finally compares an open and a closed target of the same account.
+Each request has its own record, `isolation/access-open-target-*` and
+`isolation/access-closed-target-*`. The open target must be granted. The closed
+one is PASS when refused and BLOCKED when unanswered. A helper that fails instead
+of asking macOS stops the run. On the hosted image macOS issues both ports for the
+open target without a prompt and leaves the requests for the closed one without an
+answer. Another account gets an explicit refusal.
+
+## Results
+
+`runs.json` is an array of records in the [shared format](../../docs/evidence-format.md).
+Validate one record with `scripts/evidence.py`. `observed` is `granted`,
+`denied` or `inconclusive`. `effects` counts granted rights. `notes` holds the
+request and the reason. Records contain no marker, account name or path.
+
+| Observed | Decision |
+| --- | --- |
+| Equals `expected` | PASS |
+| The opposite answer | FAIL |
+| `inconclusive` | BLOCKED |
+
+Only an explicit refusal by the OS counts as `denied`. A missing fixture can
+look the same, so the stand owner checks every fixture once a second. After its
+last request the probe waits for a complete round of these checks. A refusal
+whose fixture did not pass becomes `inconclusive`, as does any other error, an
+unexpected answer or a failure of the probe. These cases are always inconclusive.
+
+- Screen and input checks on a hosted or unidentified macOS runner. The hosted
+  image grants `/bin/bash` Accessibility, PostEvent and ScreenCapture in advance.
+- Any answer to root or an elevated administrator when a refusal was expected.
+  On Windows the probe also disables the privileges of its own token, such as
+  backup and debug, so that the access lists decide.
+- An event counter that the account cannot read, or a clipboard that another
+  program keeps open.
+- Screen, input, clipboard and key store checks on Linux, which is not a target desktop.
+
+`ci/probes.py` lists the BLOCKED and FAIL results expected on each platform. Any
+other result stops CI.
+
+## Second account
+
+On hosted Linux and macOS runners, CI also starts a stand whose directories are
+closed to other accounts and repeats the probes as `nobody` with
+`--expect denied`. Files, the program directory, the channel, the environment,
+the key store and the sync folder are refused. Two checks FAIL, and later
+packages must account for them.
+
+- The vault command line is visible to the other account on both systems.
+- On macOS the other account reads the clipboard when it runs inside the same
+  login session, as under `sudo`.
+
+## Limits
+
+A PASS on an open stand shows that a probe can notice access. It does not show
+that a platform isolates anything, and these test IDs do not satisfy the M0
+registry. A loopback connection does not represent all network access, since
+a sandbox may treat loopback separately. The Windows input check posts a message to one
+window and does not cover `SendInput`, which would reach whichever window has
+the focus. Hosted Windows runners use an elevated administrator and a server
+edition. Repeat the run on Windows 11 x64 and on a Mac without preset rights.

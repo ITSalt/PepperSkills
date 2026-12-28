@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Build the stand's own macOS binaries and sign them ad hoc, without a certificate.
+# target-open allows debugging, target-closed does not, taskport may ask for task ports.
+set -euo pipefail
+destination=$1
+mkdir "$destination"
+cargo build --locked --bins
+cp target/debug/access-target "$destination/target-open"
+cp target/debug/access-target "$destination/target-closed"
+cp target/debug/access-taskport "$destination/taskport"
+sign() { codesign --force --sign - "$@"; }
+sign --entitlements access/entitlements/target.plist "$destination/target-open"
+sign --options runtime "$destination/target-closed"
+sign --options runtime --entitlements access/entitlements/debugger.plist "$destination/taskport"
