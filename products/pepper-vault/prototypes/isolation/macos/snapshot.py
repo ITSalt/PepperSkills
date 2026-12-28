@@ -2,8 +2,8 @@
 
 `python3 -m macos.snapshot take FILE` before the installation.
 `python3 -m macos.snapshot compare FILE NUMBER...` after the removal, with the numbers of the
-former stand accounts. `find FILE NUMBER...` only searches. On an installed stand it must find
-something, which shows that the search works.
+former stand accounts. `find FILE NUMBER...` only searches, in /Library. On an installed stand
+it must find something, which shows that the search works.
 """
 import argparse
 import json
@@ -54,12 +54,12 @@ def differences(before, after):
     return found
 
 
-def traces(host, numbers):
-    """Search the whole data volume, the processes and launchd for the stand."""
+def traces(host, numbers, places=(VOLUME,)):
+    """Search the places, by default the whole data volume, the processes and launchd."""
     tests = [part for number in numbers for option in ("-uid", "-gid")
              for part in ("-o", option, str(number))]
     tests += [part for name in NAMES for part in ("-o", "-iname", name)]
-    answer = host.run("/usr/bin/find", "-x", VOLUME, "(", *tests[1:], ")", "-print",
+    answer = host.run("/usr/bin/find", "-x", *places, "(", *tests[1:], ")", "-print",
                       timeout=1200, check=False)
     # Files disappear while find runs, so its exit code says little.
     found = [f"file: {path}" for path in answer.stdout.splitlines()]
@@ -81,7 +81,7 @@ def main():
         options.file.write_text(json.dumps(take(host)), encoding="utf-8")
         return 0
     if options.action == "find":
-        found = traces(host, options.numbers)
+        found = traces(host, options.numbers, [VOLUME + "/Library"])
         print("\n".join(found))
         return 0 if found else 1
     found = differences(json.loads(options.file.read_text(encoding="utf-8")), take(host))

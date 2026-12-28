@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 bash ../../scripts/check.sh "isolation"
-bash ci/access
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+    "${PYTHON:-python3}" -m pip install --quiet --disable-pip-version-check jsonschema==4.25.1
+fi
 "${PYTHON:-python3}" -B -m unittest macos.test_stand
 # Install the boundary stand, measure it without and with the protection, remove it.
+# Before ci/access, which ends with a request that macOS leaves unanswered. After it, macOS
+# answers no request for a task port any more.
 bash macos/run "$(mktemp -d)/results"
+bash ci/access
