@@ -14,7 +14,7 @@ import shutil
 import socket
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 import threading
 import time
 
@@ -42,18 +42,23 @@ FINDINGS = {"sandbox-data-from-outside": "FAIL"}  # App Sandbox does not protect
 
 
 def run(*command, timeout=180, check=True):
-    started = time.monotonic()
-    try:
-        answer = subprocess.run([str(part) for part in command], stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, errors="replace", timeout=timeout)
-    finally:
-        spent = time.monotonic() - started
-        if spent > 3:
-            print(f"   {spent:.0f} seconds: {' '.join(map(str, command[-4:]))}", flush=True)
-    if check and answer.returncode:
-        raise SystemExit(f"{command[-1]} ended with {answer.returncode}: "
-                         f"{(answer.stdout + answer.stderr).strip()[-2000:]}")
-    return answer
+    """Run a command. Its output goes to files: a stuck child would keep a pipe open forever."""
+    command, started = [str(part) for part in command], time.monotonic()
+    with TemporaryFile() as output, TemporaryFile() as errors:
+        try:
+            code = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=output,
+                                  stderr=errors, timeout=timeout).returncode
+        finally:
+            spent = time.monotonic() - started
+            if spent > 3:
+                print(f"   {spent:.0f} seconds: {' '.join(command[-4:])}", flush=True)
+        texts = []
+        for stream in (output, errors):
+            stream.seek(0)
+            texts.append(stream.read().decode(errors="replace"))
+    if check and code:
+        raise SystemExit(f"{command[-1]} ended with {code}: {''.join(texts).strip()[-2000:]}")
+    return subprocess.CompletedProcess(command, code, *texts)
 
 
 def manage(*arguments):
@@ -220,7 +225,10 @@ class Measurement:
         files = json.loads(manage("confirm").stdout)
 
         def works(name, pid=0):
-            return run(BIN / "probe", "one", name, pid, 0, "none").stdout.startswith(GRANTED)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                answer = run(BIN / "probe", "one", name, pid, 0, "none", timeout=30, check=False)
+                return parse_probe(answer.stdout).get(name, ("",))[0] == GRANTED
+            return False
         with subprocess.Popen([str(BIN / "target")], stdin=subprocess.PIPE) as target:
             ports = {kind: self.developer and works(f"service-memory-{kind}", target.pid)
                      for kind in ("read", "debug")}

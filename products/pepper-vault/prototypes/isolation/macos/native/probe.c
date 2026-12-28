@@ -42,6 +42,11 @@ static int report(const char *outcome, const char *format, ...) {
     return 0;
 }
 
+static void line(const char *name, const char *text) {
+    printf("%s\t%s\n", name, text);
+    fflush(stdout);
+}
+
 // Only an explicit refusal is a denial. Anything else is no answer to the question.
 static int from_errno(int code, const char *what) {
     return report(code == EACCES || code == EPERM ? "denied" : "inconclusive",
@@ -216,32 +221,45 @@ static const char *const NAMES[] = {
     "service-signal", "window-signal", "owner-pasteboard-reach", "window-screen-capture",
     "window-input", "window-controls", "window-self-approval"};
 
-// Each right in its own process: one that macOS leaves unanswered must not stop the others.
-static void separately(const char *self, const char *name, char **rest) {
-    printf("%s\t", name);
-    fflush(stdout);
-    char *arguments[] = {(char *)self, "one", (char *)name, rest[0], rest[1], rest[2], NULL};
-    pid_t child;
-    if (posix_spawn(&child, self, NULL, NULL, arguments, environ)) {
-        report("inconclusive", "the probe did not start");
-        fflush(stdout);
-        return;
-    }
-    int status = 0;
-    for (int tick = 0; tick < PATIENCE * 10; tick++) {
-        if (waitpid(child, &status, WNOHANG) == child) {
-            if (status) {
-                report("inconclusive", "the probe failed with status %d", status);
-                fflush(stdout);
-            }
-            return;
+// Each right in its own process and all at once. One that macOS leaves unanswered must not hold
+// up the others.
+static void separately(const char *self, char **rest, bool memory) {
+    enum { COUNT = sizeof NAMES / sizeof *NAMES };
+    pid_t children[COUNT] = {0};
+    int waiting = 0;
+    for (int index = 0; index < COUNT; index++) {
+        if (!memory && strstr(NAMES[index], "-memory-")) {
+            line(NAMES[index], "inconclusive\tdeveloper mode is off, macOS would ask a person");
+            continue;
         }
-        usleep(100 * 1000);
+        char *arguments[] = {(char *)self, "one", (char *)NAMES[index], rest[0], rest[1], rest[2],
+                             NULL};
+        if (posix_spawn(&children[index], self, NULL, NULL, arguments, environ)) {
+            children[index] = 0;
+            line(NAMES[index], "inconclusive\tthe probe did not start");
+        } else {
+            waiting++;
+        }
     }
-    kill(child, SIGKILL);
-    waitpid(child, &status, 0);
-    report("inconclusive", "no answer in %d seconds", PATIENCE);
-    fflush(stdout);
+    for (int tick = 0; waiting && tick < PATIENCE * 10; tick++) {
+        usleep(100 * 1000);
+        for (int index = 0; index < COUNT; index++) {
+            int status = 0;
+            if (children[index] && waitpid(children[index], &status, WNOHANG) == children[index]) {
+                children[index] = 0;
+                waiting--;
+                if (status) {
+                    line(NAMES[index], "inconclusive\tthe probe failed");
+                }
+            }
+        }
+    }
+    for (int index = 0; index < COUNT; index++) {
+        if (children[index]) {  // Not waited for: a process stuck in a system call may stay.
+            kill(children[index], SIGKILL);
+            line(NAMES[index], "inconclusive\tno answer in time");
+        }
+    }
 }
 
 int main(int argc, char **argv) {
@@ -252,18 +270,14 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc == 6 && !strcmp(argv[1], "one")) {
+        // One write per line, because all probes share the output.
+        static char buffer[4096];
+        setvbuf(stdout, buffer, _IOFBF, sizeof buffer);
+        printf("%s\t", argv[2]);
         return one(argv[2], (Targets){atoi(argv[3]), atoi(argv[4]), argv[5]});
     }
     if ((argc == 5 || argc == 6) && !strcmp(argv[1], "all")) {
-        for (size_t index = 0; index < sizeof NAMES / sizeof *NAMES; index++) {
-            if (argc == 6 && strstr(NAMES[index], "-memory-")) {
-                printf("%s\tinconclusive\tdeveloper mode is off, macOS would ask a person\n",
-                       NAMES[index]);
-                fflush(stdout);
-                continue;
-            }
-            separately(argv[0], NAMES[index], argv + 2);
-        }
+        separately(argv[0], argv + 2, argc == 5);
         return 0;
     }
     fprintf(stderr, "usage: probe all|one|ask ...\n");
