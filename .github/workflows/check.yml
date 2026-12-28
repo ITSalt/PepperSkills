@@ -2,6 +2,7 @@ name: repository checks
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -15,13 +16,23 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Preserve committed bytes in the Windows release fixture
+      - name: Keep committed line endings in the Windows checkout
         if: runner.os == 'Windows'
-        shell: pwsh
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify line endings of the Windows checkout
+        if: runner.os == 'Windows'
+        shell: bash
         run: |
-          git config core.autocrlf false
-          git checkout-index --force --all
+          git ls-files --eol | awk -F '\t' '
+            { total++ }
+            $1 ~ /^i\/lf / { lf++ }
+            $1 ~ /^i\/lf +w\/(crlf|mixed) / && $1 !~ /eol=crlf/ { bad++; print "LF in the index, CRLF in the working copy: " $2 }
+            END {
+              printf "Line endings: examined %d tracked files, %d with LF in the index, %d converted\n", total, lf, bad
+              if (!total) { print "::error::git ls-files --eol listed no files"; exit 1 }
+              if (bad) { print "::error::Checkout converted LF files to CRLF; core.autocrlf must be false before actions/checkout"; exit 1 }
+            }'
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
         with:
           python-version: '3.12'
