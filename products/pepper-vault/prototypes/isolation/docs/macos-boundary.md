@@ -65,7 +65,8 @@ and the window under the account of the owner and without caller checks.
 - **Removal.** Users, groups, services and files were the same before the installation and after
   the removal. The comparison covers the places where software installs itself. A search of the
   whole data volume by account number and name covers the rest. The system log keeps its entries
-  about the accounts.
+  about the accounts. `launchctl print user/NUMBER` still answers for a removed account, with the same
+  number of lines as for one that never existed.
 
 ## What this does not protect
 

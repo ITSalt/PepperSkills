@@ -115,7 +115,8 @@ class Host:
     def end_helpers(self, uid):
         """Ask launchd to stop what macOS runs for every account that was active.
 
-        The domain itself may stay known to launchd until the next start of the computer.
+        Afterwards launchd still answers for the domain, but it does so for any number, even one
+        that nobody ever used. Only the processes tell whether something is left.
         """
         self.run("/bin/launchctl", "bootout", f"user/{uid}", check=False)
 

@@ -5,6 +5,17 @@ if [[ ${GITHUB_ACTIONS:-} == true ]]; then
     "${PYTHON:-python3}" -m pip install --quiet --disable-pip-version-check jsonschema==4.25.1
 fi
 "${PYTHON:-python3}" -B -m unittest macos.test_stand
+# The measurement uses the window that decides by itself. The normal one must build as well and
+# must not contain the action. The same search has to find it in the test window.
+builds=$(mktemp -d)
+bash macos/build "$builds/normal"
+bash macos/build "$builds/robot" --robot
+grep -q 'performClick' "$builds/robot/closed/window"
+if grep -q 'performClick' "$builds/normal/closed/window"; then
+    echo 'The normal approval window can press its own buttons' >&2
+    exit 1
+fi
+rm -rf "$builds"
 # Install the boundary stand, measure it without and with the protection, remove it.
 # Before ci/access, which ends with a request that macOS leaves unanswered. After it, macOS
 # answers no request for a task port any more.
