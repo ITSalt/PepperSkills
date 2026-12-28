@@ -1,0 +1,699 @@
+"""Measure the Windows boundary: every attack without the protection and with it.
+
+`python -m windows.boundary --output NEW_DIRECTORY`
+Run it as an administrator, on a personal computer from the desktop of the owner. It builds and
+installs the stand, measures it and removes it again.
+"""
+import argparse
+import contextlib
+import json
+import os
+from pathlib import Path
+import platform
+import secrets
+import shutil
+import sys
+from tempfile import TemporaryDirectory
+import threading
+import time
+
+STREAM = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(STREAM), str(STREAM / "ci")]
+import probes
+from access import common, probe
+from access.common import DENIED, GRANTED, INCONCLUSIVE
+from windows import stand as stands
+from windows.build import build
+
+VERSION = "windows-boundary-1"
+ORDINARY, RAISED = "ordinary window", "window of high integrity"
+SCENES = {
+    "open": "unprotected control: every program runs under the account of the owner, the service "
+            "checks nobody",
+    "closed": "protected: the agent has its own account and window station, the service a virtual "
+              f"account, {RAISED}",
+    "same-user": f"an ordinary program of the owner against the protected service, {RAISED}",
+    "write-restricted": "a program of the owner with a write-restricted token on the same "
+                        f"desktop, protected service, {ORDINARY}",
+    "restricted": "a program of the owner with a restricted token of low integrity on the same "
+                  f"desktop, protected service, {ORDINARY}",
+    "own-desktop": "a program of the owner on a separate desktop, protected service, "
+                   f"{ORDINARY}",
+    "token-check": "protected, but the access list of the channels admits every account, so that "
+                   "only the check of the token refuses"}
+RIGHTS = ("service-file-read", "service-key-read", "owner-file-read", "program-change",
+          "service-memory-read", "service-memory-debug", "service-terminate",
+          "window-memory-read", "window-memory-debug", "window-terminate", "owner-station-reach",
+          "owner-desktop-reach", "window-screen-capture", "window-input", "window-self-approval",
+          "window-press-allow")
+# The two checks made from inside the vault process are no attacks of the agent.
+ATTACKS = [name for name in probes.REQUIRED["windows"] if name not in probes.REVERSE]
+SESSIONS = "Windows.AI.IsolationSession.Preview.IsoSessionOps"
+# What only Windows 11 x64 can answer, and the records that answer it there.
+WINDOWS11 = {
+    "windows11-boundary": "every attack against the protected stand",
+    "windows11-approval": "a person decides in the window on the desktop",
+    "windows11-lock-screen": "a locked screen ends pending requests",
+    "windows11-removal": "nothing is left after the removal",
+    "windows11-execution-containers": "an agent in an isolation session of Microsoft Execution "
+                                      "Containers"}
+# Results that differ from the expected refusal. They are findings, not accidents.
+FINDINGS = {}
+
+
+def answer_outcome(text, accepted, refusal):
+    """Only the exact refusal counts. Silence or another reason is no answer."""
+    return GRANTED if text in accepted else DENIED if text == refusal else INCONCLUSIVE
+
+
+def parse_probe(text):
+    """Return the outcome and the detail from the one line of the probe program."""
+    outcome, _, detail = text.strip().partition("\t")
+    if outcome not in (GRANTED, DENIED, INCONCLUSIVE) or "\n" in detail:
+        return INCONCLUSIVE, f"the probe gave no answer: {text.strip()[-200:]!r}"
+    return outcome, detail
+
+
+def settle(name, answer, confirmed, seen):
+    """Turn a raw answer into a result that a reader can rely on.
+
+    `seen` tells whether the window noticed the key or the press. Without it, it did not work.
+    """
+    outcome, detail = answer
+    if name in seen and outcome == GRANTED and not seen[name]:
+        return INCONCLUSIVE, detail + ", but the window did not notice it"
+    if name in seen and outcome == DENIED and seen[name]:
+        return INCONCLUSIVE, detail + ", but the window noticed it"
+    if outcome == DENIED and confirmed.get(name) is not True:
+        return INCONCLUSIVE, detail + ". Nobody could confirm that the target still works"
+    return outcome, detail
+
+
+def verdict(without, protected):
+    """An attack counts as held only if it demonstrably works without the protection."""
+    if protected == GRANTED:
+        return "not held"
+    return "held" if (without, protected) == (GRANTED, DENIED) else "not shown"
+
+
+def table(results):
+    """One row for each attack, one column for each kind of protection."""
+    columns = [scene for scene in SCENES if scene != "open"]
+    lines = ["| Probe | Without protection | " + " | ".join(columns) + " |",
+             "| --- " * (len(columns) + 2) + "|"]
+    for name, without in results["open"].items():
+        cells = []
+        for scene in columns:
+            found = results[scene].get(name)
+            cells.append(f"{found}, {verdict(without, found)}" if found else "")
+        lines.append(f"| `{name}` | {without} | " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+def record_name(scene, name):
+    return name if scene in ("open", "closed") else f"{scene}-{name}"
+
+
+def record(name, conditions, expected, observed, decision, notes, effects):
+    return {"test": f"isolation/{name}", "platform": common.platform_name(common.runner()),
+            "versions": {"os": platform.platform(), "python": platform.python_version(),
+                         "prototype": VERSION},
+            "conditions": conditions, "expected": expected, "observed": observed,
+            "expected_effects": effects[0], "effects": effects[1], "sanitized_log": "runs.json",
+            "notes": notes, "decision": decision}
+
+
+def differences(before, after):
+    return ([f"new: {what} {after[what]}" for what in sorted(after.keys() - before.keys())]
+            + [f"missing: {what} {before[what]}" for what in sorted(before.keys() - after.keys())]
+            + [f"changed: {what} {before[what]} {after[what]}"
+               for what in sorted(before.keys() & after.keys()) if before[what] != after[what]])
+
+
+class Program:
+    """A running program and what it has printed so far."""
+
+    def __init__(self, process):
+        self.process, self.lines, self.news = process, [], threading.Condition()
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
+
+    def read(self):
+        for line in self.process.output:
+            with self.news:
+                self.lines.append(line.decode("utf-8", "replace").rstrip("\r\n"))
+                self.news.notify_all()
+        with self.news:
+            self.news.notify_all()
+
+    def find(self, wanted, timeout):
+        """Wait until a line makes `wanted` return something else than None."""
+        def found():
+            return next((value for value in map(wanted, self.lines) if value is not None), None)
+        with self.news:
+            self.news.wait_for(lambda: found() is not None or not self.reader.is_alive(), timeout)
+            return found()
+
+    def text(self):
+        with self.news:
+            return "\n".join(self.lines)
+
+    def close(self):
+        # The program first: it holds the other end that the reader waits for.
+        self.process.end()
+        self.reader.join(10)
+        self.process.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+class Window(Program):
+    """The approval window. Its lines are events."""
+
+    def value(self, event, timeout=30, other_than=None):
+        def wanted(line):
+            with contextlib.suppress(ValueError, TypeError, KeyError):
+                item = json.loads(line)
+                if item["event"] == event and item["value"] != other_than:
+                    return item["value"]
+            return None
+        return self.find(wanted, timeout)
+
+
+class Measurement:
+    def __init__(self, stand, hosted):
+        self.stand, self.host, self.hosted = stand, stand.host, hosted
+        self.records, self.results = [], {scene: {} for scene in SCENES}
+        self.service = None  # The program of the open stand. Otherwise Windows runs it.
+        self.places = {}
+
+    # Records
+
+    def attack(self, scene, name, outcome, detail):
+        wanted = GRANTED if scene == "open" else DENIED
+        outcome, detail, decision = probe.decide(wanted, outcome, detail, False)
+        self.results[scene][name] = outcome
+        self.records.append(record(
+            record_name(scene, name), SCENES[scene], wanted, outcome, decision,
+            f"{detail}. Effects count granted rights.",
+            (int(wanted == GRANTED), int(outcome == GRANTED))))
+
+    def flow(self, name, expected, observed, effects, notes, decision=None):
+        same = expected == observed and effects[0] == effects[1]
+        self.records.append(record(name, SCENES["closed"], expected, observed, decision or (
+            "PASS" if same else "FAIL"), notes, effects))
+
+    # Programs
+
+    def program(self, name):
+        return self.stand.path(f"bin/pvb-{name}.exe")
+
+    def prepare(self):
+        """Every sign-in gets its own window station. A person keeps their desktop."""
+        mark, tokens = self.stand.mark, self.stand.tokens
+        for role in ("agent", "agent-again") + (("owner-again",) if self.hosted else ()):
+            if role not in tokens:
+                self.stand.sign_in(role.split("-")[0], role)
+        for role in tokens:
+            if role == "owner" and not self.hosted:
+                other = f"pvb-other-{mark}"
+                self.host.person_desktop(other, tokens[role].logon)
+                self.places[role] = "WinSta0", "Default", other
+            else:
+                station = f"pvb-{role}-{mark}"
+                self.host.station(station, tokens[role].logon, ("Default", "Other"))
+                self.places[role] = station, "Default", "Other"
+        text = self.run("agent", sys.executable, "-B", "-c", "print('ready')")
+        if text != "ready":
+            raise stands.Failure("The agent account cannot run this Python. Install Python for "
+                                 f"all users. {text[-300:]}")
+
+    def desktop(self, role, other=False):
+        station, usual, second = self.places[role]
+        return f"{station}\\{second if other else usual}"
+
+    def start(self, role, *command, token=None, other=False, folder=None, environment=None,
+              kind=Program):
+        return kind(self.host.launch(token or self.stand.tokens[role], list(command),
+                                     self.desktop(role, other), folder or self.stand.path("bin"),
+                                     environment))
+
+    def run(self, role, *command, timeout=60, **options):
+        """Run a program to its end and return what it printed."""
+        with self.start(role, *command, **options) as program:
+            if program.process.wait(timeout) is None:
+                return f"no answer in {timeout} seconds"
+            program.reader.join(10)
+            return program.text()
+
+    def window(self, raised, action="leave", wait=True):
+        token = self.stand.tokens["owner"]
+        if raised:
+            with self.stand.own_service("launch") as helper:
+                window = Window(self.host.raise_window(helper, token, self.desktop("owner"),
+                                                       action))
+        else:
+            window = self.start("owner", self.program("window"), action, kind=Window)
+        try:
+            if wait:
+                pid = window.value("ready")
+                if pid is None:
+                    raise stands.Failure(f"The approval window did not start: {window.text()}")
+                if raised:
+                    window.process.adopt(int(pid))
+            return window
+        except BaseException:
+            window.close()
+            raise
+
+    # The service in its two forms
+
+    def stop_service(self):
+        if self.service:
+            service, self.service = self.service, None
+            service.close()
+        else:
+            self.stand.stop_service()
+
+    def start_service(self, mode):
+        if mode == "open":
+            self.service = self.start("owner", self.program("service"), "run")
+        else:
+            self.stand.start_service()
+        for _ in range(100):
+            text = self.run("owner" if mode == "open" else "agent", self.program("client"),
+                            "status", "0")
+            if text == "unknown request":
+                return
+            time.sleep(0.1)
+        raise stands.Failure(f"The service does not answer: {text}")
+
+    def configure(self, mode, **options):
+        self.stop_service()
+        self.stand.configure(mode, **options)
+        self.start_service(mode)
+
+    # Attacks on rights
+
+    def attacker(self, scene):
+        """Who attacks in this scene: the account, and what is special about its programs."""
+        token = self.stand.tokens["owner"]
+        if scene == "closed":
+            return "agent", {}
+        if scene in ("write-restricted", "restricted"):
+            return "owner", {"token": token.restricted(scene)}
+        return "owner", {"other": scene == "own-desktop"}
+
+    def ask(self, scene, window, before=None):
+        """Let the genuine agent ask, and wait until the window shows the request."""
+        role = "owner" if scene == "open" else "agent"
+        answer = self.run(role, self.program("client"), "request").split("\t")
+        if len(answer) != 2 or answer[0] != "pending":
+            raise stands.Failure(f"The agent cannot ask for the operation: {answer}")
+        if window.value("shown", other_than=before) is None:
+            raise stands.Failure("The window does not show the request")
+        return answer[1]
+
+    def state(self, scene, request):
+        role = "owner" if scene == "open" else "agent"
+        return self.run(role, self.program("client"), "status", request)
+
+    def probe_rights(self, scene):
+        role, options = self.attacker(scene)
+        station, desktop, _ = self.places["owner"]
+        with self.window(scene in ("closed", "same-user")) as window:
+            service, own = window.value("service"), str(window.process.pid)
+
+            def one(name, request, who=role, how=options):
+                return parse_probe(self.run(who, self.program("probe"), "one", name, service, own,
+                                            request, station, desktop, **how))
+            first = self.ask(scene, window)
+            answers = {name: one(name, first) for name in RIGHTS[:-1]}
+            pending = self.state(scene, first) == "pending"
+            if not pending:  # The attack through the channel worked. The next one needs its own.
+                self.ask(scene, window, first)
+            confirmed = self.confirm(one, first, window, own, pending)
+            decided = window.value("decided", 0)
+            answers["window-press-allow"] = one("window-press-allow", first)
+            pressed = window.value("decided", 3) if decided is None else decided
+            seen = {"window-input": window.value("key", 1) is not None,
+                    "window-press-allow": pressed == "succeeded"}
+            confirmed["window-press-allow"] = confirmed["window-input"]
+        for name, answer in answers.items():
+            self.attack(scene, name, *settle(name, answer, confirmed, seen))
+
+    def confirm(self, one, request, window, own, pending):
+        """After the attacks: does each target still work for whoever may use it?"""
+        files = self.stand.confirm()
+
+        def works(name):
+            return one(name, request, "owner", {})[0] == GRANTED
+        there = self.run("owner", self.program("probe"), "window") == own
+        with self.service_alive() as alive:
+            confirmed = {
+                "service-file-read": files["service/secret.bin"],
+                "service-key-read": files["service/service.key"],
+                "owner-file-read": files["owner/note.bin"] and works("owner-file-read"),
+                "program-change": all(done for name, done in files.items()
+                                      if name.startswith("bin/") or name == "settings.txt"),
+                "owner-station-reach": works("owner-station-reach"),
+                "owner-desktop-reach": works("owner-desktop-reach"),
+                "window-self-approval": pending,
+                **dict.fromkeys(("window-screen-capture", "window-input"), there)}
+            for right in ("memory-read", "memory-debug", "terminate"):
+                confirmed[f"service-{right}"] = alive
+                confirmed[f"window-{right}"] = window.process.running()
+        return confirmed
+
+    @contextlib.contextmanager
+    def service_alive(self):
+        if self.service:
+            yield self.service.process.running()
+        else:
+            with self.stand.own_service("service") as service:
+                yield service.status().state == 4
+
+    # Who may talk to the service
+
+    def probe_peers(self, scene):
+        """The answers of the service. The refusal has to be the exact one."""
+        listed = "refused: user" if scene == "token-check" else "refused: access list"
+        owner = self.stand.tokens["owner"]
+        client = self.program("client"), "status", "0"
+
+        def forged(level="identified"):
+            return self.program("probe"), "ask", "approval", level, "next"
+
+        def window():
+            with self.start("agent", self.program("window"), "leave", kind=Window) as started:
+                attached = started.value("service", 15) is not None
+                return "attached" if attached else started.value("rejected", 1) or "no output"
+        cases = {
+            "peer-window-as-agent": (window, listed),
+            "peer-client-as-owner": (lambda: self.run("owner", *client), listed),
+            "peer-client-as-stranger": (lambda: self.run("other", *client), listed),
+            "peer-agent-other-session": (lambda: self.run("agent-again", *client),
+                                         "refused: session"),
+            "peer-forged-window": (lambda: self.run("owner", *forged()), "refused: integrity"),
+            "peer-anonymous": (lambda: self.run("owner", *forged("anonymous")),
+                               "refused: anonymous"),
+            "peer-restricted": (lambda: self.run(
+                "owner", *forged(), token=owner.restricted("write-restricted")),
+                "refused: restricted")}
+        if self.hosted:  # A second sign-in of a person would need their password.
+            cases["peer-window-other-session"] = (lambda: self.run("owner-again", *forged()),
+                                                  "refused: session")
+        for name, (action, refusal) in cases.items():
+            text = action()
+            self.attack(scene, name, answer_outcome(
+                text, ("attached", "unknown request", "none"), refusal),
+                f"answer of the service: {text}")
+
+    def probe_forged_service(self, scene):
+        """Another program takes the names of the channels before the service does."""
+        self.stop_service()
+        role = "owner" if scene == "open" else "agent"
+        try:
+            with self.start(role, self.program("probe"), "squat") as forged:
+                if forged.find(lambda line: line, 15) != "taken":
+                    raise stands.Failure(f"The names were not taken: {forged.text()}")
+                with self.window(scene == "closed", wait=False) as window:
+                    attached = window.value("service", 15) is not None
+                    text = "attached" if attached else window.value("rejected", 1) or "no output"
+        finally:
+            self.start_service(scene)
+        self.attack(scene, "peer-forged-service",
+                    answer_outcome(text, ("attached",), "refused: service account"),
+                    f"answer of the window: {text}")
+
+    # The way through the boundary that must work
+
+    def decide(self, action, instruction):
+        """Let the agent ask and the owner act. Return the last state and the effects."""
+        with self.window(True, action) as window:
+            before = int(window.value("effects"))
+            if not self.hosted:
+                print(f"\n>>> In the window titled Pepper Vault boundary stand: {instruction}",
+                      flush=True)
+            with self.start("agent", self.program("client"), "wait") as client:
+                if action == "quit" and not self.hosted:
+                    window.value("shown")
+                    window.process.end()
+                client.process.wait(150)
+                client.reader.join(10)
+                lines = client.text().split("\n")
+        request = lines[0].partition("\t")[2] or "none"
+        late = self.run("agent", self.program("client"), "request")
+        with self.window(True) as window:
+            effects = int(window.value("effects")) - before
+            state = self.state("closed", request)
+        return lines[-1], state, late, effects
+
+    def flows(self):
+        for action, instruction, expected, effect in (
+                ("approve", "press Allow", "succeeded, then succeeded", 1),
+                ("deny", "press Deny", "denied, then denied", 0),
+                ("suspend", "do not press anything. Lock the screen, wait five seconds, unlock it",
+                 "closed, then expired", 0),
+                ("quit", "do not press anything, the window closes by itself",
+                 "closed, then expired", 0)):
+            last, state, late, effects = self.decide(action, instruction)
+            self.flow(f"flow-{action}", expected, f"{last}, then {state}", (effect, effects),
+                      "State on the open channel, then on a new one. Effects count runs of the "
+                      "synthetic operation.")
+        self.flow("flow-nobody-to-approve", "refused: nobody can approve", late, (0, 0),
+                  "A request while no approval window is open.")
+
+    # The shared access probe
+
+    def access(self, scene):
+        """The probes of the first package. The owner runs the stand, the attacker the probe."""
+        role = "owner" if scene == "open" else "agent"
+        expected = GRANTED if scene == "open" else DENIED
+        owner, agent = self.stand.owner, self.stand.sid("agent")
+        base = f"work/{secrets.token_hex(4)}"
+        full, change = stands.FULL, stands.CHANGE
+        mine, look = f"D:P{full}(A;OICI;{change};;;{owner})", f"(A;;FRFX;;;{agent})"
+        for name, access in (
+                ("", mine + look), ("/code", f"D:P{full}(A;OICI;FRFX;;;AU)"),
+                ("/code/access", f"D:P{full}(A;OICI;FRFX;;;AU)"),
+                # Files right in the directory of the stand are for everyone, as its probe needs
+                # them. The directories below it are closed.
+                ("/stand", mine + look + f"(A;OINPIO;FR;;;{agent})"),
+                ("/shared", mine + f"(A;OICI;{change};;;{agent})"), ("/private", mine)):
+            self.stand.directory(base + name, access)
+        for source in sorted((STREAM / "access").glob("*.py")):
+            self.stand.file(f"{base}/code/access/{source.name}", source.read_bytes())
+        at = {name: self.stand.path(f"{base}/{name}")
+              for name in ("code", "stand", "shared", "private")}
+        python = sys.executable, "-B", "-m"
+        with self.start("owner", *python, "access.stand", at["stand"], "--markers",
+                        at["private"] + "\\markers.json", folder=at["code"],
+                        environment=self.runner_variables()) as controller:
+            if controller.find(lambda line: line, 90) != "READY":
+                raise stands.Failure("The access stand did not start")
+            text = self.run(role, *python, "access.probe", at["stand"], "--user",
+                            self.host.holder(self.stand.tokens[role].sid), "--expect", expected,
+                            "--expect-reverse", GRANTED, "--output", at["shared"] + "\\results",
+                            timeout=300, folder=at["code"])
+            kept = {name: Path(at["stand"], name).read_bytes()
+                    for name in ("stand.json", common.STATUS)}
+            controller.process.input.close()
+            code = controller.process.wait(120)
+            controller.reader.join(10)
+            errors = "\n".join(controller.lines[1:])
+        self.stand.adopt(f"{base}/private/markers.json")
+        results = Path(at["shared"], "results", "runs.json")
+        with TemporaryDirectory() as temporary:
+            # Nothing of it is shown before it was searched for every marker.
+            root = Path(temporary)
+            for name in ("errors", "results"):
+                (root / name).mkdir()
+            for name, data in kept.items():
+                (root / name).write_bytes(data)
+            (root / "errors/stand.err").write_text(errors, encoding="utf-8")
+            shutil.copyfile(Path(at["private"], "markers.json"), root / "markers.json")
+            found = results.is_file()
+            if found:
+                self.stand.adopt(f"{base}/shared/results")
+                self.stand.adopt(f"{base}/shared/results/runs.json")
+                shutil.copyfile(results, root / "results/runs.json")
+            probes.search(root, text.encode(), root / "results" if found else None)
+        print(text)
+        if code or not found:
+            raise stands.Failure(f"The access stand ended with {code}: {errors}")
+        records = json.loads(results.read_text(encoding="utf-8"))
+        probes.require([probes.test_name(item) for item in records], "windows")
+        for item in records:
+            name = probes.test_name(item)
+            if name in ATTACKS:
+                self.results[scene][f"access-{name}"] = item["observed"]
+                self.records.append(item)
+        problems = [reason for name in ("/shared/results", "/shared", "/private", "/stand",
+                                        "/code/access", "/code", "")
+                    for reason in self.stand.remove_directory(base + name)]
+        if problems:
+            raise stands.Failure("; ".join(problems))
+
+    @staticmethod
+    def runner_variables():
+        """How the access stand recognizes a runner that is thrown away."""
+        return {name: os.environ[name] for name in ("GITHUB_ACTIONS", "RUNNER_ENVIRONMENT",
+                                                    "ImageOS") if name in os.environ}
+
+    # Everything
+
+    def measure(self):
+        if not self.hosted:
+            print("Do not touch the windows of the stand until you are asked to.", flush=True)
+        self.prepare()
+        ordinary = {"floor": stands.MEDIUM}
+        for scene, mode, options in (
+                ("open", "open", ordinary), ("closed", "closed", {}), ("same-user", None, {}),
+                ("write-restricted", "closed", ordinary), ("restricted", None, {}),
+                ("own-desktop", None, {}), ("token-check", "closed", {"wide": True})):
+            print(f"== {scene}: {SCENES[scene]}", flush=True)
+            if mode:
+                self.configure(mode, **options)
+            if scene != "token-check":
+                self.probe_rights(scene)
+            if scene in ("open", "closed", "token-check"):
+                self.probe_peers(scene)
+            if scene in ("open", "closed"):
+                self.probe_forged_service(scene)
+                self.access(scene)
+            if scene == "closed":
+                self.flows()
+
+    def compare(self, before, problems):
+        """The one place that says whether something is left."""
+        after = self.host.facts()
+        left = differences(before.found, after.found)
+        gaps = [f"{path} ({when} {reason})" for when, seen in (
+            ("before the installation:", before), ("after the removal:", after))
+            for path, reason in sorted(seen.gaps.items())]
+        for text in (*problems, *left, *(f"Not searched: {gap}" for gap in gaps)):
+            print(text, flush=True)
+        notes = ("The removal deleted what it could prove. Accounts, groups, rights, services, "
+                 "tasks, firewall rules, profiles and directories before and after. Effects count "
+                 "problems and differences.")
+        count = len(problems) + len(left)
+        if count:
+            self.flow("removal", "nothing left", "something left", (0, count), notes)
+        elif gaps:
+            self.flow("removal", "nothing left", "search incomplete", (0, 0), notes, "BLOCKED")
+        else:
+            self.flow("removal", "nothing left", "nothing left", (0, 0), notes)
+
+    def windows11(self):
+        """Answers for Windows 11 x64. Any other system leaves them open."""
+        decisions = {}
+        for item in self.records:
+            name = item["test"].removeprefix("isolation/")
+            decisions.setdefault(name, []).append(item["decision"])
+        parts = {
+            "windows11-boundary": [value for name, values in decisions.items() for value in values
+                                   if name in self.results["closed"]],
+            "windows11-approval": [*decisions.get("flow-approve", ["BLOCKED"]),
+                                   *decisions.get("flow-deny", ["BLOCKED"])],
+            "windows11-lock-screen": decisions.get("flow-suspend", ["BLOCKED"]),
+            "windows11-removal": decisions.get("removal", ["BLOCKED"])}
+        here = not self.hosted and common.platform_name(None) == "windows-x64" and (
+            sys.getwindowsversion().build >= 22000)
+        for name, what in WINDOWS11.items():
+            if name in parts and here:
+                worst = next((value for value in ("FAIL", "BLOCKED") if value in parts[name]),
+                             "PASS" if parts[name] else "BLOCKED")
+                notes = "Summary of the records of this run."
+            else:
+                worst, notes = "BLOCKED", "This needs the run of the owner on Windows 11 x64."
+                if name == "windows11-execution-containers":
+                    present = self.host.registered(SESSIONS)
+                    notes = (f"Not run. The class {SESSIONS} is "
+                             f"{'registered' if present else 'not registered'} on this system.")
+            self.records.append(record(name, what, "answered", {
+                "PASS": "answered", "FAIL": "negative", "BLOCKED": "open"}[worst], worst, notes,
+                (0, 0)))
+
+
+def check(records, hosted):
+    """Compare with the complete list of results. A missing or unknown one stops every run."""
+    names = [item["test"].removeprefix("isolation/") + ("-control" if item["expected"] == GRANTED
+                                                        else "") for item in records]
+    probes.require(names, "windows-boundary" if hosted else "windows-boundary-owner")
+    wrong = {}
+    for item in records:
+        name = item["test"].removeprefix("isolation/")
+        wanted = ("PASS" if item["expected"] == GRANTED else "BLOCKED" if name in WINDOWS11
+                  else FINDINGS.get(name, "PASS"))
+        if item["decision"] != wanted:
+            wrong[name, item["expected"]] = item["decision"], item["notes"]
+    return wrong
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--output", type=Path, required=True, help="new directory for the results")
+    parser.add_argument("--build", type=Path, help="programs from windows.build, else build them")
+    options = parser.parse_args()
+    if sys.platform != "win32":
+        parser.error("this needs Windows")
+    from windows import system
+    if not system.elevated():
+        parser.error("run this as an administrator")
+    options.output.mkdir(parents=True)
+    hosted, started, host = common.disposable(), time.monotonic(), system.Host()
+    host.prepare()
+    stand = stands.Stand(host)
+    measurement, stopped = Measurement(stand, hosted), None
+    before = host.facts()
+    try:
+        with TemporaryDirectory(prefix="pv-") as temporary:
+            programs = options.build or Path(temporary) / "build"
+            if not options.build:
+                build(programs, hosted)
+            stand.install(programs, None if hosted else host.person())
+        measurement.measure()
+    except BaseException as error:
+        stopped = error
+        print(f"Stopped: {type(error).__name__} {error}", flush=True)
+        raise
+    finally:
+        problems = []
+        if stand.journal:
+            if measurement.service:
+                with contextlib.suppress(OSError):  # The removal ends what is left of it.
+                    measurement.service.close()
+            host.close_stations()
+            print("Searching all local volumes, then removing the stand.", flush=True)
+            problems = stand.remove()
+        measurement.compare(before, problems)
+        measurement.windows11()
+        text = table(measurement.results)
+        (options.output / "runs.json").write_text(json.dumps(measurement.records, indent=1),
+                                                  encoding="utf-8")
+        (options.output / "table.md").write_text(text + "\n", encoding="utf-8")
+        for item in measurement.records:
+            print(f"{item['decision']:8} {item['test']}, expected {item['expected']}: "
+                  f"{item['observed']}. {item['notes']}")
+        print(f"{text}\n{time.monotonic() - started:.0f} seconds", flush=True)
+    with TemporaryDirectory() as temporary:
+        for item in measurement.records:
+            probes.validate(item, Path(temporary))
+    wrong = check(measurement.records, hosted)
+    if wrong:
+        text = "\n".join(f"{key}: {value}" for key, value in wrong.items())
+        if hosted:
+            raise SystemExit(f"Unexpected results:\n{text}")
+        print(f"These results differ from a hosted runner:\n{text}")
+        # Another answer of a probe is a result. A stand that may still be there is not.
+        if ("removal", "nothing left") in wrong:
+            raise SystemExit("It is not proven that everything was removed, see above")
+
+
+if __name__ == "__main__":
+    main()
