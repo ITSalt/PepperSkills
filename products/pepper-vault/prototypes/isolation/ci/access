@@ -18,5 +18,5 @@ if [[ ${GITHUB_ACTIONS:-} == true ]]; then
         arguments+=(--other-user nobody)
     fi
 fi
-"$python" -B -m unittest test_access
+"$python" -B -m unittest test_access test_safety
 "$python" -B ci/probes.py ${arguments[@]+"${arguments[@]}"}

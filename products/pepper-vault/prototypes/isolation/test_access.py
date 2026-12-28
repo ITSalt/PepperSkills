@@ -1,5 +1,4 @@
 import contextlib
-import io
 import json
 import os
 from pathlib import Path
@@ -409,7 +408,7 @@ class ClipboardTests(unittest.TestCase):
                 patch.object(stand_module, "native", native), \
                 patch.object(common, "runner_ancestor", return_value=False):
             part = controller.optional(controller.fill_clipboard)
-            for action in controller.undo:
+            for _, action in controller.undo:
                 action()
         return part, calls, controller.name
 
@@ -511,6 +510,7 @@ class PublicationTests(unittest.TestCase):
                 "import json, pathlib, sys\n"
                 "root = pathlib.Path(sys.argv[1])\n"
                 "markers = pathlib.Path(sys.argv[sys.argv.index('--markers') + 1])\n"
+                "errors = pathlib.Path(sys.argv[sys.argv.index('--errors') + 1])\n"
                 f"known = {self.known!r}\n" + script)
             with self.assertRaises(SystemExit) as raised, probes.running(root, False, None):
                 self.fail("The stand must not count as ready")
@@ -526,8 +526,7 @@ class PublicationTests(unittest.TestCase):
     def test_encoded_marker_is_withheld(self):
         for field in ("registry", "keystore"):
             leak = self.known[field].encode().hex()
-            for place in ("sys.exit(leak)", "(root / 'vault').mkdir(parents=True); "
-                          "(root / 'vault/children.err').write_text(leak); sys.exit(1)"):
+            for place in ("sys.exit(leak)", "errors.write_text(leak); sys.exit(1)"):
                 message = self.start("markers.write_text(json.dumps(known))\n"
                                      f"leak = {leak!r}\n{place}\n")
                 self.assertNotIn(leak, message)
@@ -549,7 +548,8 @@ class CleanupTests(unittest.TestCase):
             with TemporaryDirectory(prefix="pv-") as temporary:
                 tools, root = Path(temporary) / "signed", Path(temporary) / "stand"
                 tools.mkdir()
-                (tools / "taskport").write_bytes(b"inert")
+                for name in stand_module.HELPERS:
+                    (tools / name).write_bytes(b"inert")
                 controller = stand_module.Controller(root, False, tools)
                 controller.write_files()
                 # None stands for a helper process that cannot be started.
@@ -558,8 +558,8 @@ class CleanupTests(unittest.TestCase):
                         patch.object(stand_module, "native", native):
                     self.assertIn("unavailable", controller.optional(controller.start_target))
                     self.assertTrue((root / "tools" / "taskport").exists())
-                    controller.stop()
-                self.assertFalse((root / "tools").exists())
+                    self.assertEqual(controller.stop(), ([], []))
+                self.assertEqual(os.listdir(root), [])
                 self.assertTrue((tools / "taskport").exists())  # The original is the owner's.
 
     def test_one_failure_does_not_stop_the_cleanup(self):
@@ -569,9 +569,10 @@ class CleanupTests(unittest.TestCase):
             def broken():
                 raise RuntimeError
             controller.children = {"x": SimpleNamespace(stop=broken)}
-            controller.undo = [lambda: done.append(1), broken, lambda: done.append(2)]
-            with contextlib.redirect_stderr(io.StringIO()):
-                controller.stop()
+            controller.undo = [("a", lambda: done.append(1)), ("b", broken),
+                               ("c", lambda: done.append(2))]
+            self.assertEqual(controller.stop(),
+                             (["the x process: RuntimeError", "b: RuntimeError"], []))
             self.assertEqual(done, [2, 1])
 
     @unittest.skipIf(SYSTEM == "windows", "Windows ends a process without a signal")
@@ -586,7 +587,7 @@ class CleanupTests(unittest.TestCase):
                     self.assertEqual(controller.stdout.readline().strip(), b"READY")
                     controller.send_signal(number)
                     self.assertEqual(controller.wait(60), 0)
-                self.assertFalse((root / common.LABEL_NAME).exists())
+                self.assertEqual(os.listdir(root), [])
 
 
 class FixtureTests(unittest.TestCase):
@@ -610,7 +611,7 @@ class FixtureTests(unittest.TestCase):
                                       else {"clipboard-read"}}.get(SYSTEM, set()))
                 for name in ("file", "sync_file", "component", "foreign"):
                     (root / stand_module.PATHS[name]).unlink()
-                for action in reversed(controller.undo):
+                for _, action in reversed(controller.undo):
                     action()
                 controller.undo.clear()
                 for name, child in controller.children.items():

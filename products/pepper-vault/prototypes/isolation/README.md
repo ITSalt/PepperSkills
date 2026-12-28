@@ -10,6 +10,7 @@ protection or raises its privilege. Every value in the stand is a random marker.
 
 Use Python 3.10 or later from this directory. Start the stand as its owner and
 keep standard input open. It prints `READY` and cleans up when input closes.
+The directory must be new or empty.
 
 ```bash
 python3 -m access.stand /tmp/pv-stand
@@ -83,10 +84,23 @@ stand's own write.
 ### What stays after a run
 
 When its input closes, or on Ctrl-C, SIGTERM or SIGHUP, the stand ends its
-processes and removes its label, its copies of the signed tools, the keychain or
-credential, the registry key and the clipboard content on Windows. The synthetic
-files, `status.log` and `stand.json` stay in the stand directory for inspection.
-Delete that directory, the result directory and any `--markers` file yourself.
+processes and removes its files, its copies of the signed tools, the keychain or
+credential, the registry key and the clipboard content on Windows. The empty stand
+directory stays and can be used again. Copy `status.log` or `stand.json` before the
+stop if you need them. Delete the result directory and any `--markers` or `--errors`
+file yourself. `--errors FILE` keeps the error output of the stand processes, which
+is dropped otherwise. It may contain markers.
+
+The stand removes only what it can prove to be its own: the very object it created,
+with nothing in it but what the stand wrote. It never deletes a directory with its
+content. A file that a person or a sync provider added, replaced or edited stays, and
+so does the directory around it. The stand names what it left. Move those files away
+before you use the directory again. The proof comes right before the removal, but no
+system call joins the two, so do not edit the stand's own files while it stops.
+
+A failed step does not cancel the others. The stand reports each failure and exits
+with a code other than 0. A stand file that someone replaced or edited counts as a
+failure, an added file does not.
 
 The directory built by `ci/macos-tools` belongs to whoever ran it. It holds a
 binary with the debugger entitlement, so delete it after the last run. `ci/access`
