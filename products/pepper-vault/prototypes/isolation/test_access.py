@@ -472,7 +472,7 @@ class ClipboardTests(unittest.TestCase):
         native.clipboard_put("stand", "token", replace=True)
         native.clipboard_clear("token")
         with api.held():
-            self.assertEqual(api.formats(), 0)
+            self.assertEqual(api.formats(), [])
 
 
 class ResultSearchTests(unittest.TestCase):
