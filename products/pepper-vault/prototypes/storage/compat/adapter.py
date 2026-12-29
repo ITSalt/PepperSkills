@@ -6,7 +6,7 @@ from struct import pack
 import subprocess
 
 import dom_reader
-from policy import comparison_snapshot, expected_save, inspect_snapshot
+from policy import FILE_LIMIT, comparison_snapshot, expected_save, inspect_snapshot
 from snapshot import compare
 
 CANDIDATES = ("keepass", "neotales", "openvireo")
@@ -35,6 +35,8 @@ class Adapter:
 
     def open(self, data, password, keyfile=None):
         self.close()
+        if memoryview(data).nbytes > FILE_LIMIT:
+            raise ValueError("file-limit")
         # Freeze all inputs. Reopening a failed snapshot must revoke the old one.
         source = bytes(data), bytes(password), None if keyfile is None else bytes(keyfile)
         snapshot, reason, randoms = inspect_snapshot(*source)
@@ -44,7 +46,23 @@ class Adapter:
         self._reason = reason
         self._randoms = randoms
         self._revision = sha256(source[0]).digest()
+        if not reason:
+            # Trial serialization catches codec-specific normalization and
+            # omissions before the caller starts editing. Discard the output.
+            try:
+                self.save(self._revision)
+            except ValueError as error:
+                self._reason = str(error)
+            except Exception:
+                self.close()
+                raise
+            finally:
+                self.differences = []
         return self._revision
+
+    @property
+    def read_only_reason(self):
+        return self._reason
 
     def _check(self, expected):
         if self._source is None:

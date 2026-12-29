@@ -4,14 +4,26 @@ KDBX codec trials on synthetic snapshots
 Decision
 --------
 
-Take openvireo-kdbx 1.2.2 with the guards in this experiment into input-limit
-and isolation testing. Keep production writes disabled. No unguarded codec
-qualified. OpenVireo preserved all existing semantic values on the writable
+Withdraw the provisional recommendation for openvireo-kdbx 1.2.2 pending
+further evidence. Keep production writes disabled. The guarded codec still
+expands the largest reference beyond the write budget. The deterministic
+input trials below provide no fuzzing evidence or proof of memory erasure.
+OpenVireo preserved all existing semantic values on the writable
 references, including empty values, both kinds of line breaks, protection,
-ordered history, binary flags and repeated metadata. Eight inputs produced
-verified ciphertext. The other six stayed read-only. The two alternatives
+ordered history, binary flags and repeated metadata. Seven inputs produced
+verified ciphertext. The other seven stayed read-only. The two alternatives
 did not cover the writable set. This is a Linux experiment. It establishes
 neither desktop nor mobile interoperability.
+
+Maintenance risk is high. On 2026-12-28 the upstream repository was 43 days
+old (created 2026-11-15), with one listed contributor and one crate release,
+1.2.2 on 2026-11-29. Sources checked for this snapshot were
+https://api.github.com/repos/openvireo/openvireo-core ,
+https://api.github.com/repos/openvireo/openvireo-core/contributors and
+https://index.crates.io/op/en/openvireo-kdbx .
+If maintenance stops, freeze the pin, keep writes disabled and evaluate
+the KeePassXC bridge below against the same corpus and limits. Require
+an owner for security updates before considering a maintained fork.
 
 Reproduction
 ------------
@@ -43,7 +55,7 @@ empty-values   loss           open            saved:17
 keyfile        loss           unsupported     saved:17
 public         public         unsupported     public
 file           outer-extension unsupported    outer-extension
-inflated       loss           unsupported     saved:17
+inflated       inflated-limit unsupported     inflated-limit
 M              profile        unsupported     profile
 I              profile        unsupported     profile
 P              profile        unsupported     profile
@@ -91,11 +103,12 @@ separators. KeePassXC 2.8.0 src/core/Entry.cpp splits on commas, semicolons
 and tabs and writes commas. OpenVireo src/xml/read.rs splits on commas
 and semicolons and write.rs emits semicolons. For entry Tags only, the
 guard predicts comma to semicolon conversion for a plain comma list of
-nonempty tokens made of word characters, internal spaces, dots, colons and
-hyphens. It preserves order, spelling and multiplicity. A bare comma in
+nonempty tokens without surrounding whitespace. Punctuation and combining
+characters survive. Tabs, semicolons, double quotes and backslashes disable
+this prediction. It preserves order, spelling and multiplicity. A bare comma in
 that grammar is a delimiter. Group tags, mixed separators, quoted or escaped
 separators and other ambiguous spellings require exact preservation. A
-rewrite of these forms can still fail with loss after a successful open.
+rewrite detected in the trial save sets read_only_reason to loss at open.
 
 The no-bin row has four raw differences, two boolean spellings and indentation
 in History and DeletedObjects. For both new rows we manually reopened input
@@ -109,7 +122,7 @@ the client's import behavior. Android was not exercised.
 Interface and checks
 --------------------
 
-compat/adapter.py is the sole trial interface. Instantiate Adapter with a
+compat/adapter.py provides the in-process fixture interface. Instantiate Adapter with a
 candidate name. open(bytes, password_bytes, optional_key_file_bytes) freezes
 the snapshot. read_entry(uuid_bytes, field_name) returns the requested field.
 copy(revision) returns the original encrypted bytes. save(revision) returns
@@ -137,7 +150,7 @@ input and two independent saves. They also cover a changed IV with a new
 public SHA-256 and the old HMAC, body and final MAC damage, truncation, wrong
 password, missing key file, future version, misplaced elements, attributes,
 unknown inner and outer fields, stale revisions and a substituted field.
-The limits, isolation and fuzzing experiments are separate. The test readers
+See input-report.txt for the one-shot Linux worker and limits. The test readers
 process deliberately large trusted fixtures and must never handle user input.
 
 Sources and dependencies
@@ -195,7 +208,7 @@ SHA-256 5b9f50462df2b0680c2a36683f2ee4c57102e85c9cd00c9613f9c29494636567
 * src/lib.rs read and src/crypto.rs verify header and block MACs before
   decryption. The native block loop stops at the zero block. The wrapper
   additionally requires EOF. gunzip uses read_to_end and the native KDF
-  caps differ from the product limits. These remain gates for later trials.
+  caps differ from the product limits. The worker checks both independently.
 * write draws master seed, IV and stream key via openvireo-crypto primitives.
   src/header.rs serializes the model salt unchanged. Replace the entire KDF
   with fixed costs and fresh getrandom bytes on every save. Entropy errors
@@ -215,6 +228,11 @@ KeePassXC fallback probe
 ------------------------
 
 https://github.com/keepassxreboot/keepassxc
+The current 2.8.0 release (2026-10-21) requires Qt6, C++20 and PCSC.
+See https://github.com/keepassxreboot/keepassxc/releases/tag/2.8.0 and
+https://github.com/keepassxreboot/keepassxc/blob/2.8.0/CMakeLists.txt .
+Only the earlier probe below used Qt5 requirements. No new build was tried.
+
 2.7.11, commit 01e5b6ee1d3e8fdef203505c645962696cb8d97c, GPL v2 or v3
 per COPYING. The codeload tar.gz for this commit was 13,719,592 bytes,
 SHA-256 a0b41382d22070fd23390345c60c82db8208afb331717ac43c0c703571c83859.

@@ -1,0 +1,134 @@
+Linux input trials
+==================
+
+Decision and scope
+------------------
+
+Keep production use disabled. See adapter-report.txt for the revised
+recommendation, dependency risks and fallback. Only synthetic trials were run.
+No fuzzing was performed. The recommendation remains withdrawn pending
+fuzzing results. Crash and corruption coverage is incomplete.
+
+Use worker.trial(data, password, keyfile) for one bounded OpenVireo open
+and trial serialization. The parent sends two little-endian u32-sized
+components and the remaining bytes as one file on stdin. No path, key or
+plaintext field is returned. A successful response has read_only set to
+null or a refusal code. Failures use error. The private codec transport
+and direct fixture API have no independent process budget.
+
+The Linux prototype assumes 1 MiB per credential component, 2 GiB of
+virtual address space per process and 90 seconds wall time for the group.
+The codec inherits the address-space and zero core-file limits. This is
+a per-process budget. Aggregate RSS and OS isolation remain separate
+concerns. The timeout kills the worker process group. The parent maps an
+abnormal worker exit to panic and a handled allocation failure to memory.
+A native abort may instead surface as codec or panic. Tests inject a worker
+exception, a 256 MiB allocation under a 128 MiB cap and a deadline expiry.
+The parent verifies the source digest and opens another input afterwards.
+
+Input and write checks
+----------------------
+
+Check file size before freezing the input. Before deriving any key, walk
+outer fields and block lengths with remaining-byte checks, reject duplicate
+fields and KDF keys, require AES-256-CBC and Argon2id v19 and check M in
+bytes before KiB conversion. AES-KDF is unsupported. No rounds limit is
+assumed. The decompressed size is unavailable before KDF and authentication.
+Count all members, including the inner header, in at most 1 MiB reads up to
+the first excess byte. Only then rewind to materialize records. Repeated
+binary attachments are valid. Repeated inner stream IDs or keys fail.
+The XML parser rejects DTDs including external subsets in database and key
+XML. Comments and processing instructions in database XML block writing.
+
+For an otherwise writable snapshot, open attempts a complete in-memory save
+and discards it. This costs extra KDF work but catches predictable losses,
+reader mismatches, dangling recycle bins and output limits before editing.
+Actual save repeats the checks. A stale revision, a later close, new edits,
+randomness failure or reuse, nondeterministic serialization, changed output
+size, later reader disagreement, resource exhaustion or a codec failure
+can still prevent a write. This trial has no filesystem commit step.
+
+Measurements
+------------
+
+Run bash scripts/check.sh storage from the product directory. To reproduce
+the RSS samples, build with cargo build --locked --release in storage, set
+KDBX_PROBE to the absolute path of target/release/pepper-vault-storage,
+then run in compat with a fresh parent for each case
+
+    for name in file M I P inflated inflated-over; do
+        python3 -c 'import corpus,sys,worker; print(worker.trial(*corpus.fixture(sys.argv[1])))' "$name"
+    done
+
+Linux ru_maxrss in KiB for the Python worker and maximum completed child.
+These high-water marks can include inherited resident pages at fork. They
+are neither additive nor measurements of the KDF alone.
+
+case            worker    codec   result
+file            347336   347336   read-only outer-extension
+M               544512   542720   read-only profile
+I                85888    84352   read-only profile
+P                85632    84352   read-only profile
+inflated        313032   791396   read-only inflated-limit
+inflated-over   284732        0   rejected inflated-limit
+
+Each boundary opens. The 64 MiB fixture carries an alignment comment.
+The 512 MiB, 10-pass and 8-lane cases exceed the writer's fixed profile.
+The 256 MiB expanded input passes, but reserialization exceeds the expanded
+budget. The one-unit excess cases fail before derive for file and KDF
+settings and before invoking the native codec for inflated data.
+
+Process memory after close
+--------------------------
+
+On Linux with parent access to child procfs memory, run from storage
+
+    cargo build --locked --release --features memory-trial
+    export KDBX_PROBE="$PWD/target/release/pepper-vault-storage"
+    cd compat
+    python3 -B -m unittest -v test_memory
+
+The stream check covers chunk boundaries, short reads and a missing
+control. The live observation runs separately because procfs access
+varies by host and the codec needs an instrumented build.
+
+The parent generates a fresh KDBX 4.1 fixture with a protected password,
+group notes, an old history title, a master password and a v2 XML key
+file. It records the raw 32-byte Argon2id output during generation. Each
+child starts a new executable and receives only the usual stdin frame
+of master password, key file and encrypted database. The search values
+stay in the parent. A separate random environment value serves as the
+positive control. A missing control or incomplete read fails the trial.
+
+The adapter pauses inside worker._evaluate after OpenVireo open and trial
+serialization. It pauses again after close, return from _evaluate and
+gc.collect(), so the caller's input locals have also gone out of scope.
+The native open command runs separately on the same frame. It pauses
+after ov_kdbx::read and again after the model, composite key and request
+have dropped, just before returning the empty reply. The feature adds
+checkpoints only. Normal codec children exit too early to sample this way.
+
+The parent counts exact contiguous byte matches in each readable mapping
+except kernel vvar pages, including stacks, native heaps and freed blocks
+that remain mapped. Three runs with fresh markers gave these same counts
+on this host. Counts can change with allocation patterns and build options.
+
+value                       adapter           codec
+                          open  closed     open  dropped
+protected password           3       3        1        0
+group notes                  9       9        1        0
+old history title           10      10        2        1
+master password              2       1        2        1
+raw Argon2id output          0       0        1        1
+complete XML key file        2       1        2        1
+decoded key file bytes       0       0        1        0
+positive control             2       2        1        1
+
+The reference-count test checks object ownership on close and failed
+reopen. It misses separate copies and bytes left in released allocations.
+Here all three adapter plaintext counts survived close. Even the raw
+derived key remained visible in the codec after drop. Zero means no exact
+match at that checkpoint. This cannot detect fragments, other encodings,
+registers or copies outside the sampled mappings. Only process exit
+releases the entire address space. Keep one worker per trial and let each
+codec exit. Neither close nor process exit promises physical erasure.

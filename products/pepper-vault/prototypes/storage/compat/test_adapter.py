@@ -37,12 +37,13 @@ class Trials(TestCase):
             "rich": ["xml-extension", "unsupported", "xml-extension"],
             "public": ["public", "unsupported", "public"],
             "file": ["outer-extension", "unsupported", "outer-extension"],
+            "inflated": ["inflated-limit", "unsupported", "inflated-limit"],
             "v40": ["loss", "loss", "saved:18"],
             "keepassxc": ["loss", "loss", "saved:3"],
             "no-bin": ["loss", "unsupported", "saved:4"],
             "empty-values": ["loss", "open", "saved:17"],
         }
-        for case in ("v41", "empty", "keyfile", "inflated"):
+        for case in ("v41", "empty", "keyfile"):
             expected[case] = ["loss", "unsupported", "saved:17"]
         for case in ("M", "I", "P"):
             expected[case] = ["profile", "unsupported", "profile"]
@@ -79,6 +80,7 @@ class Trials(TestCase):
         data = modified(lambda tree: tree.find("Root/Group").remove(tree.find("Root/Group/Group")))
         snapshot = adapter.Adapter("openvireo")
         revision = snapshot.open(data, PASSWORD)
+        self.assertEqual(snapshot.read_only_reason, "recycle-bin")
         with self.assertRaisesRegex(ValueError, "recycle-bin"):
             snapshot.save(revision)
 
@@ -103,6 +105,7 @@ class Trials(TestCase):
                     tree.find("Root/Group/" + path).text = raw
 
                 revision = snapshot.open(modified(change), PASSWORD)
+                self.assertEqual(snapshot.read_only_reason, "loss")
                 with self.assertRaisesRegex(ValueError, "loss"):
                     snapshot.save(revision)
 
@@ -114,7 +117,8 @@ class Trials(TestCase):
         snapshot = adapter.Adapter("openvireo")
         revision = snapshot.open(modified(source), PASSWORD)
         snapshot.save(revision)  # The control must pass with the same defaults.
-        for path, value in (("Notes", ""), ("Entry/Tags", "one"), ("Group", None)):
+        for path, value in (("Notes", ""), ("Entry/Tags", "one"),
+                            ("Entry/Tags", "onetwo"), ("Entry/Tags", "o,ne,two"), ("Group", None)):
             with self.subTest(path=path):
                 def lose(tree):
                     source(tree)

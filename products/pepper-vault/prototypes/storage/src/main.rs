@@ -31,6 +31,19 @@ fn component(input: &mut impl Read) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// Only the instrumented Linux build pauses. Keep stdin identical to the
+// normal codec frame, including EOF. The extra pipe carries acknowledgments.
+#[cfg(feature = "memory-trial")]
+fn checkpoint(stage: &str) -> Result<()> {
+    if let Some(fd) = std::env::var_os("MEMORY_TRIAL_FD") {
+        let fd: u32 = fd.to_str().and_then(|s| s.parse().ok()).ok_or("fd")?;
+        let mut pipe = std::fs::File::open(format!("/proc/self/fd/{fd}")).map_err(|_| "pipe")?;
+        println!("{stage}");
+        pipe.read_exact(&mut [0]).map_err(|_| "ack")?;
+    }
+    Ok(())
+}
+
 impl Request {
     fn receive(operation: &str) -> Result<Self> {
         let mut input = io::stdin().lock();
@@ -134,6 +147,8 @@ impl Request {
             key = key.with_key_file(&self.keyfile);
         }
         let mut db = ov_kdbx::read(&self.data, &key).map_err(|_| "open")?;
+        #[cfg(feature = "memory-trial")]
+        checkpoint("open")?;
         match &self.operation {
             Operation::Open => Ok(vec![]),
             Operation::Read(id, name) => {
@@ -174,6 +189,11 @@ fn run() -> Result<()> {
         "openvireo" => request.openvireo(),
         _ => Err("candidate"),
     }?;
+    #[cfg(feature = "memory-trial")]
+    {
+        drop(request);
+        checkpoint("closed")?;
+    }
     io::stdout().lock().write_all(&output).map_err(|_| "output")
 }
 

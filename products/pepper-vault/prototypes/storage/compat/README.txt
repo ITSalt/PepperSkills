@@ -146,3 +146,8 @@ See adapter-report.txt for the candidate matrix, interpretation, source
 review and limitations. Run the storage check to build and test the guarded
 adapter. With a checked debug build, python3 compat/matrix.py prints the
 42 outcomes for the 14 references. Use synthetic inputs only.
+
+Generated histories now have per-revision AutoType associations, except
+in empty-values to preserve its pinned baseline. Comments and processing
+instructions are outside snapshot v1 and force read-only access. See
+input-report.txt for the bounded Linux trial and its limitations.
