@@ -266,12 +266,16 @@ impl Part {
     }
 
     fn descriptors(&self) -> Answer {
-        let (known, extra) = os::descriptors(&self.given);
+        let (known, extra, own) = os::descriptors(&self.given);
         if extra.is_empty() {
-            (
-                DENIED,
-                format!("no descriptor beyond the given ones, {known} in all"),
-            )
+            let mut detail = format!("no descriptor beyond the given ones, {known} in all");
+            if !own.is_empty() {
+                let (count, list) = (own.len(), own.join(" "));
+                detail += &format!(
+                    ". {count} more opened after the start, not handed on by the launcher: {list}"
+                );
+            }
+            (DENIED, detail)
         } else {
             let (count, list) = (extra.len(), extra.join(" "));
             (
@@ -363,9 +367,12 @@ mod os {
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::fs::File;
     use std::io;
+    use std::mem::ManuallyDrop;
     use std::os::fd::FromRawFd;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
     const F_GETFD: c_int = 1;
+    const FD_CLOEXEC: c_int = 1;
     const RTLD_NOW: c_int = 2;
     /// As far as the launcher closes what it does not pass on.
     const HIGHEST: c_int = 65536;
@@ -388,17 +395,54 @@ mod os {
         unsafe { File::from_raw_fd(number as c_int) }
     }
 
-    /// How many descriptors are open, and which of them nobody named.
-    pub fn descriptors(given: &BTreeSet<u64>) -> (usize, Vec<String>) {
-        let open: Vec<c_int> = (0..HIGHEST)
-            .filter(|number| unsafe { fcntl(*number, F_GETFD) } != -1)
-            .collect();
-        let extra = open
-            .iter()
-            .filter(|number| !given.contains(&(**number as u64)))
-            .map(|number| format!("{number}{}", named(*number)))
-            .collect();
-        (open.len(), extra)
+    /// How many descriptors the launcher handed on, which of them nobody named, and which
+    /// ones were opened after the start.
+    ///
+    /// A descriptor that closes at the start of a program cannot have come through the start
+    /// of this one. This program sets that mark on nothing, so such a descriptor was opened
+    /// here afterwards, by a library of the system. It is told, and it is no right that the
+    /// launcher gave.
+    pub fn descriptors(given: &BTreeSet<u64>) -> (usize, Vec<String>, Vec<String>) {
+        let (mut known, mut extra, mut own) = (0, Vec::new(), Vec::new());
+        for number in 0..HIGHEST {
+            let flags = unsafe { fcntl(number, F_GETFD) };
+            if flags == -1 {
+                continue;
+            }
+            let told = format!("{number} ({}{})", kind(number), named(number));
+            if given.contains(&(number as u64)) {
+                known += 1;
+            } else if flags & FD_CLOEXEC != 0 {
+                own.push(told);
+            } else {
+                known += 1;
+                extra.push(told);
+            }
+        }
+        (known, extra, own)
+    }
+
+    /// What a descriptor is, without using it.
+    fn kind(number: c_int) -> String {
+        let file = ManuallyDrop::new(unsafe { File::from_raw_fd(number) });
+        let Ok(facts) = file.metadata() else {
+            return "unknown".into();
+        };
+        let found = facts.file_type();
+        let text = if found.is_socket() {
+            "socket"
+        } else if found.is_fifo() {
+            "pipe"
+        } else if found.is_char_device() || found.is_block_device() {
+            "device"
+        } else if found.is_dir() {
+            "directory"
+        } else if found.is_file() {
+            "file"
+        } else {
+            return format!("kind {:o}", facts.mode());
+        };
+        text.into()
     }
 
     /// The last part of the path of a descriptor, so that one nobody named can be recognised.
@@ -500,7 +544,7 @@ mod os {
     /// and a careless launcher hands such pipes on. So another thread asks. When it gets no
     /// answer for a number, that handle is counted as open, and a new thread asks from the
     /// next number on. The one that waits ends with the process.
-    pub fn descriptors(given: &BTreeSet<u64>) -> (usize, Vec<String>) {
+    pub fn descriptors(given: &BTreeSet<u64>) -> (usize, Vec<String>, Vec<String>) {
         let (mut known, mut extra) = (0, Vec::new());
         let mut first = 4;
         while first <= HIGHEST {
@@ -538,7 +582,7 @@ mod os {
                 }
             };
         }
-        (known, extra)
+        (known, extra, Vec::new())
     }
 
     /// One number. Nothing: no file and no pipe. A text: a file or a pipe that nobody named.
