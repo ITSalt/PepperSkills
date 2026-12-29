@@ -564,6 +564,25 @@ class Case(unittest.TestCase):
         return problems
 
 
+class Rights(Case):
+    """RB-63 on Windows: an access list goes only to a directory that the stand made."""
+
+    def test_another_directory_under_the_name_keeps_its_rights(self):
+        made = self.install()
+        for name in ("owner", "bin"):
+            with self.subTest(name=name):
+                path = rf"{ROOT}\{name}"
+                item = self.host.objects.pop(path)
+                self.host.put(path, "directory", PERSON)
+                before = dict(self.host.access_lists)
+                with self.assertRaisesRegex(Failure, "is not the directory that the stand made"):
+                    made.configure("open")
+                self.assertEqual(self.host.access_lists.get(path), before.get(path))
+                self.host.objects[path] = item
+        made.configure("open")
+        self.assertIn(made.owner, self.host.access_lists[rf"{ROOT}\owner"])
+
+
 class Removal(Case):
     def test_both_kinds_of_installation_leave_nothing(self):
         for person in (None, Person()):

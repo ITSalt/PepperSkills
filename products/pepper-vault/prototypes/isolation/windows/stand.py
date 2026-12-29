@@ -448,8 +448,8 @@ class Stand:
     def configure(self, mode, floor=HIGH, wide=False):
         """Protect the stand, or open it to show that the attacks work without protection."""
         for name in ("bin", "service", "agent", "owner"):
-            self.host.allow(self.path(name), self.access(name, mode))
-        self.host.allow(self.root, self.access("", mode))
+            self.allow(name, self.access(name, mode))
+        self.host.allow(self.root, self.access("", mode))  # Held open since the installation.
         settings = {"checks": int(mode == "closed"), "wide": int(wide), "owner": self.owner,
                     "agent": self.sid("agent"), "service": self.service_sid,
                     "channel": f"pvb-{self.mark}", "floor": floor}
@@ -457,6 +457,20 @@ class Stand:
             f"(A;;FA;;;{self.owner})" if mode == "open" else "")
         self.replace("settings.txt", self.lines(settings), self.readable)
         self.admit()
+
+    def allow(self, name, access):
+        """Set the access list of a directory, if it is the one that the stand made.
+
+        In the open stand the owner may rename what is in here. While the directory is held open,
+        its name cannot lead to another one.
+        """
+        path, known = self.path(name), self.part("directories")[name]
+        with self.host.take(path) as held:
+            if known["number"] is None or [held.info.volume, held.info.number, held.info.kind] != [
+                    self.held.info.volume, known["number"], "directory"]:
+                raise Failure(f"{path} is not the directory that the stand made, its rights stay "
+                              "as they are")
+            self.host.allow(path, access)
 
     def admit(self):
         """Tell the service which logon sessions of the owner and of the agent are meant."""
