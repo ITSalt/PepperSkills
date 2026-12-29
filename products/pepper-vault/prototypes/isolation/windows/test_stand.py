@@ -1322,7 +1322,7 @@ class Summaries(Case):
 
     def measurement(self, hosted=False):
         found = boundary.Measurement(stand.Stand(self.host), hosted)
-        found.installed = True
+        found.installed, found.stand.searched = True, 1
         return found
 
     def test_the_rule_itself(self):
@@ -1356,6 +1356,7 @@ class Summaries(Case):
         self.assertEqual(self.compared(after_gaps={"rights": "closed"}), "BLOCKED")
         self.assertEqual(self.compared(after={"x": 1}, after_gaps={"rights": "closed"}), "FAIL")
         self.assertEqual(self.compared(lambda it: setattr(it, "installed", False)), "BLOCKED")
+        self.assertEqual(self.compared(lambda it: setattr(it.stand, "searched", None)), "BLOCKED")
         for decision in ("BLOCKED", "FAIL"):
             self.assertEqual(self.compared(
                 lambda it: it.outside.update(x=(decision, "the key is left"))), decision)
@@ -1490,20 +1491,58 @@ class Summaries(Case):
         measurement.window = lambda *_, **__: boundary.Window(
             Ended(*events, code=code, running=running))
         measurement.start = lambda *_, **__: boundary.Program(Ended("pending\tx", "closed"))
+        self.enterContext(patch.object(boundary.Program, "find", self.at_once))
         measurement.run = lambda *_, **__: "expired"
         last, state, _, _, witnessed = measurement.decide(action, "")
         self.assertEqual((last, state), ("closed", "expired"))
         return witnessed, measurement
 
+    def test_an_unknown_line_of_the_window_is_an_event(self):
+        window = boundary.Window(Ended(event("shown", "x"), "what is this", event("key", "F24")))
+        window.reader.join()
+        self.assertEqual(window.events(),
+                         [("shown", "x"), ("unknown", "what is this"), ("key", "F24")])
+
+    def test_a_decision_before_the_press_is_not_from_the_press(self):
+        for early, answer, expected in (
+                (False, DENIED, DENIED), (True, DENIED, INCONCLUSIVE),
+                (True, GRANTED, INCONCLUSIVE)):
+            measurement = self.measurement(True)
+            lines = [event("service", "7"), event("shown", "x"), event("key", "F24")]
+            lines += [event("decided", "succeeded")] if early else []
+            measurement.window = lambda *_, **__: boundary.Window(Ended(*lines))
+            measurement.places = {"owner": ("station", "desktop", None)}
+            measurement.attacker = lambda _: ("agent", {})
+            measurement.confirm = lambda *_: dict.fromkeys(boundary.RIGHTS, True)
+            measurement.results.setdefault("closed", {})
+            measurement.run = lambda _, program, *words, **__: (
+                "pending\tx" if words[0] == "request" else "pending" if words[0] == "status"
+                else f"{answer}\tprobed")
+            with patch.object(boundary.Program, "find", self.at_once):
+                measurement.probe_rights("closed")
+            self.assertEqual(measurement.results["closed"]["window-press-allow"], expected)
+
     def test_a_window_that_only_closes_is_no_lock(self):
         shown = "shown", "x"
+        lock, sleep, switch = (("suspended", value) for value in "124")
         for events, expected in (
-                ([shown], False), ([shown, ("suspended", "2")], False),
-                ([shown, ("suspended", "1")], True), ([("suspended", "1")], False),
-                ([shown, ("suspended", "2"), ("suspended", "1")], True),
-                ([shown, ("decided", "denied"), ("suspended", "1")], False)):
-            with patch.object(boundary.Program, "find", self.at_once):
-                self.assertEqual(self.decided("suspend", *events)[0], expected, events)
+                ([shown, lock], True),
+                ([shown, lock, ("service", "7"), ("effects", "0")], True),  # Unlocked again.
+                ([shown], False), ([lock], False), ([shown, sleep], False),
+                # Only the first suspension ends the request.
+                ([shown, sleep, lock], False), ([shown, switch, lock], False),
+                ([shown, lock, sleep], False), ([shown, lock, lock], False),
+                ([lock, shown], False), ([lock, shown, lock], False),
+                ([sleep, shown, lock], False),
+                ([("shown", "y"), lock], False), ([shown, ("shown", "y"), lock], False),
+                ([shown, lock, shown], False), ([shown, ("decided", "denied"), lock], False),
+                ([shown, lock, ("decided", "not pending")], False),
+                ([shown, ("key", "F24"), lock], False)):
+            witnessed, measurement = self.decided("suspend", *events)
+            self.assertEqual(witnessed, expected, events)
+            measurement.flow("flow-suspend", "closed", "closed", (0, 0), "", witnessed)
+            self.assertEqual(measurement.records[-1]["decision"],
+                             "PASS" if expected else "BLOCKED", events)
 
     @staticmethod
     def at_once(program, wanted, _):
@@ -1516,6 +1555,11 @@ class Summaries(Case):
         cases = (("approve", [shown, ("decided", "succeeded")], {}, True),
                  ("approve", [shown], {}, False),
                  ("approve", [shown, ("decided", "not pending")], {}, False),
+                 ("approve", [("decided", "succeeded"), shown], {}, False),
+                 ("approve", [shown, ("suspended", "1"), ("decided", "succeeded")], {}, False),
+                 ("approve", [shown, ("decided", "succeeded"), ("suspended", "1")], {}, False),
+                 ("approve", [shown, ("decided", "denied"), ("decided", "succeeded")], {}, False),
+                 ("deny", [("suspended", "2"), shown, ("decided", "denied")], {}, False),
                  ("deny", [shown, ("decided", "denied")], {}, True),
                  ("deny", [shown], {}, False),
                  ("quit", [shown], {"running": True}, True),
@@ -1523,20 +1567,21 @@ class Summaries(Case):
                  ("quit", [shown], {"hosted": True}, True),
                  ("quit", [shown], {"hosted": True, "code": 1}, False),
                  ("quit", [shown, ("suspended", "1")], {"running": True}, False))
-        with patch.object(boundary.Program, "find", self.at_once):
-            for action, events, options, expected in cases:
-                self.assertEqual(self.decided(action, *events, **options)[0], expected,
-                                 (action, events, options))
-            _, measurement = self.decided("approve", shown, ("robot-presses-by-itself", "approve"))
-            self.assertTrue(measurement.robot)
+        for action, events, options, expected in cases:
+            self.assertEqual(self.decided(action, *events, **options)[0], expected,
+                             (action, events, options))
+        _, measurement = self.decided("approve", shown, ("robot-presses-by-itself", "approve"))
+        self.assertTrue(measurement.robot)
 
     def test_the_right_end_without_its_event_is_open(self):
         for witnessed, observed, expected in (
                 (True, "closed", "PASS"), (False, "closed", "BLOCKED"),
-                (None, "closed", "BLOCKED"), (True, "x", "FAIL")):
+                (None, "closed", "BLOCKED"), (True, "x", "FAIL"), (False, "x", "BLOCKED")):
             measurement = self.measurement()
             measurement.flow("flow-suspend", "closed", observed, (0, 0), "", witnessed)
             self.assertEqual(measurement.records[-1]["decision"], expected)
+            measurement.flow("flow-suspend", "closed", observed, (0, 1), "", witnessed)
+            self.assertEqual(measurement.records[-1]["decision"], "FAIL")
 
     # The access probe
 

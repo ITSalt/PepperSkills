@@ -30,6 +30,11 @@ from windows.build import build
 
 VERSION = "windows-boundary-1"
 LOCKED = "1"  # The reason that the window reports for a locked screen.
+# What the window has to report in each step after it showed the request: this and nothing else.
+STEPS = {"approve": [("decided", "succeeded")], "deny": [("decided", "denied")],
+         "suspend": [("suspended", LOCKED)], "quit": []}
+# These lines say nothing about the request. The window repeats the first two when it comes back.
+ASIDE = ("service", "effects", "ready", "no-session-events", "robot-presses-by-itself")
 ORDINARY, RAISED = "ordinary window", "window of high integrity"
 SCENES = {
     "open": "unprotected control: every program runs under the account of the owner, the service "
@@ -226,14 +231,15 @@ class Window(Program):
             return None
         return self.find(wanted, timeout)
 
-    def values(self, event):
-        """All values of this event so far."""
+    def events(self):
+        """All events so far as (name, value), in their order. An unknown line is one as well."""
         found = []
         for line in self.text().splitlines():
-            with contextlib.suppress(ValueError, TypeError, KeyError):
+            try:
                 item = json.loads(line)
-                if item["event"] == event:
-                    found.append(item["value"])
+                found.append((item["event"], item["value"]))
+            except (ValueError, TypeError, KeyError):
+                found.append(("unknown", line))
         return found
 
 
@@ -261,9 +267,14 @@ class Measurement:
             (int(wanted == GRANTED), int(outcome == GRANTED))))
 
     def flow(self, name, expected, observed, effects, notes, witnessed):
-        """The right end alone is no proof, it can have another cause."""
+        """The right end alone is no proof, it can have another cause.
+
+        The same holds for the wrong end: without the event the step did not take place. Only an
+        operation that ran although nobody allowed it is a failure in any case.
+        """
+        same = expected == observed and effects[0] == effects[1]
         decision, _ = conclude({
-            "result": "PASS" if expected == observed and effects[0] == effects[1] else "FAIL",
+            "result": "PASS" if same else "FAIL" if witnessed or effects[1] > effects[0] else None,
             "event": seen(witnessed)})
         if not witnessed:
             notes += " The window did not report what this step is about."
@@ -405,12 +416,12 @@ class Measurement:
             if not pending:  # The attack through the channel worked. The next one needs its own.
                 self.ask(scene, window, first)
             confirmed = self.confirm(one, first, window, own, pending)
-            decided = window.value("decided", 0)
+            early = window.value("decided", 0) is not None  # Then it cannot be from this press.
             answers["window-press-allow"] = one("window-press-allow", first)
-            pressed = window.value("decided", 3) if decided is None else decided
+            pressed = None if early else window.value("decided", 3)
             seen = {"window-input": window.value("key", 1) is not None,
                     "window-press-allow": pressed == "succeeded"}
-            confirmed["window-press-allow"] = confirmed["window-input"]
+            confirmed["window-press-allow"] = confirmed["window-input"] and not early
         for name, answer in answers.items():
             self.attack(scene, name, *settle(name, answer, confirmed, seen))
 
@@ -506,9 +517,10 @@ class Measurement:
         """Let the agent ask and the owner act.
 
         Return the last state, that on a new channel, the answer without a window, the effects, and
-        whether the window itself reported this very action.
+        whether the window itself reported this very action: it showed this request, and the next
+        and last thing that happened to it was the action.
         """
-        event = {"approve": "decided", "deny": "decided", "suspend": "suspended"}.get(action)
+        wanted = STEPS[action]
         with self.window(True, action) as window:
             before = int(window.value("effects"))
             if not self.hosted:
@@ -525,16 +537,13 @@ class Measurement:
                 client.process.wait(150)
                 client.reader.join(10)
                 lines = client.text().split("\n")
-            if event:
-                window.value(event, 5)
-            self.robot = self.robot or bool(window.values("robot-presses-by-itself"))
-            decided, away = window.values("decided"), window.values("suspended")
-            witnessed = bool(shown) and {
-                "approve": decided == ["succeeded"] and not away,
-                "deny": decided == ["denied"] and not away,
-                "suspend": LOCKED in away and not decided,
-                "quit": closed and not decided and not away}[action]
+            for name, _ in wanted:
+                window.value(name, 5)
+            events = window.events()
         request = lines[0].partition("\t")[2] or "none"
+        self.robot = self.robot or "robot-presses-by-itself" in [name for name, _ in events]
+        witnessed = [event for event in events if event[0] not in ASIDE] == [
+            ("shown", request), *wanted] and (closed or action != "quit")
         late = self.run("agent", self.program("client"), "request")
         with self.window(True) as window:
             effects = int(window.value("effects")) - before
@@ -745,6 +754,7 @@ class Measurement:
         decision, missing = conclude({
             "a finished installation": seen(self.installed),
             "a removal without a problem": "FAIL" if problems else "PASS",
+            "a search in this removal": seen(self.stand.searched is not None),
             "no difference": "FAIL" if left else "PASS",
             "everything could be read": seen(not gaps),
             **{f"clean-up of the access probe {base}": found
@@ -754,9 +764,9 @@ class Measurement:
         self.records.append(record(
             "removal", SCENES["closed"], "nothing left",
             {"PASS": "nothing left", "FAIL": "something left", "BLOCKED": "not proven"}[decision],
-            decision, "The removal deleted what it could prove. Accounts, groups, rights, "
-            "services, tasks, firewall rules, profiles and directories before and after. Effects "
-            "count problems and differences." + self.reasons(missing), (0, count)))
+            decision, "Accounts, groups, rights, services, tasks, firewall rules, profiles and "
+            "directories before and after. Effects count problems and differences."
+            + self.reasons(missing), (0, count)))
 
     @staticmethod
     def reasons(missing):

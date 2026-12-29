@@ -101,9 +101,9 @@ columns differ only in the integrity level of the window.
 Accounts, groups, rights, services, tasks, firewall rules, profiles and the directories where software
 installs itself were the same before the installation and after the removal. The fixed volumes were
 searched for files of the accounts and for names of the stand. PASS needs all of it: a complete
-installation, a removal without a problem, no difference, no place that could not be read, and an access
-probe that was seen to clean up. [The list](windows-owner-run.md#what-removal-deletes)
-says what the removal may delete and why.
+installation, a removal without a problem, a search in this very removal, no difference, no place that
+could not be read, and an access probe that was seen to clean up.
+[The list](windows-owner-run.md#what-removal-deletes) says what the removal may delete and why.
 
 - **The search for names is complete, the search for owners is not.** Names are compared everywhere. The
   owner is read only from objects that changed since the day before the installation. A program that sets
@@ -125,7 +125,8 @@ says what the removal may delete and why.
 - **One agent from another.** Two programs in the same sign-in of the agent look the same to the service. A
   product that binds a channel to one attempt has to add that itself.
 - **Lock, sleep and user switching** reach the window as notifications. CI calls the handler
-  directly. That Windows sends them has to be seen on a personal computer.
+  directly. That Windows sends them has to be seen on a personal computer. There the lock counts only
+  as the first thing that happens to the request on display. After sleep the request has ended already.
 - **The registry of the owner.** The raised window runs under the account of the owner, so other
   programs of the owner can change settings that it reads. Whether they get code into it that way
   was not tried.
