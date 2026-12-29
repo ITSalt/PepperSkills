@@ -52,16 +52,18 @@ Any program with enough rights can write into this profile, also while Windows m
 the administrators or the system therefore proves nothing. Removal deletes only:
 
 - what belongs to the account of the service itself, which the stand made,
-- what Windows copied from the default profile, usually `C:\Users\Default`: the same path is there,
+- what Windows copied from the default profile, the directory `Default` next to yours: the same path is there,
   with the same content, the same kind and, for a link, the matching target,
 - the registry of the account, `NTUSER.DAT` and `AppData\Local\Microsoft\Windows\UsrClass.dat`, if
   Windows had loaded it from exactly there, and its logs: `.LOG1`, `.LOG2`, and the three files whose
-  number stands in the head of the registry file.
+  number stands in the head of the registry file,
+- two things that Windows makes in every new profile: the directory `AppData\LocalLow`, and `ntuser.ini`
+  with a content that is always the same.
 
 The stand looks for these proofs right after the first start of the service and notes the file number, for a
 file also the content. Both have to be the same at the removal. **Everything else in the profile stays and is
 named, and so are the directories above it.** That includes files of Windows that it changed or
-added later. So this step can need you, see [After an interrupted run](#after-an-interrupted-run).
+added later. The list is from Windows Server, and Windows 11 may make more. So this step can need you, see [After an interrupted run](#after-an-interrupted-run).
 
 ### The search
 

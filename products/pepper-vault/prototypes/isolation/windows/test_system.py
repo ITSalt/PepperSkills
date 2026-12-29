@@ -93,6 +93,7 @@ class RealFiles(unittest.TestCase):
         link = self.root / "work" / "link"
         _winapi.CreateJunction(str(self.outside), str(link))
         self.assertEqual(self.host.look(str(link)).kind, "link")
+        self.assertEqual(self.host.target(str(link)).casefold(), str(self.outside).casefold())
         problems = self.remove()
         self.assertTrue(any(str(link) in text for text in problems), problems)
         self.assertEqual((self.outside / "papers.txt").read_text(), "papers")
@@ -253,6 +254,22 @@ class RealFiles(unittest.TestCase):
         windows.credential_write(name, value)
         self.addCleanup(windows.credential_delete, name)
         self.assertEqual(left(), "left: the registry key, the credential")
+
+    def test_the_registry_file_of_an_account(self):
+        from access import windows
+        own = self.host.registry_file(windows.own_sid())
+        self.assertEqual(os.path.basename(own).casefold(), "ntuser.dat")
+        self.assertTrue(self.host.in_use(own))
+        self.assertFalse(self.host.in_use(str(self.outside / "papers.txt")))
+        self.assertIsNone(self.host.registry_file("S-1-5-21-1-2-3-4321"))
+
+    def test_the_logs_are_named_in_the_registry_file(self):
+        place = self.host.default_profile
+        with self.host.take(os.path.join(place, "NTUSER.DAT")) as file:
+            names = stand.log_names("NTUSER.DAT", file.read())
+        self.assertEqual(len(names), 3)
+        self.assertLessEqual({name.casefold() for name in names},
+                             {name.casefold() for name in os.listdir(place)})
 
     def test_a_sign_in_is_known_while_it_lasts(self):
         own = windows_session(self.system)

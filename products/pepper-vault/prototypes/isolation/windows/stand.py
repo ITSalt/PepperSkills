@@ -57,6 +57,10 @@ LOG = re.compile(r"\{[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\}"
                  r"\.TM(\.blf|Container0{19}[12]\.regtrans-ms)", re.IGNORECASE)
 PICTURE = b"synthetic"  # What the stand puts there instead of the picture of an account.
 PROBE = "PepperVaultStand-"  # How the access probe names what it puts outside its directory.
+# What Windows makes in every new profile without a copy in the default profile, apart from the
+# registry: an empty directory, and a file that always has this content.
+LOW, INI = r"appdata\locallow", "ntuser.ini"
+INI_CONTENT = b"\xff\xfe" + "\r\n     \r\n".encode("utf-16-le")
 UNCONFIRMED = ("The journal announced it, but does not show that the stand made it. It may be from "
                "somebody else, so it stays")
 
@@ -116,6 +120,14 @@ def service_sid(name):
     data = hashlib.sha1(name.upper().encode("utf-16-le")).digest()
     return "S-1-5-80-" + "-".join(str(int.from_bytes(data[index:index + 4], "little"))
                                   for index in range(0, 20, 4))
+
+
+def log_names(hive, data):
+    """The transaction logs that belong to this registry file, by the number in its head."""
+    if data[:4] != b"regf" or data[164:168] != b"rmtm" or not any(data[112:128]):
+        return []
+    start = f"{hive}{{{uuid.UUID(bytes_le=data[148:164])}}}.TM"
+    return [f"{start}.blf", *(f"{start}Container{part:020}.regtrans-ms" for part in (1, 2))]
 
 
 class Journal:
@@ -474,46 +486,32 @@ class Stand:
                 objects[inner.casefold()] = [info.number, proof]
             elif info.owner != sid:
                 self.unknown.append(f"{place}, {info.kind} of {info.owner}")
-                self.examine(sid, place, inner)
             waiting += [ntpath.join(inner, name) for name in names]
         self.note("profiles", sid, objects=objects, registered=True)
-
-    def examine(self, sid, place, inner):  # Only until the list of these files is complete.
-        def attempt(action):
-            try:
-                return action()
-            except Exception as error:
-                return repr(error)
-        twin = ntpath.join(self.host.default_profile, inner)
-
-        def content(path):
-            with self.host.take(path) as file:
-                data = file.read()
-            return f"{len(data)} bytes {digest(data)} {data[:64].hex()}"
-        for what, action in (
-                ("twin", lambda: self.host.look(twin)), ("in use", lambda: self.host.in_use(place)),
-                ("target", lambda: self.host.target(place)), ("content", lambda: content(place)),
-                ("content of the twin", lambda: content(twin)),
-                *((f"registry{end}", lambda end=end: self.host.registry_file(sid + end))
-                  for end in HIVES.values())):
-            print(f"{place}: {what}: {attempt(action)}")
 
     def origin(self, sid, path, inner, info):
         """What shows that Windows made this object for the new profile, or None.
 
-        Windows copies the default profile, so the same object is there. Only the registry of the
-        account differs. Windows says which files that is, and nobody else can open them now.
+        Windows copies the default profile, so the same object is there. Two more it always makes
+        itself. The registry of the account differs from any copy, but Windows says which files
+        that is, and nobody can read them now.
         """
         place = ntpath.join(path, inner)
         for hive, suffix in HIVES.items():
             rest = inner[len(hive):]
             if inner.casefold().startswith(hive.casefold()) and info.kind == "file" and (
                     self.host.registry_file(sid + suffix) or "").casefold() == ntpath.join(
-                        path, hive).casefold() and self.host.in_use(place):
-                if rest.upper() in ("", ".LOG1", ".LOG2"):
+                        path, hive).casefold():
+                if rest.upper() in ("", ".LOG1", ".LOG2") and self.host.in_use(place):
                     return "registry"
                 if LOG.fullmatch(rest):
                     return "log"  # Its name still has to fit, see `registry_logs`.
+        if inner.casefold() == LOW and info.kind == "directory":
+            return "directory"
+        if inner.casefold() == INI and info.kind == "file":
+            with self.host.take(place) as file:
+                return digest(INI_CONTENT) if file.info.number == info.number and (
+                    file.read() == INI_CONTENT) else None
         twin = ntpath.join(self.host.default_profile, inner)
         if self.host.look(twin).kind != info.kind:
             return None
@@ -544,14 +542,9 @@ class Stand:
                 continue
             with contextlib.suppress(FileNotFoundError), self.host.take(
                     ntpath.join(known["path"], hive)) as file:
-                head = file.read()[:168]
-                print(f"Head of {hive}: {head[112:].hex()}")
-                if file.info.number == number and head[:4] == b"regf" and (
-                        head[164:] == b"rmtm" and any(head[112:128])):
-                    start = f"{hive}{{{uuid.UUID(bytes_le=head[128:144])}}}.TM"
-                    names += [f"{start}.blf".casefold(), *(
-                        f"{start}Container{part:020}.regtrans-ms".casefold() for part in (1, 2))]
-        self.note("profiles", sid, logs=names)
+                if file.info.number == number:
+                    names += log_names(hive, file.read())
+        self.note("profiles", sid, logs=[name.casefold() for name in names])
 
     def from_windows(self, sid, path, file):
         """Whether this open object of a profile is one that Windows made, and still the same."""

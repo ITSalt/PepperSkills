@@ -334,7 +334,8 @@ class FakeHost:
                     DEFAULT.encode(), path.encode()))
             for hive in stand.HIVES:
                 number = uuid.uuid4()
-                head = b"regf".ljust(112, b"\0") + 2 * number.bytes_le + bytes(20) + b"rmtm"
+                head = b"regf".ljust(112, b"\0") + 2 * uuid.uuid4().bytes_le + bytes(4)
+                head += number.bytes_le + b"rmtm"
                 self.put(rf"{path}\{hive}", owner=SYSTEM, data=head + b"the registry")
                 for end in (".LOG1", ".LOG2", *(f"{{{number}}}.TM{rest}" for rest in (
                         ".blf", "Container00000000000000000001.regtrans-ms",
@@ -344,6 +345,8 @@ class FakeHost:
             if picture not in [handle.path for handle in self.handles]:  # Else Windows goes on.
                 self.objects.pop(picture, None)
                 self.put(picture, owner=ADMINISTRATORS, data=b"drawn by Windows")
+            self.put(rf"{path}\AppData\LocalLow", "directory", SYSTEM)
+            self.put(rf"{path}\ntuser.ini", owner=ADMINISTRATORS, data=stand.INI_CONTENT)
             self.put(rf"{path}\AppData\Local\own.txt", owner=sid)
 
     def target(self, path):
@@ -356,8 +359,9 @@ class FakeHost:
         return ntpath.join(self.registered[sid], [*stand.HIVES][bool(classes)])
 
     def in_use(self, path):
-        return any(self.get(path)[0].startswith(self.registry_file(sid + suffix) or "?")
-                   for sid in self.hives for suffix in stand.HIVES.values())
+        return self.get(path)[0].removesuffix(".LOG1").removesuffix(".LOG2") in [
+            self.registry_file(sid + suffix) for sid in self.hives
+            for suffix in stand.HIVES.values()]
 
     def profile(self, sid):
         return self.registered.get(sid)
@@ -1159,10 +1163,10 @@ class Profiles(Case):
             def change(place):
                 self.host.objects[rf"{place}\{inner}"].data = b"papers"
             return change
-        for inner in (r"Desktop\Tool.lnk", "Local Settings"):
+        for inner in (r"Desktop\Tool.lnk", "Local Settings", "ntuser.ini"):
             for early in (True, False):
                 for change in (self.replace(inner), rewrite(inner),
-                               self.replace(inner, "link", rb"C:\Users\somebody")):
+                               self.replace(inner, "link", rf"{USERS}\somebody".encode())):
                     with self.subTest(inner=inner, early=early):
                         _, place = self.with_change(change, early)
                         self.kept(rf"{place}\{inner}", place)
@@ -1174,6 +1178,12 @@ class Profiles(Case):
                 with self.subTest(hive=hive, end=end):
                     _, place = self.with_change(self.replace(hive + end), False)
                     self.kept(rf"{place}\{hive}{end}", place)
+        for early in (True, False):
+            _, place = self.with_change(self.replace(r"AppData\LocalLow"), early)
+            self.kept(rf"{place}\AppData\LocalLow", place)
+            _, place = self.with_change(lambda place: self.host.put(
+                rf"{place}\AppData\LocalLow\papers.txt", owner=SYSTEM), early)
+            self.kept(rf"{place}\AppData\LocalLow\papers.txt", place)
 
     def test_a_log_has_to_be_named_in_the_registry_file(self):
         for hive in stand.HIVES:
