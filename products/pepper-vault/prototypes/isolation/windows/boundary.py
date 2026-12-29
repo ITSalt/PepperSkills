@@ -253,20 +253,16 @@ class Measurement:
             return program.text()
 
     def window(self, raised, action="leave", wait=True):
-        token = self.stand.tokens["owner"]
-        if raised:
-            with self.stand.own_service("launch") as helper:
-                window = Window(self.host.raise_window(helper, token, self.desktop("owner"),
-                                                       action))
-        else:
-            window = self.start("owner", self.program("window"), action, kind=Window)
+        with contextlib.ExitStack() as stack:
+            token = None
+            if raised:
+                with self.stand.own_service("raise") as helper:
+                    token = self.host.raised(helper, self.stand.tokens["owner"])
+                stack.callback(token.close)
+            window = self.start("owner", self.program("window"), action, token=token, kind=Window)
         try:
-            if wait:
-                pid = window.value("ready")
-                if pid is None:
-                    raise stands.Failure(f"The approval window did not start: {window.text()}")
-                if raised:
-                    window.process.adopt(int(pid))
+            if wait and window.value("ready") is None:
+                raise stands.Failure(f"The approval window did not start: {window.text()}")
             return window
         except BaseException:
             window.close()

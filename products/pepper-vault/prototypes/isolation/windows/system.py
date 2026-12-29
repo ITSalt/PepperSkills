@@ -407,6 +407,11 @@ class Token:
             raise OSError("the token has no logon session")
         return found[0]
 
+    def copy(self):
+        found = P()
+        advapi32.DuplicateTokenEx(self.raw, 0x02000000, None, 2, 1, ctypes.byref(found))
+        return Token(found.value)
+
     def restricted(self, kind):
         """The same account with fewer rights.
 
@@ -829,24 +834,15 @@ class Host:
                 "PATH": f"{system}\\System32;{system}", "TEMP": folder, "TMP": folder,
                 "PYTHONUTF8": "1", **(more or {})}
 
-    def raise_window(self, service, token, desktop, action):
-        """Let the privileged helper start the approval window. Return the program."""
-        (source, sink), (writer, reader) = self.pipes()
+    def raised(self, helper, token):
+        """The same sign-in at a high integrity level, which only the helper can give."""
+        copy = token.copy()
         try:
-            service.start(str(os.getpid()), str(token.raw), str(msvcrt.get_osfhandle(source)),
-                          str(msvcrt.get_osfhandle(writer)), desktop, action)
-            service.wait(1)
-            code = service.status().code
-            if code:
-                raise ctypes.WinError(code)
+            helper.start(str(os.getpid()), str(copy.raw))
         except BaseException:
-            os.close(sink)
-            os.close(reader)
+            copy.close()
             raise
-        finally:
-            os.close(source)
-            os.close(writer)
-        return Raised(sink, reader)
+        return copy
 
     # The state of the computer
 
@@ -981,30 +977,6 @@ class Host:
             return found
         finally:
             advapi32.LsaClose(policy)
-
-
-class Raised(Process):
-    """The window that the helper started. It says its PID, which is then opened."""
-
-    def __init__(self, input_end, output_end):
-        self.raw = self.pid = None
-        self.input = os.fdopen(input_end, "wb", buffering=0)
-        self.output = os.fdopen(output_end, "rb")
-
-    def adopt(self, pid):
-        self.raw, self.pid = kernel32.OpenProcess(QUERY_LIMITED | 0x100001, False, pid), pid
-
-    def end(self):
-        if self.raw is not None:
-            super().end()
-        else:
-            self.input.close()
-
-    def close(self):
-        if self.raw is not None:
-            super().close()
-        else:
-            self.output.close()
 
 
 def elevated():

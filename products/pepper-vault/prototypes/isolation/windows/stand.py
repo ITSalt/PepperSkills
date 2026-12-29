@@ -36,7 +36,7 @@ from typing import NamedTuple
 
 JOURNAL = 1  # The format. Another number for every change, removal must never guess a key.
 NAME = "journal.txt"
-PROGRAMS = ("service", "launch", "window", "client", "probe", "search")
+PROGRAMS = ("service", "raise", "window", "client", "probe", "search")
 ADMINISTRATORS, SYSTEM = "S-1-5-32-544", "S-1-5-18"
 FULL = "(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 CHANGE = "0x1301bf"  # Read, write, delete, but not the access list.
@@ -248,7 +248,7 @@ class Stand:
             self.file(name, b"synthetic " + secrets.token_hex(16).encode())
         # The search has to find this one, or its silence means nothing.
         self.file(f"witness-{self.mark}.bin", b"synthetic", f"O:{self.sid('agent')}D:P{FULL}")
-        for key, account in (("launch", None), ("service", f"NT SERVICE\\{self.name('service')}")):
+        for key, account in (("raise", None), ("service", f"NT SERVICE\\{self.name('service')}")):
             self.service(key, account)
         self.configure("closed")
         self.start_service()
@@ -483,7 +483,7 @@ class Stand:
             except Exception as error:
                 problems.append(f"{what}: {error}" if isinstance(error, Failure)
                                 else f"{what}: {type(error).__name__} {error}")
-        for key in ("service", "launch"):
+        for key in ("service", "raise"):
             attempt(f"service {self.name(key)}", self.remove_service, key)
         attempt("programs of the stand accounts", self.end_processes)
         for key in [*self.tokens]:  # Closing them unloads the registry of the owner account.
