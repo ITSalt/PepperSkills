@@ -59,7 +59,8 @@ case $1 in
         hdiutil detach -quiet "$root/app/volume"
         cli=$root/app/KeePassXC.app/Contents/MacOS/keepassxc-cli ;;
     windows)
-        unzip -q "$file"
+        # The shell of the runner has no unzip.
+        "${PYTHON:-python3}" -I -m zipfile -e "$file" "$root/app"
         cli=$(cygpath -m "$root/app/KeePassXC-$version-x64/keepassxc-cli.exe") ;;
 esac
 found=$("$cli" --version | tr -d '\r')
