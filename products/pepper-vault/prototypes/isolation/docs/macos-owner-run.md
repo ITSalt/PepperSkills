@@ -38,10 +38,13 @@ doubt, the object stays, `remove` prints its full path and ends with code 1.
 | Data of an interrupted measurement | None is needed, `remove` only names it |
 | Anything else in these places | None, it stays |
 
-**`remove` also changes rights, and only of directories that passed this check.** While it empties
-a directory of the stand, it sets the mode to 0700 and the owner to root, so that nobody can put
-anything in meanwhile. The same holds for a directory that a stand account made inside its own
-one. If something has to stay in there, the directory gets its former mode and owner back.
+**`remove` also changes rights, and only of directories that passed this check.**
+
+| Directory | While `remove` empties it | If something has to stay in it |
+| --- | --- | --- |
+| A directory of the stand | Mode 0700 and owner root, so that nobody can put anything in or change a name meanwhile | It gets its former mode and its former owner back |
+| A directory that a stand account made inside its own one | Mode 0700. Its owner stays | It gets its former mode back |
+| Any other directory, also one under a name of the stand | Nothing | Nothing was changed |
 
 The accounts and the journal go last, and only if nothing else is left. So `remove` can be
 repeated until it has nothing more to say.
