@@ -204,6 +204,10 @@ pub fn exchange(target: &Path, stage: &Path, displaced: &Path) -> io::Result<()>
     call("exchange", target, || swap(target, stage, displaced))
 }
 
+/// Between two questions about a file that a program has open. The tests have
+/// such programs in thousands of cases, and wait less for each.
+const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 5 });
+
 /// Ask before reading a file that is to be removed, and hold the answer until
 /// it is gone. A program that is just closing it gets a moment.
 pub fn claim(path: &Path) -> Claim {
@@ -213,7 +217,7 @@ pub fn claim(path: &Path) -> Claim {
             if claim.writers != Writers::Somebody {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(PAUSE);
             claim = hold(path)?;
         }
         Ok(claim)
@@ -571,7 +575,7 @@ mod system {
         use super::*;
         use std::ffi::{OsStr, c_char, c_int, c_void};
         use std::os::fd::AsRawFd;
-        use std::os::macos::fs::MetadataExt;
+        use std::os::macos::fs::MetadataExt as _;
         use std::os::unix::ffi::OsStrExt;
 
         // sys/resource.h and sys/stat.h. See Apple TN3150.

@@ -351,7 +351,7 @@ fn a_dropped_file_is_the_one_that_the_owner_named() {
 }
 
 /// Our temporary files next to the database, drafts among them.
-fn temporary(file: &Path) -> Vec<PathBuf> {
+pub fn temporary(file: &Path) -> Vec<PathBuf> {
     let shared = fs::read_dir(file.parent().unwrap()).unwrap();
     let mut found: Vec<_> = shared.map(|entry| entry.unwrap().path()).collect();
     found.retain(|path| {

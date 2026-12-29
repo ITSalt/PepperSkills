@@ -325,19 +325,27 @@ pub fn relative(mode: &str, twin: &Scratch) {
 /// displaced file cannot be found: for a moment, or for good.
 #[test]
 fn a_missing_displaced_file_is_no_success() {
-    for (mode, gone) in [
-        ("save", false),
-        ("save", true),
-        ("undo theirs", false),
-        ("undo theirs", true),
+    // Unseen at the first look, gone from then on, or gone before it.
+    for (mode, first_look, gone) in [
+        ("save", "inspect", false),
+        ("save", "inspect", true),
+        ("save", "flush-entry", true),
+        ("undo theirs", "inspect", false),
+        ("undo theirs", "inspect", true),
+        ("undo theirs", "flush-entry", true),
     ] {
-        let at = format!("{mode}, gone: {gone}");
+        let at = format!("{mode}, from {first_look} on, gone: {gone}");
         let scratch = prepared(mode);
         let before = scratch.accepted();
         let (file, mut state) = (scratch.file(), 0);
         let hook = move |request: &Request| {
             let name = request.path.file_name().unwrap_or_default();
             let slot = name.to_string_lossy().starts_with(".pv-");
+            if state == 1 && first_look == "flush-entry" && request.name == first_look {
+                state = 2;
+                let slot = races::temporary(&file).remove(0);
+                fs::rename(slot, file.with_file_name("elsewhere")).unwrap();
+            }
             if request.name == "exchange" {
                 replace_by_rename(&file, &later());
                 state = 1;
@@ -431,4 +439,67 @@ fn a_decision_closes_only_what_the_owner_has_seen() {
         );
         scratch.assert_ready("compared again");
     }
+}
+
+/// A program still has the file open that an earlier save displaced, and its
+/// first version there is a recorded conflict. It writes again at each request
+/// of the decision about that conflict.
+#[test]
+fn a_conflict_that_grows_during_the_decision_stays_open() {
+    use std::io::Seek;
+    let write = |file: &mut fs::File, bytes: &[u8]| {
+        file.rewind().unwrap();
+        file.set_len(0).unwrap();
+        file.write_all(bytes).unwrap();
+    };
+    let prepare = || {
+        let scratch = Scratch::adopted();
+        let file = scratch.file();
+        let mut old = fs::File::options().write(true).open(file).unwrap();
+        scratch.save("two").unwrap();
+        write(&mut old, &foreign());
+        assert!(matches!(&scratch.blocks()[..], [Block::Conflict(_)]));
+        (scratch, old)
+    };
+    let decide = |scratch: &Scratch, hook: Box<dyn FnMut(&Request) -> Reply>| {
+        let decision = Decision {
+            conflicts: scratch.conflicts(),
+            ..put(&foreign(), holding(&second()))
+        };
+        let mut vault = scratch.open();
+        hooked(hook, || vault.decide(&key(), &decision)).map(|opened| opened.accepted)
+    };
+    let (scratch, old) = prepare();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let note = move |request: &Request| {
+        sender.send(request.clone()).unwrap();
+        Reply::Go
+    };
+    decide(&scratch, Box::new(note)).unwrap();
+    drop(old);
+    let requests: Vec<_> = receiver.try_iter().collect();
+    in_lanes(requests.len(), |index| {
+        if requests[index].only_asks() {
+            return;
+        }
+        let (scratch, mut old) = prepare();
+        let mut count = 0;
+        let hook = move |_: &Request| {
+            if count == index {
+                write(&mut old, &later());
+            }
+            count += 1;
+            Reply::Go
+        };
+        let result = decide(&scratch, Box::new(hook));
+        let at = format!("at {index} {}: {result:?}", requests[index]);
+        let blocks = scratch.blocks();
+        let names = |block: &Block| match block {
+            Block::Conflict(found) => found.theirs.contains(&id(&later())),
+            _ => false,
+        };
+        assert!(blocks.iter().any(names), "{at}: {blocks:?}");
+        assert!(scratch.has(&later()), "{at}");
+        scratch.settle(&at);
+    });
 }
