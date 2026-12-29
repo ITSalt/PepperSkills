@@ -6,8 +6,14 @@ Run it after a release build, from any directory. ci/keepassxc prints the path
 of the program. Names of jobs or references as arguments select some of them.
 Everything here is invented data. client-report.txt describes
 the trial, client.py the rules. Any difference that no rule names fails.
+
+What a step must give is computed before the step, from the state before it and
+the edit that was asked for. The file afterwards is only ever the other side of
+the comparison.
 """
 from concurrent.futures import ProcessPoolExecutor
+from copy import deepcopy
+from datetime import datetime
 from functools import lru_cache
 import gzip
 from hashlib import sha256
@@ -33,7 +39,7 @@ import container
 import corpus
 import dom_reader
 import generate
-from policy import comparison_snapshot
+from policy import comparison_snapshot, kdbx_time
 import reader
 from snapshot import compare
 
@@ -52,6 +58,11 @@ LOST |= {"keepassxc": set(), "rich": COMMON | {"unknown-element"},
          "file": COMMON | {"history-limit"}, "inflated": COMMON | {"history-limit"}}
 
 
+# Every edit of the exchange, and the step that must stop when it does nothing.
+STEPS = ("our URL", "our attachment", "first edit", "our Notes", "second edit", "their attachment")
+MERGE_STEPS = ("add", "merge", "our Password")
+
+
 def check(condition, message):
     if not condition:
         raise AssertionError(message)
@@ -60,6 +71,16 @@ def check(condition, message):
 def same(expected, actual, what):
     found = compare(expected, actual, allowed=[])
     check(not found, f"{what}: " + "; ".join(f"{d['change']} {d['path']}" for d in found[:20]))
+
+
+def field(name, value, protected=False):
+    return {f"String[{name}]": {"Key": {"text": name},
+                                "Value": {"text": value} | ({"@Protected": "True"} if protected else {})}}
+
+
+def attachment(name, content):
+    return {f"Binary[{name}]": {"Key": {"text": name},
+                                "Value": {"content": {"flags": 1, "sha256": sha256(content).hexdigest()}}}}
 
 
 # Both readers ask for the same key of the same file, and it costs the most.
@@ -75,9 +96,14 @@ def read(data, password, keyfile=None):
 
 
 class Bench:
-    """One database in a directory of its own, the command and the client."""
+    """One database in a directory of its own, the command and the client.
 
-    def __init__(self, root, name, data, password, keyfile=None):
+    known is the state that the last step had to give. skip is the number of an
+    edit that reports success and does nothing.
+    """
+
+    def __init__(self, root, name, data, password, keyfile=None, skip=None):
+        self.skip, self.edits = skip, 0
         self.root, self.password, self.keyfile = root / name, password, keyfile
         (self.root / "work").mkdir(parents=True)
         self.file = self.root / "work" / f"{name}.kdbx"
@@ -88,12 +114,19 @@ class Bench:
             self.key.write_bytes(keyfile)
         if data:
             self.file.write_bytes(data)
+            self.known = comparison_snapshot(self.snapshot())
+
+    def skipped(self):
+        self.edits += 1
+        return self.edits - 1 == self.skip
 
     def snapshot(self):
         return read(self.file.read_bytes(), self.password, self.keyfile)
 
     def client(self, command, *arguments, key=True, password=None, rest=b"", quiet=True):
         """keepassxc-cli. The password travels on standard input."""
+        if command in ("add", "edit", "attachment-import", "merge") and self.skipped():
+            return subprocess.CompletedProcess(command, 0, b"", b"")
         options = ["-k", str(self.key)] if self.keyfile and key else []
         environment = {k: v for k, v in os.environ.items() if k not in ("LANG", "LC_ALL")}
         environment |= {"HOME": str(self.root), "QT_QPA_PLATFORM": "offscreen"}
@@ -115,6 +148,8 @@ class Bench:
         return client.exported(xml)
 
     def chain(self, command, *arguments, password=None, rest=b"", key=True):
+        if command in ("set", "attach") and self.skipped():
+            return 0, [], []
         options = ["--key-file", str(self.key)] if self.keyfile and key else []
         result = subprocess.run(
             [str(BUILD / f"pepper-vault-chain{EXE}"), command, "--state", str(self.root / "state"),
@@ -134,31 +169,51 @@ class Bench:
         check(code == 1 and reason in errors, f"{command}: {reason} expected, not {errors}")
         check(self.file.read_bytes() == before, f"{command} wrote")
 
-    def set(self, field, value):
-        return self.ours("set", "--entry", ENTRY, "--field", field, rest=value.encode())
+    def before(self):
+        """The state that the next step starts from. Nothing else touched the file."""
+        same(self.known, comparison_snapshot(self.snapshot()), "changed between two steps")
+        return self.known
 
-    def client_reads_ours(self, what):
-        """KeePassXC and our readers find the same in the file, up to the rules."""
-        expected, _ = client.rewritten(self.snapshot())
+    def saves(self, what, expected, action):
+        """Run a step that writes, and compare the file with what was expected before."""
+        begin = time() - 5
+        action()
+        actual, end = comparison_snapshot(self.snapshot()), time() + 5
+        settled = client.settle(expected, actual, begin, end)
+        same(settled, actual, what)
+        self.known, self.last = settled, (expected, actual, begin, end)
+
+    def sets(self, what, field_name, value, uuid=ENTRY, protected=False):
+        expected = client.ours(self.before(), uuid, field(field_name, value, protected))
+        self.saves(what, expected, lambda: self.ours(
+            # Without the flag the command also takes the protection away.
+            "set", "--entry", uuid, "--field", field_name, *["--protect"][:protected], rest=value.encode()))
+
+    def attaches(self, what, name):
+        expected = client.ours(self.before(), ENTRY, attachment(name, BLOB))
+        self.saves(what, expected, lambda: self.ours(
+            "attach", "--entry", ENTRY, "--name", name, "--from", self.blob))
+
+    def client_reads(self, what):
+        """KeePassXC finds in the file what the last step had to give, up to the rules."""
+        expected, _ = client.rewritten(self.before())
         begin = time() - 5
         actual = self.seen()
         expected, actual = map(client.without_content, (expected, actual))
         same(client.settle(expected, actual, begin, time() + 5), actual, what)
+        self.before()
 
     def client_edits(self, what, command, arguments, changes, oversized=0):
         """Let KeePassXC edit. Return the names of the rules that explain the rest."""
-        expected, used = client.rewritten(self.snapshot())
-        expected, more = client.edited(expected, ENTRY, changes, oversized)
-        begin = time() - 5
-        self.does(command, *arguments)
-        actual = comparison_snapshot(self.snapshot())
-        same(client.settle(client.saved(expected), actual, begin, time() + 5), actual, what)
-        return used | more
+        expected, used = client.rewritten(self.before())
+        expected, cut = client.edited(expected, ENTRY, changes, oversized)
+        expected, own = client.saved(expected)
+        self.saves(what, expected, lambda: self.does(command, *arguments))
+        return used | cut | own
 
     def sets_user(self, what, name, oversized=0):
         return self.client_edits(what, "edit", ("-u", name, self.file, "marker-title"),
-                                 {"String[UserName]": {"Key": {"text": "UserName"}, "Value": {"text": name}}},
-                                 oversized)
+                                 field("UserName", name), oversized)
 
     def accept(self):
         """The way of the owner after a foreign edit: blocked, compared, accepted."""
@@ -170,6 +225,7 @@ class Bench:
         check(f"second {now}" in lines, "compared another version")
         self.ours("reconcile", "--accept", now)
         check(self.ours("status")[0] == "state ready", "not ready")
+        self.before()
         return [line for line in lines if line.startswith("difference ")]
 
 
@@ -185,13 +241,13 @@ def verdict(data, password, keyfile=None):
         guard.close()
 
 
-def exchange(root, case):
+def exchange(root, case, skip=None):
     """There and back twice for one reference."""
     data, password, keyfile = corpus.fixture(case)
     if (HERE / "references" / f"{case}.kdbx").exists():
         data = (HERE / "references" / f"{case}.kdbx").read_bytes()
-    bench = Bench(root, case, data, password, keyfile)
-    bench.client_reads_ours("reads the reference")
+    bench = Bench(root, case if skip is None else f"skip-{skip}", data, password, keyfile, skip)
+    bench.client_reads("reads the reference")
     bench.ours("init")
     reason = READ_ONLY.get(case)
     listing = bench.ours("show")
@@ -202,14 +258,15 @@ def exchange(root, case):
     if reason:
         bench.refused(f"refused {reason}", "set", "--entry", ENTRY, "--field", "URL", rest=VALUE.encode())
     else:
-        bench.set("URL", VALUE)
-        bench.ours("attach", "--entry", ENTRY, "--name", "marker-ours.bin", "--from", bench.blob)
-        bench.client_reads_ours("reads our save")
+        bench.sets(STEPS[0], "URL", VALUE)
+        bench.client_reads("reads our URL")
+        bench.attaches(STEPS[1], "marker-ours.bin")
+        bench.client_reads("reads our attachment")
         exported = bench.root / "exported.bin"
         bench.does("attachment-export", bench.file, "marker-title", "marker-ours.bin", exported)
         check(exported.read_bytes() == BLOB, "attachment")
     # The reference file and inflated carry their padding in the oldest state.
-    lost = bench.sets_user("first edit", "marker-xc-first", int(case in ("file", "inflated"))) & client.LOSSES
+    lost = bench.sets_user(STEPS[2], "marker-xc-first", int(case in ("file", "inflated"))) & client.LOSSES
     check(lost == LOST[case], f"losses: {sorted(lost)}")
 
     # Theirs, then ours. The owner sees the loss before accepting it.
@@ -220,25 +277,37 @@ def exchange(root, case):
     after = [line for line in bench.ours("show") if line.startswith("read-only")]
     after = after[0] if after else "writable"
     if after == "writable":
-        bench.set("Notes", VALUE)
-        bench.client_reads_ours("reads our edit of its file")
+        bench.sets(STEPS[3], "Notes", VALUE)
+        bench.client_reads("reads our edit of its file")
 
     first = f"read-only {reason}" if reason else "writable"
     line = f"{case:13}{first:27}{after:22}{' '.join(sorted(lost)) or 'none'}"
+    # A refused edit of ours is one too.
+    count = (2 if reason else 3) + 3 * (after == "writable")
     if after != "writable":
+        check(bench.edits == count, f"{bench.edits} edits of {count}")
         return line
 
     # A file that KeePassXC has saved once loses nothing more.
-    again = bench.sets_user("second edit", "marker-xc-second")
-    again |= bench.client_edits(
-        "their attachment", "attachment-import", (bench.file, "marker-title", "marker-xc.bin", bench.blob),
-        {"Binary[marker-xc.bin]": {"Key": {"text": "marker-xc.bin"},
-                                   "Value": {"content": {"flags": 1, "sha256": sha256(BLOB).hexdigest()}}}})
+    again = bench.sets_user(STEPS[4], "marker-xc-second")
+    again |= bench.client_edits(STEPS[5], "attachment-import", (bench.file, "marker-title", "marker-xc.bin", bench.blob),
+                                attachment("marker-xc.bin", BLOB))
     check(not again & client.LOSSES, f"second pass: {sorted(again & client.LOSSES)}")
     if case == "v41":
         bench.accept()
         bench.ours("verify")
+    check(bench.edits == count <= len(STEPS), f"{bench.edits} edits of {count}")
     return line
+
+
+def skipped(root, function, steps, index):
+    """An edit that reports success and does nothing must stop the trial there."""
+    try:
+        globals()[function](root, *(["v41"] if function == "exchange" else []), index)
+    except AssertionError as error:
+        check(str(error).startswith(steps[index] + ": "), f"{steps[index]} was left out, and this stopped: {error}")
+        return f"{steps[index]:20}left out, found at this step"
+    raise AssertionError(f"{steps[index]} was left out, and nothing stopped")
 
 
 def wrong_keys(root):
@@ -283,19 +352,46 @@ def defaults(root):
         head = bench.file.read_bytes()[8:12]
         lines.append(f"{name}: KDBX {head[2]}.{head[0]}, refused {reason}")
 
-    # The way in: merge into a file of our profile that KeePassXC has saved.
-    target = Bench(root, "merge", *corpus.fixture("keepassxc")[:2])
+    return "\n".join(lines)
+
+
+def merge(root, skip=None):
+    """The way in for a database that KeePassXC made: merge it into one of our profile."""
+    password = b"synthetic-marker-default"
+    target = Bench(root, f"merge-{skip}", *corpus.fixture("keepassxc")[:2], skip=skip)
     target.ours("init")
-    target.does("merge", target.file, root / "db-create/work/db-create.kdbx", rest=password + b"\n")
-    found = target.accept()
+    source = Bench(root, f"source-{skip}", None, password, skip=skip)
+    source.does("db-create", "-p", source.file, rest=password + b"\n")
+    begin = time() - 5
+    source.does("add", "-u", "marker-user", "-p", source.file, "marker-new", rest=b"marker-password\n")
+    # Our readers do not read KDBX 3.1, so the new entry comes from an export.
+    group, = client.children(source.seen()["KeePassFile"]["Root"], "Group")
+    found = client.children(group, "Entry")
+    check(len(found) == 1, f"{MERGE_STEPS[0]}: {len(found)} entries")
+    uuid = found[0]["UUID"]["text"]
+    # KDBX 3.1 writes times as text, KDBX 4 as a number of seconds.
+    for node in found[0]["Times"].values():
+        if node["text"].endswith("Z"):
+            node["text"] = kdbx_time(int(datetime.fromisoformat(node["text"].replace("Z", "+00:00")).timestamp()))
+    wanted = {"UUID": {"text": uuid}, **deepcopy(client.ENTRY), "Times": deepcopy(client.TIMES), "History": {},
+              "field-order": sorted(client.STANDARD), **field("Title", "marker-new"),
+              **field("UserName", "marker-user"), **field("Password", "marker-password", True)}
+    wanted |= {f"String[{name}]": {"Key": {"text": name}, "Value": {}} for name in ("URL", "Notes")}
+    wanted = client.settle(wanted, found[0], begin, time() + 5)
+    same(wanted, found[0], MERGE_STEPS[0])
+
+    expected, _ = client.rewritten(target.before())
+    root_group, = client.children(expected["KeePassFile"]["Root"], "Group")
+    root_group[f"Entry[{uuid}]"] = wanted
+    target.edits = source.edits
+    target.saves(MERGE_STEPS[1], client.saved(expected)[0],
+                 lambda: target.does("merge", target.file, source.file, rest=password + b"\n"))
+    shown = target.accept()
     check(verdict(target.file.read_bytes(), target.password) == "writable", "merge")
-    new = [line.split()[1] for line in target.ours("show") if line.startswith("entry ")]
-    new = [uuid for uuid in new if target.chain("read", "--entry", uuid, "--field", "Title")[1] == ["marker-new"]]
-    check(len(new) == 1, "merged entry")
-    target.ours("set", "--entry", new[0], "--field", "Password", rest=VALUE.encode())
+    target.sets(MERGE_STEPS[2], "Password", VALUE, uuid, True)
+    target.client_reads("reads the merged entry")
     check(target.does("show", "-s", "-a", "Password", target.file, "marker-new").decode().strip() == VALUE, "merged")
-    lines.append(f"merge of db-create into keepassxc: writable, {len(found)} differences")
-    return "\n".join(lines + ["  " + line for line in found])
+    return "\n  ".join([f"merge of db-create into keepassxc: writable, {len(shown)} differences", *shown])
 
 
 def variant(change=lambda xml: xml, records=lambda items: items, header=lambda raw: raw):
@@ -316,16 +412,34 @@ def swap(old, new):
     return change
 
 
+def item(key, value):
+    return f"<Item><Key>{key}</Key><Value>{value}</Value></Item>"
+
+
+def foreign(place, *data):
+    """Put an item in front of the custom data item marker-PLACE-key."""
+    anchor = f"<Item><Key>marker-{place}-key"
+    return (swap(anchor, item(*data) + anchor),)
+
+
+def alone(*data, before=""):
+    """Give the entry in the recycle bin custom data with this one item."""
+    anchor = "<Value>marker-discarded</Value></String>"
+    return (swap(anchor, f"{anchor}{before}<CustomData>{item(*data)}</CustomData>"),)
+
+
+LAST, FOREIGN = "_LAST_MODIFIED", {"foreign-custom-data"}
 LIVE_TAGS = "<Tags>marker-alpha;marker-beta</Tags>"
 # Name: arguments of variant, rules beyond those of v41, verdict before and after.
 TRAITS = {
+    "none": ((), set(), "writable", "writable"),
     "CR in group notes": ((swap("marker-group-notes", "marker&#13;notes"),), set(), "writable", "writable"),
     "C1 character in notes": ((swap("marker-notes", "marker\u0081\u0085notes"),), {"control-characters"},
                               "writable", "writable"),
     "tags out of order": ((swap(LIVE_TAGS, "<Tags>b;a;b</Tags>"),), {"tag-list"}, "writable", "writable"),
     "quote in tags": ((swap(LIVE_TAGS, '<Tags>a;b"c</Tags>'),), set(), "writable", "read-only loss"),
     "backslash in tags": ((swap(LIVE_TAGS, "<Tags>a;b\\c</Tags>"),), set(), "writable", "read-only loss"),
-    "protected user names": ((swap("<ProtectUserName>False", "<ProtectUserName>True"),), {"protection-added"},
+    "protected user names": ((swap("<ProtectUserName>False", "<ProtectUserName>True"),), {"protection-changed"},
                              "writable", "writable"),
     "two old states allowed": ((swap("<HistoryMaxItems>23", "<HistoryMaxItems>2"),), {"history-limit"},
                                "writable", "writable"),
@@ -333,6 +447,20 @@ TRAITS = {
                                                                   for tag, value in items]),
                                  {"attachment-flag"}, "writable", "writable"),
     "attachment without name": ((swap("marker-current.bin", ""),), {"unnamed-attachment"}, "writable", "writable"),
+    "unknown element": ((swap("<QualityCheck>False", "<FutureEntry>marker</FutureEntry><QualityCheck>False"),),
+                        {"unknown-element"}, "read-only xml-extension", "writable"),
+    "own time in entry data": (foreign("entry", LAST, "Tue Dec 1 09:02:26 2026 GMT"), set(), "writable", "writable"),
+    "own time, nothing else": (alone(LAST, "Tue Dec 1 09:02:26 2026 GMT"), set(), "writable", "writable"),
+    "foreign time in entry": (foreign("entry", LAST, "marker-foreign"), FOREIGN, "writable", "writable"),
+    "foreign time in old state": (foreign("old", LAST, "marker-foreign"), FOREIGN, "writable", "writable"),
+    "foreign time in group": (foreign("group", LAST, "marker-foreign"), FOREIGN, "writable", "writable"),
+    "foreign time in database": (foreign("meta", LAST, "marker-foreign"), FOREIGN, "writable", "writable"),
+    "foreign time, nothing else": (alone(LAST, "marker-foreign"), FOREIGN, "writable", "writable"),
+    "foreign random slug": (foreign("meta", "KPXC_RANDOM_SLUG", "marker-foreign"), FOREIGN, "writable", "writable"),
+    "KnownBad true": (alone("KnownBad", "true"), {"legacy-quality-check"}, "writable", "writable"),
+    "KnownBad with other text": (alone("KnownBad", "marker-foreign"), FOREIGN, "writable", "writable"),
+    "KnownBad against the check": (alone("KnownBad", "false", before="<QualityCheck>False</QualityCheck>"), FOREIGN,
+                                   "writable", "writable"),
 }
 
 
@@ -348,7 +476,52 @@ def without_41(xml):
     return ET.tostring(root, encoding="unicode").replace("\r", "&#13;")
 
 
+def lost_group(xml):
+    """The same, and the entry names a previous group that does not exist."""
+    known = "<PreviousParentGroup>4G2jBDS5BKBjoTQT344vFA=="
+    live, history, old = without_41(xml).partition("<History>")
+    check(known in old, "no previous group")
+    return swap("<OverrideURL>", known.replace("4G2j", "5G2j") + "</PreviousParentGroup><OverrideURL>")(live) + history + old
+
+
+TRAITS["unknown previous group"] = ((lost_group,), {"version-lowered", "version-lowered-data"}, "writable", "writable")
 TRAITS["4.1 only in old states"] = ((without_41,), {"version-lowered", "version-lowered-data"}, "writable", "writable")
+
+
+# For each rule: a trait, and damage next to what the rule allows, as a path in
+# the file that KeePassXC saved and the wrong value there. None removes it.
+TOP = ("KeePassFile", "Root", "Group[SBNJTRN+FjG7owHVrKtuew==]")
+LIVE, BIN = (*TOP, f"Entry[{ENTRY}]"), (*TOP, "Group[4G2jBDS5BKBjoTQT344vFA==]")
+DISCARDED = (*BIN, "Entry[H8xLNxQcEr29Jt3ps4J00w==]")
+OLD = (*LIVE, "History", "Entry[0]")
+META = ("KeePassFile", "Meta")
+WRONG = "marker-damage"
+DAMAGE = {
+    "carriage-return": ("none", (*LIVE, "String[PlainLines]", "Value", "text"), "marker-line-one marker-line-two"),
+    "control-characters": ("C1 character in notes", (*LIVE, "String[Notes]", "Value", "text"), "marker-notes 雪🫑é"),
+    "icon-number": ("none", (*LIVE, "CustomIconUUID", "text"), "y+VMd8/o+HVY/a4nE0dyjw=="),
+    "custom-data-time": ("none", (*LIVE, "CustomData", "Item[marker-entry-key]", "Value", "text"), WRONG),
+    "force-once": ("none", (*META, "MasterKeyChangeForce", "text"), "731"),
+    "unknown-element": ("unknown element", (*LIVE, "QualityCheck"), None),
+    "unnamed-attachment": ("attachment without name", (*OLD, "Binary[marker-archived.bin]", "Value", "content", "sha256"),
+                           sha256(b"").hexdigest()),
+    "history-limit": ("two old states allowed", (*LIVE, "History", "Entry[1]"), None),
+    "tag-list": ("tags out of order", (*LIVE, "Tags", "text"), "a"),
+    "protection-changed": ("protected user names", (*LIVE, "String[URL]", "Value", "@Protected"), "True"),
+    "attachment-flag": ("attachments without flag", (*OLD, "Binary[marker-archived.bin]", "Value", "content", "sha256"),
+                        sha256(b"").hexdigest()),
+    "foreign-custom-data": ("foreign random slug", (*META, "CustomData", "Item[marker-meta-key]", "Value", "text"), WRONG),
+    "version-lowered-data": ("4.1 only in old states", (*OLD, "Tags", "text"), WRONG),
+    "version-lowered": ("4.1 only in old states", ("header", "version"), 0x30001),
+    "tag-separator": ("none", (*LIVE, "Tags", "text"), "marker-alpha marker-beta"),
+    "field-order": ("none", (*LIVE, "field-order"), ["Title"]),
+    "protection-added": ("none", (*DISCARDED, "String[URL]", "Value", "@Protected"), "True"),
+    "legacy-quality-check": ("KnownBad true", (*DISCARDED, "QualityCheck", "text"), "True"),
+    "boolean-case": ("none", (*TOP, "EnableSearching", "text"), "true"),
+    "default-dropped": ("none", (*LIVE, "QualityCheck"), None),
+    "default-added": ("none", (*BIN, "IconID", "text"), "49"),
+    "own-custom-data": ("none", (*LIVE, "CustomData", "Item[_LAST_MODIFIED]", "Value", "text"), WRONG),
+}
 
 
 def trait(root, index):
@@ -356,12 +529,29 @@ def trait(root, index):
     data, password = variant(*arguments)
     bench = Bench(root, f"trait-{index}", data, password)
     check(verdict(data, password) == before, f"{name}: {verdict(data, password)} before")
-    used = bench.sets_user(name, "marker-xc-user") & client.RULES.keys()
+    used = bench.sets_user(name, "marker-xc-user")
     usual = client.rewritten(read(*corpus.fixture("v41")[:2]))[1]
     check(rules <= used and used - rules <= usual, f"{name}: {sorted(used ^ usual)}")
     found = verdict(bench.file.read_bytes(), password)
     check(found == after, f"{name}: {found} after")
-    return f"{name:27}{before:12}{after:18}{' '.join(sorted(rules)) or '-'}"
+
+    expected, actual, begin, end = bench.last
+    for rule, (where, path, value) in DAMAGE.items():
+        if where == name:
+            check(rule in used, f"{name}: {rule} did not apply")
+            damaged = deepcopy(actual)
+            node = damaged
+            for key in path[:-1]:
+                node = node[key]
+            check(node.get(path[-1]) != value, f"{rule}: no damage")
+            if value is None:
+                del node[path[-1]]
+            else:
+                node[path[-1]] = value
+            paths = [d["path"] for d in compare(client.settle(expected, damaged, begin, end), damaged, allowed=[])]
+            pointer = "".join("/" + key.replace("~", "~0").replace("/", "~1") for key in path)
+            check(paths == [pointer], f"{rule}: damage at {pointer}, found {paths}")
+    return f"{name:28}{before:25}{after:18}{' '.join(sorted(rules)) or '-'}"
 
 
 def headers(root):
@@ -382,29 +572,31 @@ def headers(root):
 
 def controls(root):
     """The comparison must notice what it exists for."""
+    check(DAMAGE.keys() == client.RULES.keys() and {row[0] for row in DAMAGE.values()} <= TRAITS.keys(),
+          "a rule without damage")
     data, password, _ = corpus.fixture("keepassxc")
     bench = Bench(root, "controls", data, password)
-    before = bench.snapshot()
-    expected = client.saved(client.edited(client.rewritten(before)[0], ENTRY, {})[0])
-    begin = time() - 5
-    bench.does("edit", "-u", "marker-xc-user-2", bench.file, "marker-title")
-    actual = comparison_snapshot(bench.snapshot())
-    settled = client.settle(expected, actual, begin, time() + 5)
-    paths = [d["path"] for d in compare(settled, actual, allowed=[])]
-    check(len(paths) == 1 and paths[0].endswith("/String[UserName]/Value/text"), f"{paths}")
+    bench.sets_user("edit", "marker-xc-user-2")
+    expected, actual, _, _ = bench.last
     stale = client.settle(expected, actual, time() + 60, time() + 90)
     check(len(compare(stale, actual, allowed=[])) > 3, "times are not checked")
-    return "an unannounced edit and times outside the run are found"
+    bench.file.write_bytes(data)
+    try:
+        bench.before()
+    except AssertionError:
+        return "damage next to each rule, times outside the run and a change between two steps are found"
+    raise AssertionError("a change between two steps was not noticed")
 
 
 def run(job):
     function, root, *arguments = job
     begin = time()
+    title = [str(part) for part in arguments if not isinstance(part, tuple)]
     try:
         passed, text = True, globals()[function](Path(root), *arguments)
     except Exception as error:
-        passed, text = False, f"FAILED {function} {arguments}: {type(error).__name__} {error}"
-    return passed, text, f"{function} {' '.join(map(str, arguments))} {time() - begin:.0f} s"
+        passed, text = False, f"FAILED {function} {title}: {type(error).__name__} {error}"
+    return passed, text, f"{' '.join([function, *title])} {time() - begin:.0f} s"
 
 
 def main():
@@ -416,8 +608,10 @@ def main():
     cases = sorted(corpus.GOOD, key=lambda case: case not in ("inflated", "file", "M", "I", "P"))
     groups = {"references: guard before, guard after, required data lost": [("exchange", case) for case in cases],
               "traits: guard before, guard after, rules": [("trait", index) for index in range(len(TRAITS))],
-              "keys": [("wrong_keys",)], "databases made by KeePassXC": [("defaults",)],
-              "headers": [("headers",)], "controls": [("controls",)]}
+              "keys": [("wrong_keys",)], "databases made by KeePassXC": [("defaults",), ("merge",)],
+              "headers": [("headers",)], "controls": [("controls",)],
+              "edits that do nothing": [("skipped", "exchange", STEPS, index) for index in range(len(STEPS))]
+              + [("skipped", "merge", MERGE_STEPS, index) for index in range(len(MERGE_STEPS))]}
     if chosen := sys.argv[1:]:
         groups = {title: [job for job in jobs if job[0] in chosen or str(job[-1]) in chosen]
                   for title, jobs in groups.items()}

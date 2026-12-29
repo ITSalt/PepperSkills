@@ -14,12 +14,14 @@ import re
 from struct import unpack
 
 from container import body, protect, seal, standard_header
-from policy import EPOCH, NIL_UUID, STANDARD, _groups, _one, comparison_snapshot, live_entries
+from policy import EPOCH, NIL_UUID, STANDARD, _groups, _one, comparison_snapshot, expected_save, live_entries
 import reader
 
 # kind, reason, source. "loss" is data that chapter S2 of the specification
 # requires to survive. "change" keeps the data and says it differently.
-# "own" is data that KeePassXC adds for itself.
+# "own" is data that KeePassXC adds for itself. A value that was there before and
+# comes back changed is a loss, unless the rule looks at the old value and knows
+# that the new one means the same.
 RULES = {
     "carriage-return": ("loss", "Values outside the protected stream are written with a bare CR, which every "
                         "XML parser reads as LF. CR LF and CR become LF", "format/KdbxXmlWriter.cpp writeEntry, writeString"),
@@ -38,8 +40,17 @@ RULES = {
                       "edited entry, oldest states first", "core/Entry.cpp endUpdate, truncateHistory"),
     "tag-list": ("loss", "Entry tags are split at comma, semicolon and tab, trimmed, sorted and freed of "
                  "duplicates", "core/Entry.cpp setTags"),
-    "version-lowered-data": ("loss", "In a file that becomes 4.0, times of the custom data of the database and "
-                             "QualityCheck and PreviousParentGroup of old states are not written",
+    "protection-changed": ("loss", "An unprotected standard field that MemoryProtection names comes back "
+                           "protected, in old states too", "format/KdbxXmlWriter.cpp writeEntry"),
+    "attachment-flag": ("loss", "Every attachment is written with the flag for memory protection",
+                        "format/Kdbx4Writer.cpp writeAttachments"),
+    "foreign-custom-data": ("loss", "A value of the owner or of another program under _LAST_MODIFIED, KnownBad or, in "
+                            "the database, KPXC_RANDOM_SLUG is overwritten or removed",
+                            "core/CustomData.cpp updateLastModified, format/KdbxXmlReader.cpp parseEntry, "
+                            "core/Database.cpp saveAs"),
+    "version-lowered-data": ("loss", "In a file that becomes 4.0, times of the custom data of the database, "
+                             "QualityCheck and PreviousParentGroup of old states, and a PreviousParentGroup "
+                             "that names no group are not written",
                              "format/KdbxXmlWriter.cpp writeCustomDataItem, writeEntry"),
     "version-lowered": ("change", "Reading the KDF parameters forgets version 4.1. The file becomes 4.0 unless a "
                         "group tag, a named or dated icon, or QualityCheck False or a known PreviousParentGroup "
@@ -47,18 +58,19 @@ RULES = {
     "tag-separator": ("change", "Entry tags are joined with commas", "core/Entry.cpp tags"),
     "field-order": ("change", "Fields are kept in a map and written in the order of their names",
                     "core/EntryAttributes.h m_attributes"),
-    "protection-added": ("change", "A standard field that MemoryProtection names becomes protected",
-                         "format/KdbxXmlWriter.cpp writeEntry"),
-    "attachment-flag": ("change", "Every attachment is written with the flag for memory protection",
-                        "format/Kdbx4Writer.cpp writeAttachments"),
-    "boolean-case": ("change", "EnableAutoType and EnableSearching are written in lower case",
+    "protection-added": ("change", "A standard field that was absent and that MemoryProtection names is added "
+                         "as protected", "format/KdbxXmlWriter.cpp writeEntry"),
+    "legacy-quality-check": ("change", "KnownBad true or false in the custom data of an entry becomes QualityCheck",
+                             "format/KdbxXmlReader.cpp parseEntry"),
+    "boolean-case": ("change", "True, False and Null of EnableAutoType and EnableSearching are written in lower case",
                      "format/KdbxXmlWriter.cpp writeTriState"),
     "default-dropped": ("change", "QualityCheck True and empty group tags equal their absence",
                         "format/KdbxXmlWriter.cpp writeEntry, writeGroup"),
     "default-added": ("change", "Absent elements are written with defaults, the five standard fields included. "
                       "Absent times become the time of reading", "format/KdbxXmlWriter.cpp, core/TimeInfo.cpp"),
-    "own-custom-data": ("own", "Every nonempty custom data container gets _LAST_MODIFIED with the time of reading. "
-                        "A save adds KPXC_RANDOM_SLUG to the database", "core/CustomData.cpp set, core/Database.cpp saveAs"),
+    "own-custom-data": ("own", "Every custom data container with other items gets _LAST_MODIFIED with the time of "
+                        "reading, and one without them disappears. A save sets KPXC_RANDOM_SLUG in the database",
+                        "core/CustomData.cpp updateLastModified, core/Database.cpp saveAs"),
 }
 LOSSES = frozenset(name for name, (kind, *_) in RULES.items() if kind == "loss")
 
@@ -74,6 +86,26 @@ ENTRY = {"IconID": {"text": "0"}, "ForegroundColor": {}, "BackgroundColor": {}, 
 TIMES = {**{name: {"text": NOW} for name in ("CreationTime", "LastModificationTime", "LastAccessTime",
                                              "ExpiryTime", "LocationChanged")},
          "Expires": {"text": "False"}, "UsageCount": {"text": "0"}}
+
+
+def spoken(text):
+    """Seconds of a time as KeePassXC writes it into _LAST_MODIFIED, or None."""
+    try:
+        time = datetime.strptime(text, "%a %b %d %H:%M:%S %Y GMT").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    # The same text again, so that nothing else passes for a time.
+    return time.timestamp() if f"{time:%a %b} {time.day} {time:%H:%M:%S %Y} GMT" == text else None
+
+
+def own(name, item):
+    """Whether KeePassXC could have written this custom data item under its own name."""
+    text = item.get("Value", {}).get("text", "")
+    if name == "_LAST_MODIFIED":
+        return item.keys() == {"Key", "Value"} and spoken(text) is not None
+    if name == "KPXC_RANDOM_SLUG":
+        return re.fullmatch("[0-9a-f]{128,1024}", text) is not None
+    return text in ("true", "false")
 
 
 def children(node, tag):
@@ -96,14 +128,35 @@ def rewritten(snapshot):
                 used.add("default-added")
 
     def custom_data(node, timed):
-        items = children(node.get("CustomData", {}), "Item")
-        if not items:
+        data = node.get("CustomData", {})
+        if not children(data, "Item"):
             return
-        for item in items:
+        last = data.pop("Item[_LAST_MODIFIED]", None)
+        used.add("own-custom-data" if last is None or own("_LAST_MODIFIED", last) else "foreign-custom-data")
+        for item in children(data, "Item"):
             if not timed and item.pop("LastModificationTime", None):
                 used.add("custom-data-time")
-        node["CustomData"]["Item[_LAST_MODIFIED]"] = {"Key": {"text": "_LAST_MODIFIED"}, "Value": {"text": SPOKEN}}
-        used.add("own-custom-data")
+        if children(data, "Item"):
+            data["Item[_LAST_MODIFIED]"] = {"Key": {"text": "_LAST_MODIFIED"}, "Value": {"text": SPOKEN}}
+        else:
+            del node["CustomData"]
+
+    def quality_check(node):
+        # The later element wins, and KeePassXC writes CustomData after QualityCheck.
+        data = node.get("CustomData", {})
+        old = data.pop("Item[KnownBad]", None)
+        if old is None:
+            return
+        bad = old["Value"].get("text") == "true"
+        before = node.pop("QualityCheck", None)
+        agrees = before is None or (before == {"text": "False"}) == bad
+        used.add("legacy-quality-check" if own("KnownBad", old) and agrees else "foreign-custom-data")
+        if old.get("LastModificationTime"):
+            used.add("custom-data-time")
+        if bad:
+            node["QualityCheck"] = {"text": "False"}
+        if not data:
+            del node["CustomData"]
 
     def common(node, defaults):
         for name in UNKNOWN:
@@ -116,6 +169,7 @@ def rewritten(snapshot):
         custom_data(node, False)
 
     def entry(node, live):
+        quality_check(node)
         common(node, ENTRY)
         raw = node["Tags"].get("text", "")
         tags = [tag.strip() for tag in re.split("[,;\t]", raw) if tag]
@@ -127,11 +181,12 @@ def rewritten(snapshot):
         if node.get("QualityCheck") == {"text": "True"}:
             del node["QualityCheck"]
             used.add("default-dropped")
+        present = set(node)
         add(node, {f"String[{name}]": {"Key": {"text": name}, "Value": {}} for name in STANDARD})
         for name in protected:
             if "@Protected" not in node[f"String[{name}]"]["Value"]:
                 node[f"String[{name}]"]["Value"]["@Protected"] = "True"
-                used.add("protection-added")
+                used.add("protection-changed" if f"String[{name}]" in present else "protection-added")
         # The map of Qt compares UTF-16 code units.
         order = sorted((name[7:-1] for name in node if name.startswith("String[")),
                        key=lambda name: name.encode("utf-16-be"))
@@ -156,7 +211,7 @@ def rewritten(snapshot):
         common(node, GROUP)
         for name in ("EnableAutoType", "EnableSearching"):
             text = node[name].get("text", "")
-            if text != text.lower():
+            if text != text.lower() and text.lower() in ("true", "false", "null"):
                 node[name] = {"text": text.lower()}
                 used.add("boolean-case")
         if node.get("Tags") == {}:
@@ -196,7 +251,9 @@ def rewritten(snapshot):
         used.add("version-lowered")
         old = [state for entry in live_entries(document) for state in children(entry["History"], "Entry")]
         for node, names in [(item, ["LastModificationTime"]) for item in children(meta.get("CustomData", {}), "Item")
-                            ] + [(state, ["QualityCheck", "PreviousParentGroup"]) for state in old]:
+                            ] + [(state, ["QualityCheck", "PreviousParentGroup"]) for state in old
+                            ] + [(node, ["PreviousParentGroup"]) for node in
+                                 [*_groups(document["Root"]), *live_entries(document)]]:
             for name in names:
                 if node.pop(name, None) is not None:
                     used.add("version-lowered-data")
@@ -217,18 +274,21 @@ def needs_41(document):
 
 
 def saved(expected):
-    """A save adds random data against deduplication."""
+    """A save sets random data against deduplication. Returns the rules too."""
     result = deepcopy(expected)
     data = result["KeePassFile"]["Meta"].setdefault("CustomData", {})
+    old = data.get("Item[KPXC_RANDOM_SLUG]")
+    used = {"own-custom-data" if old is None or own("KPXC_RANDOM_SLUG", old) else "foreign-custom-data"}
     data["Item[KPXC_RANDOM_SLUG]"] = {"Key": {"text": "KPXC_RANDOM_SLUG"}, "Value": {"text": SLUG}}
     if result["header"]["version"] == 0x40001:
         data["Item[KPXC_RANDOM_SLUG]"]["LastModificationTime"] = {"text": NOW}
     data["Item[_LAST_MODIFIED]"] = {"Key": {"text": "_LAST_MODIFIED"}, "Value": {"text": SPOKEN}}
-    return result
+    return result, used
 
 
 def edited(expected, uuid, changes, oversized=0):
-    """One edit of an entry: the old state joins the history, two times are set.
+    """One edit of an entry in either program: the old state joins the history,
+    two times are set.
 
     changes maps members of the entry to their new content. oversized is the
     number of oldest states that exceed HistoryMaxSize, which the snapshot
@@ -252,19 +312,26 @@ def edited(expected, uuid, changes, oversized=0):
     return result, {"history-limit"} if len(kept) < len(states) else set()
 
 
+def ours(snapshot, uuid, changes):
+    """What our command makes of the snapshot before its edit."""
+    result, lost = edited(expected_save(snapshot), uuid, changes)
+    assert not lost
+    return result
+
+
 def settle(expected, actual, begin, end):
     """Replace each stand-in by the actual value, once that value is plausible."""
     def fits(kind, text):
         try:
             if kind == SLUG:
-                return re.fullmatch("[0-9a-f]{128,1024}", text) is not None
+                return own("KPXC_RANDOM_SLUG", {"Value": {"text": text}})
             if kind == NOW:
                 seconds = unpack("<q", b64decode(text, validate=True))[0] - EPOCH
             else:
-                seconds = datetime.strptime(text, "%a %b %d %H:%M:%S %Y GMT").replace(tzinfo=timezone.utc).timestamp()
+                seconds = spoken(text)
         except ValueError:
             return False
-        return int(begin) <= seconds <= end
+        return seconds is not None and int(begin) <= seconds <= end
 
     def walk(a, b):
         for name, value in a.items():
