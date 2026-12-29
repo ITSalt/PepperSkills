@@ -6,7 +6,7 @@ and the contract that both will meet. Use synthetic data only.
 
 | Directory | Content |
 | --- | --- |
-| [codec](./codec/src/lib.rs) | The contract: the trait `Codec`, the edits, the key, `Secret` and the refusals. The KDBX codec will join it |
+| [codec](./codec/src/lib.rs) | The contract: the trait `Codec`, the edits, the differences, the key, `Secret` and the refusals. The KDBX codec will join it |
 | [store](./store/src/lib.rs) | Prepares a new version through the contract. Replacing the file, accepted revisions and copies will join it |
 | `ci` | One script per platform, as in the prototypes |
 
@@ -23,8 +23,17 @@ files and never the format. A save goes through these steps in memory:
 | Check | `Codec::check(file, key, snapshot)` | the bytes, read anew, hold exactly the snapshot |
 
 `store::prepare` runs all four and returns the bytes to write. The store repeats
-the check on what it rereads from disk. `Codec::read` returns one field and is
-not part of a save.
+the check on what it rereads from disk. Three calls are not steps of their own:
+
+| Call | Result |
+| --- | --- |
+| `Codec::read_only(snapshot)` | why this database can be read but must not be saved: public data in the header, unknown content, another profile, or a loss. `None` if it can. `prepare` asks right after opening and stops there, and `edit` and `encode` refuse with the same cause |
+| `Codec::compare(before, after)` | which group, entry, field, attachment, history or metadata was added, removed or changed. Identities and names, never a value. An empty list means no difference |
+| `Codec::read(snapshot, entry, field)` | the value of one field |
+
+The caller chooses the identity of a new entry at random and passes it in
+`Edit::AddEntry`. Later edits in the same list and later saves use it. The codec
+refuses an identity that the database knows already.
 
 A refusal has a `Reason` that a caller can act on and a short detail. The
 detail is a `&'static str`, so it cannot carry anything read from a database.
@@ -43,13 +52,16 @@ copies made by a library or by the system.
   implementation and its libraries therefore belong behind a feature that is
   off by default, and `store` never turns it on. See
   [boundaries.rs](./store/tests/boundaries.rs).
-- Code in `codec` cannot name the files and paths of the standard library.
+- Code in `codec` must not use the file and path API of the standard library.
   [clippy.toml](./codec/clippy.toml) lists them, and the crate forbids lifting
-  the lint. This does not look inside the libraries that a codec uses. Tests in
-  `codec/tests` can take their files with `include_bytes!`.
+  the lint. It is a list and not a sandbox: it does not see other APIs of `std`,
+  build scripts or dependencies. Tests in `codec/tests` can take their files with
+  `include_bytes!`.
 - The Rust version, the license gate, the advisory gate and the lints are those
   of the prototypes. An advisory exception goes to `core/advisory-exceptions.json`
-  in the [described format](../docs/evidence-format.md).
+  in the [described format](../docs/evidence-format.md). For `core`, the gates
+  see optional dependencies too: they get the same feature selection as the
+  commands that compile.
 
 ## Checks
 

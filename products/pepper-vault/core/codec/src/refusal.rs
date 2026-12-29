@@ -70,3 +70,34 @@ impl fmt::Display for Refusal {
 }
 
 impl std::error::Error for Refusal {}
+
+/// Why a database that can be read must not be saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadOnly {
+    /// Someone's data in the part of the file that is not encrypted.
+    PublicData,
+    /// Elements or fields that the codec does not know.
+    UnknownContent,
+    /// Another cipher, cost or compression than the profile that we write.
+    Profile,
+    /// A save would change or lose something that the codec does know.
+    Loss,
+}
+
+impl fmt::Display for ReadOnly {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(Refusal::from(*self).detail)
+    }
+}
+
+impl From<ReadOnly> for Refusal {
+    fn from(cause: ReadOnly) -> Self {
+        let detail = match cause {
+            ReadOnly::PublicData => "public data in the header",
+            ReadOnly::UnknownContent => "unknown content",
+            ReadOnly::Profile => "another profile",
+            ReadOnly::Loss => "saving would lose data",
+        };
+        Self::new(Reason::ReadOnly, detail)
+    }
+}

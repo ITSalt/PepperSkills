@@ -65,6 +65,7 @@ fn erased_before_freed() {
     };
     assert_eq!(freed(|| drop(set())), (1, 0));
     let add = || Edit::AddEntry {
+        entry,
         group: entry,
         title: full(),
         username: full(),
@@ -106,6 +107,7 @@ fn never_printed() {
             protected: false,
         },
         Edit::AddEntry {
+            entry,
             group: entry,
             title: marker(),
             username: marker(),

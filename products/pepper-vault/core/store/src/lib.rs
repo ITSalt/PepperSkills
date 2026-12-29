@@ -8,6 +8,7 @@ use std::fmt;
 /// Where a save stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
+    /// Also a database that opened but is read-only.
     Open,
     Edit,
     Encode,
@@ -64,6 +65,9 @@ pub fn prepare<C: Codec>(
 ) -> Result<Prepared<C::Snapshot>, Failure> {
     let at = |step| move |refusal| Failure { step, refusal };
     let opened = codec.open(base, key).map_err(at(Step::Open))?;
+    if let Some(cause) = codec.read_only(&opened) {
+        return Err(at(Step::Open)(cause.into()));
+    }
     let snapshot = codec.edit(&opened, edits, now).map_err(at(Step::Edit))?;
     let file = codec.encode(&snapshot, key).map_err(at(Step::Encode))?;
     codec

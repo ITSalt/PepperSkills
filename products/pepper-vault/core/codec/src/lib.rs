@@ -5,10 +5,12 @@
 //! no codec for KDBX here yet. See ../README.md.
 #![forbid(clippy::disallowed_methods, clippy::disallowed_types)]
 
+mod difference;
 mod refusal;
 mod secret;
 
-pub use refusal::{Reason, Refusal};
+pub use difference::{Change, Difference, Place};
+pub use refusal::{ReadOnly, Reason, Refusal};
 pub use secret::{Key, Secret};
 pub use zeroize::ZeroizeOnDrop;
 
@@ -31,9 +33,12 @@ pub enum Edit {
         entry: Uuid,
         name: String,
     },
-    /// Add an entry with the five standard fields. The codec chooses its
-    /// identity.
+    /// Add an entry with the five standard fields. The caller chooses its
+    /// identity at random, so that later edits, in the same list too, can
+    /// name it. The codec refuses one that is all zeros or that the database
+    /// knows already, in its history and deletion marks included.
     AddEntry {
+        entry: Uuid,
         group: Uuid,
         title: Secret,
         username: Secret,
@@ -70,6 +75,11 @@ pub trait Codec {
     /// Authenticate and read a complete file.
     fn open(&self, file: &[u8], key: &Key) -> Result<Self::Snapshot, Refusal>;
 
+    /// Why this database can be read but must not be saved, or `None`. The
+    /// codec settles this while opening, by a trial save if it needs one.
+    /// `edit` and `encode` refuse such a snapshot with the same cause.
+    fn read_only(&self, snapshot: &Self::Snapshot) -> Option<ReadOnly>;
+
     /// The current value of one field.
     fn read(&self, snapshot: &Self::Snapshot, entry: Uuid, field: &str) -> Result<Secret, Refusal>;
 
@@ -91,4 +101,15 @@ pub trait Codec {
     /// it has reread from disk. Defaults that a save only spells out are not
     /// a difference.
     fn check(&self, file: &[u8], key: &Key, expected: &Self::Snapshot) -> Result<(), Refusal>;
+
+    /// What changed from `before` to `after`, in no particular order. An empty
+    /// list means that there is no difference: `check` would accept a file
+    /// that holds the one where the other is expected. Works for read-only
+    /// snapshots too. A comparison that cannot be completed is a refusal and
+    /// never a shorter list.
+    fn compare(
+        &self,
+        before: &Self::Snapshot,
+        after: &Self::Snapshot,
+    ) -> Result<Vec<Difference>, Refusal>;
 }
