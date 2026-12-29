@@ -58,10 +58,44 @@ The command stops whenever the file is not the accepted revision: after an
 edit by another program, after an old version came back, when the file or the
 registry is gone, after a conflict, or while another file with the same
 beginning and ending of the name lies next to it. Nothing is chosen for you.
-Compare the versions, then decide:
+Look, compare, then decide:
 
+    ... status --state state --file trial.kdbx
     ... compare --state state --file trial.kdbx accepted live
-    ... reconcile --state state --file trial.kdbx --accept live
 
-`--accept` takes live, accepted or the start of a fingerprint of a kept copy.
-A conflict copy has to be moved away by hand before that.
+status prints `accepted FINGERPRINT` and `file FINGERPRINT`. compare prints
+`first FINGERPRINT` and `second FINGERPRINT` before the differences: these
+are the two versions that it compared, and no others.
+
+A decision is for exact versions. It takes whole fingerprints, all 64
+characters, never a word such as live: by the time you decide, the file may
+hold something that you have not seen.
+
+    the file is right, accept what it holds:
+    ... reconcile --state state --file trial.kdbx \
+        --accept FINGERPRINT-OF-THE-FILE
+
+    the file is wrong, put a kept version in its place:
+    ... reconcile --state state --file trial.kdbx \
+        --accept FINGERPRINT-TO-KEEP --replacing FINGERPRINT-OF-THE-FILE
+
+    the file is gone, bring a kept version back:
+    ... reconcile --state state --file trial.kdbx \
+        --accept FINGERPRINT-TO-KEEP --replacing missing
+
+If the file is not what the decision names, the answer is `refused
+file-changed` with the fingerprint that the file has now. Nothing is accepted
+and nothing is written. Run status and compare again, look at that version,
+and decide anew. What a decision puts aside is kept, and the command prints
+it as `copy FINGERPRINT`.
+
+compare keeps a foreign version before it shows it, also one that it cannot
+read (`shown FINGERPRINT unreadable ...`). So a decision for a version that
+you compared stays possible after another program has replaced the file. At
+most four such versions wait at a time. A decision that names one takes it
+over. To drop one without that:
+
+    ... forget --state state --file trial.kdbx FINGERPRINT
+
+A conflict copy is never touched. Compare with it by `@PATH`, move it away by
+hand, then decide.
