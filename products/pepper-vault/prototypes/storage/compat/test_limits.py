@@ -101,6 +101,11 @@ class Limits(TestCase):
                       "'{\"read_only\": \"surprise\", %s}'" % sizes, "'{\"other\": null, %s}'" % sizes,
                       "'{\"error\": [], %s}'" % sizes,
                       "'{\"read_only\": null, \"worker_kib\": 1, \"codec_kib\": \"1\"}'",
+                      # A repeated key must not let the last value win.
+                      "'{\"read_only\": \"loss\", \"read_only\": null, %s}'" % sizes,
+                      "'{\"error\": \"panic\", \"error\": \"loss\", %s}'" % sizes,
+                      "'{\"read_only\": null, \"worker_kib\": -1, \"worker_kib\": 1, \"codec_kib\": 1}'",
+                      "'{\"read_only\": null, \"read_only\": null, %s}'" % sizes,
                       "'\\xff'", "'x' * (200 << 20)"):
             with self.subTest(reply=reply[:60]):
                 command = [sys.executable, "-B", "-c", f"import sys; sys.stdout.write({reply})"]
