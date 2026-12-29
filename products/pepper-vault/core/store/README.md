@@ -132,6 +132,8 @@ do not wait for the disk. One test runs with real flushes.
   displaced file was read. That edit is lost and not detected.
 - A really full volume. Its error is invented, and a file size limit stops a
   real write on Linux and macOS.
+- A state directory with a path of more than 260 characters on Windows, where
+  SQLite opens the registry by itself.
 - Real synchronization clients, evicted files, network and FAT volumes.
 - An older valid copy of the whole state directory looks valid.
 - Removing old copies, moving a database to another place, changing its key.

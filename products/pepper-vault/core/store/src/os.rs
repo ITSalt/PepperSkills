@@ -390,6 +390,7 @@ mod system {
     use super::*;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
+    use std::path::{Component, Prefix};
     use std::ptr::{null, null_mut};
     use std::time::Duration;
     use windows_sys::Wdk::Storage::FileSystem::RtlSetThreadPlaceholderCompatibilityMode;
@@ -418,8 +419,26 @@ mod system {
     /// journal of SQLite.
     const DIRECTORY_RULE: &str = "D:P(A;OICI;FA;;;OW)";
 
-    fn wide(path: &Path) -> Vec<u16> {
-        path.as_os_str().encode_wide().chain([0]).collect()
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain([0]).collect()
+    }
+
+    /// The path in the form that has no limit of 260 characters. `std` does
+    /// the same for its own calls. Without it a file with a long path would
+    /// look as if it were gone.
+    fn full(path: &Path) -> io::Result<Vec<u16>> {
+        let path = std::path::absolute(path)?;
+        let kind = match path.components().next() {
+            Some(Component::Prefix(prefix)) => Some(prefix.kind()),
+            _ => None,
+        };
+        let (start, skipped) = match kind {
+            Some(Prefix::Disk(_)) => (r"\\?\", 0),
+            Some(Prefix::UNC(..)) => (r"\\?\UNC\", 2),
+            _ => ("", 0),
+        };
+        let rest = path.as_os_str().encode_wide().skip(skipped);
+        Ok(start.encode_utf16().chain(rest).chain([0]).collect())
     }
 
     fn succeeded(result: i32) -> io::Result<()> {
@@ -434,7 +453,7 @@ mod system {
         rule: &str,
         action: impl FnOnce(&SECURITY_ATTRIBUTES) -> io::Result<T>,
     ) -> io::Result<T> {
-        let rule = wide(Path::new(rule));
+        let rule = wide(rule);
         let mut descriptor = null_mut();
         // SAFETY: the string ends with zero and outlives the call.
         succeeded(unsafe {
@@ -456,7 +475,7 @@ mod system {
     }
 
     pub(super) fn create_closed(path: &Path) -> io::Result<File> {
-        let path = wide(path);
+        let path = full(path)?;
         with_rule(FILE_RULE, |security| {
             // SAFETY: the string ends with zero, the attributes are valid
             // for the call, and the checked handle has one owner.
@@ -479,7 +498,7 @@ mod system {
     }
 
     pub(super) fn create_closed_directory(path: &Path) -> io::Result<bool> {
-        let path = wide(path);
+        let path = full(path)?;
         let made = with_rule(DIRECTORY_RULE, |security| {
             // SAFETY: the string ends with zero and the attributes are valid
             // for the call.
@@ -497,7 +516,7 @@ mod system {
         if !fs::metadata(path)?.is_dir() {
             return Err(ErrorKind::NotADirectory.into());
         }
-        let path = wide(path);
+        let path = full(path)?;
         with_rule(DIRECTORY_RULE, |security| {
             // SAFETY: the string ends with zero and the descriptor is valid
             // for the call.
@@ -519,7 +538,7 @@ mod system {
     /// One ReplaceFile call. It renames `target` to `displaced`, then `stage`
     /// to `target`. Between the two `target` does not exist.
     fn replace_file(target: &Path, stage: &Path, displaced: &Path) -> io::Result<()> {
-        let (target, stage, displaced) = (wide(target), wide(stage), wide(displaced));
+        let (target, stage, displaced) = (full(target)?, full(stage)?, full(displaced)?);
         // SAFETY: strings end with zero and outlive the call. The reserved
         // pointers must be null.
         succeeded(unsafe {
@@ -560,7 +579,7 @@ mod system {
     }
 
     pub(super) fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
-        let (from, to) = (wide(from), wide(to));
+        let (from, to) = (full(from)?, full(to)?);
         // SAFETY: strings end with zero and outlive the call.
         succeeded(unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) })
     }
@@ -628,7 +647,7 @@ mod system {
         // Links and mount points stand for another name. Cloud files also
         // have a reparse point, but without this bit.
         const NAME_SURROGATE: u32 = 0x2000_0000;
-        let path = wide(path);
+        let path = full(path)?;
         let mut data = WIN32_FIND_DATAW::default();
         // SAFETY: the string ends with zero, the buffer has the expected type
         // and a valid handle is closed once.
