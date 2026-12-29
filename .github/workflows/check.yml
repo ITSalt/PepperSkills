@@ -8,8 +8,34 @@ on:
 permissions:
   contents: read
 
+# The short run is only for pull requests that change nothing but Pepper Vault. It needs both a
+# successful scope job and its answer 'short'; anything else leads to the full run.
+# The rule covers ordinary changes. GitHub takes this file from the pull request itself, so a change
+# that replaces the scope step or its output is not stopped here: changes of this file are a matter
+# of review.
 jobs:
+  scope:
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.scope.outputs.mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: scope
+        name: Choose the full or the short run by the definition accepted in the base
+        run: |
+          if git show HEAD^1:scripts/ci_scope.py > "$RUNNER_TEMP/ci_scope.py"; then
+            python3 "$RUNNER_TEMP/ci_scope.py"
+          else
+            echo 'Repository checks: full: the base has no scope definition'
+            echo 'mode=full' >> "$GITHUB_OUTPUT"
+          fi
+
   orchestrator-runtime:
+    needs: scope
+    if: ${{ !cancelled() && !(needs.scope.result == 'success' && needs.scope.outputs.mode == 'short') }}
     strategy:
       fail-fast: false
       matrix:
@@ -88,72 +114,137 @@ jobs:
         run: python scripts/archive-hashes.py
 
   ubuntu-py310:
+    needs: scope
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    env:
+      CI_SCOPE: ${{ needs.scope.result == 'success' && needs.scope.outputs.mode || 'full' }}
     outputs:
       hashes: ${{ steps.hashes.outputs.value }}
     steps:
+      - name: Say what the short run leaves out
+        if: env.CI_SCOPE == 'short'
+        run: echo "::notice::$NOTE" && echo "$NOTE" >> "$GITHUB_STEP_SUMMARY"
+        env:
+          NOTE: >-
+            Short run: only Pepper Vault files changed. This job runs the private-trace checks, the
+            offline guard test and the clean-tree check. It leaves out the plugin tests, installation
+            tests and package builds of scripts/check.sh. The full run follows on main after the merge.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
         with:
           python-version: '3.10'
       - name: Prepare test dependencies
+        if: env.CI_SCOPE != 'short'
         run: |
           sudo apt-get update
           sudo apt-get install -y zsh
           python -m pip install --disable-pip-version-check -r scripts/requirements-build.txt
       - name: Offline test suite and package checks
+        if: env.CI_SCOPE != 'short'
         run: bash scripts/check.sh
       - id: hashes
         name: Record package hashes
+        if: env.CI_SCOPE != 'short'
         run: echo "value<<EOF" >> "$GITHUB_OUTPUT"; python scripts/archive-hashes.py >> "$GITHUB_OUTPUT"; echo "EOF" >> "$GITHUB_OUTPUT"
+      - name: Checks that read the whole repository
+        if: env.CI_SCOPE == 'short'
+        run: bash scripts/check.sh --repository-only
 
   ubuntu-py312:
+    needs: scope
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    env:
+      CI_SCOPE: ${{ needs.scope.result == 'success' && needs.scope.outputs.mode || 'full' }}
     outputs:
       hashes: ${{ steps.hashes.outputs.value }}
     steps:
+      - name: Say what the short run leaves out
+        if: env.CI_SCOPE == 'short'
+        run: echo "::notice::$NOTE" && echo "$NOTE" >> "$GITHUB_STEP_SUMMARY"
+        env:
+          NOTE: >-
+            Short run: only Pepper Vault files changed. This job runs the private-trace checks, the
+            offline guard test and the clean-tree check. It leaves out the plugin tests, installation
+            tests and package builds of scripts/check.sh. The full run follows on main after the merge.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
         with:
           python-version: '3.12'
       - name: Prepare test dependencies
+        if: env.CI_SCOPE != 'short'
         run: |
           sudo apt-get update
           sudo apt-get install -y zsh
           python -m pip install --disable-pip-version-check -r scripts/requirements-build.txt
       - name: Offline test suite and package checks
+        if: env.CI_SCOPE != 'short'
         run: bash scripts/check.sh
       - id: hashes
         name: Record package hashes
+        if: env.CI_SCOPE != 'short'
         run: echo "value<<EOF" >> "$GITHUB_OUTPUT"; python scripts/archive-hashes.py >> "$GITHUB_OUTPUT"; echo "EOF" >> "$GITHUB_OUTPUT"
+      - name: Checks that read the whole repository
+        if: env.CI_SCOPE == 'short'
+        run: bash scripts/check.sh --repository-only
 
   macos-py312:
-    runs-on: macos-latest
+    needs: scope
+    if: ${{ !cancelled() }}
+    runs-on: ${{ needs.scope.result == 'success' && needs.scope.outputs.mode == 'short' && 'ubuntu-latest' || 'macos-latest' }}
+    env:
+      CI_SCOPE: ${{ needs.scope.result == 'success' && needs.scope.outputs.mode || 'full' }}
     outputs:
       hashes: ${{ steps.hashes.outputs.value }}
     steps:
+      - name: Say what the short run leaves out
+        if: env.CI_SCOPE == 'short'
+        run: echo "::notice::$NOTE" && echo "$NOTE" >> "$GITHUB_STEP_SUMMARY"
+        env:
+          NOTE: >-
+            Short run: only Pepper Vault files changed. Nothing is checked on macOS: this job uses Linux
+            and runs neither scripts/check.sh nor the package builds. The full run follows on main
+            after the merge.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.CI_SCOPE != 'short'
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        if: env.CI_SCOPE != 'short'
         with:
           python-version: '3.12'
       - name: Prepare test dependencies
+        if: env.CI_SCOPE != 'short'
         run: python -m pip install --disable-pip-version-check -r scripts/requirements-build.txt
       - name: Offline test suite and package checks
+        if: env.CI_SCOPE != 'short'
         run: bash scripts/check.sh
       - id: hashes
         name: Record package hashes
+        if: env.CI_SCOPE != 'short'
         run: echo "value<<EOF" >> "$GITHUB_OUTPUT"; python scripts/archive-hashes.py >> "$GITHUB_OUTPUT"; echo "EOF" >> "$GITHUB_OUTPUT"
 
   compare-packages:
     runs-on: ubuntu-latest
-    needs: [ubuntu-py310, ubuntu-py312, macos-py312]
+    needs: [scope, ubuntu-py310, ubuntu-py312, macos-py312]
+    # Always runs: branch protection would take a skipped job for a passed one.
+    if: always()
     steps:
       - name: Compare package hashes across platforms and Python versions
         env:
+          MODE: ${{ needs.scope.result == 'success' && needs.scope.outputs.mode || 'full' }}
+          RESULTS: ${{ needs.ubuntu-py310.result }} ${{ needs.ubuntu-py312.result }} ${{ needs.macos-py312.result }}
           UBUNTU_310: ${{ needs.ubuntu-py310.outputs.hashes }}
           UBUNTU_312: ${{ needs.ubuntu-py312.outputs.hashes }}
           MACOS_312: ${{ needs.macos-py312.outputs.hashes }}
+          NOTE: >-
+            Short run: only Pepper Vault files changed. No packages were built, so no hashes were
+            compared. The full run follows on main after the merge.
         run: |
+          test "$RESULTS" = 'success success success'
+          if [ "$MODE" = short ]; then
+            echo "::notice::$NOTE" && echo "$NOTE" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           test -n "$UBUNTU_310"
           test "$UBUNTU_310" = "$UBUNTU_312"
           test "$UBUNTU_310" = "$MACOS_312"
