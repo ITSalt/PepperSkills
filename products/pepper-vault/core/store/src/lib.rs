@@ -11,7 +11,7 @@ mod registry;
 mod tests;
 mod vault;
 
-pub use files::{Conflict, Digest, Error as FileError, LIMIT};
+pub use files::{Conflict, Digest, Error as FileError, LIMIT, Resting};
 pub use prepare::{Failure, Prepared, Step, prepare};
 pub use registry::{Accepted, Error as RegistryError};
 pub use vault::{

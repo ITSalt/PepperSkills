@@ -1,0 +1,219 @@
+//! What the system answers about writers of a file, and who else can change it.
+use super::races::Mapping;
+use super::*;
+use crate::os::{Writers, claim};
+
+fn writing(path: &Path) -> fs::File {
+    fs::File::options().write(true).open(path).unwrap()
+}
+
+/// The child of the tests below: has the file open or mapped until it ends.
+pub fn holder(mode: &str, scratch: &Scratch) {
+    let _mapping = (mode == "map").then(|| Mapping::new(&scratch.file()));
+    let _file = (mode == "write").then(|| writing(&scratch.file()));
+    say("HELD");
+    std::thread::park_timeout(std::time::Duration::from_secs(60));
+}
+
+/// Each way to write to a file that has lost its name, in this process and in
+/// another one, before the file gets its new name and after it.
+#[test]
+fn the_system_tells_who_can_write() {
+    let scratch = Scratch::new();
+    let file = scratch.file();
+    let renamed = file.with_file_name("renamed");
+    // Windows may only say that something is mapped, not by whom.
+    let assert_held = |answer: Writers, at: &str| match cfg!(windows) && at.contains("map") {
+        true => assert_ne!(answer, Writers::Nobody, "{at}"),
+        false => assert_eq!(answer, Writers::Somebody, "{at}"),
+    };
+    let both = |held: bool, at: &str| {
+        for path in [&renamed, &file] {
+            let now = claim(if path == &renamed { &file } else { &renamed });
+            match held {
+                true => assert_held(now.writers, at),
+                false => assert_eq!(now.writers, Writers::Nobody, "{at}"),
+            }
+            if path == &renamed {
+                fs::rename(&file, &renamed).unwrap();
+            } else {
+                fs::rename(&renamed, &file).unwrap();
+            }
+            if !held {
+                // The claim follows the file, not the name.
+                assert_eq!(now.ask(path), Writers::Nobody, "{at}, renamed");
+                assert!(now.still(path), "{at}, renamed");
+            }
+        }
+    };
+    both(false, "nobody");
+    let reader = fs::File::open(&file).unwrap();
+    both(false, "a reader");
+    drop(reader);
+    let writer = writing(&file);
+    both(true, "an open file");
+    drop(writer);
+    let mapping = Mapping::new(&file);
+    both(true, "a map without a handle");
+    drop(mapping);
+    both(false, "nobody again");
+    for mode in ["write", "map"] {
+        let mut running = Running::new(mode, &scratch, 0);
+        running.wait("HELD");
+        both(true, &format!("another process: {mode}"));
+        running.kill();
+        both(
+            false,
+            &format!("after the end of the other process: {mode}"),
+        );
+    }
+
+    // Another file under the name that was claimed.
+    let claimed = claim(&file);
+    assert_eq!(claimed.writers, Writers::Nobody);
+    fs::rename(&file, &renamed).unwrap();
+    fs::write(&file, later()).unwrap();
+    assert_ne!(claimed.ask(&file), Writers::Nobody);
+    assert!(!claimed.still(&file));
+    assert!(claimed.still(&renamed));
+    drop(claimed);
+
+    let begin = std::time::Instant::now();
+    for _ in 0..10 {
+        assert_eq!(claim(&file).writers, Writers::Nobody);
+    }
+    report(&format!(
+        "one question about the writers of a file takes {:?}",
+        begin.elapsed() / 10
+    ));
+}
+
+/// Here the file can be opened by its old name while it is claimed.
+#[test]
+#[cfg(target_os = "macos")]
+fn a_writer_that_comes_after_the_claim_is_found() {
+    let scratch = Scratch::new();
+    let file = scratch.file();
+    let renamed = file.with_file_name("renamed");
+    let claimed = claim(&file);
+    let writer = writing(&file);
+    fs::rename(&file, &renamed).unwrap();
+    assert_eq!(claimed.ask(&renamed), Writers::Somebody);
+    drop(writer);
+    assert_eq!(claimed.ask(&renamed), Writers::Nobody);
+    // Processes of others are not asked, so the rights must keep them out.
+    chmod(&["o+w"], &renamed);
+    assert_eq!(claimed.ask(&renamed), Writers::Unknown);
+}
+
+#[cfg(target_os = "macos")]
+fn chmod(arguments: &[&str], path: &Path) {
+    let mut chmod = Command::new("chmod");
+    let status = chmod.args(arguments).arg(path).status().unwrap();
+    assert!(status.success(), "{arguments:?}");
+}
+
+/// The lock of the database is the lock of one account on macOS. So a file
+/// that another account can change is refused, whoever that would be.
+#[test]
+#[cfg(target_os = "macos")]
+fn a_file_that_another_account_can_change_is_refused() {
+    let scratch = Scratch::adopted();
+    let shared = scratch.root.join("shared");
+    let fresh = Place {
+        file: scratch.file(),
+        state: scratch.root.join("fresh"),
+    };
+    let me = Command::new("id").arg("-un").output().unwrap().stdout;
+    let me = String::from_utf8(me).unwrap().trim().to_owned();
+    let mode = "has a mode that lets others write";
+    let list = "has an access list that lets others write";
+    let everyone = |rights: &str| vec!["+a".to_owned(), format!("everyone {rights}")];
+    let plain = |mode: &str| vec![mode.to_owned()];
+    let (file, directory) = (scratch.file(), shared);
+    let cases = [
+        (&file, plain("g+w"), Some(format!("the file {mode}"))),
+        (&file, plain("o+w"), Some(format!("the file {mode}"))),
+        (
+            &directory,
+            plain("g+w"),
+            Some(format!("the directory {mode}")),
+        ),
+        (
+            &directory,
+            plain("+t,o+w"),
+            Some(format!("the directory {mode}")),
+        ),
+        (
+            &file,
+            everyone("allow write"),
+            Some(format!("the file {list}")),
+        ),
+        (
+            &file,
+            everyone("allow append"),
+            Some(format!("the file {list}")),
+        ),
+        (
+            &file,
+            everyone("allow writesecurity"),
+            Some(format!("the file {list}")),
+        ),
+        (
+            &directory,
+            everyone("allow add_file"),
+            Some(format!("the directory {list}")),
+        ),
+        (
+            &directory,
+            everyone("allow delete_child"),
+            Some(format!("the directory {list}")),
+        ),
+        (&file, everyone("allow read"), None),
+        (&file, everyone("deny delete"), None),
+        (&directory, everyone("deny delete"), None),
+        (&directory, everyone("allow list,search"), None),
+        (
+            &file,
+            vec!["+a".into(), format!("user:{me} allow write")],
+            None,
+        ),
+    ];
+    for (path, change, reason) in cases {
+        let at = format!("{} {change:?}", path.display());
+        let mut vault = scratch.open();
+        let change: Vec<_> = change.iter().map(String::as_str).collect();
+        chmod(&change, path);
+        let expected: Vec<_> = reason
+            .clone()
+            .map(Block::OthersCanChange)
+            .into_iter()
+            .collect();
+        // Also while it is open already.
+        assert_eq!(vault.status().blocks, expected, "{at}");
+        if reason.is_some() {
+            let blocked = |error| matches!(error, Some(Error::Blocked(_)));
+            assert!(blocked(vault.read(&key()).err()), "{at}");
+            assert!(blocked(vault.decide(&key(), &take(&first())).err()), "{at}");
+        }
+        drop(vault);
+        assert_eq!(scratch.blocks(), expected, "{at}");
+        let set_up = Vault::set_up(fresh.clone(), Toy::default(), &key());
+        match (set_up.err(), &reason) {
+            (Some(Error::File(FileError::OthersCanChange(found))), Some(reason)) => {
+                assert_eq!(&found, reason, "{at}");
+                assert!(!fresh.state.exists(), "{at}");
+            }
+            (None, None) => fs::remove_dir_all(&fresh.state).unwrap(),
+            other => panic!("{at}: {other:?}"),
+        }
+        chmod(&["-N"], path);
+        chmod(&["go-w,-t"], path);
+    }
+    // Somebody else's, whatever its mode is.
+    assert_eq!(
+        crate::os::others_can_change(Path::new("/etc/hosts")).unwrap(),
+        Some("the directory belongs to another account".into())
+    );
+    scratch.assert_ready("closed again");
+}

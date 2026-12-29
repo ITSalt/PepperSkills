@@ -139,9 +139,6 @@ fn a_removed_file_is_not_brought_back_unasked() {
     });
 }
 
-/// Whether the system tells who can write to a displaced file.
-const TELLS: bool = cfg!(not(target_os = "macos"));
-
 /// A writer that opened the file before an operation, wherever the file goes.
 struct Old(fs::File);
 
@@ -183,12 +180,13 @@ fn written_late_anywhere(mode: &str) {
     in_lanes(moments.len() * 2, |round| {
         let (index, tells) = (moments[round / 2], round % 2 == 0);
         let scratch = prepared(mode);
-        let mut old = Some(Old::new(&scratch));
+        let old = Arc::new(Mutex::new(Some(Old::new(&scratch))));
         let mut count = 0;
+        let writer = old.clone();
         let hook = move |request: &Request| {
             if count == index {
                 // Writes and closes the file.
-                old.take().unwrap().write();
+                writer.lock().unwrap().take().unwrap().write();
             }
             count += 1;
             match tells || request.name != "claim" {
@@ -202,6 +200,10 @@ fn written_late_anywhere(mode: &str) {
             requests[index]
         );
         drop(vault);
+        // The operation ends earlier when the file stays.
+        if let Some(mut old) = old.lock().unwrap().take() {
+            old.write();
+        }
         let left = scratch.state().join("store");
         let mut left = files_below(&left).into_iter();
         let resting = |(path, _): (PathBuf, _)| path.to_string_lossy().contains("rest-");
@@ -225,85 +227,255 @@ fn written_late_anywhere(mode: &str) {
     ));
 }
 
-/// Save while another program has the file open, let the store look at it a
-/// few times and then write.
-fn written_after(looks: usize, tells: bool) -> Scratch {
-    let scratch = Scratch::adopted();
-    let mut old = Old::new(&scratch);
-    let silent = move |request: &Request| match tells || request.name != "claim" {
-        true => Reply::Go,
-        false => Reply::Refuse(ErrorKind::Unsupported),
-    };
-    let mut vault = scratch.open();
-    let edits = [set(ENTRY, "two".into())];
-    let base = accepted(1, &first());
-    let saved = hooked(silent, || vault.save(&key(), &base, &edits, NOW)).unwrap();
-    // The system told of the writer.
-    let open = matches!(saved.unfinished, Some(FileError::StillOpen));
-    assert_eq!(open, tells && TELLS);
-    for _ in 0..looks {
-        // The save counts, and nothing blocks.
-        assert_eq!(hooked(silent, || vault.status().blocks), []);
+/// Nobody can tell who has a file open.
+fn silent(request: &Request) -> Reply {
+    match request.name {
+        "claim" => Reply::Refuse(ErrorKind::Unsupported),
+        _ => Reply::Go,
     }
-    old.write();
-    drop(old);
-    scratch
 }
 
-fn assert_kept(scratch: &Scratch, at: &str) {
-    let blocks = scratch.blocks();
-    assert!(
-        matches!(&blocks[..], [Block::Conflict(found)] if found.theirs == [id(&later())]),
-        "{at}: {blocks:?}"
-    );
-    assert!(scratch.has(&later()), "{at}");
-    // The owner can have it, and is not asked twice.
-    let decision = put(&later(), holding(&second()));
-    assert_eq!(scratch.decide(&decision).unwrap(), accepted(3, &later()));
-    scratch.assert_ready(at);
+/// `silent`, or a system that tells.
+fn telling(tells: bool) -> fn(&Request) -> Reply {
+    match tells {
+        true => |_| Reply::Go,
+        false => silent,
+    }
 }
 
-/// While the system tells that a program has the displaced file open, the
-/// file stays, however late that program writes.
+/// While a program has the displaced file open, or nobody can tell, the file
+/// stays, however late that program writes and whatever the operation was.
 #[test]
 fn a_late_write_through_an_old_handle_is_kept() {
-    // Where it does not tell, until the next look.
-    for looks in if TELLS { 0..4 } else { 0..1 } {
-        assert_kept(&written_after(looks, true), &format!("after {looks} looks"));
-    }
-    // And where it does not tell, until the file has rested.
-    system::resting(std::time::Duration::from_secs(3600), || {
-        for looks in 0..4 {
-            let scratch = written_after(looks, false);
-            system::resting(std::time::Duration::ZERO, || {
-                assert_kept(&scratch, &format!("resting, after {looks} looks"));
-            });
+    for (mode, looks) in ["save", "undo theirs", "take theirs of a conflict"]
+        .iter()
+        .flat_map(|mode| [(*mode, 0), (*mode, 1), (*mode, 4)])
+    {
+        for tells in [true, false] {
+            let at = format!("{mode}, the system tells: {tells}, after {looks} looks");
+            let scratch = prepared(mode);
+            let mut old = Old::new(&scratch);
+            let displaced = scratch.live().unwrap();
+            let (vault, result) = hooked(telling(tells), || attempt(mode, &scratch));
+            // The file itself is accepted: nothing is displaced.
+            let replaced = mode != "take theirs of a conflict";
+            assert_eq!(result.unwrap(), replaced, "{at}");
+            let mut vault = vault.unwrap();
+            for _ in 0..looks {
+                // It counts, and nothing blocks.
+                let status = hooked(telling(tells), || vault.status());
+                assert_eq!(status.blocks, [], "{at}");
+                assert_eq!(status.resting.len(), usize::from(replaced), "{at}");
+                for file in status.resting {
+                    assert_eq!((file.id, file.open), (id(&displaced), tells), "{at}");
+                }
+            }
+            old.write();
+            let status = hooked(telling(tells), || vault.status());
+            if replaced {
+                assert!(
+                    matches!(&status.blocks[..], [Block::Conflict(found)]
+                        if found.theirs.contains(&id(&later()))),
+                    "{at}: {status:?}"
+                );
+                assert!(scratch.has(&later()), "{at}");
+            }
+            drop((vault, old));
+            scratch.settle(&at);
+            assert!(scratch.has(&later()), "{at}");
         }
-    });
+    }
 }
 
-/// The loss that remains where the system does not tell: a program writes
-/// after the displaced file has rested and was removed. See ../README.md.
+/// Time is no proof. Only the owner can drop such a file, by its fingerprint.
 #[test]
-fn a_write_after_the_rest_is_lost_where_the_system_does_not_tell() {
-    let scratch = written_after(1, false);
-    assert_eq!(scratch.blocks(), []);
-    assert!(!scratch.has(&later()));
-    report(&format!(
-        "write through an old handle after the rest: lost and not detected \
-         where the system does not tell, which is {} here",
-        if TELLS {
-            "not the case"
-        } else {
-            "always the case"
+fn a_file_that_nobody_can_tell_about_stays_until_the_owner_drops_it() {
+    let scratch = Scratch::adopted();
+    hooked(silent, || {
+        let mut vault = scratch.open();
+        for number in 1..=3 {
+            let base = vault.read(&key()).unwrap().accepted;
+            let edits = [set(ENTRY, format!("number {number}"))];
+            let saved = vault.save(&key(), &base, &edits, NOW).unwrap();
+            let Some(FileError::Resting(left)) = saved.unfinished else {
+                panic!("{:?}", saved.unfinished);
+            };
+            assert!(matches!(&left[..], [file] if file.id == base.id && !file.open));
+            // One more with each save, and all of them are named.
+            let status = vault.status();
+            assert_eq!(status.blocks, []);
+            assert_eq!(status.resting.len(), number);
         }
+        match vault.discard(&id(&later())) {
+            Err(Error::UnknownVersion(_)) => (),
+            other => panic!("{other:?}"),
+        }
+        vault.discard(&id(&first())).unwrap();
+        let status = vault.status();
+        assert_eq!((status.blocks.len(), status.resting.len()), (0, 2));
+        assert!(status.resting.iter().all(|file| file.id != id(&first())));
+    });
+    assert!(scratch.has(&first()));
+    // The system tells now, and nobody has them open.
+    scratch.assert_ready("it tells again");
+}
+
+/// The owner cannot drop a file that a program is known to have open, nor
+/// what came into its place after the look.
+#[test]
+fn a_dropped_file_is_the_one_that_the_owner_named() {
+    let scratch = Scratch::adopted();
+    let mut old = Old::new(&scratch);
+    scratch.save("two").unwrap();
+    let mut vault = scratch.open();
+    match vault.discard(&id(&first())) {
+        Err(Error::File(FileError::Resting(files))) => assert!(files[0].open),
+        other => panic!("{other:?}"),
+    }
+    let mut old = Some(move || old.write());
+    let hook = move |request: &Request| {
+        if request.name == "rename-new"
+            && let Some(mut write) = old.take()
+        {
+            write();
+        }
+        silent(request)
+    };
+    match hooked(hook, || vault.discard(&id(&first()))) {
+        Err(Error::Conflict(conflict)) => assert_eq!(conflict.theirs, [id(&later())]),
+        other => panic!("{other:?}"),
+    }
+    assert!(scratch.has(&later()));
+    drop(vault);
+    scratch.settle("refused twice");
+}
+
+/// Our temporary files next to the database, drafts among them.
+fn temporary(file: &Path) -> Vec<PathBuf> {
+    let shared = fs::read_dir(file.parent().unwrap()).unwrap();
+    let mut found: Vec<_> = shared.map(|entry| entry.unwrap().path()).collect();
+    found.retain(|path| {
+        let name = path.file_name().unwrap().to_string_lossy();
+        name.starts_with(".pv-")
+    });
+    found
+}
+
+/// Another program puts a whole version in the place of a temporary file: of
+/// the draft, of the new version, or of the displaced file at every request of
+/// its cleanup. Only the removal itself is left out: the look right before it
+/// is the last one.
+#[test]
+fn a_version_in_the_place_of_a_temporary_file_is_kept() {
+    let rounds = AtomicUsize::new(0);
+    // In the last mode a file rests, and the next look is to remove it.
+    for mode in ["save", "undo theirs", "restore", "resting"] {
+        let resting = mode == "resting";
+        let prepare = || {
+            let scratch = prepared(if resting { "save" } else { mode });
+            if resting {
+                hooked(silent, || attempt("save", &scratch)).1.unwrap();
+            }
+            scratch
+        };
+        let run = |scratch: &Scratch, hook: Box<dyn FnMut(&Request) -> Reply>| {
+            let step = || match resting {
+                true => Ok(!scratch.open().status().resting.is_empty()),
+                false => attempt(mode, scratch).1,
+            };
+            hooked(hook, step)
+        };
+        let scratch = prepare();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let file = scratch.file();
+        let note = move |request: &Request| {
+            let last = request.name == "remove" && temporary(&file).contains(&request.path);
+            let there = !temporary(&file).is_empty();
+            sender.send((request.to_string(), there && !last)).unwrap();
+            Reply::Go
+        };
+        run(&scratch, Box::new(note)).unwrap();
+        let steps: Vec<_> = receiver.try_iter().collect();
+        in_lanes(steps.len(), |index| {
+            let (step, there) = &steps[index];
+            if !there {
+                return;
+            }
+            let scratch = prepare();
+            let (file, mut count) = (scratch.file(), 0);
+            let hook = move |_: &Request| {
+                if count == index {
+                    replace_by_rename(&temporary(&file)[0], &later());
+                }
+                count += 1;
+                Reply::Go
+            };
+            let result = run(&scratch, Box::new(hook));
+            let at = format!("{mode}, at {index} {step}: {result:?}");
+            assert!(!scratch.blocks().is_empty(), "{at}");
+            let live = scratch.live() == Some(later());
+            assert!(live || scratch.has(&later()), "{at}");
+            assert_eq!(temporary(&scratch.file()), [] as [PathBuf; 0], "{at}");
+            scratch.settle(&at);
+            assert!(scratch.has(&later()), "{at}");
+            rounds.fetch_add(1, Ordering::Relaxed);
+        });
+    }
+    report(&format!(
+        "a version in the place of a temporary file, at {} requests: always kept and blocked",
+        rounds.into_inner()
     ));
+}
+
+/// A program asks to open the displaced file while the store holds it, and has
+/// to wait. It gets the file afterwards, and writes to it.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_writer_that_waits_for_the_claim_keeps_the_file() {
+    let mode = "undo theirs";
+    let all = requests(mode);
+    let mut rounds = 0;
+    for (index, request) in all.iter().enumerate() {
+        // While the claim is held and the file has its old name: before the
+        // rename.
+        if request.to_string() != "rename-new .pv-*-*.old" {
+            continue;
+        }
+        rounds += 1;
+        let scratch = prepared(mode);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (file, mut count) = (scratch.file(), 0);
+        let hook = move |_: &Request| {
+            if count == index {
+                let place = temporary(&file).remove(0);
+                let sender = sender.clone();
+                std::thread::spawn(move || {
+                    let file = fs::File::options().write(true).open(place).unwrap();
+                    let mut old = Old(file);
+                    old.write();
+                    sender.send(()).unwrap();
+                });
+                // Until it waits in the system.
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            count += 1;
+            Reply::Go
+        };
+        let (_, result) = hooked(hook, || attempt(mode, &scratch));
+        assert!(result.unwrap(), "the file stays");
+        receiver.recv().unwrap();
+        let blocks = scratch.blocks();
+        assert!(matches!(&blocks[..], [Block::Conflict(_)]), "{blocks:?}");
+        assert!(scratch.has(&later()));
+        scratch.settle("waited");
+    }
+    assert!(rounds > 0);
 }
 
 /// A program maps the file, closes it and writes through the memory.
 #[test]
 fn a_late_write_through_a_mapping_is_kept() {
-    for looks in if TELLS { 0..3 } else { 0..1 } {
+    for looks in 0..3 {
         let scratch = Scratch::adopted();
         let mut mapping = Mapping::new(&scratch.file());
         let mut vault = scratch.open();
@@ -329,11 +501,11 @@ fn a_late_write_through_a_mapping_is_kept() {
 }
 
 /// The first byte of a file in shared memory. No handle stays open.
-struct Mapping(*mut u8);
+pub struct Mapping(*mut u8);
 
 #[cfg(unix)]
 impl Mapping {
-    fn new(path: &Path) -> Self {
+    pub fn new(path: &Path) -> Self {
         use std::ffi::{c_int, c_long};
         use std::os::fd::AsRawFd;
         unsafe extern "C" {
@@ -360,7 +532,7 @@ impl Mapping {
 
 #[cfg(windows)]
 impl Mapping {
-    fn new(path: &Path) -> Self {
+    pub fn new(path: &Path) -> Self {
         use std::ffi::c_void;
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         #[link(name = "kernel32")]

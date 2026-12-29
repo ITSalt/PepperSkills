@@ -27,28 +27,24 @@ fn sync(file: &File) -> io::Result<()> {
 #[cfg(test)]
 use crate::tests::system::sync;
 
-/// How long a displaced file rests where the system cannot tell whether
-/// another program has it open.
-#[cfg(not(test))]
-fn rest_time() -> Duration {
-    Duration::from_secs(30)
+use system::*;
+pub use system::{DatabaseLock, NoDownload, patient};
+
+/// Who can still write to a file that has lost its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writers {
+    Nobody,
+    /// Another program has it open or mapped.
+    Somebody,
+    /// The system or this volume does not tell, or not for certain.
+    Unknown,
 }
 
-#[cfg(test)]
-use crate::tests::system::rest_time;
-
-pub use system::*;
-
-/// Whether another program can still write to a file that has lost its name.
-pub enum Claim {
-    /// No other program has it open for writing, and none can open it so
-    /// while this is held.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
-    Free(Sole),
-    /// Another program has it open for writing.
-    Open,
-    /// The system or this volume does not tell.
-    Unknown,
+/// The answer about one file, and what the system gave to hold it. Where it
+/// can, it keeps new writers away until this is dropped.
+pub struct Claim {
+    pub writers: Writers,
+    hold: Option<Hold>,
 }
 
 /// What the directory says about a file, without opening it.
@@ -66,13 +62,17 @@ pub fn random() -> io::Result<[u8; 8]> {
     })
 }
 
+pub fn working_directory() -> io::Result<PathBuf> {
+    call("resolve", Path::new("."), std::env::current_dir)
+}
+
 pub fn absolute(path: &Path) -> io::Result<PathBuf> {
     call("resolve", path, || fs::canonicalize(path))
 }
 
 /// The place that a path means now, also if its end is not there yet. It
 /// stays the same when the working directory changes. `..` never leads out of
-/// a directory that does not exist.
+/// a directory that does not exist. The path has to be absolute.
 pub fn resolve(path: &Path) -> io::Result<PathBuf> {
     fn known(path: &Path) -> io::Result<PathBuf> {
         match absolute(path) {
@@ -204,28 +204,58 @@ pub fn exchange(target: &Path, stage: &Path, displaced: &Path) -> io::Result<()>
     call("exchange", target, || swap(target, stage, displaced))
 }
 
-/// Ask before reading the file that is to be removed, and hold the answer
-/// until it is gone. A program that is just closing it gets a moment.
+/// Ask before reading a file that is to be removed, and hold the answer until
+/// it is gone. A program that is just closing it gets a moment.
 pub fn claim(path: &Path) -> Claim {
     let claim = call("claim", path, || {
-        for _ in 0..20 {
-            match claimed(path)? {
-                Claim::Open => std::thread::sleep(Duration::from_millis(5)),
-                claim => return Ok(claim),
+        let mut claim = hold(path)?;
+        for _ in 1..TRIES {
+            if claim.writers != Writers::Somebody {
+                break;
             }
+            std::thread::sleep(Duration::from_millis(5));
+            claim = hold(path)?;
         }
-        Ok(Claim::Open)
+        Ok(claim)
     });
-    claim.unwrap_or(Claim::Unknown)
+    claim.unwrap_or(Claim {
+        writers: Writers::Unknown,
+        hold: None,
+    })
 }
 
-/// The record of a resting file is old enough.
-pub fn rested(record: &Path) -> io::Result<bool> {
-    call("look", record, || {
-        let age = fs::metadata(record)?.modified()?.elapsed();
-        // None if the clock went back: wait on.
-        Ok(age.unwrap_or_default() >= rest_time())
-    })
+impl Claim {
+    /// Ask again about the same file, which has the name `path` now.
+    pub fn ask(&self, path: &Path) -> Writers {
+        self.answer(path, Hold::writers)
+    }
+
+    /// The last look before the removal of `path`: it still is the claimed
+    /// file, and the claim was not broken since `ask`.
+    pub fn still(&self, path: &Path) -> bool {
+        self.answer(path, Hold::still) == Writers::Nobody
+    }
+
+    fn answer(
+        &self,
+        path: &Path,
+        ask: impl FnOnce(&Hold, &Path) -> io::Result<Writers>,
+    ) -> Writers {
+        let answer = call("claim", path, || match &self.hold {
+            Some(hold) => ask(hold, path),
+            None => Ok(self.writers),
+        });
+        answer.unwrap_or(Writers::Unknown)
+    }
+}
+
+/// Why another account of this computer can change the file, where the lock of
+/// the database does not reach other accounts. Nothing is asked elsewhere.
+pub fn others_can_change(file: &Path) -> io::Result<Option<String>> {
+    if !ONE_ACCOUNT {
+        return Ok(None);
+    }
+    call("rights", file, || exposed(file))
 }
 
 /// Remove a file if it is there.
@@ -401,14 +431,22 @@ mod system {
         }
     }
 
+    /// The file with this name, by its volume and number.
+    fn is_at(file: &File, path: &Path) -> io::Result<bool> {
+        let (held, named) = (file.metadata()?, fs::symlink_metadata(path)?);
+        Ok((held.dev(), held.ino()) == (named.dev(), named.ino()))
+    }
+
     #[cfg(not(target_os = "macos"))]
-    pub use linux::{DatabaseLock, Sole};
+    pub use linux::DatabaseLock;
     #[cfg(not(target_os = "macos"))]
-    pub(super) use linux::{claimed, try_lock_database};
+    pub(super) use linux::{Hold, ONE_ACCOUNT, TRIES, exposed, hold, try_lock_database};
     #[cfg(target_os = "macos")]
-    pub use macos::{DatabaseLock, NoDownload, Sole};
+    pub use macos::{DatabaseLock, NoDownload};
     #[cfg(target_os = "macos")]
-    pub(super) use macos::{claimed, evicted_or, inspect, try_lock_database};
+    pub(super) use macos::{
+        Hold, ONE_ACCOUNT, TRIES, evicted_or, exposed, hold, inspect, try_lock_database,
+    };
 
     #[cfg(not(target_os = "macos"))]
     mod linux {
@@ -418,32 +456,70 @@ mod system {
         use std::os::linux::net::SocketAddrExt;
         use std::os::unix::net::{SocketAddr, UnixDatagram};
 
+        /// The lock below excludes every account.
+        pub const ONE_ACCOUNT: bool = false;
+        pub const TRIES: usize = 20;
+
+        pub fn exposed(_: &Path) -> io::Result<Option<String>> {
+            Ok(None)
+        }
+
         // fcntl.h and signal.h.
         const F_SETSIG: c_int = 10;
         const F_SETLEASE: c_int = 1024;
+        const F_GETLEASE: c_int = 1025;
         const F_RDLCK: c_int = 0;
         const SIGURG: c_int = 23;
         const EAGAIN: i32 = 11;
+
+        /// Volumes that this computer alone writes to, from linux/magic.h and
+        /// the file systems themselves. Elsewhere a lease can be granted while
+        /// another computer or the host of a virtual machine has the file open.
+        const LOCAL: [u64; 11] = [
+            0xef53,      // ext2, ext3, ext4
+            0x5846_5342, // xfs
+            0x9123_683e, // btrfs
+            0xf2f5_2010, // f2fs
+            0x2fc1_2fc1, // zfs
+            0xca45_1a4e, // bcachefs
+            0x0102_1994, // tmpfs
+            0x794c_7630, // overlayfs
+            0x2011_bab0, // exfat
+            0x4d44,      // vfat
+            0x7366_746e, // ntfs3
+        ];
 
         unsafe extern "C" {
             fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
         }
 
-        /// A read lease. The system grants it only if nobody has the file
-        /// open or mapped for writing, and makes a new writer wait.
-        pub struct Sole {
-            _lease: File,
-        }
+        /// A file with a read lease. The system grants it only if nobody has
+        /// the file open or mapped for writing, and makes a new writer wait.
+        pub struct Hold(File);
 
-        impl Sole {
-            pub fn confirm(&self, _: &Path, _: &[u8]) -> bool {
-                true
+        impl Hold {
+            /// A writer that waits in `open` has broken the lease. It gets
+            /// this very file as soon as the lease ends.
+            pub fn writers(&self, path: &Path) -> io::Result<Writers> {
+                if !is_at(&self.0, path)? {
+                    return Ok(Writers::Unknown);
+                }
+                // SAFETY: the descriptor is open, and no argument is needed.
+                match unsafe { fcntl(self.0.as_raw_fd(), F_GETLEASE) } {
+                    F_RDLCK => Ok(Writers::Nobody),
+                    _ => Ok(Writers::Somebody),
+                }
+            }
+
+            pub fn still(&self, path: &Path) -> io::Result<Writers> {
+                self.writers(path)
             }
         }
 
-        pub fn claimed(path: &Path) -> io::Result<Claim> {
-            if !fs::symlink_metadata(path)?.is_file() {
-                return Ok(Claim::Unknown);
+        pub fn hold(path: &Path) -> io::Result<Claim> {
+            let kind = rustix::fs::statfs(path)?.f_type as u64 & 0xffff_ffff;
+            if !fs::symlink_metadata(path)?.is_file() || !LOCAL.contains(&kind) {
+                return Err(ErrorKind::Unsupported.into());
             }
             let file = File::open(path)?;
             let fd = file.as_raw_fd();
@@ -457,10 +533,16 @@ mod system {
                 }
             };
             if result == 0 {
-                return Ok(Claim::Free(Sole { _lease: file }));
+                return Ok(Claim {
+                    writers: Writers::Nobody,
+                    hold: Some(Hold(file)),
+                });
             }
             match io::Error::last_os_error() {
-                error if error.raw_os_error() == Some(EAGAIN) => Ok(Claim::Open),
+                error if error.raw_os_error() == Some(EAGAIN) => Ok(Claim {
+                    writers: Writers::Somebody,
+                    hold: None,
+                }),
                 error => Err(error),
             }
         }
@@ -510,19 +592,316 @@ mod system {
             fn acl_free(object: *mut c_void) -> c_int;
         }
 
-        /// macOS has no lease and no way to share a file without writing. So
-        /// no claim is ever free, and nobody makes one of these.
-        #[allow(dead_code)]
-        pub struct Sole;
+        /// The lock below belongs to one account.
+        pub const ONE_ACCOUNT: bool = true;
+        /// Each asks every process.
+        pub const TRIES: usize = 3;
 
-        impl Sole {
-            pub fn confirm(&self, _: &Path, _: &[u8]) -> bool {
-                false
+        // sys/mount.h.
+        const MNT_LOCAL: u32 = 0x1000;
+        const MNT_IGNORE_OWNERSHIP: u32 = 0x0020_0000;
+        // sys/acl.h and sys/kauth.h.
+        const ACL_TYPE_EXTENDED: c_int = 0x100;
+        const ACL_FIRST_ENTRY: c_int = 0;
+        const ACL_NEXT_ENTRY: c_int = -1;
+        const ACL_EXTENDED_ALLOW: c_int = 1;
+        /// Write or add a file, delete, append or add a directory, delete a
+        /// child, change the rights, change the owner.
+        const ACL_CHANGES: [c_int; 6] = [1 << 2, 1 << 4, 1 << 5, 1 << 6, 1 << 12, 1 << 13];
+
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+            fn acl_get_link_np(path: *const c_char, kind: c_int) -> *mut c_void;
+            fn acl_get_entry(acl: *mut c_void, which: c_int, entry: *mut *mut c_void) -> c_int;
+            fn acl_get_tag_type(entry: *mut c_void, tag: *mut c_int) -> c_int;
+            fn acl_get_permset(entry: *mut c_void, rights: *mut *mut c_void) -> c_int;
+            fn acl_get_perm_np(rights: *mut c_void, right: c_int) -> c_int;
+            fn acl_get_qualifier(entry: *mut c_void) -> *mut c_void;
+            fn mbr_uid_to_uuid(user: u32, uuid: *mut u8) -> c_int;
+        }
+
+        /// Why another account can change the file, or put another one in its
+        /// place. The system account can do that everywhere.
+        pub fn exposed(file: &Path) -> io::Result<Option<String>> {
+            let directory = file.parent().unwrap_or(file);
+            let volume = rustix::fs::statfs(directory)?;
+            if volume.f_flags & MNT_IGNORE_OWNERSHIP != 0 {
+                return Ok(Some("the volume ignores who owns a file".into()));
+            }
+            for (path, what) in [(directory, "the directory"), (file, "the file")] {
+                if let Some(reason) = admits_others(path)? {
+                    return Ok(Some(format!("{what} {reason}")));
+                }
+            }
+            Ok(None)
+        }
+
+        fn admits_others(path: &Path) -> io::Result<Option<&'static str>> {
+            let meta = match fs::symlink_metadata(path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                meta => meta?,
+            };
+            // SAFETY: the call has no arguments and cannot fail.
+            if meta.uid() != unsafe { geteuid() } {
+                return Ok(Some("belongs to another account"));
+            }
+            if meta.mode() & 0o022 != 0 {
+                return Ok(Some("has a mode that lets others write"));
+            }
+            Ok(list_admits_others(path)?.then_some("has an access list that lets others write"))
+        }
+
+        /// An entry that denies something does not count, nor does one for this
+        /// account itself.
+        fn list_admits_others(path: &Path) -> io::Result<bool> {
+            let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+            let mut me = [0_u8; 16];
+            // SAFETY: the string ends with zero, the buffers have the sizes
+            // that the calls fill, and the list and each qualifier are freed
+            // once, after their last use.
+            unsafe {
+                if mbr_uid_to_uuid(geteuid(), me.as_mut_ptr()) != 0 {
+                    return Err(io::Error::other("the account has no identifier"));
+                }
+                let list = acl_get_link_np(path.as_ptr(), ACL_TYPE_EXTENDED);
+                if list.is_null() {
+                    return match io::Error::last_os_error() {
+                        // There is no list.
+                        error if error.kind() == ErrorKind::NotFound => Ok(false),
+                        error => Err(error),
+                    };
+                }
+                let (mut which, mut entry) = (ACL_FIRST_ENTRY, std::ptr::null_mut());
+                let mut admits = false;
+                while !admits && acl_get_entry(list, which, &mut entry) == 0 {
+                    which = ACL_NEXT_ENTRY;
+                    let (mut tag, mut rights) = (0, std::ptr::null_mut());
+                    // What cannot be read counts as open to others.
+                    if acl_get_tag_type(entry, &mut tag) != 0
+                        || acl_get_permset(entry, &mut rights) != 0
+                    {
+                        admits = true;
+                        break;
+                    }
+                    let who = acl_get_qualifier(entry);
+                    let mine = !who.is_null() && who.cast::<[u8; 16]>().read_unaligned() == me;
+                    if !who.is_null() {
+                        acl_free(who);
+                    }
+                    admits = tag == ACL_EXTENDED_ALLOW
+                        && !mine
+                        && ACL_CHANGES
+                            .iter()
+                            .any(|right| acl_get_perm_np(rights, *right) != 0);
+                }
+                acl_free(list);
+                Ok(admits)
             }
         }
 
-        pub fn claimed(_: &Path) -> io::Result<Claim> {
-            Ok(Claim::Unknown)
+        // sys/proc_info.h and libproc.h. The second flavor skips memory that
+        // belongs to no file. libproc itself uses it.
+        const PROC_UID_ONLY: u32 = 4;
+        const PROC_PIDLISTFDS: c_int = 1;
+        const PROC_PIDREGIONPATHINFO2: c_int = 22;
+        const PROC_PIDFDVNODEINFO: c_int = 1;
+        const PROX_FDTYPE_VNODE: u32 = 1;
+        const FWRITE: u32 = 2;
+        const ESRCH: i32 = 3;
+        const EBADF: i32 = 9;
+        const EINVAL: i32 = 22;
+
+        unsafe extern "C" {
+            fn __error() -> *mut c_int;
+            fn proc_listpids(kind: u32, which: u32, to: *mut c_void, size: c_int) -> c_int;
+            fn proc_pidinfo(
+                pid: c_int,
+                flavor: c_int,
+                argument: u64,
+                to: *mut c_void,
+                size: c_int,
+            ) -> c_int;
+            fn proc_pidfdinfo(
+                pid: c_int,
+                fd: c_int,
+                flavor: c_int,
+                to: *mut c_void,
+                size: c_int,
+            ) -> c_int;
+        }
+
+        /// The bytes that a libproc call wrote. It returns zero for a failure
+        /// and for an empty answer, so only the error number tells them apart.
+        fn answered(call: impl FnOnce() -> c_int) -> io::Result<usize> {
+            // SAFETY: the address of the error number of this thread.
+            unsafe { *__error() = 0 };
+            let size = call();
+            match io::Error::last_os_error() {
+                error if size <= 0 && error.raw_os_error() != Some(0) => Err(error),
+                _ => Ok(size.max(0) as usize),
+            }
+        }
+
+        /// A whole list of integers, whatever its length is.
+        fn listing(call: impl Fn(*mut c_void, c_int) -> c_int) -> io::Result<Vec<u32>> {
+            let mut list = vec![0_u32; 1 << 10];
+            loop {
+                let size = size_of_val(&list[..]);
+                let written = answered(|| call(list.as_mut_ptr().cast(), size as c_int))?;
+                // A full buffer may be too small.
+                if written < size {
+                    list.truncate(written / size_of::<u32>());
+                    return Ok(list);
+                }
+                list.resize(list.len() * 2, 0);
+            }
+        }
+
+        fn is(error: &io::Error, code: i32) -> bool {
+            error.raw_os_error() == Some(code)
+        }
+
+        /// macOS has no lease and no way to share a file without writing. It
+        /// tells which files a process has open or mapped.
+        pub struct Hold(File);
+
+        impl Hold {
+            /// Ask every process of this account, this one included. Processes
+            /// of others count only if the rights of the file let them in, and
+            /// the system account does not count.
+            pub fn writers(&self, path: &Path) -> io::Result<Writers> {
+                let still = self.still(path)?;
+                if still != Writers::Nobody || admits_others(path)?.is_some() {
+                    return Ok(Writers::Unknown);
+                }
+                let meta = self.0.metadata()?;
+                let file = (meta.dev() as u32, meta.ino());
+                // SAFETY: the call has no arguments and cannot fail.
+                let me = unsafe { geteuid() };
+                let mut asked = std::collections::BTreeSet::new();
+                let mut answer = Writers::Nobody;
+                loop {
+                    // A process can pass the file on to a new one and end.
+                    let mut new = listing(|to, size| {
+                        // SAFETY: the buffer has the size that is passed.
+                        unsafe { proc_listpids(PROC_UID_ONLY, me, to, size) }
+                    })?;
+                    new.retain(|pid| *pid != 0 && asked.insert(*pid));
+                    if new.is_empty() {
+                        return Ok(answer);
+                    }
+                    for pid in new {
+                        match writes(pid as c_int, file) {
+                            Ok(true) => return Ok(Writers::Somebody),
+                            Ok(false) => (),
+                            // It has ended.
+                            Err(error) if is(&error, ESRCH) => (),
+                            Err(_) => answer = Writers::Unknown,
+                        }
+                    }
+                }
+            }
+
+            pub fn still(&self, path: &Path) -> io::Result<Writers> {
+                Ok(match is_at(&self.0, path)? {
+                    true => Writers::Nobody,
+                    false => Writers::Unknown,
+                })
+            }
+        }
+
+        /// Whether the process has this file open for writing or mapped at
+        /// all. An error means that it does not tell.
+        fn writes(pid: c_int, file: (u32, u64)) -> io::Result<bool> {
+            // Pairs of a number and a kind.
+            let descriptors = || {
+                // SAFETY: the buffer has the size that is passed.
+                listing(|to, size| unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, to, size) })
+            };
+            for [number, kind] in descriptors()?.as_chunks().0 {
+                if *kind != PROX_FDTYPE_VNODE {
+                    continue;
+                }
+                // proc_fileinfo (24 bytes, first the flags), then vnode_info,
+                // which begins with the volume and, after 8 bytes, the number.
+                let mut info = [0_u64; 22];
+                let size = size_of_val(&info);
+                let written = answered(|| {
+                    let to = info.as_mut_ptr().cast();
+                    // SAFETY: the buffer has the size that is passed.
+                    unsafe {
+                        proc_pidfdinfo(
+                            pid,
+                            *number as c_int,
+                            PROC_PIDFDVNODEINFO,
+                            to,
+                            size as c_int,
+                        )
+                    }
+                });
+                match written {
+                    Ok(written) if written == size => (),
+                    // Closed meanwhile, or the file is gone for everybody.
+                    Err(error) if is(&error, EBADF) || error.kind() == ErrorKind::NotFound => {
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                    Ok(_) => return Err(ErrorKind::InvalidData.into()),
+                }
+                if (info[3] as u32, info[4]) == file && info[0] as u32 & FWRITE != 0 {
+                    return Ok(true);
+                }
+            }
+            let (mut from, mut regions) = (0_u64, 0);
+            loop {
+                // proc_regioninfo (96 bytes, at the end address and size), then
+                // vnode_info as above and a path.
+                let mut info = [0_u64; 159];
+                let size = size_of_val(&info);
+                let written = answered(|| {
+                    let to = info.as_mut_ptr().cast();
+                    // SAFETY: the buffer has the size that is passed.
+                    unsafe { proc_pidinfo(pid, PROC_PIDREGIONPATHINFO2, from, to, size as c_int) }
+                });
+                match written {
+                    Ok(written) if written == size => (),
+                    // No region is left.
+                    Err(error) if is(&error, ESRCH) || is(&error, EINVAL) => break,
+                    Err(error) => return Err(error),
+                    Ok(_) => return Err(ErrorKind::InvalidData.into()),
+                }
+                if (info[12] as u32, info[13]) == file {
+                    return Ok(true);
+                }
+                regions += 1;
+                from = match info[10].checked_add(info[11]) {
+                    Some(next) if next > from => next,
+                    _ => break,
+                };
+            }
+            if regions == 0 {
+                // Every process has its program mapped. So this one has ended,
+                // or the system does not show its memory.
+                descriptors()?;
+                return Err(ErrorKind::Unsupported.into());
+            }
+            Ok(false)
+        }
+
+        pub fn hold(path: &Path) -> io::Result<Claim> {
+            let volume = rustix::fs::statfs(path)?;
+            let kind = volume.f_fstypename.map(|letter| letter as u8);
+            let known = [&b"apfs\0"[..], b"hfs\0"]
+                .iter()
+                .any(|name| kind.starts_with(name));
+            if !fs::symlink_metadata(path)?.is_file() || volume.f_flags & MNT_LOCAL == 0 || !known {
+                return Err(ErrorKind::Unsupported.into());
+            }
+            let hold = Hold(File::open(path)?);
+            Ok(Claim {
+                writers: hold.writers(path)?,
+                hold: Some(hold),
+            })
         }
 
         /// Locked files in a directory that the system keeps for this user.
@@ -655,7 +1034,7 @@ mod system {
 mod system {
     use super::*;
     use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::Prefix;
@@ -663,8 +1042,8 @@ mod system {
     use windows_sys::Wdk::Storage::FileSystem::RtlSetThreadPlaceholderCompatibilityMode;
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_SHARING_VIOLATION,
-        ERROR_UNABLE_TO_REMOVE_REPLACED, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
-        LocalFree,
+        ERROR_UNABLE_TO_REMOVE_REPLACED, ERROR_USER_MAPPED_FILE, GENERIC_READ, GENERIC_WRITE,
+        INVALID_HANDLE_VALUE, LocalFree,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -677,7 +1056,8 @@ mod system {
         FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
         FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FindClose,
-        FindFirstFileW, MoveFileExW, ReplaceFileW, SetFileInformationByHandle, WIN32_FIND_DATAW,
+        FindFirstFileW, GetFinalPathNameByHandleW, MoveFileExW, ReplaceFileW,
+        SetFileInformationByHandle, WIN32_FIND_DATAW,
     };
 
     #[link(name = "kernel32")]
@@ -803,50 +1183,92 @@ mod system {
         })
     }
 
+    /// The lock below excludes every account.
+    pub(super) const ONE_ACCOUNT: bool = false;
+    pub(super) const TRIES: usize = 20;
+
+    pub(super) fn exposed(_: &Path) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+
     /// A handle that shares no writing. Windows opens it only if no other
     /// handle can write, and refuses such handles while it is held.
-    pub struct Sole(File);
+    pub struct Hold(File);
 
-    impl Sole {
+    impl Hold {
         /// A program can map a file, close its handle and go on writing. The
-        /// old way to remove a file fails then. So prepare that removal, take
-        /// it back, and see that the content is still the one that was read.
-        pub fn confirm(&self, path: &Path, read: &[u8]) -> bool {
-            let confirmed = call("claim", path, || {
-                let dispose = |remove: bool| {
-                    let info = FILE_DISPOSITION_INFO {
-                        DeleteFile: remove as _,
-                    };
-                    // SAFETY: the handle is open and may delete, and the
-                    // buffer has the type and the size of this class.
-                    succeeded(unsafe {
-                        SetFileInformationByHandle(
-                            self.0.as_raw_handle(),
-                            FileDispositionInfo,
-                            (&raw const info).cast(),
-                            size_of::<FILE_DISPOSITION_INFO>() as u32,
-                        )
-                    })
+        /// old way to remove a file fails then. So prepare that removal and
+        /// take it back.
+        pub(super) fn writers(&self, path: &Path) -> io::Result<Writers> {
+            if self.name()? != path.file_name().unwrap_or_default() {
+                return Ok(Writers::Unknown);
+            }
+            for remove in [true, false] {
+                let info = FILE_DISPOSITION_INFO {
+                    DeleteFile: remove as _,
                 };
-                dispose(true)?;
-                dispose(false)?;
-                let mut now = Vec::new();
-                (&self.0).take(LIMIT + 1).read_to_end(&mut now)?;
-                Ok(now == read)
-            });
-            confirmed.unwrap_or(false)
+                // SAFETY: the handle is open and may delete, and the buffer
+                // has the type and the size of this class.
+                let result = succeeded(unsafe {
+                    SetFileInformationByHandle(
+                        self.0.as_raw_handle(),
+                        FileDispositionInfo,
+                        (&raw const info).cast(),
+                        size_of::<FILE_DISPOSITION_INFO>() as u32,
+                    )
+                });
+                match result {
+                    Err(error) if error.raw_os_error() == Some(ERROR_USER_MAPPED_FILE as i32) => {
+                        return Ok(Writers::Somebody);
+                    }
+                    result => result?,
+                }
+            }
+            Ok(Writers::Nobody)
+        }
+
+        pub(super) fn still(&self, path: &Path) -> io::Result<Writers> {
+            self.writers(path)
+        }
+
+        /// The name of the held file now. The random names make it unique.
+        fn name(&self) -> io::Result<OsString> {
+            let mut path = vec![0_u16; 1 << 15];
+            // SAFETY: the handle is open and the buffer has this length.
+            let length = unsafe {
+                GetFinalPathNameByHandleW(
+                    self.0.as_raw_handle(),
+                    path.as_mut_ptr(),
+                    path.len() as u32,
+                    0,
+                )
+            } as usize;
+            if length == 0 || length >= path.len() {
+                return Err(io::Error::last_os_error());
+            }
+            let path = PathBuf::from(OsString::from_wide(&path[..length]));
+            Ok(path.file_name().unwrap_or_default().to_owned())
         }
     }
 
-    pub(super) fn claimed(path: &Path) -> io::Result<Claim> {
+    pub(super) fn hold(path: &Path) -> io::Result<Claim> {
         let file = File::options()
             .access_mode(GENERIC_READ | DELETE)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
             .open(path);
         match file {
-            Ok(file) => Ok(Claim::Free(Sole(file))),
+            Ok(file) => {
+                let hold = Hold(file);
+                Ok(Claim {
+                    writers: hold.writers(path)?,
+                    hold: Some(hold),
+                })
+            }
             Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
-                Ok(Claim::Open)
+                Ok(Claim {
+                    writers: Writers::Somebody,
+                    hold: None,
+                })
             }
             Err(error) => Err(error),
         }

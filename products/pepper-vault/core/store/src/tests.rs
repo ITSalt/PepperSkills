@@ -12,10 +12,11 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use system::{Reply, Request, hooked};
 
+mod claims;
 mod decisions;
 mod faults;
 mod interruptions;
@@ -73,6 +74,7 @@ fn take(version: &[u8]) -> Decision {
     Decision {
         accept: id(version),
         replacing: None,
+        conflicts: Vec::new(),
         new_registry: false,
     }
 }
@@ -180,8 +182,37 @@ impl Scratch {
         Ok(vault.save(&key(), &base, &edits, NOW)?.accepted)
     }
 
+    /// The owner looks at the conflicts and decides about all of them.
     fn decide(&self, decision: &Decision) -> Outcome {
-        Ok(self.try_open()?.decide(&key(), decision)?.accepted)
+        let mut vault = self.try_open()?;
+        vault.status();
+        let decision = Decision {
+            conflicts: self.conflicts(),
+            ..decision.clone()
+        };
+        Ok(vault.decide(&key(), &decision)?.accepted)
+    }
+
+    /// The recorded conflicts, read without the store.
+    fn conflicts(&self) -> Vec<Conflict> {
+        let mut found = Vec::new();
+        for (path, bytes) in files_below(&self.state().join("store")) {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let Some(id) = name.strip_prefix("conflict-") else {
+                continue;
+            };
+            if id.ends_with(".tmp") {
+                continue;
+            }
+            let digests: Vec<_> = bytes.as_chunks().0.iter().copied().map(Digest).collect();
+            found.push(Conflict {
+                id: id.to_owned(),
+                base: digests[0],
+                ours: digests[1],
+                theirs: digests[2..].to_vec(),
+            });
+        }
+        found
     }
 
     fn live(&self) -> Option<Vec<u8>> {
@@ -267,8 +298,6 @@ impl Scratch {
         assert!(found.good.len() >= 2, "{at}");
         // The operation that begins with a damaged copy.
         assert!(found.damaged.is_empty() || at.starts_with("mend the copy"));
-        // Where no claim is free, the last look removes what the save left.
-        self.blocks();
         self.assert_clean(at);
     }
 
@@ -385,9 +414,6 @@ fn overtaken(scratch: &Scratch) {
         other => panic!("{other:?}"),
     }
     drop(vault);
-    // Where the system does not tell who can write to the displaced file, it
-    // rests until here.
-    scratch.blocks();
     scratch.assert_clean("overtaken");
 }
 
@@ -444,10 +470,12 @@ fn wanted(mode: &str) -> Vec<u8> {
 }
 
 /// The operation of a mode on the state that `prepared` made. The decisions
-/// are written out for that state: the owner has seen it.
+/// are written out for that state: the owner has seen it, and nothing that
+/// comes after.
 /// Returns whether it said that a cleanup is unfinished.
 fn attempt(mode: &str, scratch: &Scratch) -> (Option<Vault<Toy>>, Result<bool, Error>) {
     let key = key();
+    let conflicts = scratch.conflicts();
     if mode == "set up" {
         return match Vault::set_up(scratch.place(), Toy::default(), &key) {
             Ok((vault, _)) => (Some(vault), Ok(false)),
@@ -483,6 +511,10 @@ fn attempt(mode: &str, scratch: &Scratch) -> (Option<Vault<Toy>>, Result<bool, E
         },
         "mend the copy" => take(&first()),
         _ => panic!("unknown mode"),
+    };
+    let decision = Decision {
+        conflicts,
+        ..decision
     };
     let decided = vault.decide(&key, &decision);
     (
@@ -551,6 +583,15 @@ fn assert_agrees(
         // The file may have been replaced. Nothing is accepted.
         Err(Error::File(FileError::Unconfirmed(_))) => {
             assert_eq!(now.accepted, before.accepted, "{at}");
+        }
+        // The file seemed to be gone at a look, before the exchange or after.
+        // Nothing is accepted.
+        Err(Error::FileChanged {
+            file: Disk::Missing,
+            ..
+        }) => {
+            assert_eq!(now.accepted, before.accepted, "{at}");
+            assert!([before.live, Some(wanted)].contains(&live), "{at}");
         }
         // Nothing happened.
         Err(_) if mode == "recover" => (),
@@ -707,7 +748,11 @@ fn child() {
         std::thread::park_timeout(std::time::Duration::from_secs(60));
         return;
     }
-    if ["wander", "relative"].contains(&mode.as_str()) {
+    if ["write", "map"].contains(&mode.as_str()) {
+        claims::holder(&mode, &scratch);
+        return;
+    }
+    if ["wander", "relative", "during"].contains(&mode.as_str()) {
         probes::relative(&mode, &scratch);
         return;
     }

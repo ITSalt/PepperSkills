@@ -324,8 +324,6 @@ fn an_evicted_file_blocks_without_being_read() {
 /// runs with flushes that reach the disk.
 #[test]
 fn every_flush_is_requested_in_its_place() {
-    // Where the system does not tell, the displaced file rests.
-    let resting = cfg!(target_os = "macos");
     let published = |draft: &str, name: &str| {
         [
             format!("flush-file {draft}"),
@@ -333,7 +331,6 @@ fn every_flush_is_requested_in_its_place() {
             format!("flush-entry {name}"),
         ]
     };
-    let rests = published("rest-*.tmp", "rest-*");
     let kept = ["flush-file *.kdbx", "flush-entry *.kdbx"].map(String::from);
     let committed = [
         "sqlite-flush registry.sqlite-journal",
@@ -344,14 +341,20 @@ fn every_flush_is_requested_in_its_place() {
         // The base has its copy already.
         &kept[..],
         &published("save-*.tmp", "save-*"),
-        &published(".pv-*.tmp", ".pv-*.new"),
-        &["exchange vault.kdbx", "flush-entry vault.kdbx"].map(String::from),
-        &["flush-removal shared".to_owned()],
-        match resting {
-            true => &rests[..],
-            false => &[],
-        },
-        &["flush-removal store".to_owned()],
+        &[
+            "flush-file .pv-*.tmp",
+            "rename-new .pv-*.new",
+            "flush-entry .pv-*.new",
+            "exchange vault.kdbx",
+            "flush-entry vault.kdbx",
+            // Everything is read and kept. Now the displaced file goes.
+            "rename rest-*",
+            "flush-entry rest-*",
+            "rename-new .pv-*-*.old",
+            "flush-removal shared",
+            "flush-removal store",
+        ]
+        .map(String::from),
         &published("*.kdbx.tmp", "*.kdbx"),
         // The replaced revision, then the new one.
         &committed.map(String::from),

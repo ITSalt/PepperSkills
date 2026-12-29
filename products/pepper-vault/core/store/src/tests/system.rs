@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
@@ -29,6 +28,7 @@ impl Request {
             "no-download",
             "inspect",
             "claim",
+            "rights",
             "open",
             "read",
             "lock",
@@ -83,20 +83,6 @@ type Hook = Box<dyn FnMut(&Request) -> Reply>;
 thread_local! {
     static HOOK: Cell<Option<Hook>> = const { Cell::new(None) };
     static LAST: Cell<&'static str> = const { Cell::new("") };
-    static REST: Cell<Duration> = const { Cell::new(Duration::ZERO) };
-}
-
-/// Tests do not wait: the next operation removes a resting file.
-pub fn rest_time() -> Duration {
-    REST.get()
-}
-
-/// Run `action` while files rest for this time.
-pub fn resting<T>(time: Duration, action: impl FnOnce() -> T) -> T {
-    let before = REST.replace(time);
-    let result = action();
-    REST.set(before);
-    result
 }
 
 /// Run `action` while `hook` sees every request of this thread.

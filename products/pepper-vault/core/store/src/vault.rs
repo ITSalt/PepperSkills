@@ -3,14 +3,16 @@
 //! This module only orders the steps of the codec, the files and the
 //! registry. It refuses to go on when the file, the registry and the copy of
 //! the accepted revision do not tell one story.
-use crate::files::{Check, Conflict, Digest, Error as FileError, Files, Version, existing};
+use crate::files::{
+    Check, Conflict, Digest, Error as FileError, Files, Resting, Version, existing,
+};
 use crate::os;
 use crate::prepare::{Failure, Step, prepare};
 use crate::registry::{Accepted, Error as RegistryError, Registry};
 use pepper_vault_codec::{Codec, Difference, Edit, Key, Refusal};
 use std::fmt;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// How many foreign versions may wait for the owner's decision at a time.
 /// Each takes up to `LIMIT` bytes of the state directory.
@@ -30,20 +32,27 @@ pub struct Place {
 }
 
 impl Place {
-    /// The same place with the paths that they mean now.
+    /// The same place with the paths that they mean now. Both are resolved
+    /// against one look at the working directory: it can change at any time.
     fn resolved(&self) -> std::result::Result<Self, FileError> {
         let name = self.file.file_name().ok_or(FileError::NotRegular)?;
-        let parent = match self.file.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
+        let here = match self.file.is_absolute() && self.state.is_absolute() {
+            true => PathBuf::new(),
+            false => os::working_directory()?,
         };
-        let parent = os::absolute(parent).map_err(|error| match error.kind() {
+        let (file, state) = (here.join(&self.file), here.join(&self.state));
+        // On Windows "C:name" means another directory for each drive.
+        if !file.is_absolute() || !state.is_absolute() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let parent = os::absolute(file.parent().unwrap_or(&file));
+        let parent = parent.map_err(|error| match error.kind() {
             ErrorKind::NotFound => FileError::NoDirectory,
             _ => FileError::Io(error),
         })?;
         Ok(Self {
             file: parent.join(os::spelled(&parent.join(name))?),
-            state: os::resolve(&self.state)?,
+            state: os::resolve(&state)?,
         })
     }
 
@@ -91,6 +100,9 @@ pub enum Block {
     OtherFile,
     /// The state directory lies in the synchronized one.
     StateNotApart,
+    /// Another account of this computer can change the file, for this reason.
+    /// The lock does not reach it on this system.
+    OthersCanChange(String),
     /// The directory of the file is gone.
     DirectoryMissing,
     /// The state directory cannot be read, or an interrupted replacement
@@ -123,6 +135,9 @@ impl fmt::Display for Block {
             Self::Busy => f.write_str("another process works on this file"),
             Self::OtherFile => f.write_str("the state belongs to another file"),
             Self::StateNotApart => f.write_str("the state lies in the directory of the file"),
+            Self::OthersCanChange(reason) => {
+                write!(f, "another account can change the file: {reason}")
+            }
             Self::DirectoryMissing => f.write_str("the directory of the file is missing"),
             Self::State(reason) => write!(f, "the state cannot be used: {reason}"),
             Self::RegistryMissing => f.write_str("the registry is missing"),
@@ -275,11 +290,15 @@ type Result<T> = std::result::Result<T, Error>;
 
 /// The owner's decision. It names every version that it touches by its whole
 /// fingerprint: the one that becomes the database and, when that is not the
-/// file itself, what the file held when the owner looked.
-#[derive(Clone, Copy, Debug)]
+/// file itself, what the file held when the owner looked. It closes the
+/// conflicts that it names and no other.
+#[derive(Clone, Debug)]
 pub struct Decision {
     pub accept: Digest,
     pub replacing: Option<Disk>,
+    /// The open conflicts as the owner saw them. If there is another one now,
+    /// or one of them has a version more, the decision does not count.
+    pub conflicts: Vec<Conflict>,
     /// Make a missing registry anew. The numbering starts again.
     pub new_registry: bool,
 }
@@ -340,6 +359,9 @@ pub struct Status {
     /// Every version that the store keeps. Nothing removes one.
     pub copies: Vec<Digest>,
     pub waiting: Vec<Waiting>,
+    /// Displaced files that are still next to the database. They do not block.
+    /// `discard` drops one that no program is known to have open.
+    pub resting: Vec<Resting>,
 }
 
 /// One version to compare.
@@ -382,6 +404,7 @@ struct Assessment {
     accepted: Option<Accepted>,
     live: Option<Version>,
     conflicts: Vec<Conflict>,
+    resting: Vec<Resting>,
     blocks: Vec<Block>,
 }
 
@@ -460,6 +483,7 @@ impl<C: Codec> Vault<C> {
                 FileError::Busy => Block::Busy,
                 FileError::OtherFile => Block::OtherFile,
                 FileError::StateNotApart => Block::StateNotApart,
+                FileError::OthersCanChange(reason) => Block::OthersCanChange(reason),
                 FileError::NoDirectory => Block::DirectoryMissing,
                 error => state(error),
             }])
@@ -481,9 +505,16 @@ impl<C: Codec> Vault<C> {
 
     fn assess(&self) -> Assessment {
         let mut blocks = Vec::new();
-        if let Err(error) = self.files.recover() {
-            blocks.push(state(error));
+        // The rights can change while the vault is open.
+        match self.files.exposed() {
+            Ok(None) => (),
+            Ok(Some(reason)) => blocks.push(Block::OthersCanChange(reason)),
+            Err(error) => blocks.push(Block::FileUnreadable(error.to_string())),
         }
+        let resting = self.files.recover().unwrap_or_else(|error| {
+            blocks.push(state(error));
+            Vec::new()
+        });
         let mut accepted = None;
         let registry = Registry::open(&self.place.registry()).and_then(|registry| {
             accepted = registry.accepted()?;
@@ -544,6 +575,7 @@ impl<C: Codec> Vault<C> {
             accepted,
             live,
             conflicts,
+            resting,
             blocks,
         }
     }
@@ -593,6 +625,7 @@ impl<C: Codec> Vault<C> {
             file: (found.live.is_some() || !unreadable).then(|| Disk::of(&found.live)),
             copies,
             waiting: waiting.collect(),
+            resting: found.resting,
             blocks,
         }
     }
@@ -626,7 +659,7 @@ impl<C: Codec> Vault<C> {
             prepare(&self.codec, key, &state.live.bytes, edits, now).map_err(Error::Refused)?;
         let check = |bytes: &[u8]| self.codec.check(bytes, key, prepared.snapshot());
         let live = Some(&state.live);
-        let written = self.files.replace(live, prepared.file(), false, &check)?;
+        let written = self.files.replace(live, prepared.file(), &[], &check)?;
         let accepted = self.accept(
             Some(state.registry),
             Some(state.accepted),
@@ -863,6 +896,18 @@ impl<C: Codec> Vault<C> {
         Ok(self.files.waiting.remove(id)?)
     }
 
+    /// Drop a displaced file that stays next to the database because the system
+    /// cannot tell whether a program still writes to it. The owner answers for
+    /// that: what is written to it later is lost. A file that a program is
+    /// known to have open is refused, and so is any other content.
+    pub fn discard(&mut self, id: &Digest) -> Result<()> {
+        self.files.recover()?;
+        match self.files.discard(id)? {
+            true => Ok(()),
+            false => Err(Error::UnknownVersion(*id)),
+        }
+    }
+
     /// The owner's decision after comparing: this exact version is the
     /// database. It also brings the accepted revision back, and makes its
     /// lost copy good again.
@@ -873,7 +918,7 @@ impl<C: Codec> Vault<C> {
     /// accepted version is put in its place. If the file is anything else
     /// when the decision arrives, when the files are exchanged or at the last
     /// look before the registry is written, nothing is accepted and the block
-    /// stays.
+    /// stays. The same holds for a conflict that the decision does not name.
     ///
     /// The codec must open the version. A missing registry is made anew only
     /// on request. A damaged one and a conflict copy are left for the owner
@@ -885,8 +930,11 @@ impl<C: Codec> Vault<C> {
             Block::RegistryMissing => !decision.new_registry,
             Block::Registry(_)
             | Block::ConflictCopy(_)
+            | Block::OthersCanChange(_)
             | Block::State(_)
             | Block::FileUnreadable(_) => true,
+            // The look above may have found it just now.
+            Block::Conflict(conflict) => !decision.conflicts.contains(conflict),
             _ => false,
         });
         if !stops.is_empty() {
@@ -907,7 +955,10 @@ impl<C: Codec> Vault<C> {
             let live = found.live.as_ref();
             // The files are compared once more with what the owner saw, and
             // what is displaced is kept.
-            match self.files.replace(live, &chosen.bytes, true, &check) {
+            match self
+                .files
+                .replace(live, &chosen.bytes, &decision.conflicts, &check)
+            {
                 Ok(written) => unfinished = written.unfinished,
                 Err(FileError::Appeared) => {
                     let file = Disk::of(&self.files.live()?);
@@ -918,7 +969,8 @@ impl<C: Codec> Vault<C> {
         }
         let accepted = self.accept(found.registry, found.accepted, &chosen, &check)?;
         // Only now is the decision carried out. An interruption before this
-        // leaves the conflict open, so the state never looks settled.
+        // leaves the conflict open, so the state never looks settled. All of
+        // them are named in the decision.
         for conflict in &found.conflicts {
             self.files.close(conflict).map_err(after(accepted))?;
         }

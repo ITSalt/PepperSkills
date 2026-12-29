@@ -14,7 +14,9 @@ enum Style {
     Same,
 }
 
-const KINDS: [ErrorKind; 3] = [
+const KINDS: [ErrorKind; 4] = [
+    // Looks like an answer where a file may be missing.
+    ErrorKind::NotFound,
     ErrorKind::StorageFull,
     ErrorKind::PermissionDenied,
     ErrorKind::Other,
@@ -41,15 +43,20 @@ test_each! { refused_anywhere:
 fn refused_anywhere(mode: &str) {
     let requests = requests(mode);
     let passed = Mutex::new(BTreeSet::new());
-    in_lanes(requests.len() * STYLES.len(), |round| {
-        let (index, style) = (round / STYLES.len(), STYLES[round % STYLES.len()]);
+    in_lanes(requests.len() * STYLES.len() * 2, |round| {
+        let (index, round) = (round / (STYLES.len() * 2), round % (STYLES.len() * 2));
+        let (style, missing) = (STYLES[round / 2], round % 2 == 0);
         let text = requests[index].to_string();
         let again = |later: &Request| later.to_string() == text;
         if matches!(style, Style::Same) && !requests[index + 1..].iter().any(again) {
             // The same as once.
             return;
         }
-        let kind = KINDS[round / 2 % KINDS.len()];
+        // Every request is missing something once, and refused otherwise once.
+        let kind = match missing {
+            true => KINDS[0],
+            false => KINDS[1 + (index + round) % (KINDS.len() - 1)],
+        };
         let scratch = prepared(mode);
         let before = Before::of(mode, &scratch);
         let mut count = 0;
@@ -71,8 +78,6 @@ fn refused_anywhere(mode: &str) {
         if let Some(mut vault) = vault {
             let status = vault.status();
             assert_agrees(mode, &result, &before, &status, &scratch, &at);
-            // Resting files go with the next look.
-            vault.status();
             scratch.assert_clean(&at);
         }
         if let Ok(unfinished) = result

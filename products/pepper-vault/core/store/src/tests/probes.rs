@@ -270,6 +270,21 @@ fn a_place_does_not_depend_on_the_working_directory() {
     scratch.assert_ready("wandered");
     twin.assert_ready("the twin");
 
+    // It changes while the paths are resolved, and the twin has a copy of the
+    // same state, which belongs to the same file.
+    let (scratch, twin) = (Scratch::adopted(), Scratch::new());
+    copy_closed(&scratch.state(), &twin.state());
+    let before = files_below(&twin.state());
+    child
+        .env("STORE_CHILD", "during")
+        .env("STORE_DIR", &twin.root)
+        .current_dir(&scratch.root);
+    let output = child.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(files_below(&twin.state()), before);
+    assert_eq!(scratch.accepted(), Some(accepted(2, &second())));
+    scratch.assert_ready("wandered during the opening");
+
     // The first setup, with a state directory of one relative name.
     let scratch = Scratch::new();
     child
@@ -286,6 +301,17 @@ pub fn relative(mode: &str, twin: &Scratch) {
         file: "shared/vault.kdbx".into(),
         state: "state".into(),
     };
+    if mode == "during" {
+        // Between the two paths. The twin's state fits the other file too.
+        let there = twin.root.clone();
+        let wander = before_request("resolve vault.kdbx", 0, move || {
+            std::env::set_current_dir(there).unwrap();
+        });
+        let vault = hooked(wander, || Vault::open(place, Toy::default()));
+        let mut vault = vault.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(save(&mut vault).unwrap(), accepted(2, &second()));
+        return;
+    }
     if mode == "relative" {
         Vault::set_up(place, Toy::default(), &key()).unwrap_or_else(|e| panic!("{e}"));
         return;
@@ -293,4 +319,116 @@ pub fn relative(mode: &str, twin: &Scratch) {
     let mut vault = Vault::open(place, Toy::default()).unwrap_or_else(|e| panic!("{e}"));
     std::env::set_current_dir(&twin.root).unwrap();
     assert_eq!(save(&mut vault).unwrap(), accepted(2, &second()));
+}
+
+/// Another writer delivers a version right before the exchange, and then the
+/// displaced file cannot be found: for a moment, or for good.
+#[test]
+fn a_missing_displaced_file_is_no_success() {
+    for (mode, gone) in [
+        ("save", false),
+        ("save", true),
+        ("undo theirs", false),
+        ("undo theirs", true),
+    ] {
+        let at = format!("{mode}, gone: {gone}");
+        let scratch = prepared(mode);
+        let before = scratch.accepted();
+        let (file, mut state) = (scratch.file(), 0);
+        let hook = move |request: &Request| {
+            let name = request.path.file_name().unwrap_or_default();
+            let slot = name.to_string_lossy().starts_with(".pv-");
+            if request.name == "exchange" {
+                replace_by_rename(&file, &later());
+                state = 1;
+            } else if state == 1 && slot && request.name == "inspect" {
+                state = 2;
+                if gone {
+                    // Out of sight, not lost.
+                    fs::rename(&request.path, file.with_file_name("elsewhere")).unwrap();
+                }
+                return Reply::Refuse(ErrorKind::NotFound);
+            }
+            Reply::Go
+        };
+        let (vault, result) = hooked(hook, || attempt(mode, &scratch));
+        assert!(
+            matches!(&result, Err(Error::File(FileError::Unconfirmed(_)))),
+            "{at}: {result:?}"
+        );
+        assert_eq!(scratch.conflicts(), [], "{at}");
+        let status = vault.unwrap().status();
+        assert_eq!(status.accepted, before, "{at}");
+        let conflicts = scratch.conflicts();
+        assert_eq!(conflicts.len(), 1, "{at}: {status:?}");
+        if gone {
+            // The owner learns that nobody knows what it was.
+            assert_eq!(conflicts[0].theirs, [], "{at}");
+            // It is looked for until the conflict is decided.
+            let slot = format!(".pv-{}.new", conflicts[0].id);
+            let shared = scratch.root.join("shared");
+            fs::rename(shared.join("elsewhere"), shared.join(slot)).unwrap();
+            assert!(!scratch.blocks().is_empty());
+        }
+        assert_eq!(scratch.conflicts()[0].theirs, [id(&later())], "{at}");
+        assert!(scratch.has(&later()), "{at}");
+        scratch.settle(&at);
+    }
+}
+
+/// The owner has compared two versions. A third one arrives through an old
+/// handle before the decision, as a new conflict or in a known one.
+#[test]
+fn a_decision_closes_only_what_the_owner_has_seen() {
+    use std::io::Seek;
+    for known in [false, true] {
+        let scratch = Scratch::adopted();
+        let open = || {
+            let file = scratch.file();
+            fs::File::options().write(true).open(file).unwrap()
+        };
+        let write = |file: &mut fs::File, bytes: &[u8]| {
+            file.rewind().unwrap();
+            file.set_len(0).unwrap();
+            file.write_all(bytes).unwrap();
+        };
+        let mut old = open();
+        let mut vault = scratch.open();
+        save(&mut vault).unwrap();
+        if known {
+            write(&mut old, &database("known"));
+        }
+        scratch.deliver(&foreign());
+        vault.status();
+        let seen = scratch.conflicts();
+        assert_eq!(seen.len(), usize::from(known));
+
+        write(&mut old, &later());
+        let decision = Decision {
+            conflicts: seen,
+            ..take(&foreign())
+        };
+        // Neither the first time nor when it is repeated as it was.
+        for _ in 0..2 {
+            let before = vault.status();
+            match vault.decide(&key(), &decision).err() {
+                Some(Error::Blocked(blocks)) => {
+                    assert!(matches!(&blocks[..], [Block::Conflict(found)]
+                        if found.theirs.contains(&id(&later()))));
+                }
+                other => panic!("{other:?}"),
+            }
+            let after = vault.status();
+            assert_eq!(after.blocks, before.blocks);
+            assert_eq!(after.accepted, Some(accepted(2, &second())));
+        }
+        assert!(scratch.has(&later()));
+        drop((vault, old));
+        // With the new conflict in it the decision counts.
+        assert_eq!(
+            scratch.decide(&take(&foreign())).unwrap(),
+            accepted(3, &foreign())
+        );
+        scratch.assert_ready("compared again");
+    }
 }

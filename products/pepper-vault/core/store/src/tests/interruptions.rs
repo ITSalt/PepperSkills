@@ -148,3 +148,20 @@ fn one_writer_at_a_time() {
     assert_eq!(scratch.live(), Some(first()));
     scratch.assert_ready("after the first writer");
 }
+
+/// A process died while it wrote the new version. Recovery cannot tell a part
+/// of it from another version, so it keeps what is there.
+#[test]
+fn an_unfinished_draft_is_kept_before_it_goes() {
+    for (draft, kept) in [(vec![], false), (second(), false), (later(), true)] {
+        let scratch = Scratch::adopted();
+        let marker = [id(&first()).0, id(&second()).0].concat();
+        fs::write(scratch.state().join("store/save-0123456789abcdef"), marker).unwrap();
+        let slot = scratch.file().with_file_name(".pv-0123456789abcdef.tmp");
+        fs::write(slot, &draft).unwrap();
+        // Nobody has to decide about it.
+        assert_eq!(scratch.blocks(), []);
+        assert_eq!(scratch.has(&draft), kept);
+        scratch.assert_ready("a draft");
+    }
+}
