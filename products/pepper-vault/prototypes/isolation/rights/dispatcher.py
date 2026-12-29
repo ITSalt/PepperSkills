@@ -372,8 +372,8 @@ def announced(starter, name, look):
     except (OSError, subprocess.SubprocessError) as error:
         return f"nobody could look: {type(error).__name__}"
     if found:
-        return ("there is " + ", ".join(found) + ". The note does not show that this stand "
-                "made it, so it stays")
+        return ("there is " + ", ".join(found) + f", with the SID {sid}. The note does not "
+                "show that this stand made it, so it stays")
     return None
 
 

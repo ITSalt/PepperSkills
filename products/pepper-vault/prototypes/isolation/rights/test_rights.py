@@ -685,6 +685,7 @@ class Registrations(unittest.TestCase):
         self.assertEqual(removed, [])
         self.assertEqual(len(problems), 1)
         self.assertIn("The note does not show that this stand made it, so it stays", problems[0])
+        self.assertIn(f"with the SID {SIDS[1]}", problems[0])  # For a person who looks.
         self.assertEqual(self.windows.there, {NAMES[0]: SIDS[1]})
 
     def test_a_name_that_was_only_announced_and_is_not_there(self):
