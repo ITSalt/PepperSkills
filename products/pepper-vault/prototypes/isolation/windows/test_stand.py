@@ -317,6 +317,15 @@ class FakeHost:
             self.not_passed_on.discard(key)
         self.after()
 
+    def unapplied(self, path, sddl):
+        """What a look at the lists finds afterwards: the directory, and what is below it."""
+        key = self.key(path)
+        # All that is right below the root has a list of its own and takes nothing from above,
+        # so nothing there waits for the list of the root.
+        below = key in self.not_passed_on and key != self.key(ROOT)
+        return ([path] if self.access_lists.get(key) != sddl else []) + (
+            [path + "\\*"] if below else [])
+
     def search(self, program, name, sids):
         self.step("search")
         self.searches += 1
@@ -608,6 +617,48 @@ class Rights(Case):
             made.configure(mode)
             for name in ("bin", "service", "agent", "owner"):
                 self.assertNotIn(rf"{ROOT}\{name}", self.host.not_passed_on, (mode, name))
+
+    def configured(self, made, allow):
+        """Configure the open stand with another `allow` of Windows. Return what it changed."""
+        settings = self.host.get(rf"{ROOT}\settings.txt")[1]
+        with patch.object(self.host, "allow", allow), self.assertRaises(Failure) as stopped:
+            made.configure("open")
+        # Nothing after the access lists was changed: the settings are those from before.
+        self.assertIs(self.host.get(rf"{ROOT}\settings.txt")[1], settings)
+        return str(stopped.exception)
+
+    def test_a_refusal_of_windows_stops_the_configuration(self):
+        """RB-83. Windows refuses an access list after the directory was proven."""
+        made = self.install()
+
+        def refused(path, sddl):
+            raise PermissionError(13, "Access is denied")
+        text = self.configured(made, refused)
+        self.assertIn(rf"Windows did not set the rights of {ROOT}\bin", text)
+        self.assertIn("Access is denied", text)
+        self.assertIn("The stand is not configured", text)
+
+    def test_rights_that_are_not_in_force_stop_the_configuration(self):
+        """RB-83. Windows reports no error, and the rights from before are still in force."""
+        made = self.install()
+        real = self.host.allow
+        for place, case in (("service", "on the directory"), ("owner", "below it"), ("", "root")):
+            with self.subTest(case=case):
+                path = rf"{ROOT}\{place}".rstrip("\\")
+
+                def silent(target, sddl, path=path, case=case):
+                    if target != path:
+                        return real(target, sddl)
+                    if case == "below it":  # The list of the directory alone, as `hold` says.
+                        real(target, sddl)
+                        self.host.not_passed_on.add(self.host.key(target))
+                    return None
+                text = self.configured(made, silent)
+                self.assertIn("Windows reported no error, but the rights that the stand asked "
+                              f"for are not in force on {path}", text)
+                self.assertIn("The stand is not configured", text)
+                self.host.not_passed_on.clear()
+        made.configure("open")  # The control: with a Windows that does it, the stand goes on.
 
 
 class Removal(Case):

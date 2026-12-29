@@ -479,7 +479,7 @@ class Stand:
         """Protect the stand, or open it to show that the attacks work without protection."""
         for name in ("bin", "service", "agent", "owner"):
             self.allow(name, self.access(name, mode))
-        self.host.allow(self.root, self.access("", mode))  # Held open since the installation.
+        self.grant(self.root, self.access("", mode))  # Held open since the installation.
         settings = {"checks": int(mode == "closed"), "wide": int(wide), "owner": self.owner,
                     "agent": self.sid("agent"), "service": self.service_sid,
                     "channel": f"pvb-{self.mark}", "floor": floor}
@@ -500,7 +500,25 @@ class Stand:
                     self.held.info.volume, known["number"], "directory"]:
                 raise Failure(f"{path} is not the directory that the stand made, its rights stay "
                               "as they are")
+            self.grant(path, access)
+
+    def grant(self, path, access):
+        """Set an access list and read it back. Rights that are not in force stop the stand.
+
+        An error of Windows is one reason. The other is a success that set less than was
+        asked for: then the directory, or what is below it, still has the rights from before.
+        Nothing after this is configured, so no measurement runs with those.
+        """
+        try:
             self.host.allow(path, access)
+            missing = self.host.unapplied(path, access)
+        except OSError as error:
+            raise Failure(f"Windows did not set the rights of {path}: {error}. The stand is not "
+                          "configured, and nothing after this was changed") from None
+        if missing:
+            raise Failure(f"Windows reported no error, but the rights that the stand asked for "
+                          f"are not in force on {', '.join(missing)}. The stand is not "
+                          "configured, and nothing after this was changed")
 
     def admit(self):
         """Tell the service which logon sessions of the owner and of the agent are meant."""

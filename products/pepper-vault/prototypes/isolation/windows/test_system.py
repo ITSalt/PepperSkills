@@ -176,6 +176,40 @@ class RealFiles(unittest.TestCase):
         self.stand.allow("work", f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;{sid})")
         self.assertIn(sid, shown())
 
+    def test_an_access_list_that_is_not_in_force_is_named(self):
+        """RB-83. What `unapplied` reads back, on the directory and on the file below it."""
+        sids = ["S-1-5-21-1-2-3-1234", "S-1-5-21-1-2-3-1235"]  # Nobody has them.
+        lists = [f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;{sid})" for sid in sids]
+        work = str(self.root / "work")
+        (self.root / "work" / "inner").mkdir()
+        self.host.allow(work, lists[0])
+        self.assertEqual(self.host.unapplied(work, lists[0]), [])
+        # Another list was asked for than the one that is in force.
+        self.assertEqual(sorted(self.host.unapplied(work, lists[1])),
+                         sorted([work, str(self.root / "work" / "inner"),
+                                 str(self.root / "work" / "own.txt")]))
+        # An entry for the directory alone is passed on to nothing.
+        alone = f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FR;;;{sids[1]})"
+        self.host.allow(work, alone)
+        self.assertEqual(self.host.unapplied(work, alone), [])
+        self.assertEqual(self.host.unapplied(work, lists[0])[0], work)
+
+    def test_a_list_that_windows_did_not_pass_on_is_named(self):
+        """The known cause: somebody holds the directory with the right to delete it."""
+        sid = "S-1-5-21-1-2-3-1236"
+        wanted = f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;{sid})"
+        work = str(self.root / "work")
+        with self.host.take(work):
+            try:
+                self.host.allow(work, wanted)
+            except OSError:
+                return  # This Windows says so itself, which stops the stand as well.
+            missing = self.host.unapplied(work, wanted)
+        self.assertEqual(missing, [str(self.root / "work" / "own.txt")])
+        with self.assertRaisesRegex(stand.Failure, "are not in force on"):
+            with self.host.take(work):
+                self.stand.grant(work, wanted)
+
     def test_every_directory_above_a_new_object_is_held(self):
         self.stand.directory("work/inner", OPEN[4:])
         real, seen = self.host.make_file, []

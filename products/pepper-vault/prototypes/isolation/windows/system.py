@@ -132,6 +132,7 @@ advapi32 = Library(
     ConvertSidToStringSidW=("ok", P, P), ConvertStringSidToSidW=("ok", S, P),
     ConvertStringSecurityDescriptorToSecurityDescriptorW=("ok", S, D, P, P),
     GetSecurityDescriptorDacl=("ok", P, P, P, P), GetLengthSid=(D, P),
+    GetSecurityDescriptorControl=("ok", P, P, P),
     GetSecurityInfo=("code", P, ctypes.c_int, D, P, P, P, P, P),
     SetNamedSecurityInfoW=("code", S, ctypes.c_int, D, P, P, P, P),
     OpenProcessToken=("ok", P, D, P), GetTokenInformation=(B, P, ctypes.c_int, P, D, P),
@@ -244,6 +245,33 @@ def enable(*names):
                 raise ctypes.WinError(ctypes.get_last_error())
     finally:
         kernel32.CloseHandle(token)
+
+
+def entries(acl):
+    """The entries of an access list: kind, flags, rights and the bytes of the SID of each."""
+    if not acl:
+        return []
+    data = ctypes.string_at(acl, int.from_bytes(ctypes.string_at(acl + 2, 2), "little"))
+    found, at = [], 8
+    for _ in range(int.from_bytes(data[4:6], "little")):
+        size = int.from_bytes(data[at + 2:at + 4], "little")
+        found.append((data[at], data[at + 1], int.from_bytes(data[at + 4:at + 8], "little"),
+                      data[at + 8:at + size]))
+        at += size
+    return found
+
+
+def access_list(raw):
+    """The access list of an open object, and whether it takes entries from above."""
+    dacl, found, control, revision = P(), P(), w.WORD(), D()
+    advapi32.GetSecurityInfo(raw, 1, 4, None, None, ctypes.byref(dacl), None,
+                             ctypes.byref(found))
+    try:
+        advapi32.GetSecurityDescriptorControl(found, ctypes.byref(control),
+                                              ctypes.byref(revision))
+        return entries(dacl.value), not control.value & 0x1000  # SE_DACL_PROTECTED
+    finally:
+        kernel32.LocalFree(found)
 
 
 # Files
@@ -597,12 +625,47 @@ class Host:
         return File(path, 0x00020081, 3, 3)  # List it, read its access list and its attributes.
 
     def allow(self, path, sddl):
-        """Set the access list. Windows passes it on to what is below."""
+        """Set the access list. Windows passes it on to what is below.
+
+        An error of Windows raises. Its success says less than it seems to, see `unapplied`.
+        """
         dacl, present, default = P(), B(), B()
         with descriptor(sddl) as found:
             advapi32.GetSecurityDescriptorDacl(found, ctypes.byref(present), ctypes.byref(dacl),
                                                ctypes.byref(default))
+            if not present.value or not dacl.value:
+                # Without a list Windows would let everybody do everything.
+                raise OSError(f"the access list for {path} holds no entries, nothing was set")
             advapi32.SetNamedSecurityInfoW(path, 1, 0x80000004, None, None, dacl, None)
+
+    def unapplied(self, path, sddl):
+        """Where the access list that `allow` was asked for is not in force. Empty: nowhere.
+
+        Windows answers with success also when it set the list of the directory alone and
+        passed nothing on, see `hold`. So the lists are read back. The one of the directory has
+        to be the one that was asked for, entry by entry. Every file and directory right below
+        it that takes entries from above has to hold each entry that the list passes on to it.
+        """
+        dacl, present, default = P(), B(), B()
+        with descriptor(sddl) as found:
+            advapi32.GetSecurityDescriptorDacl(found, ctypes.byref(present), ctypes.byref(dacl),
+                                               ctypes.byref(default))
+            wanted = entries(dacl.value)
+        missing = []
+        with File(path, 0x00020080, 7, 3) as held:  # Its access list and its attributes.
+            if access_list(held.raw)[0] != wanted:
+                missing.append(path)
+        for name in self.names(path):
+            below = ntpath.join(path, name)
+            with File(below, 0x00020080, 7, 3) as held:
+                have, inherits = access_list(held.raw)
+                # An entry goes on to directories, to files, or to both.
+                passed = 0x2 if held.info.kind == "directory" else 0x1
+                got = {(kind, rights, sid) for kind, flags, rights, sid in have if flags & 0x10}
+                if inherits and any(flags & passed and (kind, rights, sid) not in got
+                                    for kind, flags, rights, sid in wanted):
+                    missing.append(below)
+        return missing
 
     def volumes(self):
         """The first path of every fixed volume that has a letter or a folder."""
