@@ -16,6 +16,7 @@ JOBS = yaml.safe_load(WORKFLOW)['jobs']
 VAULT = 'products/pepper-vault/a.txt'
 PLUGIN = 'plugins/x/a.txt'
 REQUIRED = ('ubuntu-py310', 'ubuntu-py312', 'macos-py312')
+PARTS = tuple(f'{name}-parts' for name in REQUIRED)
 # (result of the scope job, its output, the mode the other jobs must choose)
 SCOPE_STATES = [('success', 'short', 'short'), ('success', 'full', 'full'), ('success', '', 'full'),
                 ('success', 'other', 'full'), ('failure', 'short', 'full'), ('failure', '', 'full'),
@@ -227,21 +228,32 @@ class Workflow(unittest.TestCase):
     """Evaluates the conditions of the workflow for every state of the scope job."""
 
     def test_required_jobs_always_report(self):
-        for name in REQUIRED:
-            self.assertEqual(JOBS[name]['if'], '${{ !cancelled() }}', name)
-        self.assertEqual(JOBS['compare-packages']['if'], 'always()')
+        # They also report after a cancelled part, so `!cancelled()` is not enough.
+        for name in (*REQUIRED, 'compare-packages'):
+            self.assertEqual(JOBS[name]['if'], 'always()', name)
+        for name, parts in zip(REQUIRED, PARTS):
+            self.assertEqual(JOBS[name]['needs'], ['scope', parts])
+        self.assertNotIn('continue-on-error', WORKFLOW)
 
     def test_machines(self):
-        for name in ('scope', 'ubuntu-py310', 'ubuntu-py312', 'compare-packages'):
+        for name in ('scope', *REQUIRED, 'compare-packages', 'ubuntu-py310-parts', 'ubuntu-py312-parts'):
             self.assertEqual(JOBS[name]['runs-on'], 'ubuntu-latest')
+        self.assertEqual(JOBS['macos-py312-parts']['runs-on'], 'macos-latest')
         for scope, mode in SCOPE_STATES:
             with self.subTest(scope):
-                self.assertEqual(expression(JOBS['orchestrator-runtime']['if'], **scope), mode == 'full')
-                self.assertEqual(expression(JOBS['macos-py312']['runs-on'], **scope),
-                                 'macos-latest' if mode == 'full' else 'ubuntu-latest')
+                for name in ('orchestrator-runtime', *PARTS):
+                    self.assertEqual(expression(JOBS[name]['if'], **scope), mode == 'full', name)
+
+    def test_at_most_three_macos_machines(self):
+        machines = []
+        for job in JOBS.values():
+            for leg in job.get('strategy', {}).get('matrix', {}).get('include', [{}]):
+                machines.append(leg['os'] if job['runs-on'] == '${{ matrix.os }}' else job['runs-on'])
+        self.assertFalse([m for m in machines if '$' in m], 'every machine must be known here')
+        self.assertLessEqual(sum(m.startswith('macos') for m in machines), 3)
 
     def test_steps_of_required_jobs(self):
-        full = ['Prepare test dependencies', 'Offline test suite and package checks', 'Record package hashes']
+        full = ['Require every part and the same archives from every machine']
         short = ['Say what the short run leaves out', 'Checks that read the whole repository']
         for scope, mode in SCOPE_STATES:
             with self.subTest(scope):
@@ -251,8 +263,30 @@ class Workflow(unittest.TestCase):
                     expected = full if mode == 'full' else short[:1] if name == 'macos-py312' else short
                     self.assertEqual([s['name'] for s in active if 'name' in s], expected, name)
                     runs = [s['run'] for s in active if 'check.sh' in s.get('run', '')]
-                    self.assertEqual(runs, ['bash scripts/check.sh'] if mode == 'full' else
-                                     ['bash scripts/check.sh --repository-only'] * (name != 'macos-py312'))
+                    self.assertEqual(runs, ['bash scripts/check.sh --repository-only']
+                                     * (mode == 'short' and name != 'macos-py312'))
+
+    def test_steps_of_parts(self):
+        for name in PARTS:
+            steps = JOBS[name]['steps']
+            self.assertEqual([s['name'] for s in steps if 'if' in s], ['Install zsh'], name)
+            self.assertIn('bash scripts/check-parts.sh ${{ matrix.parts }}', [s.get('run') for s in steps])
+
+    def test_required_job_needs_every_part(self):
+        good = dict(PARTS='success', HASHES_1='a=1\nb=2', HASHES_2='a=1\nb=2')
+        cases = [(True, {})] + [(False, change) for change in (
+            {'PARTS': 'failure'}, {'PARTS': 'cancelled'}, {'PARTS': 'skipped'}, {'PARTS': ''},
+            {'HASHES_1': ''}, {'HASHES_2': ''}, {'HASHES_1': '', 'HASHES_2': ''}, {'HASHES_2': 'a=1\nb=3'})]
+        for name, parts in zip(REQUIRED, PARTS):
+            env, step = JOBS[name]['env'], next(s for s in JOBS[name]['steps'] if s.get('id') == 'hashes')
+            self.assertEqual(env['PARTS'], '${{ needs.%s.result }}' % parts)
+            for number in ('1', '2'):
+                self.assertEqual(env[f'HASHES_{number}'], '${{ needs.%s.outputs.hashes-%s }}' % (parts, number))
+            for passes, change in cases:
+                with self.subTest((name, change)), tempfile.NamedTemporaryFile('r') as output:
+                    result = shell(step, ROOT, **{**good, **change}, GITHUB_OUTPUT=output.name)
+                    self.assertEqual(result.returncode == 0, passes, result.stdout)
+                    self.assertEqual(output.read(), 'value<<EOF\na=1\nb=2\nEOF\n' if passes else '')
 
     def test_scope_output_is_never_trusted_alone(self):
         for number, line in enumerate(WORKFLOW.splitlines(), 1):

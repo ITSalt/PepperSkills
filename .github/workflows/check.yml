@@ -36,10 +36,16 @@ jobs:
   orchestrator-runtime:
     needs: scope
     if: ${{ !cancelled() && !(needs.scope.result == 'success' && needs.scope.outputs.mode == 'short') }}
+    # On Windows the autonomy suite takes as long as all the others together: it has its own machine.
+    name: orchestrator-runtime (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - { name: ubuntu-latest, os: ubuntu-latest, suites: all }
+          - { name: macos-latest, os: macos-latest, suites: all }
+          - { name: 'windows-latest, autonomy', os: windows-latest, suites: autonomy }
+          - { name: 'windows-latest, others', os: windows-latest, suites: others }
     runs-on: ${{ matrix.os }}
     steps:
       - name: Keep committed line endings in the Windows checkout
@@ -63,65 +69,139 @@ jobs:
         with:
           python-version: '3.12'
       - name: Process concurrency, recovery, instructions and client adapters
+        if: matrix.suites != 'autonomy'
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python plugins/pepper-orchestrator/skills/pepper-orchestrator/scripts/runtime_selftest.py
       - name: Delivery reliability and explicit live acceptance
+        if: matrix.suites != 'autonomy'
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python plugins/pepper-orchestrator/skills/pepper-orchestrator/scripts/reliability_selftest.py
       - name: Autonomy, session reuse and coordinator fencing
+        if: matrix.suites != 'others'
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python plugins/pepper-orchestrator/skills/pepper-orchestrator/scripts/autonomy_selftest.py
       - name: Regressions of reported defects
+        if: matrix.suites != 'autonomy'
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python plugins/pepper-orchestrator/skills/pepper-orchestrator/scripts/regression_selftest.py
       - name: Review policy, round limit, findings backlog and confirmed setup
+        if: matrix.suites != 'autonomy'
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python plugins/pepper-orchestrator/skills/pepper-orchestrator/scripts/review_selftest.py
       - name: Private owner routing, sandbox approvals and safe Git observations
+        if: matrix.suites != 'autonomy'
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python plugins/pepper-orchestrator/skills/pepper-orchestrator/scripts/owner_selftest.py
       - name: Read-only MCP reproducer and inconclusive-probe regression
+        if: matrix.suites != 'autonomy'
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python scripts/test-orchestrator-mcp-probe.py
       - name: Bounded Git grants and native evidence (offline; no model)
+        if: matrix.suites != 'autonomy'
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python scripts/test-orchestrator-git-grants.py
       - name: macOS STDIO provenance and listener controls (offline; no model)
+        if: matrix.suites != 'autonomy'
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python scripts/test-orchestrator-macos-stdio.py
       - name: Exact native shell provenance in paid acceptance (offline; no model)
+        if: matrix.suites != 'autonomy'
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python scripts/test-orchestrator-private-autonomy-probe.py
       - name: Install native Windows Codex CLI for transport acceptance
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.suites != 'autonomy'
         run: npm install --global @openai/codex@0.154.0
       - name: Distributed archive, PowerShell launch and native App Server
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.suites != 'autonomy'
         shell: pwsh
         run: ./scripts/test-orchestrator-windows.ps1
       - name: Record the archive tested by native Windows Codex
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.suites != 'autonomy'
         run: python scripts/archive-hashes.py
 
-  ubuntu-py310:
+  # The full run of scripts/check.sh, divided between machines. Every machine runs its parts at the
+  # same time in separate checkouts. scripts/test-check-parts.py fails if a part is not listed here.
+  ubuntu-py310-parts:
     needs: scope
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !(needs.scope.result == 'success' && needs.scope.outputs.mode == 'short') }}
+    strategy: &machines
+      fail-fast: false
+      matrix:
+        include:
+          - { machine: 1, parts: source selftest skill }
+          - { machine: 2, parts: plugin skill-selftest plugin-selftest packages }
+    runs-on: ubuntu-latest
+    env:
+      PYTHON_VERSION: '3.10'
+    outputs: &machine-hashes
+      hashes-1: ${{ steps.hashes.outputs.hashes-1 }}
+      hashes-2: ${{ steps.hashes.outputs.hashes-2 }}
+    steps: &run-parts
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install zsh
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh
+      - name: Prepare test dependencies
+        run: python -m pip install --disable-pip-version-check -r scripts/requirements-build.txt
+      - name: Offline test suite and package checks
+        run: bash scripts/check-parts.sh ${{ matrix.parts }}
+      - id: hashes
+        name: Record package hashes
+        run: |
+          hashes="$(python scripts/archive-hashes.py)"
+          test -n "$hashes"
+          printf 'hashes-%s<<EOF\n%s\nEOF\n' '${{ matrix.machine }}' "$hashes" >> "$GITHUB_OUTPUT"
+
+  ubuntu-py312-parts:
+    needs: scope
+    if: ${{ !cancelled() && !(needs.scope.result == 'success' && needs.scope.outputs.mode == 'short') }}
+    strategy: *machines
+    runs-on: ubuntu-latest
+    env:
+      PYTHON_VERSION: '3.12'
+    outputs: *machine-hashes
+    steps: *run-parts
+
+  macos-py312-parts:
+    needs: scope
+    if: ${{ !cancelled() && !(needs.scope.result == 'success' && needs.scope.outputs.mode == 'short') }}
+    strategy: *machines
+    runs-on: macos-latest
+    env:
+      PYTHON_VERSION: '3.12'
+    outputs: *machine-hashes
+    steps: *run-parts
+
+  # The jobs below carry the names that branch protection of main requires. In the full run they pass
+  # only if every part passed. They always run: a skipped job would count as a passed one.
+  ubuntu-py310:
+    needs: [scope, ubuntu-py310-parts]
+    if: always()
     runs-on: ubuntu-latest
     env:
       CI_SCOPE: ${{ needs.scope.result == 'success' && needs.scope.outputs.mode || 'full' }}
+      PYTHON_VERSION: '3.10'
+      PARTS: ${{ needs.ubuntu-py310-parts.result }}
+      HASHES_1: ${{ needs.ubuntu-py310-parts.outputs.hashes-1 }}
+      HASHES_2: ${{ needs.ubuntu-py310-parts.outputs.hashes-2 }}
     outputs:
       hashes: ${{ steps.hashes.outputs.value }}
-    steps:
+    steps: &linux-result
       - name: Say what the short run leaves out
         if: env.CI_SCOPE == 'short'
         run: echo "::notice::$NOTE" && echo "$NOTE" >> "$GITHUB_STEP_SUMMARY"
@@ -131,70 +211,47 @@ jobs:
             offline guard test and the clean-tree check. It leaves out the plugin tests, installation
             tests and package builds of scripts/check.sh. The full run follows on main after the merge.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.CI_SCOPE == 'short'
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        if: env.CI_SCOPE == 'short'
         with:
-          python-version: '3.10'
-      - name: Prepare test dependencies
-        if: env.CI_SCOPE != 'short'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y zsh
-          python -m pip install --disable-pip-version-check -r scripts/requirements-build.txt
-      - name: Offline test suite and package checks
-        if: env.CI_SCOPE != 'short'
-        run: bash scripts/check.sh
-      - id: hashes
-        name: Record package hashes
-        if: env.CI_SCOPE != 'short'
-        run: echo "value<<EOF" >> "$GITHUB_OUTPUT"; python scripts/archive-hashes.py >> "$GITHUB_OUTPUT"; echo "EOF" >> "$GITHUB_OUTPUT"
+          python-version: ${{ env.PYTHON_VERSION }}
       - name: Checks that read the whole repository
         if: env.CI_SCOPE == 'short'
         run: bash scripts/check.sh --repository-only
+      - id: hashes
+        name: Require every part and the same archives from every machine
+        if: env.CI_SCOPE != 'short'
+        run: |
+          echo "Parts: $PARTS"
+          test "$PARTS" = success
+          test -n "$HASHES_1"
+          test "$HASHES_1" = "$HASHES_2"
+          printf 'value<<EOF\n%s\nEOF\n' "$HASHES_1" >> "$GITHUB_OUTPUT"
 
   ubuntu-py312:
-    needs: scope
-    if: ${{ !cancelled() }}
+    needs: [scope, ubuntu-py312-parts]
+    if: always()
     runs-on: ubuntu-latest
     env:
       CI_SCOPE: ${{ needs.scope.result == 'success' && needs.scope.outputs.mode || 'full' }}
+      PYTHON_VERSION: '3.12'
+      PARTS: ${{ needs.ubuntu-py312-parts.result }}
+      HASHES_1: ${{ needs.ubuntu-py312-parts.outputs.hashes-1 }}
+      HASHES_2: ${{ needs.ubuntu-py312-parts.outputs.hashes-2 }}
     outputs:
       hashes: ${{ steps.hashes.outputs.value }}
-    steps:
-      - name: Say what the short run leaves out
-        if: env.CI_SCOPE == 'short'
-        run: echo "::notice::$NOTE" && echo "$NOTE" >> "$GITHUB_STEP_SUMMARY"
-        env:
-          NOTE: >-
-            Short run: only Pepper Vault files changed. This job runs the private-trace checks, the
-            offline guard test and the clean-tree check. It leaves out the plugin tests, installation
-            tests and package builds of scripts/check.sh. The full run follows on main after the merge.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
-        with:
-          python-version: '3.12'
-      - name: Prepare test dependencies
-        if: env.CI_SCOPE != 'short'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y zsh
-          python -m pip install --disable-pip-version-check -r scripts/requirements-build.txt
-      - name: Offline test suite and package checks
-        if: env.CI_SCOPE != 'short'
-        run: bash scripts/check.sh
-      - id: hashes
-        name: Record package hashes
-        if: env.CI_SCOPE != 'short'
-        run: echo "value<<EOF" >> "$GITHUB_OUTPUT"; python scripts/archive-hashes.py >> "$GITHUB_OUTPUT"; echo "EOF" >> "$GITHUB_OUTPUT"
-      - name: Checks that read the whole repository
-        if: env.CI_SCOPE == 'short'
-        run: bash scripts/check.sh --repository-only
+    steps: *linux-result
 
   macos-py312:
-    needs: scope
-    if: ${{ !cancelled() }}
-    runs-on: ${{ needs.scope.result == 'success' && needs.scope.outputs.mode == 'short' && 'ubuntu-latest' || 'macos-latest' }}
+    needs: [scope, macos-py312-parts]
+    if: always()
+    runs-on: ubuntu-latest
     env:
       CI_SCOPE: ${{ needs.scope.result == 'success' && needs.scope.outputs.mode || 'full' }}
+      PARTS: ${{ needs.macos-py312-parts.result }}
+      HASHES_1: ${{ needs.macos-py312-parts.outputs.hashes-1 }}
+      HASHES_2: ${{ needs.macos-py312-parts.outputs.hashes-2 }}
     outputs:
       hashes: ${{ steps.hashes.outputs.value }}
     steps:
@@ -206,22 +263,15 @@ jobs:
             Short run: only Pepper Vault files changed. Nothing is checked on macOS: this job uses Linux
             and runs neither scripts/check.sh nor the package builds. The full run follows on main
             after the merge.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: env.CI_SCOPE != 'short'
-      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
-        if: env.CI_SCOPE != 'short'
-        with:
-          python-version: '3.12'
-      - name: Prepare test dependencies
-        if: env.CI_SCOPE != 'short'
-        run: python -m pip install --disable-pip-version-check -r scripts/requirements-build.txt
-      - name: Offline test suite and package checks
-        if: env.CI_SCOPE != 'short'
-        run: bash scripts/check.sh
       - id: hashes
-        name: Record package hashes
+        name: Require every part and the same archives from every machine
         if: env.CI_SCOPE != 'short'
-        run: echo "value<<EOF" >> "$GITHUB_OUTPUT"; python scripts/archive-hashes.py >> "$GITHUB_OUTPUT"; echo "EOF" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "Parts: $PARTS"
+          test "$PARTS" = success
+          test -n "$HASHES_1"
+          test "$HASHES_1" = "$HASHES_2"
+          printf 'value<<EOF\n%s\nEOF\n' "$HASHES_1" >> "$GITHUB_OUTPUT"
 
   compare-packages:
     runs-on: ubuntu-latest

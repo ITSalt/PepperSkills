@@ -243,6 +243,14 @@ python -m pip install -r scripts/requirements-build.txt
 bash scripts/check.sh
 ```
 
+`check.sh` without parameters runs everything in sequence. In CI the same commands are divided
+into parts that run at the same time: `bash scripts/check.sh --part NAME` runs one of them, and
+`bash scripts/check-parts.sh NAME...` runs several, each in its own clone of `HEAD`. A new command
+in `check.sh` names its part; a new part also needs a machine in `.github/workflows/check.yml`.
+`scripts/test-check-parts.py` fails if CI would leave a command out. The jobs `ubuntu-py310`,
+`ubuntu-py312` and `macos-py312` only collect the results of the parts, and at most three macOS
+machines work at once in one run.
+
 Live browser and PDF checks are separate and require Chromium, as documented
 in the compliance plugin's submission/README.md. Filesystem symlink tests do
 not substitute for installation/update/disable acceptance in actual clients.
