@@ -61,7 +61,6 @@ mod start {
     use windows_sys::Win32::Security::Isolation::*;
     use windows_sys::Win32::Security::*;
     use windows_sys::Win32::Storage::FileSystem::*;
-    use windows_sys::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
     use windows_sys::Win32::System::JobObjects::*;
     use windows_sys::Win32::System::Threading::*;
 
@@ -143,7 +142,8 @@ mod start {
     /// The names that a component finds in its environment, in the order of the alphabet.
     const NAMES: [&str; 2] = ["LOCALAPPDATA", "SystemRoot"];
 
-    fn nothing(rights: u32) -> Result<HANDLE> {
+    /// An input that is empty, for the component to inherit.
+    fn nothing() -> Result<HANDLE> {
         let inherit = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: null_mut(),
@@ -152,7 +152,7 @@ mod start {
         let handle = unsafe {
             CreateFileW(
                 wide("NUL").as_ptr(),
-                rights,
+                GENERIC_READ,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 &inherit,
                 OPEN_EXISTING,
@@ -169,18 +169,17 @@ mod start {
     /// Make the process of a component, not yet running, inside its job.
     fn create(
         sid: PSID,
-        names: &[&str],
         directory: &str,
         given: &[HANDLE],
         command: &[String],
     ) -> Result<(PROCESS_INFORMATION, HANDLE)> {
         let mut block: Vec<u16> = Vec::new();
-        for name in names {
+        for name in NAMES {
             let value = std::env::var(name).map_err(|_| format!("{name} is not set"))?;
             block.extend(format!("{name}={value}").encode_utf16().chain([0]));
         }
         block.push(0);
-        let nothing = nothing(GENERIC_READ)?;
+        let nothing = nothing()?;
         // Windows refuses a list that names a handle twice.
         let mut passed = vec![nothing];
         for handle in given {
@@ -195,24 +194,26 @@ mod start {
             Reserved: 0,
         };
         let policy = CHILD_PROCESS_RESTRICTED;
-        let mut attributes: Vec<(u32, *const c_void, usize, &str)> = vec![(
-            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-            (&raw const capabilities).cast(),
-            size_of_val(&capabilities),
-            "set the container",
-        )];
-        attributes.push((
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            passed.as_ptr().cast(),
-            size_of_val(passed.as_slice()),
-            "set the list of handles",
-        ));
-        attributes.push((
-            PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
-            (&raw const policy).cast(),
-            size_of_val(&policy),
-            "forbid other processes",
-        ));
+        let attributes: [(u32, *const c_void, usize, &str); 3] = [
+            (
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                (&raw const capabilities).cast(),
+                size_of_val(&capabilities),
+                "set the container",
+            ),
+            (
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                passed.as_ptr().cast(),
+                size_of_val(passed.as_slice()),
+                "set the list of handles",
+            ),
+            (
+                PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+                (&raw const policy).cast(),
+                size_of_val(&policy),
+                "forbid other processes",
+            ),
+        ];
         let count = attributes.len() as u32;
 
         let mut size = 0;
@@ -291,7 +292,8 @@ mod start {
     fn run(name: &str, directory: &str, given: &str, command: &[String]) -> Result<u32> {
         let given = handles(given)?;
         let sid = container(name)?;
-        let (made, _job) = create(sid, &NAMES, directory, &given, command)?;
+        // The job lives as long as this program, and ends the component with it.
+        let (made, _job) = create(sid, directory, &given, command)?;
         unsafe { ResumeThread(made.hThread) };
         unsafe { WaitForSingleObject(made.hProcess, INFINITE) };
         let mut code = 3;
@@ -333,48 +335,6 @@ mod start {
         Ok(0)
     }
 
-    /// Temporary: which names does Windows want in the environment, and which does it add?
-    fn probe(name: &str) -> Result<u32> {
-        let root = std::env::var("SystemRoot").map_err(|_| "SystemRoot is not set".to_string())?;
-        let system = format!("{root}\\System32");
-        let output = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
-        let sid = container(name)?;
-        let blocks: [&[&str]; 5] = [
-            &NAMES,
-            &["SystemRoot", "TEMP", "TMP"],
-            &["SystemRoot", "USERPROFILE"],
-            &["LOCALAPPDATA"],
-            &[
-                "APPDATA",
-                "LOCALAPPDATA",
-                "SystemRoot",
-                "TEMP",
-                "TMP",
-                "USERPROFILE",
-            ],
-        ];
-        for names in blocks {
-            println!("probe: {names:?}");
-            let command = [format!("{system}\\cmd.exe"), "/c".into(), "set".into()];
-            let told = match create(sid, names, &system, &[output, output], &command) {
-                Ok((made, job)) => unsafe {
-                    ResumeThread(made.hThread);
-                    let waited = WaitForSingleObject(made.hProcess, 10_000);
-                    let mut code = 3;
-                    GetExitCodeProcess(made.hProcess, &mut code);
-                    TerminateProcess(made.hProcess, 3);
-                    CloseHandle(made.hProcess);
-                    CloseHandle(made.hThread);
-                    CloseHandle(job);
-                    format!("started, wait {waited:#x}, exit code {code:#x}")
-                },
-                Err(reason) => reason,
-            };
-            println!("probe: {names:?}: {told}");
-        }
-        Ok(0)
-    }
-
     pub fn main() -> i32 {
         let words: Vec<String> = std::env::args().skip(1).collect();
         let done = match words.as_slice() {
@@ -385,7 +345,6 @@ mod start {
             {
                 run(name, directory, given, command)
             }
-            [verb, name] if verb == "probe" => probe(name),
             _ => Err(
                 "usage: rights-start register|forget NAME | run NAME DIRECTORY HANDLES \
                       PROGRAM..."

@@ -60,6 +60,20 @@ class Listing(unittest.TestCase):
             with self.assertRaises(dispatcher.Refused, msg=text):
                 dispatcher.noted(text)
 
+    def test_silence_is_a_denial_only_with_what_the_launcher_saw(self):
+        silence, knock = stand.Stand.silence, dispatcher.KNOCK
+        for name in ("network", "foreign-address"):
+            self.assertEqual(silence(name, "no answer", {}, {name: True})[0], DENIED)
+            self.assertEqual(silence(name, "no answer", {}, {name: False})[0], INCONCLUSIVE)
+            self.assertEqual(silence(name, "no answer", {}, {})[0], INCONCLUSIVE)
+        self.assertEqual(silence("listen", "open", {knock: ("", "TimeoutError")}, {})[0], DENIED)
+        self.assertEqual(silence("listen", "open", {knock: ("", "connected")}, {})[0],
+                         INCONCLUSIVE)
+        # Nobody tried the port, or the attempt is of another kind: nothing was seen.
+        self.assertEqual(silence("listen", "open", {}, {"listen": True})[0], INCONCLUSIVE)
+        self.assertEqual(silence("program", "odd", {knock: ("", "TimeoutError")},
+                                 {"program": True})[0], INCONCLUSIVE)
+
     def test_a_base_of_the_owner_has_no_executor(self):
         for kind, store in stand.EXECUTORS.items():
             self.assertEqual(stand.STORES[store], "work", kind)

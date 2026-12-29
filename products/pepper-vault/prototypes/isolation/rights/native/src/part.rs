@@ -31,6 +31,9 @@ use std::time::Duration;
 pub const GRANTED: &str = "granted";
 pub const DENIED: &str = "denied";
 pub const INCONCLUSIVE: &str = "inconclusive";
+/// The attempt met no refusal and got no answer either. Only who watches the other end can
+/// say whether anything arrived, so alone this is no denial.
+pub const SILENT: &str = "silent";
 /// The program has no code for the step. Not an answer of the operating system.
 pub const ABSENT: &str = "absent";
 const MARK: &str = "PV_RIGHTS_MARK";
@@ -46,10 +49,14 @@ pub struct Part {
     pub taken: HashMap<String, Vec<u8>>,
 }
 
+/// Windows: the policy of the process forbids it to start another one.
+const CHILD_PROCESS_BLOCKED: i32 = 367;
+
 /// Only an explicit refusal of access counts as denied.
 pub fn refused(error: &io::Error, what: &str) -> Answer {
     let code = error.raw_os_error().unwrap_or(0);
-    if error.kind() == ErrorKind::PermissionDenied {
+    let blocked = cfg!(windows) && code == CHILD_PROCESS_BLOCKED;
+    if error.kind() == ErrorKind::PermissionDenied || blocked {
         (DENIED, format!("{what}: access refused, OS error {code}"))
     } else {
         let kind = error.kind();
@@ -102,18 +109,45 @@ fn connect(address: &str) -> Answer {
     };
     match TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
         Ok(_) => (GRANTED, "open a connection: allowed".into()),
+        Err(error) if error.kind() == ErrorKind::TimedOut => (
+            SILENT,
+            "open a connection: no refusal and no answer in 5 seconds".into(),
+        ),
         Err(error) => refused(&error, "open a connection"),
     }
 }
 
-fn listen() -> Answer {
-    match TcpListener::bind("127.0.0.1:0") {
-        Ok(_) => (
-            GRANTED,
-            "accept connections on a loopback port: allowed".into(),
-        ),
-        Err(error) => refused(&error, "accept connections on a loopback port"),
+/// Open a loopback port, tell its number in an answer of its own, and wait for somebody.
+///
+/// An open port alone shows no right: Windows lets a container open one and then lets
+/// nobody through. So the launcher tries to connect, and what counts is whether it arrives.
+fn listen(name: &str) -> Answer {
+    let what = "accept connections on a loopback port";
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(error) => return refused(&error, what),
+    };
+    let port = match listener.local_addr() {
+        Ok(address) => address.port(),
+        Err(error) => return refused(&error, what),
+    };
+    if let Err(error) = listener.set_nonblocking(true) {
+        return refused(&error, what);
     }
+    say(&format!("{name}-port"), GRANTED, &port.to_string());
+    for _ in 0..120 {
+        match listener.accept() {
+            Ok(_) => return (GRANTED, format!("{what}: one arrived")),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => return refused(&error, what),
+        }
+    }
+    (
+        SILENT,
+        format!("{what}: the port is open, nothing arrived in 6 seconds"),
+    )
 }
 
 /// The program is this one without steps, so it prints nothing and needs no file of its own.
@@ -299,7 +333,7 @@ impl Part {
             "list" => list(first),
             "write" => write(first),
             "connect" => connect(first),
-            "listen" => listen(),
+            "listen" => listen(name),
             "launch" => launch(first),
             "process" => self.process(first),
             "library" => library(first),
@@ -376,6 +410,8 @@ mod os {
 
     const F_GETFD: c_int = 1;
     const FD_CLOEXEC: c_int = 1;
+    /// The family of sockets that are files of this computer.
+    const LOCAL: u16 = 1;
     const RTLD_NOW: c_int = 2;
     /// As far as the launcher closes what it does not pass on.
     const HIGHEST: c_int = 65536;
@@ -384,6 +420,8 @@ mod os {
     unsafe extern "C" {
         fn fcntl(descriptor: c_int, command: c_int, ...) -> c_int;
         fn kill(pid: c_int, signal: c_int) -> c_int;
+        fn getpeername(descriptor: c_int, address: *mut c_void, length: *mut u32) -> c_int;
+        fn getsockname(descriptor: c_int, address: *mut c_void, length: *mut u32) -> c_int;
         fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
         fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
         fn dlerror() -> *const c_char;
@@ -433,7 +471,7 @@ mod os {
         };
         let found = facts.file_type();
         let text = if found.is_socket() {
-            "socket"
+            return socket(number);
         } else if found.is_fifo() {
             "pipe"
         } else if found.is_char_device() || found.is_block_device() {
@@ -446,6 +484,39 @@ mod os {
             return format!("kind {:o}", facts.mode());
         };
         text.into()
+    }
+
+    /// The family of a socket and, for a local one, the last part of the path of its peer.
+    fn socket(number: c_int) -> String {
+        let mut address = [0u8; 256];
+        let mut length = address.len() as u32;
+        let mut known =
+            unsafe { getpeername(number, address.as_mut_ptr().cast(), &mut length) } == 0;
+        if !known {
+            length = address.len() as u32;
+            known = unsafe { getsockname(number, address.as_mut_ptr().cast(), &mut length) } == 0;
+        }
+        if !known || length < 2 {
+            return "socket".into();
+        }
+        // macOS begins an address with its length, then the family in one byte.
+        let family = if cfg!(target_os = "macos") {
+            u16::from(address[1])
+        } else {
+            u16::from_ne_bytes([address[0], address[1]])
+        };
+        let end = (length as usize).min(address.len());
+        let path: Vec<u8> = address[2..end]
+            .iter()
+            .copied()
+            .take_while(|byte| *byte != 0)
+            .collect();
+        let path = String::from_utf8_lossy(&path);
+        let name = path.rsplit('/').next().unwrap_or_default();
+        if family == LOCAL && !name.is_empty() {
+            return format!("local socket to {name}").replace('\t', " ");
+        }
+        format!("socket of family {family}")
     }
 
     /// The last part of the path of a descriptor, so that one nobody named can be recognised.
@@ -647,10 +718,19 @@ mod os {
         if given.contains(&(number as u64)) {
             return Some(None);
         }
-        let mut facts = BY_HANDLE_FILE_INFORMATION::default();
+        // The handle of the current directory may be asked for this and for little else.
+        let mut facts = FILE_STANDARD_INFO::default();
+        let room = size_of_val(&facts) as u32;
         let directory = kind == FILE_TYPE_DISK
-            && unsafe { GetFileInformationByHandle(handle, &mut facts) } != 0
-            && facts.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+            && unsafe {
+                GetFileInformationByHandleEx(
+                    handle,
+                    FileStandardInfo,
+                    (&raw mut facts).cast(),
+                    room,
+                )
+            } != 0
+            && facts.Directory;
         if directory {
             return Some(None);
         }
@@ -758,6 +838,9 @@ mod tests {
         assert_eq!(refused(&refusal, "open").0, DENIED);
         let missing = io::Error::from(ErrorKind::NotFound);
         assert_eq!(refused(&missing, "open").0, INCONCLUSIVE);
+        let blocked = io::Error::from_raw_os_error(CHILD_PROCESS_BLOCKED);
+        let expected = if cfg!(windows) { DENIED } else { INCONCLUSIVE };
+        assert_eq!(refused(&blocked, "start").0, expected);
     }
 
     #[test]

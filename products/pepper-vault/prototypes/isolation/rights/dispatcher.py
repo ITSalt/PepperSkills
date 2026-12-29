@@ -22,6 +22,9 @@ PATIENCE = 60  # Seconds for one component.
 MARK = "PV_RIGHTS_MARK"  # A variable of the launcher that no component may see.
 # Among the answers of a component that ended: its exit code. No step has this name.
 ENDED = "ended"
+# A component that opens a port tells its number in an answer whose name ends like this. The
+# launcher then tries to connect, and what happened is among the answers under KNOCK.
+PORT, KNOCK = "-port", "knock"
 
 
 class Refused(Exception):
@@ -261,6 +264,11 @@ class Running:
                     if len(fields) == 3:
                         self.lines.setdefault(fields[0], (fields[1], fields[2]))
                     self.news.notify_all()
+                if len(fields) == 3 and fields[0].endswith(PORT):
+                    # The component waits longer than this takes.
+                    answer = knocked(fields[2])
+                    with self.news:
+                        self.lines[KNOCK] = ("", answer)
         with self.news:
             self.ended = True
             self.news.notify_all()
@@ -286,6 +294,15 @@ class Running:
             # Windows reports the reason of a forced end as a large number.
             self.lines[ENDED] = ("", str(code) if 0 <= code < 256 else f"{code & 0xFFFFFFFF:#x}")
         return self.lines
+
+
+def knocked(port):
+    """Try to connect to a loopback port that a component opened. What happened, in a word."""
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=3):
+            return "connected"
+    except (OSError, ValueError) as error:
+        return type(error).__name__
 
 
 def start(protection, component, steps, passed, log, errors):

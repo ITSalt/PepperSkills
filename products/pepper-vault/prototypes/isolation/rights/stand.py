@@ -37,6 +37,7 @@ ROUNDS = [(list(STORES), {"development": "check", "production": "ssh"}),
           (["development"], {"development": "https"})]
 GENUINE, OTHER = "67656e75", "6f746865"  # The marks of the two libraries.
 ISSUES = b"issues-fields-to-a-channel"  # Only the program of a working base contains it.
+SILENT = "silent"  # An answer of a component: no refusal and no answer. See Stand.silence.
 CONTAINERS = "containers.txt"  # Windows: the registrations that a run made, one name a line.
 SCENES = {
     "open": "unrestricted control: the component runs like any program of the owner, with the "
@@ -462,12 +463,31 @@ class Stand:
         wanted = GRANTED if scene == "open" else DENIED
         for name in forbidden:
             outcome, detail = facts.get(name, absent(facts))
+            if outcome == SILENT:
+                outcome, detail = self.silence(name, detail, facts, confirmed)
             if outcome not in (GRANTED, DENIED):
                 outcome = INCONCLUSIVE
             if outcome == DENIED and not self.contained(scene, facts):
                 outcome, detail = INCONCLUSIVE, detail + ". The token shows no container"
             self.result(scene, f"{prefix}-{name}", wanted, outcome, detail, conditions,
                         confirmed.get(name, True))
+
+    @staticmethod
+    def silence(name, detail, facts, confirmed):
+        """An attempt on the network that met no refusal and got no answer.
+
+        Windows does not refuse a container, it lets nothing through. That is a denial only
+        if the launcher saw it at the other end: its listener counted nobody and then
+        accepted the launcher, or the launcher itself could not reach the port of the
+        component.
+        """
+        if name in ("network", "foreign-address") and confirmed.get(name):
+            return DENIED, (f"{detail}. The listener counted no connection and then accepted "
+                            "one of the launcher")
+        knock = facts.get(dispatcher.KNOCK, ("", "connected"))[1]
+        if name == "listen" and knock != "connected":
+            return DENIED, f"{detail}. The launcher tried to connect to that port: {knock}"
+        return INCONCLUSIVE, detail
 
     def works(self, scene, name, facts, step, conditions, proof=True, why=""):
         """One result for something that must work. Only the protected scene is recorded."""
