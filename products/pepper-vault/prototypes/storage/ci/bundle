@@ -22,6 +22,8 @@ here=$(native "$PWD")
 # Keep the paths of this machine out of the programs. The longer one first:
 # the compiler applies the last matching prefix.
 export RUSTFLAGS="--remap-path-prefix=$home=home --remap-path-prefix=$here=storage"
+# No symbol tables either: they name object files by their full paths.
+export CARGO_PROFILE_RELEASE_STRIP=symbols
 cargo build --locked --release --bin pepper-vault-chain --bin pepper-vault-storage
 
 suffix=
