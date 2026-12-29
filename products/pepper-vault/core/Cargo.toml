@@ -1,3 +1,10 @@
 [workspace]
 members = ["codec", "store"]
 resolver = "3"
+
+# Opening a database derives its key with Argon2id at 64 MiB and more, several
+# times per file. Unoptimized, one derivation takes seconds, and the tests of
+# the codec open hundreds of files. Overflow checks and debug assertions stay
+# on, so an overflow inside a library is still seen.
+[profile.dev.package."*"]
+opt-level = 2
