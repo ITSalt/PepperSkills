@@ -15,7 +15,8 @@ They intentionally process even the over-limit cases to verify the corpus.
 
 adapter-report.txt, input-report.txt and fuzz-report.txt describe the trials
 that use this corpus. chain-report.txt describes the save chain command, which
-calls the guard through guard.py.
+calls the guard through guard.py. client-report.txt describes the exchange with
+KeePassXC. client_trial.py runs it, client.py holds its rules.
 
 references/ pins the small cases v40, v41, no-bin, empty, keyfile, rich and
 public with marker.keyx, under the passwords that this command gives them, so

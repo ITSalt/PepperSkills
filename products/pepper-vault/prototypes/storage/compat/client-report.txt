@@ -1,0 +1,456 @@
+Exchange with KeePassXC 2.8.0
+=============================
+
+Invented data only. The other program is the official build, run as
+keepassxc-cli. Its windows were not used. What this report says about them
+comes from their source and is marked so.
+
+Result
+------
+
+INCOMPATIBLE by the rule of this trial: the first save by KeePassXC loses data
+that chapter S2 of the specification requires to survive, although every loss
+is explained. 13 of the 14 healthy references are affected. The exception is
+keepassxc, which KeePassXC had saved before.
+
+What does work, both ways and without exception:
+
+* KeePassXC opens every healthy reference and every file that our command
+  saved, and reads the same content as our two readers.
+* Passwords, protected values with any line ends, Unicode, identities,
+  attachments, attachments of old states, history, the recycle bin and
+  deletion marks survive an edit in KeePassXC in every reference within the
+  history limits of its database. The protection of a field survives where the
+  database asks for no more than the field has: see protection-changed.
+* A database that KeePassXC has saved once loses nothing more in later saves.
+  This holds until our side writes one of the traits below into it again. Our
+  command does: it keeps a CR that the owner enters into an unprotected field.
+
+And the three outcomes to know before real passwords are stored:
+
+1. A database that keepassxc-cli creates with its defaults cannot be opened by
+   our command at all. It is KDBX 3.1 with AES-KDF: "refused version". No
+   option of db-create leads to our profile. A database that the window
+   creates has Argon2d (source) and gives "refused profile".
+2. Unprotected text loses its CR characters. A note with Windows line ends
+   comes back with Unix ones.
+3. In the window, an ordinary unlock with the password is enough to make a
+   database read-only for our command ("read-only public"), if quick unlock is
+   available there. It is switched on by default, and by default the window
+   then saves by itself. Switch it off on each computer before the database is
+   opened there for the first time. See "Quick unlock" (source, not run).
+
+Eight more losses do not occur in the references, but in databases that have
+the trait: protection of a field or an attachment that changes, a value of
+another program under a name that KeePassXC uses for itself, empty booleans,
+characters, tags, the content of an unnamed attachment and data of KDBX 4.1.
+All are listed under "What KeePassXC loses".
+
+Per system
+----------
+
+The same trial runs in the storage job of each system, after the build:
+ci/keepassxc fetches the program and checks its SHA-256, client_trial.py runs.
+The table is printed in the log of the job. It fails on a difference that no
+rule names, on a loss that is not in the list for its reference, and on a loss
+that is in the list and does not occur.
+
+  Linux x86_64      KeePassXC-2.8.0-1-x86_64.AppImage   incompatible, as above
+  macOS arm64       KeePassXC-2.8.0-1-arm64.dmg         incompatible, as above
+  Windows x86_64    KeePassXC-2.8.0-x64.zip             incompatible, as above
+
+The reasons are the same on each: they lie in the code that all builds share.
+The sums are those of the .DIGEST files of the release, and are in
+ci/keepassxc. The signatures of the release were not checked.
+https://github.com/keepassxreboot/keepassxc/releases/tag/2.8.0
+
+The references
+--------------
+
+Our edit is a value and an attachment. The edit in KeePassXC is the user name
+of the same entry. "before" and "after" are the word of our guard about the
+file before and after KeePassXC saved it.
+
+  reference     before            after       lost at the first save
+  v40           writable          writable    CR, icon number, force once
+  v41           writable          writable    CR, icon number, force once, item times
+  no-bin        writable          writable    as v41
+  empty         writable          writable    as v41
+  empty-values  writable          writable    as v41
+  keyfile       writable          writable    as v41
+  keepassxc     writable          writable    nothing
+  rich          xml-extension     writable    as v41, unknown elements
+  public        public            public      as v41
+  M, I, P       profile           profile     as v41
+  file          outer-extension   profile     as v41, the oldest state
+  inflated      inflated-limit    writable    as v41, the oldest state
+
+rich and inflated become writable because KeePassXC removed what made them
+read-only: the unknown elements, and the oldest state with its large
+attachment. That a file is writable after another program does not say that
+the program kept everything. The comparison before the decision does.
+
+Steps for each reference: KeePassXC reads it. Our command accepts it and sets
+a value, KeePassXC reads that. Our command adds an attachment, KeePassXC reads
+that and exports the attachment. KeePassXC edits. Our command finds the file
+blocked as an external change, compares, and takes it by its whole
+fingerprint. It reads the new value and edits again. KeePassXC reads that,
+edits once more and adds an attachment. Where our command may not write, the
+refusal and its reason are checked instead, and the second round is left out
+if the file is still read-only after KeePassXC. The losses of line ends and
+icons are checked to be in the comparison that the owner sees before the
+decision.
+
+What each step must give is computed before the step runs, from the state
+before it and the edit that is asked for. Then the saved file is read and
+compared, after each single edit of either program. The state that was
+expected, not the file, is the start of the next step, and the file must still
+equal it when that step begins. What a save by our command normalizes is taken
+from policy.py expected_save. The edit itself is predicted by client.py, not by
+the code of the guard. Only the first reading has no earlier state: there our
+two readers and KeePassXC read the same reference.
+
+What KeePassXC loses
+--------------------
+
+Names as in client.py, which holds the place in the source for each. Paths are
+under https://github.com/keepassxreboot/keepassxc/tree/2.8.0/src .
+
+carriage-return       Text outside the protected stream is written with a bare
+                      CR, which every XML parser reads as LF. CR LF and CR
+                      become LF in fields, notes, names and custom data.
+                      Protected values keep theirs.
+                      format/KdbxXmlWriter.cpp writeEntry, writeString
+control-characters    U+007F to U+009F without U+0085 are cut from the same
+                      text. format/KdbxXmlWriter.cpp stripInvalidXml10Chars
+icon-number           An object with its own icon gets the standard icon
+                      number 0. It shows only if that icon is removed.
+                      core/Entry.cpp, core/Group.cpp setIcon
+custom-data-time      Custom data items of groups and entries lose their time.
+                      The format describes that time only for the database:
+                      https://keepass.info/help/kb/kdbx_4.1.html . Our
+                      references go beyond it.
+                      format/KdbxXmlWriter.cpp writeCustomDataItem
+force-once            MasterKeyChangeForceOnce is not read.
+                      format/KdbxXmlReader.cpp parseMeta
+unknown-element       Dropped with a warning on standard error.
+                      format/KdbxXmlReader.cpp skipCurrentElement
+unnamed-attachment    An attachment with an empty name stays and is empty.
+                      format/KdbxXmlReader.cpp parseEntry
+history-limit         An edit cuts the history of the edited entry to
+                      HistoryMaxItems and HistoryMaxSize of the database,
+                      oldest first, with the attachments in it. Our guard
+                      refuses to edit where a cut by size would follow.
+                      core/Entry.cpp truncateHistory
+tag-list              Entry tags are split at comma, semicolon and tab,
+                      trimmed, sorted and freed of duplicates.
+                      core/Entry.cpp setTags
+protection-changed    A field that is there without protection, and that
+                      MemoryProtection of the database names, comes back
+                      protected, in old states too. The value stays. S2 asks
+                      for the type of protection to stay, so it is a loss.
+                      format/KdbxXmlWriter.cpp writeEntry
+attachment-flag       An attachment without the flag for memory protection
+                      gets it. The content stays. Counted for the same reason.
+                      format/Kdbx4Writer.cpp writeAttachments
+foreign-custom-data   KeePassXC uses some names in custom data for itself and
+                      does not look whether the value there is its own. It
+                      overwrites _LAST_MODIFIED in the database, groups,
+                      entries and old states, or removes it if no other item
+                      is there. It overwrites KPXC_RANDOM_SLUG in the
+                      database. It removes KnownBad from entries. A value in
+                      the form that KeePassXC writes counts as its own, see
+                      "Old values that count as harmless". Any other is a
+                      loss, and so is a KnownBad that contradicts
+                      QualityCheck. A foreign value in exactly such a form
+                      cannot be told apart.
+                      core/CustomData.cpp updateLastModified,
+                      core/Database.cpp saveAs, format/KdbxXmlReader.cpp
+                      parseEntry
+empty-boolean         An empty boolean is read as False and written so. The
+                      file did not say False, so it is a loss.
+                      format/KdbxXmlReader.cpp readBool
+version-lowered-data  See version-lowered. The times of the custom data of the
+                      database, QualityCheck and PreviousParentGroup of old
+                      states, and a PreviousParentGroup that names no group of
+                      the database, are not written into a 4.0 file.
+
+Other names that KeePassXC keeps in custom data are written only when the
+owner uses the function behind them (source): KPXC_BROWSER_ and _CREATED_ with
+a browser name, FDO_SECRETS_EXPOSED_GROUP, KPXC_REMOTE_SYNC_SETTINGS,
+KPXC_SavedSearch, KPXC_autosaveDelayMin, KPXC_DECRYPTION_TIME_PREFERENCE. The
+trial does not use these functions.
+
+What it changes without loss
+----------------------------
+
+Each of these leaves what was there or says the same in another form. The rule
+looks at the old value where one was there. A value that the rule does not know
+is not covered by it, and the trial fails.
+
+version-lowered       A 4.1 file becomes 4.0 unless KeePassXC finds something
+                      that it knows to need 4.1: a group tag, a name or time
+                      of an icon, QualityCheck False or a previous group of a
+                      live object. It forgets the version while it reads the
+                      header. core/Database.cpp setKdf,
+                      format/KeePass2Writer.cpp kdbxVersionRequired. Our next
+                      save makes it 4.1 again.
+tag-separator         Commas between entry tags. core/Entry.cpp tags
+field-order           Fields are sorted by name. S2 does not name their
+                      order. core/EntryAttributes.h
+protection-added      A standard field that was absent and that KeePassXC adds
+                      is protected if MemoryProtection names it.
+                      format/KdbxXmlWriter.cpp writeEntry
+legacy-quality-check  KnownBad true or false in the custom data of an entry,
+                      from before KDBX 4.1, becomes QualityCheck.
+                      format/KdbxXmlReader.cpp parseEntry
+boolean-case          Booleans are read in any case. EnableAutoType and
+                      EnableSearching are written in lower case, all others
+                      as True or False.
+                      format/KdbxXmlReader.cpp readBool, parseGroup,
+                      format/KdbxXmlWriter.cpp writeBool, writeTriState
+default-dropped       QualityCheck True and empty group tags are left out.
+default-added         Absent elements appear with defaults, the five standard
+                      fields included. An object without times gets the time
+                      of reading. core/TimeInfo.cpp
+own-custom-data       _LAST_MODIFIED in every custom data container that has
+                      other items, renewed at each reading, and
+                      KPXC_RANDOM_SLUG, random text of changing length in the
+                      database.
+                      core/CustomData.cpp, core/Database.cpp saveAs
+
+Old values that count as harmless
+---------------------------------
+
+The rules above that do not count as a loss accept exactly these old values.
+Everything else is a loss or stops the trial. In doubt it is a loss.
+
+_LAST_MODIFIED    A time in the one form that KeePassXC writes, such as
+                  "Tue Dec 1 09:02:26 2026 GMT": English names, one space, the
+                  day without a zero, a date that exists on that weekday, not
+                  before 1970 and not in the future. No time of its own on
+                  the item. Not the only item of its container, because
+                  KeePassXC removes it there. A time in the language of
+                  another system would count as foreign.
+KPXC_RANDOM_SLUG  64 to 511 bytes as lower case hex: an even number of 128 to
+                  1022 digits. The upper bound 512 of the source is not
+                  reached. A time on the item only in KDBX 4.1.
+KnownBad          true or false in lower case. The reader compares with
+                  "true" exactly, any other text means false to it. It must
+                  not contradict QualityCheck. The later of the two elements
+                  wins, and the loss is counted in either order.
+Booleans          True and False in any case, and null for the two settings
+                  of a group. No spaces: KeePassXC refuses the file. Empty is
+                  a loss. This holds for RecycleBinEnabled, the five of
+                  MemoryProtection, IsExpanded, Expires, Enabled and
+                  QualityCheck.
+Entry tags        No spaces around a tag, no empty one, no duplicate, already
+                  in the order of UTF-16 code units. Only the separator may
+                  differ.
+Fields            Added only if absent. Order is the only thing that changes.
+Defaults          QualityCheck True and empty group tags are dropped. Other
+                  elements are added only if absent.
+Version 4.1       Lowered only if nothing is left that needs it. What is lost
+                  with it has the name version-lowered-data.
+
+Two elements of the same name where the format has one are refused by our
+readers. No rule covers two custom data items of the same name.
+
+An edit itself adds the old state to the history and sets
+LastModificationTime and LastAccessTime, as ours does.
+
+What the snapshot does not see, from the source: attachments that nothing
+refers to are dropped, equal ones are stored once, unknown fields of both
+headers are dropped, the end marker of the header becomes CR LF CR LF, and
+custom data items change their order. Cipher, compression and the costs of the
+KDF stay as they are: M, I and P are still outside the profile afterwards and
+the writable references still inside.
+
+Traits beyond the references
+----------------------------
+
+v41 with one thing changed, edited once by KeePassXC:
+
+  trait                          rule                      guard afterwards
+  CR in the notes of a group     carriage-return           writable
+  U+0081 in notes                control-characters        writable
+  tags b;a;b                     tag-list                  writable
+  tag with a quotation mark      tag-separator             read-only loss
+  tag with a backslash           tag-separator             read-only loss
+  MemoryProtection of user names protection-changed        writable
+  HistoryMaxItems 2              history-limit             writable
+  attachments without the flag   attachment-flag           writable
+  attachment without a name      unnamed-attachment        writable
+  unknown element in an entry    unknown-element           writable
+  _LAST_MODIFIED with a time     own-custom-data           writable
+    the same as the only item    foreign-custom-data       writable
+    on a wrong weekday           foreign-custom-data       writable
+  _LAST_MODIFIED with other text
+    in an entry, an old state,
+    a group, the database, or
+    as the only item             foreign-custom-data       writable
+  KPXC_RANDOM_SLUG, other text   foreign-custom-data       writable
+    with 129 or 1024 digits      foreign-custom-data       writable
+    with 1022 digits             own-custom-data           writable
+  KnownBad true                  legacy-quality-check      writable
+  KnownBad with other text       foreign-custom-data       writable
+  KnownBad with QualityCheck: 8
+    spellings, both values and
+    both orders, 32 entries
+      agreeing                   legacy-quality-check      writable
+      contradicting              foreign-custom-data       writable
+  booleans in other case         boolean-case              writable
+  an empty boolean               empty-boolean             writable
+  4.1 only in old states         version-lowered, -data    writable
+    and an unknown previous group version-lowered, -data   writable
+
+Before the edit the guard answers "read-only loss" to the three databases with
+unusual booleans (32 entries, other case, empty), and "read-only
+xml-extension" to the one with the unknown element. All others were writable.
+
+The guard says nothing about these losses afterwards: the file is writable.
+Only the comparison before the decision shows them.
+
+What our command refuses after KeePassXC
+----------------------------------------
+
+  file                                              answer
+  created by db-create, also with -t                refused version
+  created by import from XML                        refused profile (AES-KDF)
+  created by the window, KDBX 4 (source: Argon2d)   refused profile
+  saved by the window with quick unlock available,
+  after a change of the credentials, or with a
+  public name, colour or icon (source)              read-only public
+  several tags, one with a quotation mark
+  or a backslash                                    read-only loss
+
+The headers of the third and fourth row were made here, not by the window:
+the identifier of Argon2d, and KPXC_PUBLIC_UUID in header field 12. The guard
+gave these answers, and an edit in KeePassXC kept the field. Source:
+gui/dbsettings/DatabaseSettingsWidgetEncryption.cpp initialize,
+gui/DatabaseOpenWidget.cpp and core/Database.cpp publicUuid.
+
+A refused file is not touched, and KeePassXC still opens it. So the step "open
+a default database of KeePassXC, change it and save it with our command" ends
+at the opening. A way in exists: keepassxc-cli merge of such a database into a
+file of our profile. The merged file is writable, the entry was edited by our
+command and read again by KeePassXC. The comparison showed the new entry and
+the own data of KeePassXC and nothing else, as predicted from the entry in the
+source database.
+
+Quick unlock
+------------
+
+All of this is from the source. The window was not run.
+
+What writes: Database::publicUuid (core/Database.cpp) puts a random
+KPXC_PUBLIC_UUID into the open header if there is none, and marks the database
+as modified. Two places in the window reach it for the opened database.
+
+1. DatabaseOpenWidget::openDatabase (gui/DatabaseOpenWidget.cpp), after every
+   successful unlock with the password or key file. A finger or a face is not
+   needed: this is the step that stores the key for a later quick unlock.
+   Conditions: the setting is on, and the system offers quick unlock.
+   The setting is "Enable database quick unlock (Touch ID / Windows Hello)"
+   under Security in the application settings, Security/QuickUnlock in the
+   local configuration file. It is on by default and applies to one computer
+   (core/Config.cpp). A system offers quick unlock (src/quickunlock) if
+     macOS    Touch ID, an Apple Watch or the password of the user can confirm
+              it, so also on a Mac without Touch ID
+     Windows  Windows Hello is set up
+     Linux    the polkit service is on the system bus. The label of the
+              setting does not mention Linux
+   A password that comes with the start of the program or from automatic
+   opening of another database skips this step.
+2. DatabaseSettingsWidgetDatabaseKey::saveSettings (gui/dbsettings), when the
+   owner changes the password or key file in the database settings, or creates
+   a database with the wizard. It asks neither the setting nor the system.
+
+When it reaches the file: at the next save. By default the window saves after
+every change (AutoSaveAfterEveryChange), and the mark counts as one, so the
+unlock alone is followed by a save. Without that setting the save comes at the
+latest with the next edit, or on locking if AutoSaveOnExit is on. Nothing in
+the source removes the identity again.
+
+keepassxc-cli does not reach either place, which the trial confirms: its files
+have no public data.
+
+What the owner has to do, on each computer, before the database is opened
+there for the first time:
+
+* Open the settings of KeePassXC, Security, and switch off "Enable database
+  quick unlock (Touch ID / Windows Hello)". If it is grey, the system does not
+  offer it now. On a Mac or with Windows Hello that may change later, and the
+  setting then counts as on.
+* Do not change the password or key file of the database in the window, and set
+  no public name, colour or icon there. The first setting does not help here.
+
+Keys
+----
+
+A wrong password, an empty one, a missing key file and another key file are
+refused by both programs, for our file and for the one that KeePassXC saved:
+"refused authentication" here, "HMAC mismatch" there. Neither writes.
+
+Independence
+------------
+
+KeePassXC is C++ with its own parser on Qt, and takes Argon2 from Botan. The
+library under test is openvireo-kdbx, in Rust. Cargo.lock holds nothing of
+KeePassXC, Qt or Botan. The snapshots come from the two Python readers of this
+directory. On macOS and Windows these take the primitives from the crates that
+the library uses, so there KeePassXC is the only reader that shares nothing
+with the library. It opens each file that we saved, on each system.
+
+What KeePassXC read is taken from its XML export, projected by reader.py. The
+export has protected values as plain text and holds no attachment. So a CR in
+a protected value and the attachments of old states are checked in the file
+that KeePassXC saves next, and a live attachment by exporting it. On Windows
+the program prints the export in text mode, CR LF for every LF. The trial
+undoes that first. It concerns the output of export, not the database.
+
+For M1
+------
+
+Not decided here:
+
+* Create databases on our side, in our profile. KeePassXC keeps it.
+* Do not store a CR in an unprotected field: convert it at the input or
+  protect the field. Otherwise the first edit in KeePassXC changes the value.
+* Tell the owner the steps under "Quick unlock" before the first opening in
+  the window, or decide what the guard should do about KPXC_PUBLIC_UUID.
+* Leave the names _LAST_MODIFIED, KPXC_RANDOM_SLUG and KnownBad to KeePassXC.
+* Give fields and attachments the protection that the database asks for when
+  they are written: then KeePassXC has nothing to change. Our command takes the
+  protection of a field away when it sets it without --protect.
+* Tags with a quotation mark or a backslash lock the database for writing
+  after KeePassXC.
+
+Limits
+------
+
+One version of KeePassXC, one edit of a field and one attachment per round,
+plus add and merge for the default databases. Deleting, moving and tags were
+not edited in KeePassXC. No synchronization, no phone, no window. The times
+that KeePassXC writes are checked to lie within the run, random data by form.
+
+Controls that must be found, and are:
+
+* Each of the six edits of the exchange, three of ours and three in KeePassXC,
+  is left out once while the program reports success. The trial stops at that
+  step. The same for the three edits of the merge.
+* For each of the 23 rules, damage next to what the rule allows, in the
+  snapshot that KeePassXC saved: exactly that place is reported.
+* 41 old values under the three names of KeePassXC, at and next to each limit,
+  and the 32 pairs of QualityCheck and KnownBad: each is judged as listed
+  under "Old values that count as harmless".
+* A wrong period for the times, and a file that changes between two steps.
+
+To repeat it on Linux from the storage directory, with the libraries that
+README.txt names:
+
+    cargo build --locked --release
+    KEEPASSXC_CLI=$(bash ci/keepassxc linux) python3 -B compat/client_trial.py
+
+It takes about ten minutes on four cores. Names as arguments, such as v41 or
+trait, select parts.

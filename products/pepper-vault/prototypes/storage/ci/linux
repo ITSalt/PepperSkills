@@ -11,3 +11,8 @@ if [[ ${GITHUB_ACTIONS:-} == true ]]; then
 fi
 bash ../../scripts/check.sh "storage"
 bash ci/bundle linux
+
+# The exchange with the official KeePassXC. It uses the release build.
+KEEPASSXC_CLI=$(bash ci/keepassxc linux)
+export KEEPASSXC_CLI
+"${PYTHON:-python3}" -B compat/client_trial.py

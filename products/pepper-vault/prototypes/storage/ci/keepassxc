@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Fetch the official KeePassXC build for this system, check its pinned SHA-256
+# and print the path of its command line program. Nothing is installed: the
+# files stay in target/keepassxc. compat/client-report.txt has the sources.
+set -euo pipefail
+version=2.8.0
+case $1-$(uname -m) in
+    linux-x86_64)
+        name=KeePassXC-$version-1-x86_64.AppImage
+        sum=3ab1bfbb422272334b48057e6bfc984c839375d9a1cd9350c4ea62ca0b55ca5f ;;
+    macos-arm64)
+        name=KeePassXC-$version-1-arm64.dmg
+        sum=85f0e75e258ef513f0fc7f5bf470cad0943b7d7e8191b2171f9898ad32e62b9c ;;
+    macos-x86_64)
+        name=KeePassXC-$version-1-x86_64.dmg
+        sum=28492c5535570020179150b2871b3c54abd032cbb8cdee2f1b3fa7c46cdba43e ;;
+    windows-x86_64)
+        name=KeePassXC-$version-x64.zip
+        sum=48ff4f088e9ce70e241da1270e5081528dba77c38b17dae4aa6690ffc50fc828 ;;
+    *) echo "No pinned KeePassXC for $1 on $(uname -m)" >&2; exit 1 ;;
+esac
+
+sha256() {
+    if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d ' ' -f 1
+}
+root=$PWD/target/keepassxc
+mkdir -p "$root"
+file=$root/$name
+if [[ ! -f $file || $(sha256 "$file") != "$sum" ]]; then
+    curl -fsSL --retry 3 -o "$file.part" \
+        "https://github.com/keepassxreboot/keepassxc/releases/download/$version/$name"
+    if [[ $(sha256 "$file.part") != "$sum" ]]; then
+        rm -f "$file.part"
+        echo "$name does not have the pinned SHA-256" >&2
+        exit 1
+    fi
+    mv "$file.part" "$file"
+fi
+
+# Always unpack anew from the checked file.
+rm -rf "$root/app"
+mkdir "$root/app"
+cd "$root/app"
+case $1 in
+    linux)
+        chmod +x "$file"
+        "$file" --appimage-extract >/dev/null
+        cli=$root/app/squashfs-root/usr/bin/keepassxc-cli
+        # The image leaves a few libraries to the system.
+        if [[ ${GITHUB_ACTIONS:-} == true ]] && ldd "$cli" | grep -q 'not found'; then
+            sudo apt-get update -qq >&2
+            sudo apt-get install -y -qq --no-install-recommends libegl1 libopengl0 libglx0 \
+                libusb-1.0-0 libharfbuzz0b libfontconfig1 libfreetype6 libx11-6 >&2
+        fi ;;
+    macos)
+        mkdir "$root/app/volume"
+        hdiutil attach -quiet -nobrowse -readonly -mountpoint "$root/app/volume" "$file"
+        cp -R "$root/app/volume/KeePassXC.app" "$root/app/"
+        hdiutil detach -quiet "$root/app/volume"
+        cli=$root/app/KeePassXC.app/Contents/MacOS/keepassxc-cli ;;
+    windows)
+        # The shell of the runner has no unzip.
+        "${PYTHON:-python3}" -I -m zipfile -e "$file" "$root/app"
+        cli=$(cygpath -m "$root/app/KeePassXC-$version-x64/keepassxc-cli.exe") ;;
+esac
+found=$("$cli" --version | tr -d '\r')
+if [[ $found != *"$version"* ]]; then
+    echo "KeePassXC $version expected, found: $found" >&2
+    exit 1
+fi
+echo "$cli"

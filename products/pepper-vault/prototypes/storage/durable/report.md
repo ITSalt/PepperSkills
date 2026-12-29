@@ -197,6 +197,13 @@ A second process or a second store in the same process gets `Busy`. After the
 first process was killed, the next one took the lock. A private directory that
 belongs to another file is refused.
 
+A program that starts other processes can find the lock taken for a moment
+after releasing it. Between fork and exec the new process holds a copy of the
+lock's descriptor. With four threads starting processes on Linux, 1,056 of
+3,000 openings right after a release got `Busy`, for up to 4 ms, and none
+without them. The product should try again for a short time before it reports
+a second writer.
+
 ## Registry
 
 SQLite 3.55.0, built in, with a rollback journal. Set on every connection and
