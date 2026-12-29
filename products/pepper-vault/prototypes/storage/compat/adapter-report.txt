@@ -222,6 +222,25 @@ unknown inner and outer fields, stale revisions and a substituted field.
 See input-report.txt for the one-shot Linux worker and limits. The test readers
 process deliberately large trusted fixtures and must never handle user input.
 
+edit(revision, operations, now) applies operations from policy.OPERATIONS and
+returns the new file: set or delete a field, add or delete an entry, set or
+delete an attachment. The probe carries them out with the entry functions of
+the library. The file is released only if both readers find in it exactly the
+snapshot that policy.expected_edit predicts from a plain save of the source,
+so the place of the edit, one more history item and two times may differ and
+nothing else. Otherwise the edit fails as edit-mismatch and differences names
+the paths. An entry whose history the size limit would cut, a database where
+the library would cut the history of another entry, a recycle bin that the
+library would have to create and text that XML cannot carry are refused.
+test_edit.py checks every kind on the writable references, random sequences
+and codecs that edit wrongly. chain-report.txt has the details. guard.py is
+the same interface as one process per request, for the save chain command.
+
+Outside Linux, where ctypes finds no libcrypto and libargon2, primitives.py
+asks the probe for Argon2id, AES-CBC and ChaCha20. The readers then share
+these primitives with openvireo-kdbx and check only its parsing independently.
+On Linux test_primitives.py compares both sources.
+
 Sources and dependencies
 ------------------------
 

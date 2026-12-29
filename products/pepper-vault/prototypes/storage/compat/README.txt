@@ -14,7 +14,13 @@ components are synthetic. Never use the fixture readers on untrusted files.
 They intentionally process even the over-limit cases to verify the corpus.
 
 adapter-report.txt, input-report.txt and fuzz-report.txt describe the trials
-that use this corpus.
+that use this corpus. chain-report.txt describes the save chain command, which
+calls the guard through guard.py.
+
+references/ pins the small cases v40, v41, no-bin, empty, keyfile, rich and
+public with marker.keyx, under the passwords that this command gives them, so
+that the save chain can cycle them on systems without these libraries.
+test_corpus.py compares each with a newly generated one.
 
 Read manifest.json after a successful exit. Each stem selects <stem>.kdbx,
 its UTF-8 password and optional XML key file. The wrong-key case intentionally

@@ -256,7 +256,8 @@ What this does not prove
 * Reading, in the runs before the read check. Their oracles compared the
   library with itself or a saved file with its source, never a released value.
 * Edits. Only open and save of an unchanged database were exercised. Adding,
-  changing or deleting entries through the library was not.
+  changing or deleting entries through the library was not fuzzed. The later
+  test_edit.py checks edits of valid references, not of damaged files.
 * Real client files beyond the synthetic fixtures, or files above 16 KiB
   before sealing. Size and cost limits are tested in test_limits.py.
 * Key files and wrong passwords, which test_adapter.py covers.

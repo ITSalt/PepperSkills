@@ -1,0 +1,292 @@
+Save chain: trial report
+========================
+
+Invented data only. This is a prototype: it shows that the parts of the
+storage stream hold together from an open database to an accepted revision.
+It is not the product core and not a release.
+
+What was built
+--------------
+
+pepper-vault-chain (src/bin/pepper-vault-chain) is a command that
+
+  init        checks a KDBX file and accepts it as revision 1
+  show        lists groups, entries and the names of fields and attachments,
+              never a value
+  read        prints one field
+  set, remove-field, add-entry, remove-entry, attach, detach
+              change one thing and save
+  verify      checks the file, the registry and every kept copy against
+              each other
+  compare     lists the paths that differ between two versions
+  status      prints the state, the revision and the fingerprints
+  reconcile   records the owner's decision after a block
+
+It joins three parts and adds no knowledge of KDBX of its own:
+
+* The guard in compat/ opens, reads, edits and compares. Every look into a
+  database is its look. guard.py runs it as one process per request.
+* The store in durable/ replaces the file and keeps verified copies.
+* The registry in durable/ holds the accepted revision and its fingerprint.
+
+One state directory belongs to one database file and must lie outside
+synchronization. It holds registry.sqlite and store/, the private directory of
+the durable store with the lock, the encrypted copies and the conflict
+records. Outside it only the temporary names of a replacement appear next to
+the file while it runs (.pv-*). The command writes no log and no plaintext.
+
+Steps of an edit
+----------------
+
+1. Take the lock. This finishes or undoes an interrupted replacement.
+2. Assess: the registry opens, it has a revision, the file is readable and is
+   exactly that revision, no conflict record is open, no conflict copy lies
+   next to the file. Anything else is a block and ends the command.
+3. The guard edits the bytes that were just read. It releases a new file only
+   if its two Python readers find in it the snapshot that policy.py predicts
+   from the snapshot before, so an edit that changes anything but its place
+   is refused. The command takes the reply only if the fingerprint that the
+   guard names is the fingerprint of the bytes it returned.
+4. The store replaces the file. Its check of the staged file and of the kept
+   base is the fingerprint: both were read by the guard a moment before.
+5. The store keeps a copy of the new version.
+6. The registry records the replaced revision under its number and then the
+   new one.
+
+A save that the store reports as written with unfinished cleanup (RB-80) is
+accepted like a clean one after rereading the file, and the command prints
+cleanup-unfinished with the cause. A save that was not written, a conflict
+and an unconfirmed state end the command with different words: not-written,
+conflict and unconfirmed.
+
+Edits through the guard
+-----------------------
+
+src/edit.rs applies an operation with the entry functions of the library:
+edit_entry, add_entry and delete_entry. The library has no call for deleting a
+field or for attachments. For those the probe archives the state with an empty
+edit_entry and then changes the model itself. adapter.py Adapter.edit sends
+the operations, reads the result with both readers and compares it with
+policy.py expected_edit. Its report names paths, never values.
+
+What an edit is predicted to do:
+
+  set a field        the value and its protection. A new field is appended
+                     to the order of fields
+  delete a field     the field and its place in the order
+  add an entry       one entry in the named group with the five standard
+                     fields, Password protected, all times set to now. Only
+                     its identity is taken from the result, and it must be
+                     new to the whole file, deleted objects included
+  delete an entry    into the recycle bin with LocationChanged and
+                     PreviousParentGroup, or for good with a deletion mark
+                     when it is in the bin already or the file has none
+  set an attachment  a new name, or new content under an existing name
+  delete one         the reference of this entry
+
+Every edit of an existing entry also keeps its old state as one more item of
+its history and sets LastModificationTime and LastAccessTime. Nothing else may
+differ. test_edit.py writes the place of each edit out by hand, apart from
+the prediction, and compares it with an independent reading:
+
+* every kind on each of the seven writable references (v40, v41, keepassxc,
+  no-bin, empty, empty-values, keyfile), one after another on the same file;
+* random sequences with fixed seeds, ten edits each on v41, keepassxc and
+  no-bin, which must keep reaching all eight kinds;
+* fifteen codecs that edit wrongly, each made by wrapping the real one: the
+  edit not applied, applied to another entry, another value, another field
+  changed, protection dropped, another entry touched, a history item dropped,
+  the old state not kept, attachment content changed or removed, a time not
+  set, a deletion mark dropped, metadata changed, a new entry under a known
+  identity, a removed entry without its mark. All are refused as
+  edit-mismatch and the report names the changed place. A control that only
+  reseals the correct result is accepted.
+
+What the guard refuses to edit, by decision of this package:
+
+* A database that is read-only for any reason of the earlier packages.
+* An entry whose history would be cut by HistoryMaxSize, and any database in
+  which another entry already holds more history than HistoryMaxItems. The
+  library applies both limits to the whole database on every edit. The
+  prediction applies the item limit to the edited entry only, so everything
+  else shows as a difference and is refused. Such a database cannot be edited
+  here at all until its history is within its own limits.
+* Deleting an entry when the recycle bin is enabled but absent. The library
+  would create one with a random identity.
+* Text that XML 1.0 cannot carry. The library would drop the characters.
+
+An attachment that is replaced or removed stays in the file, because the
+history of the entry still refers to it, as in other clients. The binary pool
+is never compacted.
+
+Blocks
+------
+
+  not-set-up          no state for this file
+  busy                another process of this command holds the lock, after
+                      waiting two seconds for it
+  registry-missing    the state exists, the registry does not
+  registry-unusable   damaged, unknown schema, a refused durability setting
+  not-accepted        the setup did not finish
+  file-missing        the file is gone
+  file-unreadable     evicted, not a regular file, too large
+  external-change     the file is not the accepted revision
+  old-version N       the file is the earlier accepted revision N again
+  conflict            the store saw another writer during a save
+  conflict-copy       another file whose name begins like ours up to the
+                      last dot and ends like ours
+
+While blocked, show, read, verify and every edit are refused and nothing
+is written. status and compare work. reconcile --accept VERSION is the
+owner's decision: VERSION is live, accepted or the start of a fingerprint of
+a kept copy. The guard must open that version with the owner's password. Then
+the conflict records are closed, the version is put in place if the file
+holds another one or none, and it becomes the accepted revision. Three things
+are left to the owner's hands:
+
+* A conflict copy is never touched. reconcile waits until it is moved away.
+* A missing registry is made anew only with --new-registry. The numbering
+  starts again at 1 and the earlier revisions are no longer known as old
+  versions. Their copies stay.
+* A damaged registry is never replaced. The owner removes it first.
+
+Nothing is chosen by time and nothing is merged. The owner compares by entry
+identity and field, takes one whole version and repeats by hand what the other
+one had. That is a limit of this prototype, not a design for the product.
+
+Conflicts
+---------
+
+  independent edits   another writer saves while the guard works on ours.
+                      The store finds the file changed before the exchange:
+                      theirs stays in place, ours is not written, base, ours
+                      and theirs are kept. If the other writer wins between
+                      the comparison and the exchange, ours ends in place and
+                      theirs is kept. In both cases nothing is accepted
+  removal and change  the file is removed while ours is being made. The file
+                      stays away, base and ours are kept, and it is brought
+                      back only if the owner accepts a version. Leaving it
+                      removed is the other decision
+                      On the level of entries: one device removes an entry,
+                      another changes it, and the first file arrives over the
+                      second. Blocked as an external change, both files kept,
+                      compare shows the entry leaving its group on one side
+  conflict copy       blocked while it lies there, compared on request with
+                      compare live @PATH, never changed or removed
+
+Interruptions
+-------------
+
+src/bin/pepper-vault-chain/tests.rs kills a process at every step of the
+store, the registry and the chain, with a stand-in guard, and then requires:
+the file holds one whole version or is absent where the operation began
+without it; the registry opens; the accepted revision has its verified copy;
+the state is usable or blocked for the expected reason; the same decision of
+the owner makes it usable; an edit and verify then pass. On Linux:
+
+  operation                               steps   blocked after   usable after
+  setup                                      20              18              2
+  edit                                       36              19             17
+  accept a foreign version                   17              15              2
+  put the accepted version back              30              22              8
+  bring a removed file back                   5               4              1
+
+An edit killed before the exchange leaves the old revision usable. Killed
+after it, the file holds the new content and the registry the old revision:
+external-change, until the owner accepts the live file. The command does not
+accept it by itself, although it wrote it. The tables for each system are in
+the CI log of the storage jobs.
+
+A kill is not a power loss. durable/report.md says what that leaves open.
+
+Full cycle
+----------
+
+tests/chain.rs runs the built command with the real guard on every system:
+
+* open, show, change a field, save, verify, compare on each of the seven
+  writable references, then a second cycle with an attachment. The edit
+  reports, and compare between the versions lists, the place of the edit and
+  nothing else, from the first save on. compare reads both versions as a save
+  would write them, so the defaults that the first save of a foreign file
+  only spells out are not differences. adapter-report.txt lists them.
+* every kind of edit through the command on v41;
+* rich and public, which a save would damage: shown, read, every edit
+  refused, the file unchanged;
+* a wrong password and a missing key file: nothing is set up or shown;
+* the entry removed on one device and changed on another, and the same file
+  as a conflict copy;
+* a marker scan. A marker goes into field values, notes, a new entry and an
+  attachment, every command runs, refusals and blocks included. Then
+  products/pepper-vault/scripts/markers.py searches the state directory with
+  the registry and the copies, the directory of the file, the temporary
+  directory and everything the commands printed, for the marker and for the
+  password, in its encodings. It first has to find planted samples in each
+  place, and a printed value has to fail the scan. The value that read
+  returns on request is not part of the scanned output.
+* on Linux only: M, I, P, file and inflated, the healthy references that are
+  too large or too costly to pin. They are outside the profile that the guard
+  writes: shown, read, the edit refused, the file unchanged.
+
+Outside Linux the two Python readers take Argon2id, AES-CBC and ChaCha20 from
+the probe, that is from the crates that the library uses. There the readers
+check the parsing of the library independently, not its primitives.
+test_primitives.py compares the two sources on Linux.
+
+The artifact
+------------
+
+The storage jobs on macOS and Windows build both programs in release mode,
+with the paths of the build machine mapped away, put them with the guard, the
+references and a README into target/bundle, search the bundle for the home
+and working directory of the machine, and run one cycle from the bundle
+alone. The workflow uploads it for three days. It is not signed. The README in
+it and the comment in the workflow say so, and that it is for invented data
+only. Linux builds and checks the same bundle and uploads nothing.
+
+Assumptions
+-----------
+
+* The guard stays in Python, so the trial machine needs Python. A port must
+  pass the same tests.
+* The naming of conflict copies is a rule made here, wide on purpose. No
+  synchronization client was run.
+* The password is the first line of standard input, so that it is in no
+  argument and no environment. The command does not erase it from memory.
+* An interrupted save of the command itself is not told apart from a foreign
+  change. Both need the owner.
+* The guard process has a memory limit on Linux only and a time limit of
+  five minutes everywhere.
+
+Left for M1 from S4 and S5
+--------------------------
+
+None of the following was done here, and nothing in this report stands for
+it. The package names the first three.
+
+S4, import and emergency restore:
+
+1. Import of another manager's export into a database.
+2. Cancelling an import, with nothing partial left behind.
+3. Restore on a clean device from a detachable medium: a copy in a new
+   directory, manual unlock, check of a control entry and an attachment,
+   opening in a third-party client, new registration of the device and of the
+   bindings, old grants invalid. reconcile --new-registry shows only that a
+   missing registry blocks and what the owner then decides. It is not this
+   check.
+4. The restore check at first setup, after a key change and each quarter.
+5. Change of the master passphrase or of the key file.
+
+S5, admission of the library and of clients:
+
+6. Round trips with real clients per system, client version and provider:
+   our file opened and saved there, their file edited here. Here only one
+   file last saved by keepassxc-cli 2.8.0 on Linux is a reference.
+7. An edit from a phone and rereading it.
+8. Parallel offline edits on two real devices through a real provider, and
+   what each provider names its conflict copies.
+9. Files that a provider has evicted, on real providers.
+10. Restore without Pepper Vault, by a third-party client alone.
+11. A power loss at each step instead of a kill.
+12. Wrong key, block damage and limits for each published combination. The
+    guard's own tests cover them for the library on Linux.

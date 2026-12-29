@@ -239,6 +239,14 @@ CI has no synchronization client. The tests set `OFFLINE` on Windows, use a
 stub on macOS and check the thread modes. **No real eviction was tested.** The
 owner runs [device-check.md](device-check.md).
 
+## For a caller
+
+`Store::keep` is public: a caller that accepts a version keeps its copy
+before it records the revision. The `steps` feature exposes the interruption
+points of this crate to the tests of a caller, so that the save chain can
+kill a process at every step of a save together with its own. No other build
+has the hook. See `compat/chain-report.txt` for the chain.
+
 ## Not covered
 
 - Power loss, a system crash and failing disks.
