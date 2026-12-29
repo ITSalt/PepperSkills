@@ -216,6 +216,9 @@ def clear(destination, made):
     if not proven(destination, made):
         return gone
     if last is not None:
+        # Read again: the file under this name has to be the note about this directory still.
+        if read(destination / last, destination) is None:
+            return [f"{destination / last} is not the note of the build any more, it stays"]
         (destination / last).unlink()
     if not proven(destination, made):
         return gone

@@ -270,7 +270,8 @@ python -B -m windows.build --remove PATH\build
 ```
 
 It deletes the programs, the directory of the compiler and its own note, and says what else it
-found. The directory `pv-…` around it is empty then, and `Remove-Item` without `-Recurse` deletes it.
+found. The directory of the compiler goes with all that the compiler put below it, once it is
+proven to be the directory that the build made. Nothing below it is compared one by one. The directory `pv-…` around it is empty then, and `Remove-Item` without `-Recurse` deletes it.
 
 ## What stays
 

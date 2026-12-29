@@ -112,6 +112,13 @@ could not be read, and an access probe that was seen to clean up.
   that was held that way. Two things still go by name. The number of a new directory is read by a
   second opening right after its creation. And an access list is set by the path of a directory that
   is held, and Windows passes it on to whatever is below at that time.
+- **A deletion goes by the handle of the object, the build by a name that it has just compared.** The
+  stand deletes a file or a directory through the handle on which it read the proof, also in the
+  clean-up after an error, so another object under the name stays. The build has no such handles. It
+  compares the volume and the file number of its directory, or reads its note again, right before
+  each deletion. The instant between such a look and the call of the system stays open. Nothing is
+  built against it. The directory of the compiler goes as a whole once it is proven: what the
+  compiler put below it is not compared one by one, and a link below it goes as a link.
 - **The search for names is complete, the search for owners is not.** Names are compared everywhere. The
   owner is read only from objects that changed since the day before the installation. A program that sets
   such a time back on purpose would escape that.

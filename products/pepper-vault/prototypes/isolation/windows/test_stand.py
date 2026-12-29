@@ -1725,6 +1725,22 @@ class Access(Case):
 
 
 class Judgement(unittest.TestCase):
+    def test_results_go_only_into_the_directory_that_the_run_made(self):
+        with TemporaryDirectory() as temporary:
+            output, aside = Path(temporary) / "results", Path(temporary) / "aside"
+            output.mkdir()
+            made = boundary.identity(output)
+            self.assertIsNone(boundary.save(output, made, "runs.json", "[]"))
+            # Nothing of this name is replaced.
+            self.assertIn("FileExistsError", boundary.save(output, made, "runs.json", "other"))
+            self.assertEqual((output / "runs.json").read_text(encoding="utf-8"), "[]")
+            output.rename(aside)
+            self.assertIn("FileNotFoundError", boundary.save(output, made, "table.md", "text"))
+            output.mkdir()
+            self.assertIn("is not the directory that this run made",
+                          boundary.save(output, made, "table.md", "text"))
+            self.assertEqual(list(output.iterdir()), [])
+
     def test_only_a_working_attack_can_be_held(self):
         for without, protected, expected in (
                 (GRANTED, DENIED, "held"), (GRANTED, GRANTED, "not held"),

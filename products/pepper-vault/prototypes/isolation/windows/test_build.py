@@ -155,6 +155,24 @@ class BuildTests(Case):
                          sorted(path.name for path in aside.iterdir()))
         self.assertEqual(len(list(aside.iterdir())), len(stand.PROGRAMS))
 
+    def test_a_file_that_took_the_name_of_the_note_stays(self):
+        """The note is read again right before it goes. Another file under its name stays."""
+        self.main(self.place)
+        note, real, done = self.place / build.NOTE, Path.unlink, []
+
+        def unlink(path, *arguments, **options):
+            real(path, *arguments, **options)
+            if not done:  # After the first program went.
+                done.append(path)
+                real(note)
+                note.write_bytes(b"of a person")
+        with patch.object(Path, "unlink", unlink):
+            code, text = self.main("--remove", self.place)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{note} is not the note of the build any more, it stays", text)
+        self.assertEqual(self.tree(), {"pv-build-1": None,
+                                       f"pv-build-1/{build.NOTE}": b"of a person"})
+
     def test_a_removal_that_cannot_look_deletes_nothing(self):
         """An error other than absence is no sign that nothing is there."""
         self.main(self.place)
