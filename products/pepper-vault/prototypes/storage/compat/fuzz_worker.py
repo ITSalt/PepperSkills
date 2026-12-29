@@ -111,6 +111,8 @@ def edit_records(rng, plain):
         records, xml = container.split(plain)
     except (ValueError, IndexError):
         return havoc(rng, plain)
+    if not records:
+        return havoc(rng, plain)
     for _ in range(rng.choice((1, 1, 2))):
         at = rng.randrange(len(records))
         kind = rng.randrange(5)
