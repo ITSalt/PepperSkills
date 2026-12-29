@@ -6,12 +6,14 @@ the behaviour is noticed, and through the worker, which must refuse it.
 from base64 import b64encode
 import gzip
 from hashlib import sha256, sha512
+from io import BytesIO
 from struct import pack
 from unittest import TestCase
 
 import adapter
 import container
-from generate import b64
+from fuzz_seeds import AES_KDF
+from generate import ARGON, b64, field, variants
 from primitives import cipher
 import worker
 
@@ -66,6 +68,20 @@ class Findings(TestCase):
         # Wrapped arithmetic falls through to the next range check instead.
         self.assertIn(self.library(data), ("panic", "open"))
         self.assertEqual(self.refused(data, "kdf-limit")["codec_kib"], 0)
+
+    def test_slow_derivation_before_authentication(self):
+        # The library alone spends about a minute on each of these small files.
+        slow = {"$UUID": AES_KDF, "R": 10**9, "S": bytes(32)}
+        large = {"$UUID": ARGON, "S": bytes(32), "V": 19, "M": 1 << 30, "I": 16, "P": 1}
+        for kdf, code in ((slow, "profile"), (large, "kdf-limit")):
+            with self.subTest(code=code):
+                old = container.standard_header()
+                fields = list(container.reader.fields(BytesIO(old[12:])))
+                header = old[:12] + b"".join(
+                    field(tag, variants(**kdf) if tag == 11 else value) for tag, value in fields)
+                data = header + sha256(header).digest() + bytes(32 + 36)
+                self.assertLess(len(data), 400)
+                self.assertEqual(self.refused(data, code)["codec_kib"], 0)
 
     def test_earliest_time(self):
         data = sealed(document(b"<DatabaseNameChanged>%s</DatabaseNameChanged>" % EARLIEST))
