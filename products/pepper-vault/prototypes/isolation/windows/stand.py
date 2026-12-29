@@ -510,8 +510,9 @@ class Stand:
         Nothing after this is configured, so no measurement runs with those.
         """
         try:
+            heirs = self.host.heirs(path)
             self.host.allow(path, access)
-            missing = self.host.unapplied(path, access)
+            missing = self.host.unapplied(path, access, heirs)
         except OSError as error:
             raise Failure(f"Windows did not set the rights of {path}: {error}. The stand is not "
                           "configured, and nothing after this was changed") from None

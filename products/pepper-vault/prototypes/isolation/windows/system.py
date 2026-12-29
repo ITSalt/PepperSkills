@@ -638,13 +638,28 @@ class Host:
                 raise OSError(f"the access list for {path} holds no entries, nothing was set")
             advapi32.SetNamedSecurityInfoW(path, 1, 0x80000004, None, None, dacl, None)
 
-    def unapplied(self, path, sddl):
+    def heirs(self, path):
+        """The files and directories right below a directory that take entries from above."""
+        found = []
+        for name in self.names(path):
+            below = ntpath.join(path, name)
+            with File(below, 0x00020080, 7, 3) as held:  # Its access list and its attributes.
+                if access_list(held.raw)[1]:
+                    found.append(below)
+        return found
+
+    def unapplied(self, path, sddl, heirs):
         """Where the access list that `allow` was asked for is not in force. Empty: nowhere.
 
         Windows answers with success also when it set the list of the directory alone and
         passed nothing on, see `hold`. So the lists are read back. The one of the directory has
         to be the one that was asked for, entry by entry. Every file and directory right below
         it that takes entries from above has to hold each entry that the list passes on to it.
+
+        `heirs` is what `heirs` returned before `allow`. A real Windows that passed nothing on
+        left the file below with a list of its own, made of the entries it had: one look
+        afterwards cannot tell it from a file that the stand gave its own list. So whatever
+        took entries from above before has to take them still.
         """
         dacl, present, default = P(), B(), B()
         with descriptor(sddl) as found:
@@ -662,8 +677,9 @@ class Host:
                 # An entry goes on to directories, to files, or to both.
                 passed = 0x2 if held.info.kind == "directory" else 0x1
                 got = {(kind, rights, sid) for kind, flags, rights, sid in have if flags & 0x10}
-                if inherits and any(flags & passed and (kind, rights, sid) not in got
-                                    for kind, flags, rights, sid in wanted):
+                if not inherits and below in heirs or inherits and any(
+                        flags & passed and (kind, rights, sid) not in got
+                        for kind, flags, rights, sid in wanted):
                     missing.append(below)
         return missing
 

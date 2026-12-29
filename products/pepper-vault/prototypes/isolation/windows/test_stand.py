@@ -317,7 +317,11 @@ class FakeHost:
             self.not_passed_on.discard(key)
         self.after()
 
-    def unapplied(self, path, sddl):
+    def heirs(self, path):
+        """What takes entries from above. Here `not_passed_on` says what a real look finds."""
+        return []
+
+    def unapplied(self, path, sddl, heirs):
         """What a look at the lists finds afterwards: the directory, and what is below it."""
         key = self.key(path)
         # All that is right below the root has a list of its own and takes nothing from above,
