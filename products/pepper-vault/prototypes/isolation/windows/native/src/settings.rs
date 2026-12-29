@@ -136,13 +136,15 @@ impl Sessions {
 }
 
 /// The files that Windows opens for itself, and nobody else can. `volume` is the root of a volume
-/// without the last backslash. Only paging files can be on another one than Windows itself.
+/// without the last backslash. Paging files can be on another one than Windows itself, and so
+/// can the log of a crash dump, which Windows keeps where the dump would go: a hosted runner
+/// had it on its second volume, and the search of a whole run stopped at it.
 pub fn is_kept_open(volume: &str, name: &str, system_drive: &str) -> bool {
     let is = |known: &str| name.eq_ignore_ascii_case(known);
     is("pagefile.sys")
         || is("swapfile.sys")
-        || volume.eq_ignore_ascii_case(system_drive)
-            && (is("hiberfil.sys") || is("DumpStack.log.tmp"))
+        || is("DumpStack.log.tmp")
+        || volume.eq_ignore_ascii_case(system_drive) && is("hiberfil.sys")
 }
 
 /// The directory of the stand. The programs are in `bin` below it.
@@ -252,7 +254,8 @@ mod tests {
         let known = |volume, name| is_kept_open(volume, name, "C:");
         assert!(known("C:", "pagefile.sys") && known("D:", "SWAPFILE.SYS"));
         assert!(known("c:", "hiberfil.sys") && known("C:", "DumpStack.log.tmp"));
-        assert!(!known("D:", "hiberfil.sys") && !known("D:", "DumpStack.log.tmp"));
+        assert!(known("D:", "dumpstack.log.tmp") && !known("D:", "hiberfil.sys"));
+        assert!(!known("D:", "DumpStack.log") && !known("D:", "DumpStack.log.tmp.txt"));
         assert!(!known("C:", "pagefile.sys.bak") && !known("C:", "my-pagefile.sys"));
     }
 
