@@ -4,6 +4,7 @@
 //! The build with the feature `robot` carries out the action from its command line once a request
 //! is shown: approve, deny, suspend, quit or leave. The normal build has no such code and waits
 //! for a person.
+#![cfg_attr(windows, windows_subsystem = "windows")] // No console on any desktop.
 #[cfg(windows)]
 mod window {
     use pvb_windows::settings::Settings;
@@ -258,6 +259,8 @@ mod window {
             if WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) == 0 {
                 say("no-session-events", &sys::last().to_string());
             }
+            // The first call follows whoever started this program, and that one hides consoles.
+            ShowWindow(hwnd, SW_SHOW);
             ShowWindow(hwnd, SW_SHOW);
             SetTimer(hwnd, 1, 300, None);
             say("ready", &std::process::id().to_string());

@@ -5,6 +5,7 @@
 //!
 //! `pvb-service` is started by Windows. `pvb-service run` serves as an ordinary program, which
 //! only the open stand uses.
+#![cfg_attr(windows, windows_subsystem = "windows")] // No console on any desktop.
 #[cfg(windows)]
 mod service {
     use pvb_windows::requests::{Desk, Peer};

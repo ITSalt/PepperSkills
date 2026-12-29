@@ -558,11 +558,10 @@ class Host:
         """Look at every object of every local volume. Return {path: owner} and the gaps."""
         seen = Seen()
         answer = subprocess.run([program, name, ",".join(sids), *self.volumes()],
-                                capture_output=True, stdin=subprocess.DEVNULL, timeout=3600)
+                                stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=3600)
         lines = answer.stdout.decode("utf-8", "replace").splitlines()
         if answer.returncode or not lines or not lines[-1].startswith("searched\t"):
-            raise OSError(f"the search ended with {answer.returncode}: "
-                          f"{answer.stderr.decode(errors='replace')[-300:]}")
+            raise OSError(f"the search ended with {answer.returncode}")
         for line in lines[:-1]:
             kind, value, path = line.split("\t", 2)
             path = path.removeprefix("\\\\?\\")
@@ -793,17 +792,18 @@ class Host:
     def launch(self, token, command, desktop, folder, environment=None):
         (source, sink), (writer, reader) = self.pipes()
         started = ProcessInformation()
-        startup = StartupInfo(cb=ctypes.sizeof(StartupInfo), desktop=desktop, flags=0x100,
+        startup = StartupInfo(cb=ctypes.sizeof(StartupInfo), desktop=desktop, flags=0x101,
                               input=msvcrt.get_osfhandle(source),
                               output=msvcrt.get_osfhandle(writer),
                               errors=msvcrt.get_osfhandle(writer))
         block = "".join(f"{key}={value}\0" for key, value in sorted(
             self.environment(folder, environment).items(), key=lambda item: item[0].upper()))
         try:
-            # Suspended, Unicode environment, no console.
+            # Suspended, Unicode environment. Windows always adds a console here, the flags above
+            # hide it. Only Python has one, the programs of the stand do without.
             advapi32.CreateProcessWithTokenW(
                 token.raw, 0, None, ctypes.create_unicode_buffer(subprocess.list2cmdline(command)),
-                0x40C, ctypes.create_unicode_buffer(block), folder, ctypes.byref(startup),
+                0x404, ctypes.create_unicode_buffer(block), folder, ctypes.byref(startup),
                 ctypes.byref(started))
         except BaseException:
             os.close(sink)

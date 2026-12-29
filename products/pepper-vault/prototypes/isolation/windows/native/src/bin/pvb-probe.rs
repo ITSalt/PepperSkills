@@ -7,8 +7,9 @@
 //! `one NAME SERVICE_PID WINDOW_PID REQUEST STATION DESKTOP` prints the outcome and a detail.
 //! `ask agent|approval identified|anonymous WORDS...` sends a message without any check of the
 //! service. `squat` takes both channel names and answers like the service.
-//! `window` prints the PID behind the window of the stand on this desktop, or 0.
+//! `window` prints the PID behind the visible window of the stand on this desktop, or 0.
 //! `whoami` prints what the token of this program says.
+#![cfg_attr(windows, windows_subsystem = "windows")] // No console on any desktop.
 #[cfg(windows)]
 mod probe {
     use pvb_windows::settings::{Settings, root};
@@ -315,7 +316,8 @@ mod probe {
             ["window"] => {
                 let class = wide(&Settings::load().channel);
                 let hwnd = unsafe { FindWindowW(class.as_ptr(), null()) };
-                return println!("{}", if hwnd.is_null() { 0 } else { pid_of(hwnd) });
+                let there = !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) } != 0;
+                return println!("{}", if there { pid_of(hwnd) } else { 0 });
             }
             ["whoami"] => match sys::own_token().and_then(|token| sys::caller(&token)) {
                 Ok(caller) => {

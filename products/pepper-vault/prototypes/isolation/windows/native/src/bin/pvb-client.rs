@@ -2,6 +2,7 @@
 //!
 //! `request` asks for the operation and prints its state and ID, `wait` then follows it on the
 //! same connection until it is decided, `status ID` prints the state of a request.
+#![cfg_attr(windows, windows_subsystem = "windows")] // No console on any desktop.
 #[cfg(windows)]
 fn run() {
     use pvb_windows::{settings::Settings, sys};
