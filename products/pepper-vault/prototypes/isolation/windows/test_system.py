@@ -1,10 +1,12 @@
 """The file proofs of the boundary stand on a real Windows. Needs an administrator."""
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from access import common
 from windows import stand
@@ -130,6 +132,31 @@ class RealFiles(unittest.TestCase):
         with self.host.take(str(self.outside)) as held, self.assertRaises(OSError):
             held.remove()
         self.assertTrue((self.outside / "papers.txt").is_file())
+
+    @unittest.skipUnless(os.environ.get("PVB_PROGRAMS"), "needs the built programs")
+    def test_the_search_finds_names_and_owners_and_enters_no_link(self):
+        import _winapi
+        sid, mark = "S-1-5-21-1-2-3-4321", "abcdabcd"
+        program = self.root / "bin" / "pvb-search.exe"
+        program.parent.mkdir()
+        shutil.copyfile(Path(os.environ["PVB_PROGRAMS"], program.name), program)
+        place = self.base / "place"
+        deep = place / "a" / "b"
+        deep.mkdir(parents=True)
+        (deep / f"X-{mark.upper()}.txt").write_text("named")
+        (deep / "unrelated.txt").write_text("unrelated")
+        self.host.make_file(str(deep / "owned.txt"), f"O:{sid}{OPEN.removeprefix('O:BA')}").close()
+        self.host.make_file(str(self.outside / "owned.txt"),
+                            f"O:{sid}{OPEN.removeprefix('O:BA')}").close()
+        _winapi.CreateJunction(str(self.outside), str(place / "link"))
+        for number in range(2000):  # More than one buffer of the listing.
+            (place / f"{number:04}-{'long' * 20}").touch()
+        with patch.object(self.host, "volumes", lambda: [f"{place}\\"]):
+            seen = self.host.search(str(program), mark, [sid])
+        found = {os.path.basename(path): owner for path, owner in seen.found.items()}
+        self.assertEqual(found.keys(), {f"X-{mark.upper()}.txt", "owned.txt"})
+        self.assertEqual(found["owned.txt"], sid)
+        self.assertEqual((len(seen.found), seen.count, seen.gaps), (2, 2006, {}))
 
     def test_questions_about_what_is_not_there(self):
         self.assertIsNone(self.host.account("pvb-nobody"))

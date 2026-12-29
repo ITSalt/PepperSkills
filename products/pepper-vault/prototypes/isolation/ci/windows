@@ -11,12 +11,12 @@ if [[ $(rustc +stable --version 2>/dev/null || true) == "rustc $version "* ]]; t
     export RUSTUP_TOOLCHAIN=stable  # As in check.sh.
 fi
 cargo clippy --locked -p pvb-windows --all-targets --features robot -- -D warnings
-"$python" -B -m unittest windows.test_stand windows.test_system
 # The measurement uses the window that decides by itself. The normal one must build as well and
 # must not contain the action. The same search has to find it in the test window.
 builds=$(mktemp -d)
 "$python" -B -m windows.build "$builds/normal"
 "$python" -B -m windows.build "$builds/robot" --robot
+PVB_PROGRAMS=$builds/robot "$python" -B -m unittest windows.test_stand windows.test_system
 grep -q 'robot-presses-by-itself' "$builds/robot/pvb-window.exe"
 if grep -q 'robot-presses-by-itself' "$builds/normal/pvb-window.exe"; then
     echo 'The normal approval window can press its own buttons' >&2
