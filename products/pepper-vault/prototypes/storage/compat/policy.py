@@ -1,4 +1,5 @@
 """Narrow, synthetic KDBX 4.x profile for the codec experiment."""
+from base64 import b64decode
 from copy import deepcopy
 from hashlib import sha256
 from io import BytesIO
@@ -143,25 +144,25 @@ def outer(data, output):
     return reason, [sha256(v).digest() for v in (values[b"S"], header[4], header[7])]
 
 
-def refuse_ambiguous(root):
-    """Stop content that the native codec would misread or inflate again.
+def refuse_namespaces(root, declared):
+    """KDBX has none. The codec drops prefixes, so x:Entry would pass for Entry.
 
-    The codec matches local names, so ignore any namespace here as well.
+    The prefix xml needs no declaration, hence the look at every name.
     """
-    def local(name):
-        return name.rpartition("}")[2]
+    if declared or any("{" in name for node in root.iter() for name in (node.tag, *node.attrib)):
+        raise ValueError("namespace")
 
-    def children(node, name):
-        return [child for child in node if local(child.tag) == name]
 
+def refuse_ambiguous(root):
+    """Stop content that the native codec would misread or inflate again."""
     for node in root.iter():
         # Only KDBX 3.1 compresses single values. The codec expands them
         # without a limit, after the payload has passed the expanded limit.
-        if any(local(name) == "Compressed" for name in node.attrib):
+        if "Compressed" in node.attrib:
             raise ValueError("compression")
-        if local(node.tag) == "Entry":
+        if node.tag == "Entry":
             # KeePassXC refuses repeated names. read_entry could release either.
-            keys = [key.text or "" for item in children(node, "String") for key in children(item, "Key")]
+            keys = [key.text or "" for item in node.findall("String") for key in item.findall("Key")]
             if len(keys) != len(set(keys)):
                 raise ValueError("duplicate-field")
 
@@ -169,8 +170,9 @@ def refuse_ambiguous(root):
 def inspect_snapshot(data, password, keyfile=None, *, output=False):
     reason, fingerprints = outer(data, output)
 
-    def inspect(inner, root, markup):
+    def inspect(inner, root, builder):
         nonlocal reason
+        refuse_namespaces(root, builder.namespace)
         refuse_ambiguous(root)
         tags = [tag for tag, _ in inner]
         fields = dict(inner)
@@ -182,13 +184,54 @@ def inspect_snapshot(data, password, keyfile=None, *, output=False):
             reason = reason or "inner-extension"
         else:
             fingerprints.append(fields[2][1])
-        if markup or root.tag != "KeePassFile" or not known_xml(root):
+        if builder.markup or root.tag != "KeePassFile" or not known_xml(root):
             reason = reason or "xml-extension"
 
     snapshot = reader.read(data, password, keyfile, inspect=inspect, limit=INFLATED_LIMIT)
     if output and reason:
         raise ValueError(reason)
     return snapshot, reason, fingerprints
+
+
+def live_entries(node):
+    for name, child in node.items():
+        if isinstance(child, dict) and name.partition("[")[0] != "History":
+            if name.startswith("Entry["):
+                yield child
+            yield from live_entries(child)
+
+
+def released(snapshot):
+    """Digest everything read_entry could return, as the codec's open does.
+
+    Takes entries from anywhere in the document, so one that the codec does
+    not show counts as a disagreement too.
+    """
+    def record(*parts):
+        framed = b"".join(len(part).to_bytes(8, "little") + part for part in parts)
+        records.append(sha256(framed).digest())
+
+    def text(node, name):
+        # An absent element is not the same as an empty one.
+        if name not in node:
+            raise ValueError("reader-disagreement")
+        return node[name].get("text", "")
+
+    records, seen = [], set()
+    for entry in live_entries(snapshot["KeePassFile"]):
+        try:
+            uuid = b64decode(text(entry, "UUID").strip(), validate=True)
+        except ValueError:
+            raise ValueError("reader-disagreement") from None
+        if uuid in seen:
+            # read_entry takes the first one.
+            raise ValueError("duplicate-entry")
+        seen.add(uuid)
+        record(uuid)
+        for item in _children(entry, "String"):
+            protected = item.get("Value", {}).get("@Protected") == "True"
+            record(uuid, text(item, "Key").encode(), text(item, "Value").encode(), bytes([protected]))
+    return sha256(b"".join(sorted(records))).digest()
 
 
 NIL_UUID = "AAAAAAAAAAAAAAAAAAAAAA=="

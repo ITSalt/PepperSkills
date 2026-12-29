@@ -4,7 +4,8 @@ use keepass::{Database, DatabaseKey, config::KdfConfig};
 use neotales_keepass::{
     KdbxCredentials, KdbxFile, KdbxKeyFile, KdbxReadLimits, KdbxUuid, KdbxWriteOptions,
 };
-use ov_kdbx::model::{Argon2Type, Cipher, Compression, KdbxVersion, Kdf, Uuid};
+use ov_kdbx::model::{Argon2Type, Cipher, Compression, Group, KdbxVersion, Kdf, Uuid};
+use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
@@ -29,6 +30,38 @@ fn component(input: &mut impl Read) -> Result<Vec<u8>> {
     let mut bytes = vec![0; u32::from_le_bytes(length) as usize];
     input.read_exact(&mut bytes).map_err(|_| "frame")?;
     Ok(bytes)
+}
+
+/// Everything that a read could release: live entries and their fields.
+///
+/// Leaves the process only as one digest. compat/policy.py computes the same
+/// from its own reading, and the adapter releases nothing unless they match.
+#[derive(Default)]
+struct Listing(Vec<[u8; 32]>);
+
+impl Listing {
+    fn add(&mut self, parts: &[&[u8]]) {
+        let mut hash = Sha256::new();
+        for part in parts {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part);
+        }
+        self.0.push(hash.finalize().into());
+    }
+
+    fn entry(&mut self, id: &[u8; 16]) {
+        self.add(&[id]);
+    }
+
+    fn field(&mut self, id: &[u8; 16], name: &str, value: &str, protected: bool) {
+        self.add(&[id, name.as_bytes(), value.as_bytes(), &[protected.into()]]);
+    }
+
+    /// The order of entries and fields does not matter, their number does.
+    fn digest(mut self) -> Vec<u8> {
+        self.0.sort_unstable();
+        Sha256::digest(self.0.concat()).to_vec()
+    }
 }
 
 // Only the instrumented Linux build pauses. Keep stdin identical to the
@@ -77,7 +110,17 @@ impl Request {
         }
         let mut db = Database::open(&mut self.data.as_slice(), key.clone()).map_err(|_| "open")?;
         match &self.operation {
-            Operation::Open => Ok(vec![]),
+            Operation::Open => {
+                let mut listing = Listing::default();
+                for entry in db.iter_all_entries() {
+                    let id = entry.id().uuid();
+                    listing.entry(id.as_bytes());
+                    for (name, value) in &entry.fields {
+                        listing.field(id.as_bytes(), name, value, value.is_protected());
+                    }
+                }
+                Ok(listing.digest())
+            }
             Operation::Read(id, name) => {
                 let entry = db.entry(Uuid::from_bytes(*id).into()).ok_or("entry")?;
                 Ok(entry.get(name).ok_or("field")?.as_bytes().to_vec())
@@ -120,7 +163,22 @@ impl Request {
                 _ => "open",
             })?;
         match &self.operation {
-            Operation::Open => Ok(vec![]),
+            Operation::Open => {
+                let mut listing = Listing::default();
+                let mut groups = vec![&db.root];
+                while let Some(group) = groups.pop() {
+                    groups.extend(&group.groups);
+                    for entry in &group.entries {
+                        listing.entry(entry.id.as_bytes());
+                        for field in entry.fields() {
+                            let value = field.value.reveal_text().map_err(|_| "read")?;
+                            let protected = field.protected || field.protect_in_memory;
+                            listing.field(entry.id.as_bytes(), field.key(), &value, protected);
+                        }
+                    }
+                }
+                Ok(listing.digest())
+            }
             Operation::Read(id, name) => {
                 let entry = db.find_entry(KdbxUuid::from_bytes(*id)).ok_or("entry")?;
                 let value = entry
@@ -150,7 +208,20 @@ impl Request {
         #[cfg(feature = "memory-trial")]
         checkpoint("open")?;
         match &self.operation {
-            Operation::Open => Ok(vec![]),
+            Operation::Open => {
+                fn walk(group: &Group, listing: &mut Listing) {
+                    for entry in &group.entries {
+                        listing.entry(entry.uuid.as_bytes());
+                        for f in &entry.strings {
+                            listing.field(entry.uuid.as_bytes(), &f.key, &f.value, f.protected);
+                        }
+                    }
+                    group.groups.iter().for_each(|child| walk(child, listing));
+                }
+                let mut listing = Listing::default();
+                walk(&db.root, &mut listing);
+                Ok(listing.digest())
+            }
             Operation::Read(id, name) => {
                 let entry =
                     ov_kdbx::entries::find_entry(&db.root, Uuid::from_bytes(*id)).ok_or("entry")?;

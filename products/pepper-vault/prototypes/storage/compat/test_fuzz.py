@@ -112,8 +112,8 @@ class Findings(TestCase):
         saved = adapter._codec("openvireo", "save", data, PASSWORD, None)
         self.assertGreater(len(container.unseal(saved, PASSWORD)), 64 << 20)
         spaced = attachment(b'xmlns:p="urn:marker" p:Compressed="True">' + bomb)
-        for item in (data, sealed(spaced)):
-            self.assertEqual(self.refused(item, "compression")["codec_kib"], 0)
+        for item, code in ((data, "compression"), (sealed(spaced), "namespace")):
+            self.assertEqual(self.refused(item, code)["codec_kib"], 0)
 
     def test_dangling_attachment(self):
         data = sealed(attachment(b'Ref="7">'))
@@ -138,7 +138,8 @@ class Findings(TestCase):
         for depth, library in ((500, None), (5000, "open")):
             with self.subTest(depth=depth):
                 data = sealed(document(group=b"<Group>" * depth + b"</Group>" * depth))
-                result = self.library(data) if library else adapter._codec(
-                    "openvireo", "open", data, PASSWORD, None)
-                self.assertEqual(result, library or b"")
+                if library:
+                    self.assertEqual(self.library(data), library)
+                else:
+                    adapter._codec("openvireo", "open", data, PASSWORD, None)
                 self.assertEqual(self.refused(data, "invalid")["codec_kib"], 0)

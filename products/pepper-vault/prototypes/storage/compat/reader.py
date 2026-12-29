@@ -32,9 +32,14 @@ def fields(source):
 
 class ProfileTree(ET.TreeBuilder):
     markup = False
+    namespace = False
 
     def doctype(self, name, pubid, system):
         raise ValueError("doctype")
+
+    def start_ns(self, prefix, uri):
+        # ElementTree drops unused declarations. A codec may still read them.
+        self.namespace = True
 
     def comment(self, text):
         self.markup = True
@@ -46,7 +51,7 @@ class ProfileTree(ET.TreeBuilder):
 def parse_xml(data):
     builder = ProfileTree()
     root = ET.fromstring(data, parser=ET.XMLParser(target=builder))
-    return root, builder.markup
+    return root, builder
 
 
 def read(data, password, keyfile=None, *, metrics=None, inspect=None, limit=None):
@@ -134,9 +139,9 @@ def read(data, password, keyfile=None, *, metrics=None, inspect=None, limit=None
                        salt=len(kdf[b"S"]), compression=int.from_bytes(header[3], "little"))
         for name in ("M", "I", "P"):
             metrics[name] = int.from_bytes(kdf[name.encode()], "little")
-    root, markup = parse_xml(xml)
+    root, builder = parse_xml(xml)
     if inspect is not None:
-        inspect(inner, root, markup)
+        inspect(inner, root, builder)
     protected = [el for el in root.iter() if el.get("Protected") == "True"]
     chunks = [b64decode(el.text or "") for el in protected]
     plain = BytesIO(cipher(b''.join(chunks), digest[:32], bytes(4)+digest[32:44], stream=True))

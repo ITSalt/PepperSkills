@@ -19,9 +19,9 @@ ADDRESS_SPACE = 2 << 30
 SECONDS = 90
 REPLY_LIMIT = 4096
 REFUSALS = frozenset("""
-authentication codec compression dictionary digest doctype duplicate-field file-limit header
+authentication codec compression dictionary digest doctype duplicate-entry duplicate-field file-limit header
 inflated-limit inner-extension inner-header kdf-limit keyfile limit loss
-lossless-refusal open outer-extension panic profile public reader-disagreement
+lossless-refusal namespace open outer-extension panic profile public reader-disagreement
 recycle-bin reused-randomness save signature truncated unsupported version
 xml-extension
 """.split()) | {"trailing data"}

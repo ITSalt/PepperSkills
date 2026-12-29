@@ -9,6 +9,7 @@ fn synthetic_adapter_trials() {
             "unittest",
             "-v",
             "test_adapter",
+            "test_release",
             "test_limits",
             "test_fuzz",
         ])

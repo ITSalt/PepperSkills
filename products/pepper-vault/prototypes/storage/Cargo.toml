@@ -13,6 +13,7 @@ getrandom = "0.4"
 keepass = { version = "=0.18.9", features = ["save_kdbx4"] }
 neotales-keepass = "=0.1.0"
 openvireo-kdbx = "=1.2.2"
+sha2 = "=0.10.9"
 
 # Exercise the actual KDF costs even in the debug test harness.
 [profile.dev.package."*"]

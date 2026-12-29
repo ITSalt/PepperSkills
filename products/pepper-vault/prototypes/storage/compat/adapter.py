@@ -6,7 +6,7 @@ from struct import pack
 import subprocess
 
 import dom_reader
-from policy import FILE_LIMIT, comparison_snapshot, expected_save, inspect_snapshot
+from policy import FILE_LIMIT, comparison_snapshot, expected_save, inspect_snapshot, released
 from snapshot import compare
 
 CANDIDATES = ("keepass", "neotales", "openvireo")
@@ -40,7 +40,10 @@ class Adapter:
         # Freeze all inputs. Reopening a failed snapshot must revoke the old one.
         source = bytes(data), bytes(password), None if keyfile is None else bytes(keyfile)
         snapshot, reason, randoms = inspect_snapshot(*source)
-        _codec(self._candidate, "open", *source)
+        # A read-only reason below stops writing, not reading. So whatever the
+        # codec could release must match the independent reading first.
+        if _codec(self._candidate, "open", *source) != released(snapshot):
+            raise ValueError("reader-disagreement")
         self._source = source
         self._snapshot = snapshot
         self._reason = reason
