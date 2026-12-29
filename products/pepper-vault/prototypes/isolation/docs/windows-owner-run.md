@@ -17,7 +17,7 @@ characters, new for each installation.
 | Everything else | `C:\Program Files\PvBoundaryStand` |
 | Created by Windows for the service | A profile `C:\Windows\ServiceProfiles\pvb-service-MARK`, its entry in the list of profiles, and a picture `NT SERVICE+pvb-service-MARK.dat` in `C:\ProgramData\Microsoft\User Account Pictures` |
 | Until the measurement ends | Two window stations, a second desktop, two named pipes |
-| Until the access probe ends | An entry in Credential Manager, a key in your registry hive, a marker in an empty clipboard |
+| Until the access probe ends | An entry in Credential Manager, a key `Software\PepperVaultStand-…` in your registry, a synthetic text in an empty clipboard |
 | The results, which stay | The directory that you name, below `vault-windows-results` in your home directory |
 
 The stand uses the token of your desktop to start programs under your account. It never asks for
@@ -26,7 +26,8 @@ your password. It changes no firewall rule, no security policy and no setting of
 ## What removal deletes
 
 Removal runs as an administrator. It deletes an object only with proof that the stand made it, and
-checks that proof on the open object, not on its name. If in doubt, the object stays and is
+checks that proof on the open object, not on its name. That the journal announced an object is no
+proof. The journal also has to confirm that the stand made it. If in doubt, the object stays and is
 named with its full path, and the command ends with a code other than 0.
 
 | Object | Proof |
@@ -35,15 +36,19 @@ named with its full path, and the command ends with a code other than 0.
 | Directories of the stand | Volume and file number in the journal |
 | Other files inside them | The owner is an account of the stand |
 | Profile and picture of the service | The file numbers noted right after Windows made them. In the profile also the account of the service as owner |
-| Services | Title with the mark, command line and account |
-| Registry of the service in memory | The SID of its account, after the service and all its programs are gone. Windows itself may still have it open. It is taken out of memory all the same |
+| Services | The journal confirms the creation. Title with the mark, command line and account |
+| Registry of the service in memory | The SID of its account, after the service and all its programs are gone. If Windows itself still has it open, it stays until you restart |
 | Accounts | SID in the journal, name, and comment with the mark |
 | Processes | The SID in the token of the process, asked again before it is ended |
 | Links, junctions, other volumes | A link goes only if an account of the stand owns it, and is never entered. An object on another volume stays |
+| What the access probe put under your account | None, it is only named. The probe removes it itself |
 | Anything else | None, it stays |
 
-Before it deletes anything, it searches all local volumes for files of these accounts and for names
-with the mark. What it finds outside its own places is only named.
+**Before it deletes anything, every removal searches** the fixed volumes that have a letter or a
+folder, for files of these accounts and for names with the mark. What it finds outside its own places is
+only named. The search for names is complete. **The search for files of the accounts is not:** it reads
+the owner only of objects that changed since the day before the installation. A program that sets
+this time back on purpose would escape it.
 
 The accounts, the search program and the journal go last, and only if nothing else is left. So
 `remove` can be repeated until it has nothing more to say. Without its journal the stand proves
@@ -85,6 +90,9 @@ two minutes.
 3. Press nothing, lock the screen, wait five seconds and unlock it.
 4. Press nothing. The window closes by itself.
 
+Do not close the window yourself. The run then ends as it should, but the window did not report the
+decision or the lock, so that step is BLOCKED.
+
 `runs.json` and `table.md` in the result directory hold no account names of yours. Read them
 before you share them. The output in Terminal can contain paths.
 
@@ -96,11 +104,23 @@ different answer of a probe is a finding, not an error.
 
 | Record `removal` | Exit code | Meaning |
 | --- | --- | --- |
-| PASS | 0 | Everything was searched and nothing is left |
-| BLOCKED | 1 | No difference was found, but something could not be read before or after. Terminal names it as `Not searched`. Repeat the run when the cause is gone |
+| PASS | 0 | The installation was complete, the access probe cleaned up, everything was read, and nothing is left |
+| BLOCKED | 1 | Nothing was found, but it is not proven. The installation failed, something could not be read, or nobody saw the access probe clean up. The record names the reason. Repeat the run when the cause is gone |
 | FAIL | 1 | Something is left, or changed during the run. Terminal names it |
 
-A program that installs or updates itself during the run shows up as a difference too.
+- **Expect one restart.** Windows can keep the registry of the service account open after the service
+  is gone. Then `removal` is FAIL with `is still loaded`, and the accounts and files of the stand
+  stay. Restart the computer and run `remove`, see [below](#after-an-interrupted-run). Keep its last
+  line together with the results: the record itself does not change any more.
+- A program that installs or updates itself during the run shows up as a difference too.
+
+The records `windows11-*` sum up the run. Each needs the complete run: the installation, all 156
+records, and no broken part. For the approval and the lock screen the window must have reported
+your decisions and the lock. If anything is missing, they are BLOCKED and name what is missing.
+
+`windows11-boundary` needs every attack to be answered. `access-clipboard-read` gives no clear
+answer from the window station of the agent, so expect this summary to stay BLOCKED for that
+reason alone, see [the results](windows-boundary.md#a-separate-account-for-the-agent).
 
 `windows11-execution-containers` stays BLOCKED in every run. It only notes whether this
 computer has the interface at all, see [the comparison](windows-boundary.md#microsoft-execution-containers).
@@ -121,24 +141,64 @@ Remove-Item -Recurse $build
 python -B -m windows.stand remove
 ```
 
-It can be repeated. What to do depends on what it says:
+It can be repeated, and it searches again every time. It is done when it says
+`The volumes were searched and the stand is removed`. Until then it lists what stays and why.
+**Everything that it lists may be yours or that of another program.** Find out where it is from
+first, as described [below](#where-is-it-from).
 
 | Message | What to do |
 | --- | --- |
-| `The stand is not installed` | Nothing. Everything is gone |
-| `is not from the stand`, `is not the file`, `is not the directory`, `was changed` | Look at what it names. Move it away if it is yours, else delete it, and run `remove` again |
-| `is from ... or has its mark` | A program of the stand wrote outside. Look at it, delete it yourself, and run `remove` again |
+| `The stand is not installed` | Nothing. There is no directory of the stand |
+| `is not from the stand`, `is not the file`, `is not the directory`, `was changed` | Somebody else made or changed it. Move it out of the directory of the stand to a place of your own, and run `remove` again |
+| `The journal announced it, but does not show that the stand made it` | The installation stopped at this very object, or somebody else had it there before. Find out which |
+| `but is outside the stand` | It belongs to an account of the stand, so a program of the stand probably wrote it. Look at the content |
+| `has the mark of the stand in its name` | The name proves nothing, and the message says whom it belongs to. If it is not from the stand, leave it where it is or give it another name |
 | `cannot be searched` | Something keeps this place closed. Close that program, or repair or unlock the volume, and run `remove` again |
 | `is on another volume` | It may hold files of yours. Unmount it and run `remove` again |
 | `Windows still has it` | Close the list of services and Task Manager, and run `remove` again |
 | `is still loaded` | Restart the computer and run `remove` again |
-| `stopped while Windows was making this profile` | The directory is named after the service of the stand. Look at it, delete it yourself, and run `remove` again |
-| `belongs to someone else now`, `is not the stand's own account` | Nothing was deleted for it. Find out who made that account before you do anything |
+| `Credential Manager of`, `is not loaded`, `Nothing shows that it is from the access probe`, `Its value is the one that the access probe wrote` | See [the access probe](#the-access-probe) |
+| `is missing or was changed, so nothing shows what is left` | The search program of the stand is gone. Build it again as in [Install and remove by hand](#install-and-remove-by-hand), then run `python -B -m windows.stand remove --build $build` |
+| `belongs to someone else now`, `is not the stand's own account` | Nothing was done to it. Find out who made that account, and leave it alone |
 | `from another version of the stand` | Nothing was changed. `git reflog` shows what was checked out when you installed. Check that version out, run `remove` there and return |
-| `was changed or damaged`, `has no complete line`, `No journal proves` | Nothing was deleted. Look at what it lists and decide yourself |
+| `was changed or damaged`, `has no complete line`, `No journal proves` | Nothing was done, and no command can do more. Find out where the listed objects are from |
+
+### Where is it from?
+
+A name, even one with the mark, proves nothing. An object is from the stand only if **all** of this fits:
+
+1. **Time.** It was made during the run. Compare with the journal:
+   `Get-Item 'C:\Program Files\PvBoundaryStand\journal.txt' | Format-List CreationTime, LastWriteTime`
+2. **Owner.** It belongs to an account of the stand or to the administrators. `(Get-Acl PATH).Owner`
+   shows it. What belongs to you may be yours.
+3. **Content.** A file of the stand is a program `pvb-….exe`, a settings file, or a line that starts with
+   `synthetic`. An account has the description `Pepper Vault boundary stand MARK`, a service has it as
+   display name, and its command line leads to `C:\Program Files\PvBoundaryStand\bin`.
+4. **Nobody else.** No other program and no other user of this computer uses it.
+
+If all four fit, you can remove the object by hand and run `remove` again. **If one does not fit or
+you are not sure, keep the object** and report the message. The rest of the stand can wait: its
+accounts have passwords that nobody knows, and nothing of it starts by itself.
+
+### The access probe
+
+The access probe puts three things under your account and removes them itself, also when it fails. Only if
+the run is killed can they stay. `remove` names them, but does not touch them.
+
+| Object | What to do |
+| --- | --- |
+| Entry `PepperVaultStand-…` in Credential Manager | Windows drops it when you sign out |
+| Synthetic text in the clipboard | The same |
+| Key `HKEY_CURRENT_USER\Software\PepperVaultStand-…` | It stays. If the message says `Its value is the one that the access probe wrote`, its random content matches the journal, so it is from the probe and you can remove this one key in the Registry Editor. If the message says `Nothing shows that it is from the access probe`, keep it, or look at [where it is from](#where-is-it-from) |
+
+Sign out of Windows, sign in with the same account and run `remove` again. `is not loaded` means that
+the account which took part in the run is not signed in.
+
+### Temporary files
 
 A killed run can also leave a directory `pv-…` with the built programs in the temporary directory
-of the administrator. Delete it yourself.
+of the administrator. Other programs may use such names too. It is from the run if it holds
+nothing but a directory `build` with the programs `pvb-….exe`.
 
 ## What stays
 

@@ -99,13 +99,19 @@ columns differ only in the integrity level of the window.
 ### Removal
 
 Accounts, groups, rights, services, tasks, firewall rules, profiles and the directories where software
-installs itself were the same before the installation and after the removal. All local volumes were
-searched for files of the accounts and for names of the stand. A place that could not be read, before or
-after, makes the result BLOCKED, not PASS. [The list](windows-owner-run.md#what-removal-deletes)
+installs itself were the same before the installation and after the removal. The fixed volumes were
+searched for files of the accounts and for names of the stand. PASS needs all of it: a complete
+installation, a removal without a problem, no difference, no place that could not be read, and an access
+probe that was seen to clean up. [The list](windows-owner-run.md#what-removal-deletes)
 says what the removal may delete and why.
 
-- Names are compared everywhere. The owner is read only from objects that changed since the day before the
-  installation. A program that sets such a time back on purpose would escape that.
+- **The search for names is complete, the search for owners is not.** Names are compared everywhere. The
+  owner is read only from objects that changed since the day before the installation. A program that sets
+  such a time back on purpose would escape that.
+- Volumes without a letter or a folder, and removable ones, are not searched.
+- The registry of the account of the service can stay loaded after its service is gone. On a hosted runner it is
+  unloaded by force, with a call that Microsoft does not document. On a personal computer it stays
+  until a restart, and the removal has to be repeated then.
 - Drivers are not compared. Windows installs them by itself, on the runner in the middle of a run.
 - The event logs of Windows keep their entries.
 
