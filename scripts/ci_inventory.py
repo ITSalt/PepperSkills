@@ -126,14 +126,19 @@ NOT_RUN = {
     'services/ru-audit-gateway/relay_test.go': _GATEWAY,
     'services/ru-audit-gateway/test-firewall.sh': _GATEWAY,
 }
-# Evaluation suites, that is every file below a directory `evals`, with the command that runs them. The
-# command has to open that very file, by default or through a parameter: the check runs it and looks.
+# Runners of evaluation suites, each with the suite it reads when its command names none. `--file` names another.
+_PROMPT = 'plugins/pepper-prompt-engineer/skills/pepper-prompt-engineer'
+RUNNERS = {
+    f'{_PROMPT}/scripts/run_evals.py': f'{_PROMPT}/evals/evals.json',
+}
+# Evaluation suites, that is every file below a directory `evals`, with the command that runs them: a command
+# of COMMANDS that starts a runner and selects this very file.
 EVALS = {
     'plugins/pepper-prompt-engineer/skills/pepper-prompt-engineer/evals/evals.json':
         'python plugins/pepper-prompt-engineer/skills/pepper-prompt-engineer/scripts/run_evals.py --check-only',
 }
 # Code that is not a test: tools, modules, live probes and records of past acceptance. One path a line.
-PROGRAMS = set("""
+PROGRAMS = set(filter(None, """
 docs/validation/evidence/orchestrator-0140-release-20261031/cleanup-zero-model-threads.py
 docs/validation/evidence/orchestrator-0140-release-20261031/compare-archives.py
 docs/validation/evidence/orchestrator-private-owner-0140-20261031/executed-claude-driver.py
@@ -206,7 +211,7 @@ services/ru-audit-gateway/main.go
 services/ru-audit-gateway/network.go
 services/ru-audit-gateway/relay.go
 services/ru-audit-gateway/state.go
-""".strip().splitlines())
+""".splitlines()))
 # Every other file must be data: one of these, not executable and without an interpreter line.
 DATA_SUFFIXES = set('.conf .css .csv .example .gif .html .ico .jpeg .jpg .json .jsonl .log .md .mod .nft .pdf .pem '
                     '.png .skill .sum .svg .toml .tsv .txt .webp .xml .yaml .yml'.split())

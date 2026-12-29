@@ -35,22 +35,6 @@ ENV = {**{k: v for k, v in os.environ.items() if not k.startswith('GIT_')},
        'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
        'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 'test@example.invalid',
        'GIT_COMMITTER_NAME': 'Test', 'GIT_COMMITTER_EMAIL': 'test@example.invalid'}
-# Runs a Python script as `python SCRIPT ARGS` does, and notes in MARK whether it opened SUITE to read it.
-READS = r'''
-import os, runpy, sys
-mark, suite, script = sys.argv[1], os.path.realpath(sys.argv[2]), sys.argv[3]
-def hook(event, args):
-    if event != 'open' or not isinstance(args[0], (str, bytes)) or args[2] & os.O_WRONLY:
-        return
-    if os.path.realpath(os.fsdecode(args[0])) == suite:
-        os.close(os.open(mark, os.O_WRONLY | os.O_CREAT))
-sys.argv = sys.argv[3:]
-sys.path[0] = os.path.dirname(os.path.abspath(script))
-sys.addaudithook(hook)
-runpy.run_path(script, run_name='__main__')
-'''
-
-
 def bash(script, *args, **env):
     return subprocess.run(['bash', str(script), *args], env={**ENV, 'PYTHON': 'python', **env},
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -152,19 +136,20 @@ def words_of(line, spaced):
     return re.findall(rf'(?<!\S)(?:{"|".join(map(re.escape, spaced))})(?!\S)|\S+', line)
 
 
-@functools.lru_cache(maxsize=None)
-def reads(command, suite):
-    """Whether this command of the full run opens this file of the repository. It runs the command."""
-    words = words_of(command, with_space([suite, *FILES]))
-    if len(words) < 2 or words[0] != 'python':
-        return False
-    with tempfile.TemporaryDirectory(prefix='check-reads-') as raw:
-        mark = Path(raw) / 'read'
-        arguments = [word.replace('QA_DIR', raw) for word in words[1:]]
-        result = subprocess.run([sys.executable, '-c', READS, str(mark), suite, *arguments], cwd=ROOT,
-                                env={**ENV, 'PYTHONDONTWRITEBYTECODE': '1'},
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return result.returncode == 0 and mark.exists()
+def suite_of(command):
+    """The suite this command selects, read from its text; None unless it is a plain call of a runner."""
+    for runner, suite in inventory.RUNNERS.items():
+        head = f'python {runner}'
+        if command != head and not command.startswith(f'{head} '):
+            continue
+        rest = command[len(head):]
+        while rest:  # `--list` drops the quoting, so a value of --file ends at the next option. The last one wins.
+            option = re.match(r' (?:--check-only|--file[ =](?P<file>.+?))(?= --|$)', rest)
+            if not option:
+                return None
+            suite, rest = option['file'] or suite, rest[option.end():]
+        return suite
+    return None
 
 
 def started():
@@ -187,10 +172,11 @@ def repository_problems(files):
     problems += [f'{name}: NOT_RUN in {LISTS} needs a reason' for name, reason in inventory.NOT_RUN.items() if not reason]
     problems += [f'{path}: EVALS in {LISTS} names a command that is not in COMMANDS: {command}'
                  for path, command in inventory.EVALS.items() if command not in COMMANDS]
-    problems += [f'{path}: EVALS in {LISTS} names a command that does not read it: {command}. Name a `python` command '
-                 'of scripts/check.sh that passes and opens this file, by default or through a parameter'
-                 for path, command in inventory.EVALS.items()
-                 if command in COMMANDS and path in files and not reads(command, path)]
+    problems += [f'{path}: EVALS in {LISTS} names a command that does not select it: {command}. It has to start a runner '
+                 'of RUNNERS, with no option but --check-only and --file, and select this file'
+                 for path, command in inventory.EVALS.items() if command in COMMANDS and suite_of(command) != path]
+    problems += [f'{path}: does not exist, remove it from RUNNERS in {LISTS}'
+                 for path in sorted({*inventory.RUNNERS, *inventory.RUNNERS.values()} - set(files))]
     for path, (kind, content) in files.items():
         if path.startswith(inventory.OWN_CHECKS):
             continue
@@ -469,6 +455,32 @@ class Composition(Sweep):
             self.assertIn(f'{path}: EVALS in {LISTS} names a command that is not in COMMANDS',
                           repository_problems(FILES)[0])
 
+    def test_a_suite_needs_a_runner_that_selects_it(self):
+        runner, default = next(iter(inventory.RUNNERS.items()))
+
+        def problems(path, command):
+            with patch.dict(inventory.EVALS, {path: command}), patch(f'{__name__}.COMMANDS', [*COMMANDS, command]):
+                found = repository_problems({**FILES, path: ('file', b'{}')})
+            return [p for p in found if p.startswith(f'{path}: EVALS')]
+
+        run = f'python {runner}'
+        self.assertEqual(problems(default, f'{run} --check-only'), [])
+        for name in ('holdout.json', 'held out.json'):
+            path = f'{os.path.dirname(default)}/{name}'
+            for command in (f'{run} --check-only --file {path}', f'{run} --file={path} --check-only',
+                            f'{run} --file {default} --file={path}', f'{run} --file={default} --file {path}'):
+                with self.subTest(command):
+                    self.assertEqual(problems(path, command), [])
+            for command in (
+                    f'{run} --check-only',  # The command of another suite.
+                    f'{run} --check-only --file {default}', f'{run} --file={path}.bak', f'{run} --file {path} more',
+                    f'{run} --file {path} --file={default}', f'{run} --file={path} --file {default}',
+                    f'{run} --file {path} --fil {default}', f'{run} --help --file {path}',
+                    'python scripts/test-build-readonly.py',  # Copies the suite with the plugin.
+                    'python scripts/test-check-parts.py', f'python scripts/package.py --file {path}'):
+                with self.subTest(command):
+                    self.assertEqual(len(problems(path, command)), 1)
+
     def test_an_entry_without_its_file_is_noticed(self):
         entries = [*started(), *inventory.NOT_RUN, *inventory.PROGRAMS, *inventory.LINKS, *inventory.EVALS]
         self.sweep(len(entries), ((repository_problems({p: f for p, f in FILES.items() if p != path}),
@@ -612,19 +624,29 @@ class Contributions(unittest.TestCase):
     PROMPT = 'plugins/pepper-prompt-engineer/skills/pepper-prompt-engineer'
     HARNESS = f'{PROMPT}/scripts/run_evals.py'
 
-    def setUp(self):
+    @classmethod
+    def setUpClass(cls):
         temporary = tempfile.TemporaryDirectory(prefix='check-contributions-')
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        cls.addClassCleanup(temporary.cleanup)
+        cls.root = Path(temporary.name)
         for path, (kind, content) in FILES.items():
-            full = self.root / path
+            full = cls.root / path
             full.parent.mkdir(parents=True, exist_ok=True)
             if kind == 'link':
                 full.symlink_to(content.decode())
             else:
                 full.write_bytes(content)
                 full.chmod(0o755 if kind == 'executable' else 0o644)
-        subprocess.run(['git', 'init', '-q'], cwd=self.root, env=ENV, check=True)
+        for args in (('init', '-q'), ('add', '-A', '-f'), ('commit', '-q', '-m', 'copy')):
+            cls.git(*args)
+
+    @classmethod
+    def git(cls, *args):
+        subprocess.run(['git', *args], cwd=cls.root, env=ENV, check=True)
+
+    def tearDown(self):
+        self.git('reset', '-q', '--hard')
+        self.git('clean', '-q', '-f', '-d', '-x')
 
     def write(self, *paths, content='print(1)\n'):
         for path in paths:
@@ -649,7 +671,7 @@ class Contributions(unittest.TestCase):
 
     def program(self, *paths):
         """Register scripts as the failed check says to."""
-        marker = 'PROGRAMS = set("""\n'
+        marker = 'PROGRAMS = set(filter(None, """\n'
         self.replace(LISTS, marker, marker + ''.join(f'{path}\n' for path in paths))
 
     def suite(self, path, command):
@@ -689,13 +711,14 @@ class Contributions(unittest.TestCase):
         self.program(*sorted(lines))
         self.assertEqual(self.check('Composition', 'Archives'), '')
 
-    def test_a_suite_needs_a_command_that_reads_it(self):
-        # RB-101: the command of another suite is in COMMANDS, but it opens evals.json alone.
+    def test_a_command_that_only_copies_a_suite_does_not_run_it(self):
+        # RB-101: build tests copy every plugin, so they open a suite that nothing evaluates.
         path = unused(f'{self.PROMPT}/evals/holdout.json', names_in_use())
-        other = inventory.EVALS[f'{self.PROMPT}/evals/evals.json']
+        other = 'python scripts/test-build-readonly.py'
         self.suite(path, other)
+        self.write(path, content='{"evals": []}')
         test = 'Composition.test_every_test_file_is_in_the_complete_run'
-        self.assertIn(f'{path}: EVALS in {LISTS} names a command that does not read it: {other}.', self.check(test))
+        self.assertIn(f'{path}: EVALS in {LISTS} names a command that does not select it: {other}.', self.check(test))
         line = self.command(self.HARNESS, '--check-only', '--file', path)
         self.replace(LISTS, f'{path!r}: {other!r}', f'{path!r}: {line!r}')
         self.assertEqual(self.check(test), '')
@@ -711,7 +734,9 @@ class Contributions(unittest.TestCase):
         self.program(*modules)
         self.assertEqual(self.check('Composition.test_every_test_file_is_in_the_complete_run',
                                     'Composition.test_an_unknown_evaluation_suite_is_noticed',
-                                    'Composition.test_an_unknown_file_is_noticed', 'Archives'), '')
+                                    'Composition.test_an_unknown_file_is_noticed',
+                                    'Archives.test_an_unknown_file_in_an_archive_is_noticed',
+                                    'Archives.test_an_unknown_evaluation_suite_in_an_archive_is_noticed'), '')
 
     def test_a_path_may_have_a_space(self):
         # RB-100: one line a path in PROGRAMS; a command of check.sh and a suite may have a space as well.
@@ -719,10 +744,12 @@ class Contributions(unittest.TestCase):
         module = unused(f'{self.SKILL}/scripts/image tools/render.py', taken)
         suite = unused(f'{self.PROMPT}/evals/held out.json', taken)
         test = unused('scripts/test-two words.py', taken)
-        self.write(module, test)
+        edge = unused(' edge.py', taken)  # Its space starts the line, here the first one of the list.
+        self.write(module, test, edge)
         failed = self.check('Composition.test_every_test_file_is_in_the_complete_run')
-        self.assertIn(f'add this line to PROGRAMS in {LISTS}:\n{module}\n', failed)
-        self.program(module)
+        for path in (module, edge):
+            self.assertIn(f'add this line to PROGRAMS in {LISTS}:\n{path}\n', failed)
+        self.program(edge, '', module)  # An empty line is no path.
         self.command(test)
         self.suite(suite, self.command(self.HARNESS, '--check-only', '--file', suite))
         self.assertEqual(self.check('Composition.test_full_run_is_complete',
