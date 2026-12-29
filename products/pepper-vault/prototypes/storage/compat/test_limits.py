@@ -1,7 +1,11 @@
 """Deterministic contract checks using only generated synthetic snapshots."""
+from copy import deepcopy
 from hashlib import sha256
 from io import BytesIO
+from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -70,7 +74,69 @@ class Limits(TestCase):
         self.assertIsNone(worker.trial(data, PASSWORD)["read_only"])
 
 
+    def test_descendants_end_with_the_worker(self):
+        # The stand-in codec never exits by itself and shares the group.
+        script = ("import os,signal,subprocess,sys,time; "
+                  "orphan = subprocess.Popen(['sleep', '60']); "
+                  "open(sys.argv[1], 'w').write(str(orphan.pid)); %s")
+        for code, ending, timeout in (
+                ("panic", "os.kill(os.getpid(), signal.SIGKILL)", 20),
+                ("protocol", "sys.exit(0)", 20),
+                ("timeout", "time.sleep(60)", 1)):
+            with self.subTest(code=code), TemporaryDirectory() as directory:
+                path = Path(directory) / "pid"
+                started = monotonic()
+                result = worker._run([sys.executable, "-B", "-c", script % ending, str(path)], b"", timeout)
+                self.assertEqual(result, {"error": code})
+                self.assertLess(monotonic() - started, 20)
+                pid = int(path.read_text())
+                while monotonic() - started < 25 and running(pid):
+                    sleep(0.01)
+                self.assertFalse(running(pid))
+
+    def test_malformed_replies(self):
+        sizes = '"worker_kib": 1, "codec_kib": 1'
+        for reply in ("''", "'{'", "'plain text'", "'[' * 4000", "'[1, 2, 3]'", "'null'",
+                      "'{\"read_only\": null}'", "'{\"error\": \"surprise\", %s}'" % sizes,
+                      "'{\"read_only\": \"surprise\", %s}'" % sizes, "'{\"other\": null, %s}'" % sizes,
+                      "'{\"error\": [], %s}'" % sizes,
+                      "'{\"read_only\": null, \"worker_kib\": 1, \"codec_kib\": \"1\"}'",
+                      "'\\xff'", "'x' * (200 << 20)"):
+            with self.subTest(reply=reply[:60]):
+                command = [sys.executable, "-B", "-c", f"import sys; sys.stdout.write({reply})"]
+                self.assertEqual(worker._run(command, b"frame", 20), {"error": "protocol"})
+        good = "'{\"read_only\": null, %s}'" % sizes
+        result = worker._run([sys.executable, "-B", "-c", f"print({good})"], b"frame", 20)
+        self.assertEqual(result, {"read_only": None, "worker_kib": 1, "codec_kib": 1})
+
+
+def running(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
 class WritePolicy(TestCase):
+    def test_repeated_entry_field(self):
+        for path in ("Root/Group/Entry", "Root/Group/Entry/History/Entry"):
+            for first in ("marker-other", ""):
+                with self.subTest(path=path, first=first):
+                    def repeat(tree):
+                        entry = tree.find(path)
+                        copy = deepcopy(entry.find("String[Key='UserName']"
+                                                   if "History" not in path else "String[Key='Title']"))
+                        copy.find("Value").text = first
+                        entry.insert(0, copy)
+
+                    data = modified(repeat)
+                    db = adapter.Adapter("openvireo")
+                    with patch.object(adapter, "_codec") as codec:
+                        with self.assertRaisesRegex(ValueError, "duplicate-field"):
+                            db.open(data, PASSWORD)
+                        codec.assert_not_called()
+                    self.assertIn("duplicate-field", worker.REFUSALS)
+
     def test_markup(self):
         payload = generate.payload
         for markup in (b"<!--marker-->", b"<?marker trial?>"):

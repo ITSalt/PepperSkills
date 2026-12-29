@@ -143,11 +143,35 @@ def outer(data, output):
     return reason, [sha256(v).digest() for v in (values[b"S"], header[4], header[7])]
 
 
+def refuse_ambiguous(root):
+    """Stop content that the native codec would misread or inflate again.
+
+    The codec matches local names, so ignore any namespace here as well.
+    """
+    def local(name):
+        return name.rpartition("}")[2]
+
+    def children(node, name):
+        return [child for child in node if local(child.tag) == name]
+
+    for node in root.iter():
+        # Only KDBX 3.1 compresses single values. The codec expands them
+        # without a limit, after the payload has passed the expanded limit.
+        if any(local(name) == "Compressed" for name in node.attrib):
+            raise ValueError("compression")
+        if local(node.tag) == "Entry":
+            # KeePassXC refuses repeated names. read_entry could release either.
+            keys = [key.text or "" for item in children(node, "String") for key in children(item, "Key")]
+            if len(keys) != len(set(keys)):
+                raise ValueError("duplicate-field")
+
+
 def inspect_snapshot(data, password, keyfile=None, *, output=False):
     reason, fingerprints = outer(data, output)
 
     def inspect(inner, root, markup):
         nonlocal reason
+        refuse_ambiguous(root)
         tags = [tag for tag, _ in inner]
         fields = dict(inner)
         if tags.count(1) != 1 or tags.count(2) != 1:
