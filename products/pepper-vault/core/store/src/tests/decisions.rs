@@ -417,8 +417,13 @@ fn a_damaged_waiting_copy_is_mended_or_named() {
     };
     waiting(&mut vault, WaitingCopy::Good);
     // It cannot be read for a moment. That is no damage.
-    let name = copy.clone();
-    let hook = move |request: &Request| match request.name == "open" && request.path == name {
+    // The store has resolved its paths, so only the ends are the same.
+    let hook = |request: &Request| match request.name == "open"
+        && request
+            .path
+            .parent()
+            .is_some_and(|parent| parent.ends_with("waiting"))
+    {
         true => Reply::Refuse(ErrorKind::PermissionDenied),
         false => Reply::Go,
     };
