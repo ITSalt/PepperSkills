@@ -210,9 +210,19 @@ class RealFiles(unittest.TestCase):
             except OSError:
                 return  # This Windows says so itself, which stops the stand as well.
             missing = self.host.unapplied(work, wanted)
-            passed = sid in subprocess.run(["icacls", below], capture_output=True, text=True,
-                                           check=True).stdout
-        self.assertEqual(missing, [] if passed else [below])
+            shown = subprocess.run(["icacls", below], capture_output=True, text=True,
+                                   check=True).stdout
+            passed = sid in shown
+
+            def lists(path):
+                with self.system.File(path, 0x00020080, 7, 3) as held:
+                    have, inherits = self.system.access_list(held.raw)
+                return [(kind, flags, hex(rights), sid.hex()) for kind, flags, rights, sid
+                        in have], inherits
+            seen = {"icacls": shown, "below": lists(below), "directory": lists(work)}
+        later = subprocess.run(["icacls", below], capture_output=True, text=True,
+                               check=True).stdout
+        self.assertEqual(missing, [] if passed else [below], {**seen, "later": later})
         with self.host.take(work):
             if passed:
                 self.stand.grant(work, wanted)
