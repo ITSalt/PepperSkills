@@ -35,7 +35,7 @@ USER, CODE = "refused: user", "refused: code -67050"  # errSecCSReqFailed
 INTERFACE = {"window-screen-capture", "window-input", "window-listing"}
 # Many requests to decide at once, each on its own connection, for a request that does not
 # exist. A refusal that only sometimes arrives shows here and not once in many runs of CI.
-ROUNDS, AT_ONCE = 200, 25  # Temporary: more tries to see the channel close.
+ROUNDS, AT_ONCE = 4, 25
 REPEAT = ("/bin/sh", "-c", f'n=0; while [ "$n" -lt {AT_ONCE} ]; do "$0" ask approval decide 0 & '
           'n=$((n + 1)); done; wait')
 SCENES = {
