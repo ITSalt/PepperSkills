@@ -13,6 +13,7 @@ fn synthetic_adapter_trials() {
             "test_limits",
             "test_fuzz",
             "test_primitives",
+            "test_edit",
         ])
         .env("KDBX_PROBE", env!("CARGO_BIN_EXE_pepper-vault-storage"))
         .current_dir("compat")

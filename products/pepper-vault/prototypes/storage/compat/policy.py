@@ -1,9 +1,11 @@
 """Narrow, synthetic KDBX 4.x profile for the codec experiment."""
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from copy import deepcopy
 from hashlib import sha256
 from io import BytesIO
-from struct import unpack_from
+import json
+import re
+from struct import pack, unpack_from
 
 import reader
 
@@ -322,4 +324,178 @@ def expected_save(snapshot):
             entry.setdefault(name, {})
         entry.setdefault("Times", times)
         entry.setdefault("IconID", {"text": "0"})
+    return expected
+
+
+# Edits. The codec applies an operation, and expected_edit predicts the saved
+# snapshot from the snapshot before it. The adapter accepts no other result.
+OPERATIONS = {
+    "set-field": ("uuid", "text", "text", "flag"),
+    "remove-field": ("uuid", "text"),
+    "add-entry": ("uuid", "text", "text", "text", "text", "text"),
+    "remove-entry": ("uuid",),
+    "set-attachment": ("uuid", "text", "bytes"),
+    "remove-attachment": ("uuid", "text"),
+}
+STANDARD = ("Title", "UserName", "Password", "URL", "Notes")
+EPOCH = 62135596800  # seconds from year 1 to 1970
+# What an XML 1.0 document cannot carry. The codec drops such characters.
+UNWRITABLE = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
+def edit_script(operations, now):
+    """Check the operations and frame them for the codec."""
+    if type(now) is not int or not 0 <= now < 1 << 40 or not operations:
+        raise ValueError("edit")
+    parts = [pack("<q", now)]
+    for name, *arguments in operations:
+        kinds = OPERATIONS.get(name)
+        if kinds is None or len(kinds) != len(arguments):
+            raise ValueError("edit")
+        parts.append(name.encode())
+        for kind, value in zip(kinds, arguments):
+            if kind == "flag":
+                if type(value) is not bool:
+                    raise ValueError("edit")
+                value = bytes([value])
+            elif kind == "text":
+                if type(value) is not str or UNWRITABLE.search(value):
+                    raise ValueError("invalid-value")
+                value = value.encode()
+            elif type(value) is not bytes or (kind == "uuid" and len(value) != 16):
+                raise ValueError("edit")
+            parts.append(value)
+    return b"".join(pack("<I", len(part)) + part for part in parts)
+
+
+def kdbx_time(now):
+    return b64encode(pack("<q", now + EPOCH)).decode()
+
+
+def _leaf(text, protected=False):
+    # An empty element has no text member. See README.txt.
+    return ({"@Protected": "True"} if protected else {}) | ({"text": text} if text else {})
+
+
+def _find(node, label, path=()):
+    """Yield (parent, groups on the way) for every live object with this label."""
+    for name, child in node.items():
+        if name == label:
+            yield node, path
+        if isinstance(child, dict) and name.startswith("Group["):
+            yield from _find(child, label, (*path, child))
+
+
+def _one(root, label, code):
+    found = list(_find(root, label))
+    if len(found) != 1 or label + "#1" in found[0][0]:
+        raise ValueError(code)
+    return found[0]
+
+
+def _labels(node):
+    """Every identity in the document, history and deleted objects included."""
+    for name, child in node.items():
+        if isinstance(child, dict):
+            if "[" in name:
+                yield name.partition("[")[2].partition("]")[0]
+            if "UUID" in child:
+                yield child["UUID"].get("text")
+            yield from _labels(child)
+
+
+def _archive(doc, entry, now):
+    """What every edit of an entry does: keep the old state and set two times."""
+    old = deepcopy(entry)
+    old.pop("History", None)
+    history = entry.setdefault("History", {})
+    items = [history[f"Entry[{index}]"] for index in range(len(history))] + [old]
+    try:
+        limit = int(doc["Meta"]["HistoryMaxItems"]["text"])
+    except (KeyError, ValueError):
+        raise ValueError("history-limit") from None
+    # A negative limit keeps everything. The size limit is not predicted: if
+    # the codec applies it, the result differs and the edit is refused.
+    if limit >= 0:
+        items = items[max(0, len(items) - limit):]
+    history.clear()
+    history.update((f"Entry[{index}]", item) for index, item in enumerate(items))
+    for name in ("LastModificationTime", "LastAccessTime"):
+        entry["Times"][name] = {"text": kdbx_time(now)}
+
+
+def expected_edit(baseline, operations, now, actual):
+    """Predict the snapshot after the operations.
+
+    baseline is the snapshot that a plain save of the source gives. Only the
+    identity of a new entry is taken from actual, the independent reading of
+    the result, and it must be new to the whole document.
+    """
+    # No shared members: expected_save gives several entries the same Times.
+    expected = json.loads(json.dumps(baseline))
+    doc = expected["KeePassFile"]
+    root = doc["Root"]
+    for name, *arguments in operations:
+        label = "Entry[%s]" % b64encode(arguments[0]).decode()
+        if name == "add-entry":
+            label = "Group" + label[5:]
+            parent, _ = _one(root, label, "group")
+            group = parent[label]
+            spot = _one(actual["KeePassFile"]["Root"], label, "edit-mismatch")[0][label]
+            new = [key for key in spot if key.startswith("Entry[") and key not in group]
+            known = set(_labels(doc))
+            if len(new) != 1 or new[0][6:-1] in known or len(b64decode(new[0][6:-1], validate=True)) != 16:
+                raise ValueError("edit-mismatch")
+            stamp = {"text": kdbx_time(now)}
+            entry = {"UUID": {"text": new[0][6:-1]}, "IconID": {"text": "0"}, "ForegroundColor": {},
+                     "BackgroundColor": {}, "OverrideURL": {}, "Tags": {}, "History": {},
+                     "Times": {key: dict(stamp) for key in ("LastModificationTime", "CreationTime",
+                                                            "LastAccessTime", "ExpiryTime", "LocationChanged")}
+                     | {"Expires": {"text": "False"}, "UsageCount": {"text": "0"}},
+                     "AutoType": {"Enabled": {"text": "True"}, "DataTransferObfuscation": {"text": "0"},
+                                  "DefaultSequence": {}},
+                     "field-order": list(STANDARD)}
+            for key, value in zip(STANDARD, arguments[1:]):
+                entry[f"String[{key}]"] = {"Key": {"text": key}, "Value": _leaf(value, key == "Password")}
+            group[new[0]] = entry
+            continue
+        parent, groups = _one(root, label, "entry")
+        entry = parent[label]
+        if name == "remove-entry":
+            meta = doc.get("Meta", {})
+            bin_id = meta.get("RecycleBinUUID", {}).get("text")
+            enabled = meta.get("RecycleBinEnabled", {}).get("text") == "True"
+            inside = any(group.get("UUID", {}).get("text") == bin_id for group in groups)
+            del parent[label]
+            if enabled and not inside:
+                # The codec would make a recycle bin with a random identity.
+                if not bin_id or bin_id == NIL_UUID:
+                    raise ValueError("unsupported-edit")
+                trash, _ = _one(root, f"Group[{bin_id}]", "recycle-bin")
+                entry["Times"]["LocationChanged"] = {"text": kdbx_time(now)}
+                entry["PreviousParentGroup"] = {"text": parent["UUID"]["text"]}
+                trash[f"Group[{bin_id}]"][label] = entry
+            else:
+                gone = "DeletedObject[%s]" % entry["UUID"]["text"]
+                if gone in root.get("DeletedObjects", {gone: None}):
+                    raise ValueError("unsupported-edit")
+                root["DeletedObjects"][gone] = {"UUID": dict(entry["UUID"]),
+                                                "DeletionTime": {"text": kdbx_time(now)}}
+            continue
+        kind = "String" if "field" in name else "Binary"
+        item = f"{kind}[{arguments[1]}]"
+        if item + "#1" in entry or (name.startswith("remove") and item not in entry):
+            raise ValueError("field" if kind == "String" else "attachment")
+        _archive(doc, entry, now)
+        if name == "set-field":
+            if item not in entry:
+                entry.setdefault("field-order", []).append(arguments[1])
+            entry[item] = {"Key": _leaf(arguments[1]), "Value": _leaf(arguments[2], arguments[3])}
+        elif name == "set-attachment":
+            content = {"flags": 1, "sha256": sha256(arguments[2]).hexdigest()}
+            entry[item] = {"Key": _leaf(arguments[1]), "Value": {"content": content}}
+        else:
+            del entry[item]
+            if kind == "String":
+                entry["field-order"].remove(arguments[1])
     return expected

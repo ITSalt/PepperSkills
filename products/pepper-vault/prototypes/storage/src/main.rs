@@ -1,5 +1,7 @@
 //! Internal codec probe for compat/adapter.py. Synthetic input only.
 //! No file access. Keep diagnostics separate from the binary reply.
+mod edit;
+
 use keepass::{Database, DatabaseKey, config::KdfConfig};
 use neotales_keepass::{
     KdbxCredentials, KdbxFile, KdbxKeyFile, KdbxReadLimits, KdbxUuid, KdbxWriteOptions,
@@ -22,6 +24,8 @@ enum Operation {
     Open,
     Read([u8; 16], String),
     Save,
+    /// Apply this script, then save. See edit.rs.
+    Edit(Vec<u8>),
 }
 
 fn component(input: &mut impl Read) -> Result<Vec<u8>> {
@@ -89,6 +93,7 @@ impl Request {
                 String::from_utf8(component(&mut input)?).map_err(|_| "field")?,
             ),
             "save" => Operation::Save,
+            "edit" => Operation::Edit(component(&mut input)?),
             _ => return Err("operation"),
         };
         let mut data = Vec::new();
@@ -141,6 +146,7 @@ impl Request {
                 db.save(&mut out, key).map_err(|_| "save")?;
                 Ok(out)
             }
+            Operation::Edit(_) => Err("operation"),
         }
     }
 
@@ -196,6 +202,7 @@ impl Request {
                 KdbxFile::save(&db, &mut out, &mut key, options, &limits).map_err(|_| "save")?;
                 Ok(out)
             }
+            Operation::Edit(_) => Err("operation"),
         }
     }
 
@@ -227,7 +234,10 @@ impl Request {
                     ov_kdbx::entries::find_entry(&db.root, Uuid::from_bytes(*id)).ok_or("entry")?;
                 Ok(entry.field(name).ok_or("field")?.value.as_bytes().to_vec())
             }
-            Operation::Save => {
+            Operation::Save | Operation::Edit(_) => {
+                if let Operation::Edit(script) = &self.operation {
+                    edit::apply(&mut db, script)?;
+                }
                 // write() reuses the model salt. Supply fresh OS entropy each time.
                 let mut salt = vec![0; 32];
                 getrandom::fill(&mut salt).map_err(|_| "entropy")?;
