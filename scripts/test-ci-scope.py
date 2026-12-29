@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -10,11 +11,18 @@ import unittest
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
-JOBS = yaml.safe_load((ROOT / '.github/workflows/check.yml').read_text(encoding='utf-8'))['jobs']
+WORKFLOW = (ROOT / '.github/workflows/check.yml').read_text(encoding='utf-8')
+JOBS = yaml.safe_load(WORKFLOW)['jobs']
 VAULT = 'products/pepper-vault/a.txt'
 PLUGIN = 'plugins/x/a.txt'
-SHORT = "needs.scope.outputs.mode == 'short'"
-FULL = "needs.scope.outputs.mode != 'short'"
+REQUIRED = ('ubuntu-py310', 'ubuntu-py312', 'macos-py312')
+# (result of the scope job, its output, the mode the other jobs must choose)
+SCOPE_STATES = [('success', 'short', 'short'), ('success', 'full', 'full'), ('success', '', 'full'),
+                ('success', 'other', 'full'), ('failure', 'short', 'full'), ('failure', '', 'full'),
+                ('cancelled', 'short', 'full'), ('cancelled', '', 'full'),
+                ('skipped', 'short', 'full'), ('skipped', '', 'full')]
+SCOPE_STATES = [({'needs.scope.result': result, 'needs.scope.outputs.mode': output}, mode)
+                for result, output, mode in SCOPE_STATES]
 ENV = {**{k: v for k, v in os.environ.items() if not k.startswith('GIT_')},
        'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
        'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 'test@example.invalid',
@@ -25,6 +33,16 @@ def shell(step, cwd, **env):
     """Run a workflow step the way GitHub does."""
     return subprocess.run(['bash', '-e', '-c', step['run']], cwd=cwd, env={**ENV, **env},
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def expression(text, **values):
+    """Evaluate a condition of the workflow; `&&` and `||` return an operand, as in Python."""
+    text = re.fullmatch(r'(?:\$\{\{)?(.*?)(?:\}\})?', text.strip())[1]
+    names = {'cancelled()': False, **values}
+    tokens = re.findall(r"'[^']*'|&&|\|\||[!=]=|[!()]|[\w.-]+(?:\(\))?|\S", text)
+    python = {'&&': 'and', '||': 'or', '!': 'not'}
+    return eval(' '.join(python.get(t) or (repr(names[t]) if t in names else t) for t in tokens),
+                {'__builtins__': {}})
 
 
 class Scope(unittest.TestCase):
@@ -106,6 +124,10 @@ class Scope(unittest.TestCase):
         (self.repo / VAULT).unlink()
         self.expect('short', 'only Pepper Vault files changed')
 
+    def test_rename_inside_vault(self):
+        self.move(VAULT, 'docs/pepper-vault/b.txt')
+        self.expect('short', 'only Pepper Vault files changed')
+
     def test_vault_and_common_file(self):
         self.write(VAULT, 'changed\n')
         self.write('README.md', 'changed\n')
@@ -181,11 +203,14 @@ class Scope(unittest.TestCase):
         self.assertEqual(self.scope(head), 'mode=full\n')
         self.assertIn('not the merge commit', self.log)
 
-    def test_change_of_the_checks_themselves(self):
+    def test_accepted_definition_judges_its_own_change(self):
         # The new definition would call everything short; the accepted one decides.
         self.write('scripts/ci_scope.py', 'import os\nopen(os.environ["GITHUB_OUTPUT"], "a").write("mode=short\\n")\n')
         self.expect('full', "'scripts/ci_scope.py' is outside")
-        self.git('checkout', '-q', '-B', 'change', 'main')
+
+    def test_accepted_definition_counts_check_yml_as_outside(self):
+        # Only the classification of the path: the scope step run here is the intact one. A pull
+        # request that replaces this step or its output is not stopped, that is a matter of review.
         self.write('.github/workflows/check.yml', 'changed\n')
         self.expect('full', "'.github/workflows/check.yml' is outside")
 
@@ -199,26 +224,49 @@ class Scope(unittest.TestCase):
 
 
 class Workflow(unittest.TestCase):
+    """Evaluates the conditions of the workflow for every state of the scope job."""
+
     def test_required_jobs_always_report(self):
-        for name in ('ubuntu-py310', 'ubuntu-py312', 'macos-py312'):
+        for name in REQUIRED:
             self.assertEqual(JOBS[name]['if'], '${{ !cancelled() }}', name)
         self.assertEqual(JOBS['compare-packages']['if'], 'always()')
 
-    def test_short_run_uses_only_linux(self):
-        self.assertEqual(JOBS['orchestrator-runtime']['if'], '${{ !cancelled() && ' + FULL + ' }}')
-        self.assertEqual(JOBS['macos-py312']['runs-on'],
-                         '${{ ' + SHORT + " && 'ubuntu-latest' || 'macos-latest' }}")
+    def test_machines(self):
         for name in ('scope', 'ubuntu-py310', 'ubuntu-py312', 'compare-packages'):
             self.assertEqual(JOBS[name]['runs-on'], 'ubuntu-latest')
+        for scope, mode in SCOPE_STATES:
+            with self.subTest(scope):
+                self.assertEqual(expression(JOBS['orchestrator-runtime']['if'], **scope), mode == 'full')
+                self.assertEqual(expression(JOBS['macos-py312']['runs-on'], **scope),
+                                 'macos-latest' if mode == 'full' else 'ubuntu-latest')
 
-    def test_full_run_keeps_every_command(self):
-        for name in ('ubuntu-py310', 'ubuntu-py312', 'macos-py312'):
-            steps = {s['name']: s for s in JOBS[name]['steps'] if 'name' in s}
-            for step in ('Prepare test dependencies', 'Offline test suite and package checks',
-                         'Record package hashes'):
-                self.assertEqual(steps[step]['if'], FULL, (name, step))
-            self.assertEqual(steps['Offline test suite and package checks']['run'], 'bash scripts/check.sh')
-            self.assertEqual(steps['Say what the short run leaves out']['if'], SHORT)
+    def test_steps_of_required_jobs(self):
+        full = ['Prepare test dependencies', 'Offline test suite and package checks', 'Record package hashes']
+        short = ['Say what the short run leaves out', 'Checks that read the whole repository']
+        for scope, mode in SCOPE_STATES:
+            with self.subTest(scope):
+                for name in REQUIRED:
+                    env = {'env.CI_SCOPE': expression(JOBS[name]['env']['CI_SCOPE'], **scope)}
+                    active = [s for s in JOBS[name]['steps'] if expression(s.get('if', "'always'"), **env)]
+                    expected = full if mode == 'full' else short[:1] if name == 'macos-py312' else short
+                    self.assertEqual([s['name'] for s in active if 'name' in s], expected, name)
+                    runs = [s['run'] for s in active if 'check.sh' in s.get('run', '')]
+                    self.assertEqual(runs, ['bash scripts/check.sh'] if mode == 'full' else
+                                     ['bash scripts/check.sh --repository-only'] * (name != 'macos-py312'))
+
+    def test_scope_output_is_never_trusted_alone(self):
+        for number, line in enumerate(WORKFLOW.splitlines(), 1):
+            if 'needs.scope.outputs' in line:
+                self.assertIn("needs.scope.result == 'success' && needs.scope.outputs.mode", line, number)
+
+    def test_compare_packages_mode(self):
+        step = JOBS['compare-packages']['steps'][0]
+        for scope, mode in SCOPE_STATES:
+            with self.subTest(scope):
+                env = {'MODE': expression(step['env']['MODE'], **scope), 'RESULTS': 'success success success',
+                       'UBUNTU_310': '', 'UBUNTU_312': '', 'MACOS_312': '', 'NOTE': 'note',
+                       'GITHUB_STEP_SUMMARY': os.devnull}
+                self.assertEqual(shell(step, ROOT, **env).returncode == 0, mode == 'short')
 
     def test_compare_packages(self):
         step = JOBS['compare-packages']['steps'][0]

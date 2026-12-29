@@ -111,9 +111,12 @@ When you add a skill, also add a row to the **Skills** table in the root
 request into `main` that changes only `products/pepper-vault/**`, `docs/pepper-vault/**` or
 `.github/workflows/pepper-vault.yml`: it keeps the checks that read the whole repository
 (`bash scripts/check.sh --repository-only`) and leaves out the plugin tests and package
-builds. Any other path, a symbolic link or a doubt means the full run. Every push to `main`
-gets the full run, so it also covers a Vault change right after the merge. The rule is in
-`scripts/ci_scope.py`; a pull request is judged by the version already in `main`.
+builds. Deleting or renaming files inside these paths counts as a Vault change. Any other
+path, a symbolic link or a doubt means the full run. Every push to `main` gets the full run,
+so it also covers a Vault change right after the merge. The rule is in `scripts/ci_scope.py`,
+and the version already in `main` decides. This covers ordinary changes only: GitHub takes
+`check.yml` from the pull request, so a change of that file could bypass the rule and is a
+matter of review.
 
 **Merge rule.** Anyone may open a pull request, agents included. Only the
 maintainer merges into `main`, after review: `.github/CODEOWNERS` requests the

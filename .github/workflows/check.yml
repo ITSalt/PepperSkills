@@ -8,8 +8,11 @@ on:
 permissions:
   contents: read
 
-# The short run is only for pull requests that change nothing but Pepper Vault. Every condition
-# compares with 'short', so a failed or silent scope job leads to the full run.
+# The short run is only for pull requests that change nothing but Pepper Vault. It needs both a
+# successful scope job and its answer 'short'; anything else leads to the full run.
+# The rule covers ordinary changes. GitHub takes this file from the pull request itself, so a change
+# that replaces the scope step or its output is not stopped here: changes of this file are a matter
+# of review.
 jobs:
   scope:
     runs-on: ubuntu-latest
@@ -32,7 +35,7 @@ jobs:
 
   orchestrator-runtime:
     needs: scope
-    if: ${{ !cancelled() && needs.scope.outputs.mode != 'short' }}
+    if: ${{ !cancelled() && !(needs.scope.result == 'success' && needs.scope.outputs.mode == 'short') }}
     strategy:
       fail-fast: false
       matrix:
@@ -114,11 +117,13 @@ jobs:
     needs: scope
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    env:
+      CI_SCOPE: ${{ needs.scope.result == 'success' && needs.scope.outputs.mode || 'full' }}
     outputs:
       hashes: ${{ steps.hashes.outputs.value }}
     steps:
       - name: Say what the short run leaves out
-        if: needs.scope.outputs.mode == 'short'
+        if: env.CI_SCOPE == 'short'
         run: echo "::notice::$NOTE" && echo "$NOTE" >> "$GITHUB_STEP_SUMMARY"
         env:
           NOTE: >-
@@ -130,31 +135,33 @@ jobs:
         with:
           python-version: '3.10'
       - name: Prepare test dependencies
-        if: needs.scope.outputs.mode != 'short'
+        if: env.CI_SCOPE != 'short'
         run: |
           sudo apt-get update
           sudo apt-get install -y zsh
           python -m pip install --disable-pip-version-check -r scripts/requirements-build.txt
       - name: Offline test suite and package checks
-        if: needs.scope.outputs.mode != 'short'
+        if: env.CI_SCOPE != 'short'
         run: bash scripts/check.sh
       - id: hashes
         name: Record package hashes
-        if: needs.scope.outputs.mode != 'short'
+        if: env.CI_SCOPE != 'short'
         run: echo "value<<EOF" >> "$GITHUB_OUTPUT"; python scripts/archive-hashes.py >> "$GITHUB_OUTPUT"; echo "EOF" >> "$GITHUB_OUTPUT"
       - name: Checks that read the whole repository
-        if: needs.scope.outputs.mode == 'short'
+        if: env.CI_SCOPE == 'short'
         run: bash scripts/check.sh --repository-only
 
   ubuntu-py312:
     needs: scope
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    env:
+      CI_SCOPE: ${{ needs.scope.result == 'success' && needs.scope.outputs.mode || 'full' }}
     outputs:
       hashes: ${{ steps.hashes.outputs.value }}
     steps:
       - name: Say what the short run leaves out
-        if: needs.scope.outputs.mode == 'short'
+        if: env.CI_SCOPE == 'short'
         run: echo "::notice::$NOTE" && echo "$NOTE" >> "$GITHUB_STEP_SUMMARY"
         env:
           NOTE: >-
@@ -166,31 +173,33 @@ jobs:
         with:
           python-version: '3.12'
       - name: Prepare test dependencies
-        if: needs.scope.outputs.mode != 'short'
+        if: env.CI_SCOPE != 'short'
         run: |
           sudo apt-get update
           sudo apt-get install -y zsh
           python -m pip install --disable-pip-version-check -r scripts/requirements-build.txt
       - name: Offline test suite and package checks
-        if: needs.scope.outputs.mode != 'short'
+        if: env.CI_SCOPE != 'short'
         run: bash scripts/check.sh
       - id: hashes
         name: Record package hashes
-        if: needs.scope.outputs.mode != 'short'
+        if: env.CI_SCOPE != 'short'
         run: echo "value<<EOF" >> "$GITHUB_OUTPUT"; python scripts/archive-hashes.py >> "$GITHUB_OUTPUT"; echo "EOF" >> "$GITHUB_OUTPUT"
       - name: Checks that read the whole repository
-        if: needs.scope.outputs.mode == 'short'
+        if: env.CI_SCOPE == 'short'
         run: bash scripts/check.sh --repository-only
 
   macos-py312:
     needs: scope
     if: ${{ !cancelled() }}
-    runs-on: ${{ needs.scope.outputs.mode == 'short' && 'ubuntu-latest' || 'macos-latest' }}
+    runs-on: ${{ needs.scope.result == 'success' && needs.scope.outputs.mode == 'short' && 'ubuntu-latest' || 'macos-latest' }}
+    env:
+      CI_SCOPE: ${{ needs.scope.result == 'success' && needs.scope.outputs.mode || 'full' }}
     outputs:
       hashes: ${{ steps.hashes.outputs.value }}
     steps:
       - name: Say what the short run leaves out
-        if: needs.scope.outputs.mode == 'short'
+        if: env.CI_SCOPE == 'short'
         run: echo "::notice::$NOTE" && echo "$NOTE" >> "$GITHUB_STEP_SUMMARY"
         env:
           NOTE: >-
@@ -198,20 +207,20 @@ jobs:
             and runs neither scripts/check.sh nor the package builds. The full run follows on main
             after the merge.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.scope.outputs.mode != 'short'
+        if: env.CI_SCOPE != 'short'
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
-        if: needs.scope.outputs.mode != 'short'
+        if: env.CI_SCOPE != 'short'
         with:
           python-version: '3.12'
       - name: Prepare test dependencies
-        if: needs.scope.outputs.mode != 'short'
+        if: env.CI_SCOPE != 'short'
         run: python -m pip install --disable-pip-version-check -r scripts/requirements-build.txt
       - name: Offline test suite and package checks
-        if: needs.scope.outputs.mode != 'short'
+        if: env.CI_SCOPE != 'short'
         run: bash scripts/check.sh
       - id: hashes
         name: Record package hashes
-        if: needs.scope.outputs.mode != 'short'
+        if: env.CI_SCOPE != 'short'
         run: echo "value<<EOF" >> "$GITHUB_OUTPUT"; python scripts/archive-hashes.py >> "$GITHUB_OUTPUT"; echo "EOF" >> "$GITHUB_OUTPUT"
 
   compare-packages:
@@ -222,7 +231,7 @@ jobs:
     steps:
       - name: Compare package hashes across platforms and Python versions
         env:
-          MODE: ${{ needs.scope.outputs.mode }}
+          MODE: ${{ needs.scope.result == 'success' && needs.scope.outputs.mode || 'full' }}
           RESULTS: ${{ needs.ubuntu-py310.result }} ${{ needs.ubuntu-py312.result }} ${{ needs.macos-py312.result }}
           UBUNTU_310: ${{ needs.ubuntu-py310.outputs.hashes }}
           UBUNTU_312: ${{ needs.ubuntu-py312.outputs.hashes }}
