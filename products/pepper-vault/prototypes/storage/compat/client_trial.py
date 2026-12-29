@@ -11,6 +11,7 @@ What a step must give is computed before the step, from the state before it and
 the edit that was asked for. The file afterwards is only ever the other side of
 the comparison.
 """
+from base64 import b64encode
 from concurrent.futures import ProcessPoolExecutor
 from copy import deepcopy
 from datetime import datetime
@@ -428,7 +429,33 @@ def alone(*data, before=""):
     return (swap(anchor, f"{anchor}{before}<CustomData>{item(*data)}</CustomData>"),)
 
 
-LAST, FOREIGN = "_LAST_MODIFIED", {"foreign-custom-data"}
+SPELLINGS = [word for name in ("True", "False") for word in (name, name.lower(), name.upper(), name[:-1] + "E")]
+CHECKS = [(spelling, bad, first) for spelling in SPELLINGS for bad in ("true", "false") for first in (True, False)]
+
+
+def every_check(xml):
+    """An entry for each spelling of QualityCheck with each KnownBad, in both orders."""
+    entries = ""
+    for index, (spelling, bad, first) in enumerate(CHECKS):
+        parts = [f"<QualityCheck>{spelling}</QualityCheck>", f"<CustomData>{item('KnownBad', bad)}</CustomData>"]
+        uuid = b64encode(sha256(b"marker" + bytes([index])).digest()[:16]).decode()
+        entries += (f"<Entry><UUID>{uuid}</UUID>{''.join(parts if first else parts[::-1])}"
+                    f"<String><Key>Title</Key><Value>marker-check-{index}</Value></String></Entry>")
+    end = "</Entry></Group></Group><DeletedObjects>"
+    return swap(end, "</Entry>" + entries + end[len("</Entry>"):])(xml)
+
+
+def every_boolean(xml):
+    """Every place of a boolean that the reference holds, in another case."""
+    for name, old, new in (("RecycleBinEnabled", "True", "TRUE"), ("ProtectUserName", "False", "tRUE"),
+                           ("ProtectNotes", "False", "false"), ("IsExpanded", "True", "true"),
+                           ("Expires", "True", "true"), ("Enabled", "True", "TRUE"), ("QualityCheck", "False", "false"),
+                           ("EnableAutoType", "True", "TRUE"), ("EnableSearching", "False", "FALSE")):
+        xml = swap(f"<{name}>{old}<", f"<{name}>{new}<")(xml)
+    return xml
+
+
+LAST, SLUG, FOREIGN = "_LAST_MODIFIED", "KPXC_RANDOM_SLUG", {"foreign-custom-data"}
 LIVE_TAGS = "<Tags>marker-alpha;marker-beta</Tags>"
 # Name: arguments of variant, rules beyond those of v41, verdict before and after.
 TRAITS = {
@@ -450,17 +477,22 @@ TRAITS = {
     "unknown element": ((swap("<QualityCheck>False", "<FutureEntry>marker</FutureEntry><QualityCheck>False"),),
                         {"unknown-element"}, "read-only xml-extension", "writable"),
     "own time in entry data": (foreign("entry", LAST, "Tue Dec 1 09:02:26 2026 GMT"), set(), "writable", "writable"),
-    "own time, nothing else": (alone(LAST, "Tue Dec 1 09:02:26 2026 GMT"), set(), "writable", "writable"),
+    "own time, nothing else": (alone(LAST, "Tue Dec 1 09:02:26 2026 GMT"), FOREIGN, "writable", "writable"),
+    "own time on a wrong weekday": (foreign("entry", LAST, "Mon Dec 1 09:02:26 2026 GMT"), FOREIGN, "writable", "writable"),
     "foreign time in entry": (foreign("entry", LAST, "marker-foreign"), FOREIGN, "writable", "writable"),
     "foreign time in old state": (foreign("old", LAST, "marker-foreign"), FOREIGN, "writable", "writable"),
     "foreign time in group": (foreign("group", LAST, "marker-foreign"), FOREIGN, "writable", "writable"),
     "foreign time in database": (foreign("meta", LAST, "marker-foreign"), FOREIGN, "writable", "writable"),
     "foreign time, nothing else": (alone(LAST, "marker-foreign"), FOREIGN, "writable", "writable"),
-    "foreign random slug": (foreign("meta", "KPXC_RANDOM_SLUG", "marker-foreign"), FOREIGN, "writable", "writable"),
+    "foreign random slug": (foreign("meta", SLUG, "marker-foreign"), FOREIGN, "writable", "writable"),
+    "random slug of 1022 digits": (foreign("meta", SLUG, "a1" * 511), set(), "writable", "writable"),
+    "random slug of 129 digits": (foreign("meta", SLUG, "a" * 129), FOREIGN, "writable", "writable"),
+    "random slug of 1024 digits": (foreign("meta", SLUG, "a1" * 512), FOREIGN, "writable", "writable"),
     "KnownBad true": (alone("KnownBad", "true"), {"legacy-quality-check"}, "writable", "writable"),
     "KnownBad with other text": (alone("KnownBad", "marker-foreign"), FOREIGN, "writable", "writable"),
-    "KnownBad against the check": (alone("KnownBad", "false", before="<QualityCheck>False</QualityCheck>"), FOREIGN,
-                                   "writable", "writable"),
+    "KnownBad and QualityCheck": ((every_check,), FOREIGN | {"legacy-quality-check"}, "read-only loss", "writable"),
+    "booleans in other case": ((every_boolean,), {"protection-changed"}, "read-only loss", "writable"),
+    "empty booleans": ((swap("<IsExpanded>True<", "<IsExpanded><"),), {"empty-boolean"}, "read-only loss", "writable"),
 }
 
 
@@ -511,6 +543,7 @@ DAMAGE = {
     "attachment-flag": ("attachments without flag", (*OLD, "Binary[marker-archived.bin]", "Value", "content", "sha256"),
                         sha256(b"").hexdigest()),
     "foreign-custom-data": ("foreign random slug", (*META, "CustomData", "Item[marker-meta-key]", "Value", "text"), WRONG),
+    "empty-boolean": ("empty booleans", (*TOP, "EnableSearching", "text"), "true"),
     "version-lowered-data": ("4.1 only in old states", (*OLD, "Tags", "text"), WRONG),
     "version-lowered": ("4.1 only in old states", ("header", "version"), 0x30001),
     "tag-separator": ("none", (*LIVE, "Tags", "text"), "marker-alpha marker-beta"),
@@ -570,6 +603,58 @@ def headers(root):
     return "Argon2d: refused profile\nKPXC_PUBLIC_UUID in the open header: read-only public, and stays after a save"
 
 
+def conditions(root):
+    """Which old values pass for those of KeePassXC, value by value. The traits run some of them."""
+    good = "Tue Dec 1 09:02:26 2026 GMT"
+    cases = [(SLUG, "a" * length, None, length in (128, 1022))
+             for length in (0, 126, 128, 129, 1022, 1023, 1024)]
+    cases += [(SLUG, "A1" * 64, None, False), (SLUG, "g1" * 64, None, False), (SLUG, " " + "a1" * 64, None, False),
+              (SLUG, "a1" * 64 + "\n", None, False), (SLUG, "a1" * 64, kdbx_time(1), True),
+              (SLUG, "a1" * 64, "2026-12-01T09:02:26Z", False), (SLUG, "a1" * 64, kdbx_time(1 << 36), False)]
+    cases += [(LAST, text, None, text == good) for text in (
+        good, "", "marker", good + " ", " " + good, good.lower(), good[:-4], good[:-3] + "UTC", good.replace("1 ", "01 ", 1),
+        good.replace("Tue", "Mon"), good.replace(" 1 ", "  1 "), good.replace("2026", "2999").replace("Tue", "Sun"),
+        "Wed Dec 31 23:59:59 1969 GMT", "Fri Feb 30 09:02:26 2024 GMT", "Sun Feb 29 09:02:26 2026 GMT",
+        "Tue Dec 1 24:02:26 2026 GMT", "Tue Dec 1 09:02:60 2026 GMT", "2026-12-01T09:02:26Z", kdbx_time(1))]
+    cases += [(LAST, good, kdbx_time(1), False)]
+    cases += [("KnownBad", text, None, text in ("true", "false"))
+              for text in ("true", "false", "True", "FALSE", "", "1", "true ")]
+    usual = comparison_snapshot(read(*corpus.fixture("v41")[:2]))
+
+    def losses(change):
+        snapshot = deepcopy(usual)
+        change(snapshot["KeePassFile"])
+        expected, used = client.rewritten(snapshot)
+        return (used | client.saved(expected)[1]) & (FOREIGN | {"legacy-quality-check", "empty-boolean"})
+
+    for name, text, moment, own in cases:
+        def put(document):
+            entry = document["Root"][TOP[2]][LIVE[3]]
+            entry.pop("QualityCheck")
+            place = entry if name == "KnownBad" else document["Meta"]
+            place["CustomData"][f"Item[{name}]"] = (
+                {"Key": {"text": name}, "Value": {"text": text} if text else {}}
+                | ({"LastModificationTime": {"text": moment}} if moment else {}))
+        check(("foreign-custom-data" not in losses(put)) == own, f"{name} {text[:40]!r} {len(text)} {moment}")
+
+    def checked(spelling, bad, first):
+        def put(document):
+            entry = document["Root"][TOP[2]][LIVE[3]]
+            data = entry.pop("CustomData")
+            entry.pop("QualityCheck")
+            data["Item[KnownBad]"] = {"Key": {"text": "KnownBad"}, "Value": {"text": bad}}
+            parts = [("QualityCheck", {"text": spelling} if spelling else {}), ("CustomData", data)]
+            entry.update(parts if first else parts[::-1])
+        return losses(put)
+
+    for spelling, bad, first in CHECKS:
+        agrees = (spelling.lower() == "false") == (bad == "true")
+        check(checked(spelling, bad, first) == ({"legacy-quality-check"} if agrees else FOREIGN),
+              f"QualityCheck {spelling}, KnownBad {bad}, {first}")
+    check("empty-boolean" in checked("", "true", True), "empty QualityCheck")
+    return f"{len(cases)} old values and {len(CHECKS)} pairs of QualityCheck and KnownBad are judged as the source says"
+
+
 def controls(root):
     """The comparison must notice what it exists for."""
     check(DAMAGE.keys() == client.RULES.keys() and {row[0] for row in DAMAGE.values()} <= TRAITS.keys(),
@@ -609,7 +694,7 @@ def main():
     groups = {"references: guard before, guard after, required data lost": [("exchange", case) for case in cases],
               "traits: guard before, guard after, rules": [("trait", index) for index in range(len(TRAITS))],
               "keys": [("wrong_keys",)], "databases made by KeePassXC": [("defaults",), ("merge",)],
-              "headers": [("headers",)], "controls": [("controls",)],
+              "headers": [("headers",)], "controls": [("controls",), ("conditions",)],
               "edits that do nothing": [("skipped", "exchange", STEPS, index) for index in range(len(STEPS))]
               + [("skipped", "merge", MERGE_STEPS, index) for index in range(len(MERGE_STEPS))]}
     if chosen := sys.argv[1:]:

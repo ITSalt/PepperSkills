@@ -5,13 +5,14 @@ source of KeePassXC does it. client_trial.py runs the official program and
 fails on any difference that these rules do not predict. Paths are relative to
 https://github.com/keepassxreboot/keepassxc/tree/2.8.0/src .
 """
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from copy import deepcopy
 from datetime import datetime, timezone
 from hashlib import sha256
 from os import urandom
 import re
 from struct import unpack
+from time import time as clock
 
 from container import body, protect, seal, standard_header
 from policy import EPOCH, NIL_UUID, STANDARD, _groups, _one, comparison_snapshot, expected_save, live_entries
@@ -48,6 +49,7 @@ RULES = {
                             "the database, KPXC_RANDOM_SLUG is overwritten or removed",
                             "core/CustomData.cpp updateLastModified, format/KdbxXmlReader.cpp parseEntry, "
                             "core/Database.cpp saveAs"),
+    "empty-boolean": ("loss", "An empty boolean is read and written as False", "format/KdbxXmlReader.cpp readBool"),
     "version-lowered-data": ("loss", "In a file that becomes 4.0, times of the custom data of the database, "
                              "QualityCheck and PreviousParentGroup of old states, and a PreviousParentGroup "
                              "that names no group are not written",
@@ -62,8 +64,9 @@ RULES = {
                          "as protected", "format/KdbxXmlWriter.cpp writeEntry"),
     "legacy-quality-check": ("change", "KnownBad true or false in the custom data of an entry becomes QualityCheck",
                              "format/KdbxXmlReader.cpp parseEntry"),
-    "boolean-case": ("change", "True, False and Null of EnableAutoType and EnableSearching are written in lower case",
-                     "format/KdbxXmlWriter.cpp writeTriState"),
+    "boolean-case": ("change", "Booleans are read in any case. EnableAutoType and EnableSearching are written in "
+                     "lower case, all others as True or False",
+                     "format/KdbxXmlReader.cpp readBool, parseGroup, format/KdbxXmlWriter.cpp writeBool, writeTriState"),
     "default-dropped": ("change", "QualityCheck True and empty group tags equal their absence",
                         "format/KdbxXmlWriter.cpp writeEntry, writeGroup"),
     "default-added": ("change", "Absent elements are written with defaults, the five standard fields included. "
@@ -94,18 +97,51 @@ def spoken(text):
         time = datetime.strptime(text, "%a %b %d %H:%M:%S %Y GMT").replace(tzinfo=timezone.utc)
     except ValueError:
         return None
-    # The same text again, so that nothing else passes for a time.
-    return time.timestamp() if f"{time:%a %b} {time.day} {time:%H:%M:%S %Y} GMT" == text else None
+    # The same text again: strptime also takes other spaces, digits and a wrong weekday.
+    same = f"{time:%a %b} {time.day} {time:%H:%M:%S} {time.year:04} GMT" == text
+    return time.timestamp() if same else None
 
 
-def own(name, item):
-    """Whether KeePassXC could have written this custom data item under its own name."""
+def stamp(text):
+    """Seconds of a time element of KDBX 4, or None."""
+    try:
+        raw = b64decode(text, validate=True)
+    except ValueError:
+        return None
+    return unpack("<q", raw)[0] - EPOCH if len(raw) == 8 and b64encode(raw).decode() == text else None
+
+
+def slug(text):
+    """64 to 511 random bytes in lower case hex (core/Database.cpp saveAs, core/Random.cpp)."""
+    return re.fullmatch("(?:[0-9a-f]{2}){64,511}", text) is not None
+
+
+def own(name, item, timed=False):
+    """Whether KeePassXC could have written this custom data item under its own name.
+
+    Exactly the forms that its source writes. In doubt the item is foreign.
+    A clock counts from 1970, and nothing was written in the future.
+    """
+    def past(seconds):
+        return seconds is not None and 0 <= seconds <= clock()
+
     text = item.get("Value", {}).get("text", "")
+    rest = dict(item)
+    time = rest.pop("LastModificationTime", None)
+    if rest != {"Key": {"text": name}, "Value": {"text": text}}:
+        return False
+    if time is not None and not (timed and time.keys() == {"text"} and past(stamp(time["text"]))):
+        return False
     if name == "_LAST_MODIFIED":
-        return item.keys() == {"Key", "Value"} and spoken(text) is not None
+        return time is None and past(spoken(text))
     if name == "KPXC_RANDOM_SLUG":
-        return re.fullmatch("[0-9a-f]{128,1024}", text) is not None
+        return slug(text)
     return text in ("true", "false")
+
+
+def code_units(text):
+    """Qt compares strings by their UTF-16 code units."""
+    return text.encode("utf-16-be", "surrogatepass")
 
 
 def children(node, tag):
@@ -118,6 +154,23 @@ def rewritten(snapshot):
     used = set()
     document = result["KeePassFile"]
     meta = document["Meta"]
+
+    def booleans(node, names, words=("True", "False")):
+        """Read like KeePassXC: any case, no spaces, empty is False. It refuses other text."""
+        for name in names:
+            if name not in node:
+                continue
+            text = node[name].get("text", "")
+            if not text and "null" not in words:
+                node[name]["text"] = "False"
+                used.add("empty-boolean")
+            for word in words:
+                if text != word and text.isascii() and text.lower() == word.lower():
+                    node[name]["text"] = word
+                    used.add("boolean-case")
+
+    booleans(meta, ["RecycleBinEnabled"])
+    booleans(meta.get("MemoryProtection", {}), ["Protect" + name for name in STANDARD])
     protected = {name for name in STANDARD
                  if meta.get("MemoryProtection", {}).get("Protect" + name, {}).get("text") == "True"}
 
@@ -127,57 +180,63 @@ def rewritten(snapshot):
                 node[name] = deepcopy(value)
                 used.add("default-added")
 
-    def custom_data(node, timed):
+    def custom_data(node, timed=False, entry=False):
         data = node.get("CustomData", {})
-        if not children(data, "Item"):
+        items = children(data, "Item")
+        if not items:
             return
+        # KeePassXC removes its time when no other item is left. So one that stands alone is not its own.
         last = data.pop("Item[_LAST_MODIFIED]", None)
-        used.add("own-custom-data" if last is None or own("_LAST_MODIFIED", last) else "foreign-custom-data")
+        used.add("own-custom-data" if last is None or len(items) > 1 and own("_LAST_MODIFIED", last)
+                 else "foreign-custom-data")
         for item in children(data, "Item"):
-            if not timed and item.pop("LastModificationTime", None):
+            if not timed and item.pop("LastModificationTime", None) is not None:
                 used.add("custom-data-time")
+        if entry:
+            quality_check(node, data)
         if children(data, "Item"):
             data["Item[_LAST_MODIFIED]"] = {"Key": {"text": "_LAST_MODIFIED"}, "Value": {"text": SPOKEN}}
         else:
             del node["CustomData"]
 
-    def quality_check(node):
-        # The later element wins, and KeePassXC writes CustomData after QualityCheck.
-        data = node.get("CustomData", {})
+    def quality_check(node, data):
         old = data.pop("Item[KnownBad]", None)
         if old is None:
             return
-        bad = old["Value"].get("text") == "true"
-        before = node.pop("QualityCheck", None)
-        agrees = before is None or (before == {"text": "False"}) == bad
+        excluded = {"text": "False"}
+        bad = old.get("Value", {}).get("text") == "true"
+        agrees = "QualityCheck" not in node or (node["QualityCheck"] == excluded) == bad
         used.add("legacy-quality-check" if own("KnownBad", old) and agrees else "foreign-custom-data")
-        if old.get("LastModificationTime"):
-            used.add("custom-data-time")
-        if bad:
-            node["QualityCheck"] = {"text": "False"}
-        if not data:
-            del node["CustomData"]
+        # The later element wins. The snapshot keeps the order of the file.
+        order = list(node)
+        if "QualityCheck" not in node or order.index("QualityCheck") < order.index("CustomData"):
+            node.pop("QualityCheck", None)
+            if bad:
+                node["QualityCheck"] = excluded
 
     def common(node, defaults):
         for name in UNKNOWN:
             if node.pop(name, None) is not None:
                 used.add("unknown-element")
+        booleans(node.get("Times", {}), ["Expires"])
         add(node, {**defaults, "Times": TIMES})
         if node.get("CustomIconUUID", {}).get("text", NIL_UUID) != NIL_UUID and node["IconID"] != {"text": "0"}:
             node["IconID"] = {"text": "0"}
             used.add("icon-number")
-        custom_data(node, False)
+        custom_data(node, entry=defaults is ENTRY)
 
     def entry(node, live):
-        quality_check(node)
+        booleans(node, ["QualityCheck"])
+        booleans(node.get("AutoType", {}), ["Enabled"])
         common(node, ENTRY)
         raw = node["Tags"].get("text", "")
         tags = [tag.strip() for tag in re.split("[,;\t]", raw) if tag]
-        if tags != sorted(set(tags)) or re.sub("[,;\t]", ",", raw) != ",".join(tags):
+        order = sorted(set(tags), key=code_units)
+        if tags != order or re.sub("[,;\t]", ",", raw) != ",".join(tags):
             used.add("tag-list")
         elif raw != ",".join(tags):
             used.add("tag-separator")
-        node["Tags"] = {"text": ",".join(sorted(set(tags)))} if tags else {}
+        node["Tags"] = {"text": ",".join(order)} if tags else {}
         if node.get("QualityCheck") == {"text": "True"}:
             del node["QualityCheck"]
             used.add("default-dropped")
@@ -187,9 +246,7 @@ def rewritten(snapshot):
             if "@Protected" not in node[f"String[{name}]"]["Value"]:
                 node[f"String[{name}]"]["Value"]["@Protected"] = "True"
                 used.add("protection-changed" if f"String[{name}]" in present else "protection-added")
-        # The map of Qt compares UTF-16 code units.
-        order = sorted((name[7:-1] for name in node if name.startswith("String[")),
-                       key=lambda name: name.encode("utf-16-be"))
+        order = sorted((name[7:-1] for name in node if name.startswith("String[")), key=code_units)
         if order != node.get("field-order"):
             node["field-order"] = order
             used.add("field-order")
@@ -209,11 +266,8 @@ def rewritten(snapshot):
 
     def group(node):
         common(node, GROUP)
-        for name in ("EnableAutoType", "EnableSearching"):
-            text = node[name].get("text", "")
-            if text != text.lower() and text.lower() in ("true", "false", "null"):
-                node[name] = {"text": text.lower()}
-                used.add("boolean-case")
+        booleans(node, ["IsExpanded"])
+        booleans(node, ["EnableAutoType", "EnableSearching"], ("true", "false", "null"))
         if node.get("Tags") == {}:
             del node["Tags"]
             used.add("default-dropped")
@@ -278,9 +332,11 @@ def saved(expected):
     result = deepcopy(expected)
     data = result["KeePassFile"]["Meta"].setdefault("CustomData", {})
     old = data.get("Item[KPXC_RANDOM_SLUG]")
-    used = {"own-custom-data" if old is None or own("KPXC_RANDOM_SLUG", old) else "foreign-custom-data"}
+    # Only KDBX 4.1 has the time of an item.
+    timed = result["header"]["version"] == 0x40001
+    used = {"own-custom-data" if old is None or own("KPXC_RANDOM_SLUG", old, timed) else "foreign-custom-data"}
     data["Item[KPXC_RANDOM_SLUG]"] = {"Key": {"text": "KPXC_RANDOM_SLUG"}, "Value": {"text": SLUG}}
-    if result["header"]["version"] == 0x40001:
+    if timed:
         data["Item[KPXC_RANDOM_SLUG]"]["LastModificationTime"] = {"text": NOW}
     data["Item[_LAST_MODIFIED]"] = {"Key": {"text": "_LAST_MODIFIED"}, "Value": {"text": SPOKEN}}
     return result, used
@@ -322,15 +378,9 @@ def ours(snapshot, uuid, changes):
 def settle(expected, actual, begin, end):
     """Replace each stand-in by the actual value, once that value is plausible."""
     def fits(kind, text):
-        try:
-            if kind == SLUG:
-                return own("KPXC_RANDOM_SLUG", {"Value": {"text": text}})
-            if kind == NOW:
-                seconds = unpack("<q", b64decode(text, validate=True))[0] - EPOCH
-            else:
-                seconds = spoken(text)
-        except ValueError:
-            return False
+        if kind == SLUG:
+            return slug(text)
+        seconds = stamp(text) if kind == NOW else spoken(text)
         return seconds is not None and int(begin) <= seconds <= end
 
     def walk(a, b):

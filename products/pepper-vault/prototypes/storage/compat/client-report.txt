@@ -40,11 +40,11 @@ And the three outcomes to know before real passwords are stored:
    then saves by itself. Switch it off on each computer before the database is
    opened there for the first time. See "Quick unlock" (source, not run).
 
-Seven more losses do not occur in the references, but in databases that have
+Eight more losses do not occur in the references, but in databases that have
 the trait: protection of a field or an attachment that changes, a value of
-another program under a name that KeePassXC uses for itself, characters, tags,
-the content of an unnamed attachment and data of KDBX 4.1. All are listed
-under "What KeePassXC loses".
+another program under a name that KeePassXC uses for itself, empty booleans,
+characters, tags, the content of an unnamed attachment and data of KDBX 4.1.
+All are listed under "What KeePassXC loses".
 
 Per system
 ----------
@@ -159,14 +159,17 @@ foreign-custom-data   KeePassXC uses some names in custom data for itself and
                       entries and old states, or removes it if no other item
                       is there. It overwrites KPXC_RANDOM_SLUG in the
                       database. It removes KnownBad from entries. A value in
-                      the form that KeePassXC writes counts as its own: a time
-                      such as "Tue Dec 1 09:02:26 2026 GMT", 128 to 1024 hex
-                      digits, true or false. Any other is a loss, and so is a
-                      KnownBad that contradicts QualityCheck. A foreign value
-                      in exactly such a form cannot be told apart.
+                      the form that KeePassXC writes counts as its own, see
+                      "Old values that count as harmless". Any other is a
+                      loss, and so is a KnownBad that contradicts
+                      QualityCheck. A foreign value in exactly such a form
+                      cannot be told apart.
                       core/CustomData.cpp updateLastModified,
                       core/Database.cpp saveAs, format/KdbxXmlReader.cpp
                       parseEntry
+empty-boolean         An empty boolean is read as False and written so. The
+                      file did not say False, so it is a loss.
+                      format/KdbxXmlReader.cpp readBool
 version-lowered-data  See version-lowered. The times of the custom data of the
                       database, QualityCheck and PreviousParentGroup of old
                       states, and a PreviousParentGroup that names no group of
@@ -201,9 +204,11 @@ protection-added      A standard field that was absent and that KeePassXC adds
 legacy-quality-check  KnownBad true or false in the custom data of an entry,
                       from before KDBX 4.1, becomes QualityCheck.
                       format/KdbxXmlReader.cpp parseEntry
-boolean-case          True, False and Null of EnableAutoType and
-                      EnableSearching in lower case.
-                      format/KdbxXmlWriter.cpp writeTriState
+boolean-case          Booleans are read in any case. EnableAutoType and
+                      EnableSearching are written in lower case, all others
+                      as True or False.
+                      format/KdbxXmlReader.cpp readBool, parseGroup,
+                      format/KdbxXmlWriter.cpp writeBool, writeTriState
 default-dropped       QualityCheck True and empty group tags are left out.
 default-added         Absent elements appear with defaults, the five standard
                       fields included. An object without times gets the time
@@ -213,6 +218,43 @@ own-custom-data       _LAST_MODIFIED in every custom data container that has
                       KPXC_RANDOM_SLUG, random text of changing length in the
                       database.
                       core/CustomData.cpp, core/Database.cpp saveAs
+
+Old values that count as harmless
+---------------------------------
+
+The rules above that do not count as a loss accept exactly these old values.
+Everything else is a loss or stops the trial. In doubt it is a loss.
+
+_LAST_MODIFIED    A time in the one form that KeePassXC writes, such as
+                  "Tue Dec 1 09:02:26 2026 GMT": English names, one space, the
+                  day without a zero, a date that exists on that weekday, not
+                  before 1970 and not in the future. No time of its own on
+                  the item. Not the only item of its container, because
+                  KeePassXC removes it there. A time in the language of
+                  another system would count as foreign.
+KPXC_RANDOM_SLUG  64 to 511 bytes as lower case hex: an even number of 128 to
+                  1022 digits. The upper bound 512 of the source is not
+                  reached. A time on the item only in KDBX 4.1.
+KnownBad          true or false in lower case. The reader compares with
+                  "true" exactly, any other text means false to it. It must
+                  not contradict QualityCheck. The later of the two elements
+                  wins, and the loss is counted in either order.
+Booleans          True and False in any case, and null for the two settings
+                  of a group. No spaces: KeePassXC refuses the file. Empty is
+                  a loss. This holds for RecycleBinEnabled, the five of
+                  MemoryProtection, IsExpanded, Expires, Enabled and
+                  QualityCheck.
+Entry tags        No spaces around a tag, no empty one, no duplicate, already
+                  in the order of UTF-16 code units. Only the separator may
+                  differ.
+Fields            Added only if absent. Order is the only thing that changes.
+Defaults          QualityCheck True and empty group tags are dropped. Other
+                  elements are added only if absent.
+Version 4.1       Lowered only if nothing is left that needs it. What is lost
+                  with it has the name version-lowered-data.
+
+Two elements of the same name where the format has one are refused by our
+readers. No rule covers two custom data items of the same name.
 
 An edit itself adds the old state to the history and sets
 LastModificationTime and LastAccessTime, as ours does.
@@ -241,17 +283,30 @@ v41 with one thing changed, edited once by KeePassXC:
   attachment without a name      unnamed-attachment        writable
   unknown element in an entry    unknown-element           writable
   _LAST_MODIFIED with a time     own-custom-data           writable
-    the same as the only item    own-custom-data           writable
+    the same as the only item    foreign-custom-data       writable
+    on a wrong weekday           foreign-custom-data       writable
   _LAST_MODIFIED with other text
     in an entry, an old state,
     a group, the database, or
     as the only item             foreign-custom-data       writable
   KPXC_RANDOM_SLUG, other text   foreign-custom-data       writable
+    with 129 or 1024 digits      foreign-custom-data       writable
+    with 1022 digits             own-custom-data           writable
   KnownBad true                  legacy-quality-check      writable
   KnownBad with other text       foreign-custom-data       writable
-  KnownBad against QualityCheck  foreign-custom-data       writable
+  KnownBad with QualityCheck: 8
+    spellings, both values and
+    both orders, 32 entries
+      agreeing                   legacy-quality-check      writable
+      contradicting              foreign-custom-data       writable
+  booleans in other case         boolean-case              writable
+  an empty boolean               empty-boolean             writable
   4.1 only in old states         version-lowered, -data    writable
     and an unknown previous group version-lowered, -data   writable
+
+Before the edit the guard answers "read-only loss" to the three databases with
+unusual booleans (32 entries, other case, empty), and "read-only
+xml-extension" to the one with the unknown element. All others were writable.
 
 The guard says nothing about these losses afterwards: the file is writable.
 Only the comparison before the decision shows them.
@@ -384,8 +439,11 @@ Controls that must be found, and are:
 * Each of the six edits of the exchange, three of ours and three in KeePassXC,
   is left out once while the program reports success. The trial stops at that
   step. The same for the three edits of the merge.
-* For each of the 22 rules, damage next to what the rule allows, in the
+* For each of the 23 rules, damage next to what the rule allows, in the
   snapshot that KeePassXC saved: exactly that place is reported.
+* 41 old values under the three names of KeePassXC, at and next to each limit,
+  and the 32 pairs of QualityCheck and KnownBad: each is judged as listed
+  under "Old values that count as harmless".
 * A wrong period for the times, and a file that changes between two steps.
 
 To repeat it on Linux from the storage directory, with the libraries that
@@ -394,5 +452,5 @@ README.txt names:
     cargo build --locked --release
     KEEPASSXC_CLI=$(bash ci/keepassxc linux) python3 -B compat/client_trial.py
 
-It takes about ten minutes on four cores. Names as arguments, such as v41 or trait,
-select parts.
+It takes about ten minutes on four cores. Names as arguments, such as v41 or
+trait, select parts.
