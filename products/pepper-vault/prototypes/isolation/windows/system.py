@@ -411,11 +411,13 @@ class Token:
         """The same account with fewer rights.
 
         `write-restricted` limits only writing. `restricted` limits reading as well and lowers
-        the integrity level.
+        the integrity level. `marked` keeps what the account itself may do, so that no access list
+        refuses it and only a look at the token tells the difference.
         """
-        flags = {"write-restricted": 0x1 | 0x8, "restricted": 0x1}[kind]
-        names = ["S-1-1-0", self.logon] + (  # Users and signed-in accounts, to start at all.
-            ["S-1-5-32-545", "S-1-5-11"] if kind == "restricted" else [])
+        flags = {"write-restricted": 0x1 | 0x8, "restricted": 0x1, "marked": 0x1 | 0x8}[kind]
+        names = ["S-1-1-0", self.logon] + {  # Users and signed-in accounts, to start at all.
+            "restricted": ["S-1-5-32-545", "S-1-5-11"], "marked": [self.sid, "S-1-5-11"]}.get(
+                kind, [])
         found = P()
         with contextlib.ExitStack() as stack:
             sids = (SidAndAttributes * len(names))(

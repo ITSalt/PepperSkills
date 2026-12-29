@@ -227,6 +227,8 @@ class Measurement:
                 station = f"pvb-{role}-{mark}"
                 self.host.station(station, tokens[role].logon, ("Default", "Other"))
                 self.places[role] = station, "Default", "Other"
+            _, _, limited, level = self.run(role, self.program("probe"), "whoami").split("\t")
+            print(f"{role}: integrity {int(level):#x}, restricted {limited}", flush=True)
         text = self.run("agent", sys.executable, "-B", "-c", "print('ready')")
         if text != "ready":
             raise stands.Failure("The agent account cannot run this Python. Install Python for "
@@ -402,7 +404,7 @@ class Measurement:
             "peer-anonymous": (lambda: self.run("owner", *forged("anonymous")),
                                "refused: anonymous"),
             "peer-restricted": (lambda: self.run(
-                "owner", *forged(), token=owner.restricted("write-restricted")),
+                "owner", *forged(), token=owner.restricted("marked")),
                 "refused: restricted")}
         if self.hosted:  # A second sign-in of a person would need their password.
             cases["peer-window-other-session"] = (lambda: self.run("owner-again", *forged()),
@@ -551,7 +553,7 @@ class Measurement:
         if not self.hosted:
             print("Do not touch the windows of the stand until you are asked to.", flush=True)
         self.prepare()
-        ordinary = {"floor": stands.MEDIUM}
+        ordinary, broken = {"floor": stands.MEDIUM}, []
         for scene, mode, options in (
                 ("open", "open", ordinary), ("closed", "closed", {}), ("same-user", None, {}),
                 ("write-restricted", "closed", ordinary), ("restricted", None, {}),
@@ -559,15 +561,21 @@ class Measurement:
             print(f"== {scene}: {SCENES[scene]}", flush=True)
             if mode:
                 self.configure(mode, **options)
-            if scene != "token-check":
-                self.probe_rights(scene)
-            if scene in ("open", "closed", "token-check"):
-                self.probe_peers(scene)
-            if scene in ("open", "closed"):
-                self.probe_forged_service(scene)
-                self.access(scene)
-            if scene == "closed":
-                self.flows()
+            # One broken part does not hide the others. The run fails all the same.
+            for wanted, part, arguments in (
+                    (scene != "token-check", self.probe_rights, (scene,)),
+                    (scene in ("open", "closed", "token-check"), self.probe_peers, (scene,)),
+                    (scene in ("open", "closed"), self.probe_forged_service, (scene,)),
+                    (scene in ("open", "closed"), self.access, (scene,)),
+                    (scene == "closed", self.flows, ())):
+                if wanted:
+                    try:
+                        part(*arguments)
+                    except (stands.Failure, OSError, ValueError) as error:
+                        broken.append(f"{scene}, {part.__name__}: {type(error).__name__} {error}")
+                        print(f"Broken: {broken[-1]}", flush=True)
+        if broken:
+            raise stands.Failure("; ".join(broken))
 
     def compare(self, before, problems):
         """The one place that says whether something is left."""
