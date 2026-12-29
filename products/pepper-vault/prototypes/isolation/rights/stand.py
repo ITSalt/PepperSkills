@@ -461,8 +461,7 @@ class Stand:
         """One result for each forbidden attempt of a component."""
         wanted = GRANTED if scene == "open" else DENIED
         for name in forbidden:
-            outcome, detail = facts.get(name, (INCONCLUSIVE, "no answer, the component did not "
-                                                             "get that far"))
+            outcome, detail = facts.get(name, absent(facts))
             if outcome not in (GRANTED, DENIED):
                 outcome = INCONCLUSIVE
             if outcome == DENIED and not self.contained(scene, facts):
@@ -474,8 +473,7 @@ class Stand:
         """One result for something that must work. Only the protected scene is recorded."""
         if scene == "open":
             return
-        outcome, detail = facts.get(step, (INCONCLUSIVE, "no answer, the component did not get "
-                                                         "that far"))
+        outcome, detail = facts.get(step, absent(facts))
         if outcome == GRANTED and not proof:
             outcome, detail = INCONCLUSIVE, f"{detail}. {why}"
         elif outcome != GRANTED:
@@ -701,6 +699,13 @@ class Stand:
         # Last, so that the search covers what every scene wrote.
         for scene in SCENES:
             self.copies(scene)
+
+
+def absent(facts):
+    """What to say about a step without an answer, with the exit code if the component ended."""
+    ended = facts.get(dispatcher.ENDED)
+    return INCONCLUSIVE, "no answer, the component did not get that far" + (
+        f". It ended with code {ended[1]}" if ended else "")
 
 
 def verdict(without, protected):

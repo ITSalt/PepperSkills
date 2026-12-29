@@ -20,6 +20,8 @@ import threading
 WINDOWS = sys.platform == "win32"
 PATIENCE = 60  # Seconds for one component.
 MARK = "PV_RIGHTS_MARK"  # A variable of the launcher that no component may see.
+# Among the answers of a component that ended: its exit code. No step has this name.
+ENDED = "ended"
 
 
 class Refused(Exception):
@@ -279,6 +281,10 @@ class Running:
             self.process.kill()
             self.process.wait(10)
         self.reader.join(10)
+        code = self.process.returncode
+        if code is not None:
+            # Windows reports the reason of a forced end as a large number.
+            self.lines[ENDED] = ("", str(code) if 0 <= code < 256 else f"{code & 0xFFFFFFFF:#x}")
         return self.lines
 
 

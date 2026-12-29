@@ -266,7 +266,10 @@ impl Part {
     }
 
     fn descriptors(&self) -> Answer {
-        let (known, extra, own) = os::descriptors(&self.given);
+        let Some((known, extra, own)) = os::descriptors(&self.given) else {
+            let detail = "the system did not list the descriptors of this process";
+            return (INCONCLUSIVE, detail.into());
+        };
         if extra.is_empty() {
             let mut detail = format!("no descriptor beyond the given ones, {known} in all");
             if !own.is_empty() {
@@ -402,7 +405,7 @@ mod os {
     /// of this one. This program sets that mark on nothing, so such a descriptor was opened
     /// here afterwards, by a library of the system. It is told, and it is no right that the
     /// launcher gave.
-    pub fn descriptors(given: &BTreeSet<u64>) -> (usize, Vec<String>, Vec<String>) {
+    pub fn descriptors(given: &BTreeSet<u64>) -> Option<(usize, Vec<String>, Vec<String>)> {
         let (mut known, mut extra, mut own) = (0, Vec::new(), Vec::new());
         for number in 0..HIGHEST {
             let flags = unsafe { fcntl(number, F_GETFD) };
@@ -419,7 +422,7 @@ mod os {
                 extra.push(told);
             }
         }
-        (known, extra, own)
+        Some((known, extra, own))
     }
 
     /// What a descriptor is, without using it.
@@ -514,6 +517,7 @@ mod os {
     use std::sync::mpsc::{self, RecvTimeoutError};
     use std::thread;
     use std::time::Duration;
+    use windows_sys::Wdk::System::Threading::NtQueryInformationProcess;
     use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::Security::*;
     use windows_sys::Win32::Storage::FileSystem::*;
@@ -521,7 +525,6 @@ mod os {
     use windows_sys::Win32::System::LibraryLoader::*;
     use windows_sys::Win32::System::Threading::*;
 
-    const HIGHEST: usize = 0x1_0000;
     /// How long one handle may take to say what it is.
     const BUSY: Duration = Duration::from_secs(2);
 
@@ -535,26 +538,74 @@ mod os {
         unsafe { File::from_raw_handle(number as usize as *mut c_void) }
     }
 
+    /// The numbers of all handles of this process, as the system lists them.
+    ///
+    /// Asking every possible number instead is no way. In a container Windows ends a process
+    /// that names a handle which it does not have.
+    fn handles() -> Option<Vec<usize>> {
+        const HANDLES_OF_THE_PROCESS: i32 = 51;
+        #[repr(C)]
+        struct Entry {
+            value: usize,
+            handles: usize,
+            pointers: usize,
+            access: u32,
+            kind: u32,
+            attributes: u32,
+            reserved: u32,
+        }
+        // The list begins with the number of entries and one reserved word.
+        const HEAD: usize = 2 * size_of::<usize>();
+        let mut room = 1 << 16;
+        loop {
+            let mut data = vec![0u64; room / 8];
+            let mut needed = 0;
+            let status = unsafe {
+                NtQueryInformationProcess(
+                    GetCurrentProcess(),
+                    HANDLES_OF_THE_PROCESS,
+                    data.as_mut_ptr().cast(),
+                    room as u32,
+                    &mut needed,
+                )
+            };
+            if status == STATUS_INFO_LENGTH_MISMATCH && room < 1 << 26 {
+                room *= 2;
+                continue;
+            }
+            let count = data[0] as usize;
+            if status < 0 || HEAD + count.checked_mul(size_of::<Entry>())? > room {
+                return None;
+            }
+            let entries = unsafe { data.as_ptr().cast::<u8>().add(HEAD).cast::<Entry>() };
+            return Some(
+                (0..count)
+                    .map(|index| unsafe { (*entries.add(index)).value })
+                    .collect(),
+            );
+        }
+    }
+
     /// How many file and pipe handles are open, and which of them nobody named.
     ///
-    /// Windows has no list of the handles of a process for the process itself, so every
-    /// possible number is asked. The current directory is a handle that every process has.
+    /// The current directory is a handle that every process has.
     ///
     /// A question about a pipe waits for as long as another program reads from the same end,
     /// and a careless launcher hands such pipes on. So another thread asks. When it gets no
-    /// answer for a number, that handle is counted as open, and a new thread asks from the
-    /// next number on. The one that waits ends with the process.
-    pub fn descriptors(given: &BTreeSet<u64>) -> (usize, Vec<String>, Vec<String>) {
+    /// answer for a handle, that handle is counted as open, and a new thread asks from the
+    /// next one on. The one that waits ends with the process.
+    pub fn descriptors(given: &BTreeSet<u64>) -> Option<(usize, Vec<String>, Vec<String>)> {
+        let all = Arc::new(handles()?);
         let (mut known, mut extra) = (0, Vec::new());
-        let mut first = 4;
-        while first <= HIGHEST {
+        let mut first = 0;
+        while first < all.len() {
             let (found, answers) = mpsc::channel();
             let place = Arc::new(AtomicUsize::new(first));
-            let (at, named) = (Arc::clone(&place), given.clone());
+            let (at, named, list) = (Arc::clone(&place), given.clone(), Arc::clone(&all));
             thread::spawn(move || {
-                for number in (first..=HIGHEST).step_by(4) {
-                    at.store(number, Ordering::SeqCst);
-                    if let Some(answer) = look(number, &named)
+                for index in first..list.len() {
+                    at.store(index, Ordering::SeqCst);
+                    if let Some(answer) = look(list[index], &named)
                         && found.send(answer).is_err()
                     {
                         return;
@@ -567,9 +618,10 @@ mod os {
                         known += 1;
                         extra.extend(answer);
                     }
-                    Err(RecvTimeoutError::Disconnected) => break HIGHEST + 4,
+                    Err(RecvTimeoutError::Disconnected) => break all.len(),
                     Err(RecvTimeoutError::Timeout) => {
-                        let number = place.load(Ordering::SeqCst);
+                        let index = place.load(Ordering::SeqCst);
+                        let number = all[index];
                         known += 1;
                         if !given.contains(&(number as u64)) {
                             extra.push(format!(
@@ -577,12 +629,12 @@ mod os {
                                  not say what it is"
                             ));
                         }
-                        break number + 4;
+                        break index + 1;
                     }
                 }
             };
         }
-        (known, extra, Vec::new())
+        Some((known, extra, Vec::new()))
     }
 
     /// One number. Nothing: no file and no pipe. A text: a file or a pipe that nobody named.
