@@ -367,7 +367,8 @@ mod os {
 
     const F_GETFD: c_int = 1;
     const RTLD_NOW: c_int = 2;
-    const HIGHEST: c_int = 4096;
+    /// As far as the launcher closes what it does not pass on.
+    const HIGHEST: c_int = 65536;
 
     #[cfg_attr(target_os = "linux", link(name = "dl"))]
     unsafe extern "C" {

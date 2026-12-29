@@ -18,7 +18,7 @@ PROGRAMS = {
     f"other{SUFFIX}": f"rights-other{SUFFIX}",
     LIBRARY.format("pv_rights_library"): LIBRARY.format("pv_rights_library"),
     LIBRARY.format("pv_rights_other"): "examples/" + LIBRARY.format("pv_rights_other"),
-    **({"start.exe": "rights-start.exe"} if sys.platform == "win32" else {}),
+    f"start{SUFFIX}": f"rights-start{SUFFIX}",
 }
 
 

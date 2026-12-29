@@ -132,10 +132,11 @@ class Images(unittest.TestCase):
         (self.directory / "program").symlink_to(moved)
         self.refused("program in executor is not the file that was installed")
 
+    @unittest.skipUnless(POSIX, "the paths of macOS")
     def test_the_profile_of_macos(self):
         part = dispatcher.Component("executor-check", self.directory, "program", ["library"],
                                     [self.root / "registry"])
-        text = dispatcher.Seatbelt().profile(part)
+        text = dispatcher.Seatbelt(None).profile(part)
         self.assertEqual(text.splitlines()[:3],
                          ["(version 1)", "(deny default)", '(import "system.sb")'])
         self.assertIn(f'(allow process-exec (literal "{self.directory}/program"))', text)
@@ -147,7 +148,7 @@ class Images(unittest.TestCase):
         self.assertNotIn("process-fork", text)
         part = dispatcher.Component("core", self.root / 'with"quote', "program")
         with self.assertRaises(dispatcher.Refused):
-            dispatcher.Seatbelt().profile(part)
+            dispatcher.Seatbelt(None).profile(part)
 
 
 @unittest.skipUnless(POSIX, "the control and the launcher without a profile, on POSIX systems")
@@ -158,8 +159,16 @@ class Measurement(unittest.TestCase):
     def setUpClass(cls):
         cls.temporary = TemporaryDirectory(prefix="pv-rights-")
         cls.addClassCleanup(cls.temporary.cleanup)
+        # What a launcher may hold when it starts a component: a descriptor that children
+        # inherit and a variable. The starter has to keep both from every component.
+        left = os.open(os.devnull, os.O_RDONLY)
+        os.set_inheritable(left, True)
+        cls.addClassCleanup(os.close, left)
+        variables = mock.patch.dict(os.environ, {"PV_RIGHTS_OF_THE_TEST": "1"})
+        variables.start()
+        cls.addClassCleanup(variables.stop)
         cls.stand = stand.Stand(PROGRAMS, Path(os.path.realpath(cls.temporary.name)),
-                                dispatcher.Bare())
+                                dispatcher.Bare(PROGRAMS / "start"))
         cls.stand.measure()
         cls.records = dict(zip(listed(cls.stand.records), cls.stand.records))
 
@@ -232,7 +241,7 @@ class Decisions(unittest.TestCase):
         self.temporary = TemporaryDirectory(prefix="pv-rights-")
         self.addCleanup(self.temporary.cleanup)
         self.stand = stand.Stand(PROGRAMS, Path(os.path.realpath(self.temporary.name)),
-                                 dispatcher.Bare())
+                                 dispatcher.Bare(PROGRAMS / "start"))
         self.stand.install()
 
     def decisions(self):

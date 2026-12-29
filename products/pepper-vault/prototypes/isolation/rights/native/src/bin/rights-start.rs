@@ -1,5 +1,7 @@
-//! Start one component on Windows with the rights of its profile and nothing else.
+//! Start one component with the rights of its profile and nothing else. This is the step of the
+//! launcher that makes the process, so the narrowing does not depend on who calls it.
 //!
+//! Windows:
 //! rights-start sid NAME
 //!     print the SID of the app container with this name
 //! rights-start run NAME DIRECTORY HANDLES PROGRAM ARGUMENT...
@@ -12,6 +14,14 @@
 //! The container has no capability, the process may start no other one, and a job ends it
 //! together with this program. The SID is derived from the name: no profile is registered,
 //! so nothing stays in the system.
+//!
+//! macOS and, without a profile, any other Unix:
+//! rights-start run PROFILE DIRECTORY NUMBERS PROGRAM ARGUMENT...
+//!     become PROGRAM under the Seatbelt profile with this text, `-` for none
+//!
+//! NUMBERS are the descriptors that the component may use besides its three standard ones.
+//! Every other descriptor is closed, the environment is emptied, the directory is changed, the
+//! profile is applied, and only then the program starts in the place of this one.
 
 /// One argument of a Windows command line, the way the C runtime takes it apart again.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -288,14 +298,91 @@ mod start {
     }
 }
 
-fn main() {
-    #[cfg(windows)]
-    std::process::exit(start::main());
-    #[cfg(not(windows))]
-    {
-        eprintln!("rights-start: only Windows starts components this way");
-        std::process::exit(2);
+#[cfg(unix)]
+mod start {
+    use std::ffi::c_int;
+    #[cfg(target_os = "macos")]
+    use std::ffi::{CStr, CString, c_char};
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    /// Descriptor numbers below this one are closed. The component looks as far.
+    const HIGHEST: c_int = 65536;
+
+    unsafe extern "C" {
+        fn close(descriptor: c_int) -> c_int;
+        #[cfg(target_os = "macos")]
+        fn sandbox_init(profile: *const c_char, flags: u64, reason: *mut *mut c_char) -> c_int;
     }
+
+    /// With no flags the text is the profile itself, not the name of one.
+    #[cfg(target_os = "macos")]
+    fn apply(profile: &str) -> Result<(), String> {
+        let text = CString::new(profile).map_err(|_| "not a profile".to_string())?;
+        let mut reason: *mut c_char = std::ptr::null_mut();
+        if unsafe { sandbox_init(text.as_ptr(), 0, &mut reason) } == 0 {
+            return Ok(());
+        }
+        let told = if reason.is_null() {
+            "no reason given".into()
+        } else {
+            unsafe { CStr::from_ptr(reason) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        Err(format!("apply the profile: {told}"))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn apply(_profile: &str) -> Result<(), String> {
+        Err("this system has no profile in the stand".into())
+    }
+
+    fn run(profile: &str, directory: &str, numbers: &str, command: &[String]) -> String {
+        let kept: Option<Vec<c_int>> = numbers
+            .split(',')
+            .filter(|word| !word.is_empty())
+            .map(|word| word.parse().ok())
+            .collect();
+        let Some(kept) = kept else {
+            return "NUMBERS needs numbers".into();
+        };
+        if let Err(error) = std::env::set_current_dir(directory) {
+            return format!("change the directory: {error}");
+        }
+        for number in (3..HIGHEST).filter(|number| !kept.contains(number)) {
+            unsafe { close(number) };
+        }
+        if profile != "-"
+            && let Err(reason) = apply(profile)
+        {
+            return reason;
+        }
+        let error = Command::new(&command[0])
+            .args(&command[1..])
+            .env_clear()
+            .exec();
+        format!("start the program: {error}")
+    }
+
+    pub fn main() -> i32 {
+        let words: Vec<String> = std::env::args().skip(1).collect();
+        let reason = match words.as_slice() {
+            [verb, profile, directory, numbers, command @ ..]
+                if verb == "run" && !command.is_empty() =>
+            {
+                run(profile, directory, numbers, command)
+            }
+            _ => "usage: rights-start run PROFILE DIRECTORY NUMBERS PROGRAM...".into(),
+        };
+        eprintln!("rights-start: {reason}");
+        // No exit code of a component: the launcher itself failed.
+        125
+    }
+}
+
+fn main() {
+    std::process::exit(start::main());
 }
 
 #[cfg(test)]

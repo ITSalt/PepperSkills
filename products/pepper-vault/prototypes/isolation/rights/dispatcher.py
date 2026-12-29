@@ -1,8 +1,9 @@
 """The launcher of the component rights stand: check an image, start it with its rights only.
 
 A component gets descriptors and nothing by name. The protections differ by system:
-Seatbelt on macOS, an app container on Windows. `Bare` only empties what a launcher can empty
-on any system and proves nothing about files, the network or processes.
+Seatbelt on macOS, an app container on Windows, both applied by the program `rights-start`.
+`Bare` only empties what a launcher can empty on any system and proves nothing about files,
+the network or processes.
 """
 import contextlib
 import hashlib
@@ -113,23 +114,29 @@ class Open:
 
 
 class Bare(Open):
-    """An empty environment, no other descriptors and a fixed directory. No rule of a system.
+    """The launcher alone: an empty environment, only the own descriptors, a fixed directory.
 
-    Linux has no profile in this stand. This is what is left of the launcher there.
+    `rights-start` does it, whatever the caller leaves open or set. No rule of a system is
+    applied. Linux has no profile in this stand, so this is all of the launcher there.
     """
     name = "bare"
 
-    def __init__(self):
-        pass
+    def __init__(self, starter):
+        self.starter = starter
+
+    def profile(self, component):
+        return "-"
 
     def command(self, component, words, output, errors, passed):
-        return words, {"env": {}, "cwd": "/", "close_fds": True, "pass_fds": passed}
+        # The caller narrows nothing: its environment and every descriptor that a child may
+        # inherit reach the starter, which has to drop them.
+        return [self.starter, "run", self.profile(component), "/",
+                ",".join(str(item) for item in passed), *words], {"close_fds": False}
 
 
 class Seatbelt(Bare):
     """macOS: everything is denied except what the system profile and these rules allow."""
     name = "seatbelt"
-    program = "/usr/bin/sandbox-exec"
 
     @staticmethod
     def quoted(path):
@@ -148,10 +155,6 @@ class Seatbelt(Bare):
         for path in component.writes:
             lines.append(f"(allow file-read* file-write* (subpath {self.quoted(path)}))")
         return "\n".join(lines)
-
-    def command(self, component, words, output, errors, passed):
-        words, options = super().command(component, words, output, errors, passed)
-        return [self.program, "-p", self.profile(component), *words], options
 
 
 class Container(Open):

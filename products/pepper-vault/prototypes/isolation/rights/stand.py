@@ -755,7 +755,7 @@ def table(results):
 
 def protection(programs, tag):
     if sys.platform == "darwin":
-        return dispatcher.Seatbelt()
+        return dispatcher.Seatbelt(programs / "start")
     if dispatcher.WINDOWS:
         return dispatcher.Container(programs / "start.exe", tag)
     raise SystemExit("This stand measures macOS and Windows. Linux has no profile in it")
