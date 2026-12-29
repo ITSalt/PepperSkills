@@ -279,6 +279,24 @@ fn assert_place(lines: &[String], entry: &str, own: &[(&str, &str)]) {
     assert_eq!(found, own, "{lines:?}");
 }
 
+/// The paths of a comparison. Before them stand the whole fingerprints of
+/// both versions and the versions that were kept to be shown.
+fn paths(lines: &[String]) -> &[String] {
+    assert!(
+        lines[0].starts_with("first ") && lines[1].starts_with("second "),
+        "{lines:?}"
+    );
+    let kept = lines[2..]
+        .iter()
+        .take_while(|line| line.starts_with("shown "))
+        .count();
+    &lines[2 + kept..]
+}
+
+fn word(line: &str) -> String {
+    line.split_once(' ').unwrap().1.to_owned()
+}
+
 fn differences(lines: &[String]) -> &[String] {
     assert!(
         lines[0].starts_with("revision ") && lines[1].starts_with("accepted "),
@@ -330,8 +348,15 @@ fn a_full_cycle_on_every_writable_reference_changes_only_the_edit() {
         // Compare the two versions. From the first save on, the file of
         // another program is rewritten by ours, and still only the edit shows.
         let compared = vault.ok("compare", &[&first[..12], "live"], b"");
-        assert_place(&compared, &entry, &own);
-        assert_eq!(vault.ok("compare", &["accepted", "live"], b""), [""; 0]);
+        assert_eq!(
+            compared[..2],
+            [format!("first {first}"), format!("second {second}")]
+        );
+        assert_place(paths(&compared), &entry, &own);
+        assert_eq!(
+            vault.ok("compare", &["accepted", "live"], b""),
+            [format!("first {second}"), format!("second {second}")]
+        );
 
         // A second cycle on the file that the first one wrote.
         let attachment = vault.root.join("input").join("marker.bin");
@@ -352,7 +377,7 @@ fn a_full_cycle_on_every_writable_reference_changes_only_the_edit() {
         let own = [("added", "/Binary[marker cycle.bin]")];
         assert_place(differences(&saved), &entry, &own);
         assert_place(
-            &vault.ok("compare", &[&second[..12], "live"], b""),
+            paths(&vault.ok("compare", &[&second[..12], "live"], b"")),
             &entry,
             &own,
         );
@@ -608,6 +633,21 @@ fn an_entry_removed_there_and_changed_here_waits_for_the_owner() {
     // The owner sees the entry gone from its group on one side and its field
     // changed on the other, by identity and field.
     let compared = here.ok("compare", &["accepted", "live"], b"");
+    // The comparison names both versions and has kept the foreign one.
+    let arrived = word(&compared[1]);
+    assert_eq!(
+        compared[..3],
+        [
+            format!("first {accepted}"),
+            format!("second {arrived}"),
+            format!("shown {arrived} readable")
+        ]
+    );
+    assert_eq!(
+        fs::read(here.state().join("shown").join(format!("{arrived}.kdbx"))).unwrap(),
+        theirs
+    );
+    let compared = paths(&compared).to_vec();
     let label = format!(
         "/Group[{}]/Entry[{}]",
         group.replace('/', "~1"),
@@ -630,12 +670,13 @@ fn an_entry_removed_there_and_changed_here_waits_for_the_owner() {
     );
 
     // A decision under a wrong password is none.
-    let output = here.run_as(
-        "synthetic-marker-other",
-        "reconcile",
-        &["--accept", "accepted"],
-        b"",
-    );
+    let back = [
+        "--accept",
+        accepted.as_str(),
+        "--replacing",
+        arrived.as_str(),
+    ];
+    let output = here.run_as("synthetic-marker-other", "reconcile", &back, b"");
     assert_eq!(
         String::from_utf8(output.stderr).unwrap(),
         "refused authentication\n"
@@ -644,12 +685,22 @@ fn an_entry_removed_there_and_changed_here_waits_for_the_owner() {
 
     // The owner keeps the change. The other version stays as a copy.
     assert_eq!(
-        here.ok("reconcile", &["--accept", "accepted"], b""),
-        ["revision 2".to_owned(), format!("accepted {accepted}")]
+        here.ok("reconcile", &back, b""),
+        [
+            "revision 2".to_owned(),
+            format!("accepted {accepted}"),
+            format!("copy {arrived}")
+        ]
     );
     assert_eq!(fs::read(here.file()).unwrap(), ours);
     assert_eq!(here.read(&entry, "UserName"), "marker-changed-here");
+    // The store holds what was put aside, and nothing waits any more.
     assert_eq!(here.ok("verify", &[], b"")[1], "copies 3");
+    assert_eq!(
+        fs::read(here.state().join("store").join(format!("{arrived}.kdbx"))).unwrap(),
+        theirs
+    );
+    assert_eq!(fs::read_dir(here.state().join("shown")).unwrap().count(), 0);
 
     // The same file as a conflict copy next to ours: blocked, compared, untouched.
     let name = "v41 (conflicted copy).kdbx";
@@ -660,17 +711,184 @@ fn an_entry_removed_there_and_changed_here_waits_for_the_owner() {
         [format!("blocked conflict-copy {name:?}")]
     );
     assert_eq!(
-        here.refused("reconcile", &["--accept", "live"], b""),
+        here.refused("reconcile", &["--accept", &accepted], b""),
         [format!("blocked conflict-copy {name:?}")]
     );
     let other = format!("@{}", copy.display());
-    assert_eq!(here.ok("compare", &["live", &other], b""), compared);
+    let again = here.ok("compare", &["live", &other], b"");
+    assert_eq!(
+        again[..2],
+        [format!("first {accepted}"), format!("second {arrived}")]
+    );
+    assert_eq!(paths(&again), compared);
     assert_eq!(
         (fs::read(&copy).unwrap(), fs::read(here.file()).unwrap()),
         (theirs, ours)
     );
     fs::remove_file(copy).unwrap();
     assert_eq!(here.accepted(), ("2".to_owned(), accepted));
+    here.assert_no_leftovers();
+}
+
+/// The decision that the review found: the owner compares one foreign
+/// version, a second delivery replaces it, and the decision arrives.
+#[test]
+fn a_decision_is_for_the_version_that_was_compared_and_for_no_other() {
+    let reference = |name: &str| {
+        fs::read(
+            manifest()
+                .join("compat")
+                .join("references")
+                .join(format!("{name}.kdbx")),
+        )
+        .unwrap()
+    };
+    let (here, there) = (
+        Vault::with("v41", &reference("v41")),
+        Vault::with("v41", &reference("v41")),
+    );
+    let first = here.adopt();
+    there.adopt();
+    let (entry, _) = here.listing().entries()[0].clone();
+    let title = ["--entry", entry.as_str(), "--field", "Title"];
+    there.ok("set", &title, b"marker-changed-there");
+    let theirs = fs::read(there.file()).unwrap();
+
+    // The first delivery. The owner compares it: both versions are named by
+    // their whole fingerprints and the foreign one is kept.
+    fs::write(here.file(), &theirs).unwrap();
+    let compared = here.ok("compare", &["accepted", "live"], b"");
+    let seen = word(&compared[1]);
+    assert_eq!(
+        compared[..3],
+        [
+            format!("first {first}"),
+            format!("second {seen}"),
+            format!("shown {seen} readable")
+        ]
+    );
+    assert!(!paths(&compared).is_empty());
+    let waiting = |id: &str| here.state().join("shown").join(format!("{id}.kdbx"));
+    assert_eq!(fs::read(waiting(&seen)).unwrap(), theirs);
+
+    // The second delivery: another database under another password.
+    let second = reference("v40");
+    fs::write(here.file(), &second).unwrap();
+    let unseen = word(&here.status()[3]);
+    assert_ne!(unseen, seen);
+    let untouched = || {
+        let lines = here.status();
+        assert_eq!(
+            lines[..5],
+            [
+                "state blocked".to_owned(),
+                "revision 1".to_owned(),
+                format!("accepted {first}"),
+                format!("file {unseen}"),
+                "blocked external-change".to_owned(),
+            ]
+        );
+        assert_eq!(fs::read(here.file()).unwrap(), second);
+    };
+
+    // A word is no decision: it would mean whatever the file holds now.
+    for choice in ["live", "accepted", &seen[..16]] {
+        let output = here.run("reconcile", &["--accept", choice], b"");
+        assert_eq!(output.status.code(), Some(2), "{choice}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .starts_with("failed usage: a decision names a whole fingerprint"),
+            "{choice}"
+        );
+        untouched();
+    }
+    // The decision for the compared version does not count for this file.
+    let refused = here.refused("reconcile", &["--accept", &seen], b"");
+    assert_eq!(
+        refused[..3],
+        [
+            "refused file-changed".to_owned(),
+            format!("expected {seen}"),
+            format!("file {unseen}")
+        ]
+    );
+    assert!(refused[3].starts_with("nothing-accepted: "), "{refused:?}");
+    assert!(
+        refused[4].starts_with("next: run status and compare again"),
+        "{refused:?}"
+    );
+    untouched();
+
+    // Compared again: the guard cannot read the second delivery with this
+    // password. It is kept as bytes and named so, and it cannot be accepted.
+    let refused = here.refused("compare", &["accepted", "live"], b"");
+    assert_eq!(
+        refused,
+        [
+            "refused authentication".to_owned(),
+            format!("first {first}"),
+            format!("second {unseen}"),
+            format!("shown {unseen} unreadable authentication")
+        ]
+    );
+    assert_eq!(fs::read(waiting(&unseen)).unwrap(), second);
+    assert_eq!(
+        here.refused("reconcile", &["--accept", &unseen], b""),
+        ["refused authentication"]
+    );
+    untouched();
+    let lines = here.status();
+    for line in [
+        format!("shown {seen} readable"),
+        format!("shown {unseen} unreadable authentication"),
+    ] {
+        assert!(lines.contains(&line), "{lines:?}");
+    }
+
+    // The compared version was kept, so the decision for it is still
+    // possible. It names what it puts aside, and that is kept too.
+    assert_eq!(
+        here.ok(
+            "reconcile",
+            &["--accept", &seen, "--replacing", &unseen],
+            b""
+        ),
+        [
+            "revision 2".to_owned(),
+            format!("accepted {seen}"),
+            format!("copy {unseen}")
+        ]
+    );
+    assert_eq!(fs::read(here.file()).unwrap(), theirs);
+    assert_eq!(here.read(&entry, "Title"), "marker-changed-there");
+    let kept = |id: &str| here.state().join("store").join(format!("{id}.kdbx"));
+    assert_eq!(fs::read(kept(&unseen)).unwrap(), second);
+    assert_eq!(fs::read(kept(&first)).unwrap(), reference("v41"));
+    assert_eq!(fs::read_dir(here.state().join("shown")).unwrap().count(), 0);
+    assert_eq!(here.ok("verify", &[], b"")[1], "copies 3");
+
+    // A version that waits is dropped only when the owner names it.
+    let third = reference("no-bin");
+    fs::write(here.file(), &third).unwrap();
+    let refused = here.refused("compare", &["accepted", "live"], b"");
+    let dropped = word(&refused[2]);
+    assert!(waiting(&dropped).exists());
+    for wrong in [seen.as_str(), "live"] {
+        assert!(!here.run("forget", &[wrong], b"").status.success());
+        assert!(waiting(&dropped).exists() && kept(&seen).exists());
+    }
+    let output = here.run("forget", &[&dropped], b"");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("forgotten {dropped}\n")
+    );
+    assert!(!waiting(&dropped).exists());
+    here.ok(
+        "reconcile",
+        &["--accept", &seen, "--replacing", &dropped],
+        b"",
+    );
+    assert_eq!(here.accepted(), ("2".to_owned(), seen));
     here.assert_no_leftovers();
 }
 
@@ -756,8 +974,34 @@ fn no_value_and_no_password_outside_the_database() {
         &[&at[..], &["--field", "Title"]].concat(),
         MARKER.as_bytes(),
     );
-    vault.run("reconcile", &["--accept", "accepted"], b"");
+    // Shown while it cannot be read, a decision that does not count, then
+    // the accepted version put back.
+    let blocked = vault.status();
+    let (accepted, file) = (word(&blocked[2]), word(&blocked[3]));
+    vault.refused("compare", &["accepted", "live"], b"");
+    vault.refused("reconcile", &["--accept", &accepted], b"");
+    vault.ok(
+        "reconcile",
+        &["--accept", &accepted, "--replacing", &file],
+        b"",
+    );
     assert_eq!(vault.accepted().0, "5");
+    // A foreign database with the marker in it waits for a decision in the
+    // state directory when the scan runs.
+    let there = Vault::new("v41");
+    there.adopt();
+    there.ok(
+        "set",
+        &[&at[..], &["--field", "Notes"]].concat(),
+        MARKER.as_bytes(),
+    );
+    let theirs = format!("@{}", there.file().display());
+    let shown = vault.ok("compare", &["live", &theirs], b"");
+    assert!(shown[2].starts_with("shown ") && shown[2].ends_with(" readable"));
+    assert_eq!(
+        fs::read_dir(vault.state().join("shown")).unwrap().count(),
+        2
+    );
     fs::write(
         vault.root.join("logs").join("commands.log"),
         &*vault.log.borrow(),

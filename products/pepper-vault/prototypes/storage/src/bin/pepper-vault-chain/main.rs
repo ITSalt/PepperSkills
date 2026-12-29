@@ -9,7 +9,7 @@ mod guard;
 #[cfg(test)]
 mod tests;
 
-use chain::{Failure, Place};
+use chain::{Decision, Disk, Failure, Place};
 use guard::{Guard, Key, Process};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -19,7 +19,8 @@ const USAGE: &str = "\
 pepper-vault-chain COMMAND --state DIR --file FILE [--key-file FILE] ...
 
 Unsigned prototype. Use it with invented data only.
-The password is the first line of standard input, except for status.
+The password is the first line of standard input, except for status and
+forget.
 
   init                         check FILE and accept it as revision 1
   status                       state, revision, fingerprints and blocks
@@ -34,10 +35,22 @@ The password is the first line of standard input, except for status.
   attach --entry ID --name NAME --from PATH
   detach --entry ID --name NAME
   verify                       file, registry and kept copies against each other
-  compare A B                  paths that differ. A version is live, accepted,
-                               the start of a fingerprint or @PATH
-  reconcile --accept VERSION [--new-registry]
-                               the owner's decision after a block
+  compare A B                  the whole fingerprints of both versions, then
+                               the paths that differ. A version is live,
+                               accepted, the start of a fingerprint or @PATH.
+                               A version that is new here is kept before it
+                               is shown, at most four at a time
+  reconcile --accept FINGERPRINT [--replacing FINGERPRINT|missing]
+            [--new-registry]   the owner's decision after a block, for exact
+                               versions: whole fingerprints as status and
+                               compare print them. Without --replacing the
+                               file must hold the accepted version. With it
+                               the file must hold the named version, or be
+                               gone, and the accepted one is put in its
+                               place. If the file is anything else, nothing
+                               is accepted
+  forget FINGERPRINT           drop a version that compare kept and that no
+                               decision took. No password
 
 DIR is the state directory of this one file. Keep it outside synchronization.
 IDs are in base64 as show prints them.
@@ -50,7 +63,7 @@ struct Arguments {
     rest: Vec<String>,
 }
 
-const VALUED: [&str; 9] = [
+const VALUED: [&str; 10] = [
     "--state",
     "--file",
     "--key-file",
@@ -60,6 +73,7 @@ const VALUED: [&str; 9] = [
     "--name",
     "--from",
     "--accept",
+    "--replacing",
 ];
 const FLAGS: [&str; 2] = ["--protect", "--new-registry"];
 
@@ -103,6 +117,16 @@ impl Arguments {
 
 fn usage(reason: &str) -> Failure {
     Failure::Other(format!("usage: {reason}"))
+}
+
+/// A decision names a version by all 64 characters of its fingerprint. A
+/// word such as live would mean whatever the file holds a moment later.
+fn fingerprint(text: &str) -> Result<pepper_vault_durable::Digest, Failure> {
+    chain::unhex(text).ok_or_else(|| {
+        usage(
+            "a decision names a whole fingerprint of 64 characters, as status and compare print it",
+        )
+    })
 }
 
 fn unbase64(text: &str) -> Option<Vec<u8>> {
@@ -182,6 +206,12 @@ fn run(arguments: &Arguments) -> Result<Vec<u8>, Failure> {
             Err(Failure::Blocked(Vec::new()))
         };
     }
+    if arguments.command == "forget" {
+        return match arguments.rest.as_slice() {
+            [version] => Ok(text(chain::forget(&place, &fingerprint(version)?)?)),
+            _ => Err(usage("forget takes one fingerprint")),
+        };
+    }
     let (password, rest) = input()?;
     let key = Key {
         password,
@@ -228,13 +258,29 @@ fn run(arguments: &Arguments) -> Result<Vec<u8>, Failure> {
             [first, second] => Ok(text(chain::compare(&place, guard, &key, first, second)?)),
             _ => Err(usage("compare takes two versions")),
         },
-        "reconcile" => Ok(accepted(chain::reconcile(
-            &place,
-            guard,
-            &key,
-            arguments.value("--accept")?,
-            arguments.flags.iter().any(|flag| flag == "--new-registry"),
-        )?)),
+        "reconcile" => {
+            let decision = Decision {
+                accept: fingerprint(arguments.value("--accept")?)?,
+                replacing: match arguments.options.get("--replacing").map(String::as_str) {
+                    None => None,
+                    Some("missing") => Some(Disk::Missing),
+                    Some(version) => Some(Disk::Version(fingerprint(version)?)),
+                },
+                new_registry: arguments.flags.iter().any(|flag| flag == "--new-registry"),
+            };
+            let done = chain::reconcile(&place, guard, &key, &decision)?;
+            let mut lines = vec![
+                format!("revision {}", done.revision),
+                format!("accepted {}", chain::hex(&done.digest)),
+            ];
+            // What the decision put aside is a copy of the store from now on.
+            if let Some(Disk::Version(aside)) = decision.replacing
+                && aside != done.digest
+            {
+                lines.push(format!("copy {}", chain::hex(&aside)));
+            }
+            Ok(text(lines))
+        }
         "set" => {
             let protect = [arguments.flags.iter().any(|flag| flag == "--protect") as u8];
             let parts: [&[u8]; 4] = [
