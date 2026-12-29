@@ -76,7 +76,11 @@ and the window under the account of the owner and without caller checks.
   digest, a GUID, the volume and file number that a directory of the stand had right after its
   creation, or an account number that owned nothing before and that no other account has now. A
   directory under a name of the stand that is another directory keeps its rights, its owner and its
-  content, and the result is not PASS. The
+  content, and the result is not PASS. The same proof comes before every change in a directory of
+  the stand, not only in removal: `install`, `exec` and `expect` open the directory, compare it
+  with the journal and then work in the opened one, so a directory or a link that took its name
+  gets no file and loses none. A command of the agent reads and deletes its output only as the
+  files that it made itself and still holds open. The
   number counts only on the volume of the stand, in a place that was searched completely before the
   installation, and for an object that is not older than the stand. One function does the search
   before the installation and the one that removal uses. If in doubt, the object stays and is
