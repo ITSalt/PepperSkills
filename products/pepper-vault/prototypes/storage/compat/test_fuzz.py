@@ -7,12 +7,20 @@ from base64 import b64encode
 import gzip
 from hashlib import sha256, sha512
 from io import BytesIO
+from random import Random
+import re
 from struct import pack
 from unittest import TestCase
+from unittest.mock import patch
+from xml.etree import ElementTree as ET
 
 import adapter
 import container
+import corpus
+import entry_trial
 from fuzz_seeds import AES_KDF
+import fuzz_worker
+import generate
 from generate import ARGON, b64, field, variants
 from primitives import cipher
 import worker
@@ -84,12 +92,24 @@ class Findings(TestCase):
                 self.assertEqual(self.refused(data, code)["codec_kib"], 0)
 
     def test_earliest_time(self):
-        data = sealed(document(b"<DatabaseNameChanged>%s</DatabaseNameChanged>" % EARLIEST))
+        # A sparse document is refused for its missing defaults whatever the
+        # date. Change one date in a reference that is writable without it.
+        records, xml = container.split(container.unseal(generate.create("v41", PASSWORD), PASSWORD))
+        tag = b"<DatabaseNameChanged>%s</DatabaseNameChanged>"
+        ordinary, = re.findall(tag % b"([^<]+)", xml)
+
+        def dated(value):
+            payload = container.body(records, xml.replace(tag % ordinary, tag % value))
+            return container.seal(container.standard_header(), gzip.compress(payload, 1), PASSWORD)
+
+        self.assertNotIn(ordinary, (EARLIEST, LATEST))
+        self.refused(dated(ordinary), None)
+        data = dated(EARLIEST)
         result = self.library(data)
         if result == "panic":  # overflow checks on, as in the stream check
             self.refused(data, "panic")
         else:  # wrapped: the earliest time became the latest
-            self.assertIn(b"<DatabaseNameChanged>%s<" % LATEST, result)
+            self.assertIn(tag % LATEST, result)
             self.refused(data, "loss")
 
     def test_control_characters(self):
