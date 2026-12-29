@@ -17,6 +17,7 @@ import sys
 from tempfile import TemporaryDirectory
 import threading
 import time
+import traceback
 
 STREAM = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(STREAM), str(STREAM / "ci")]
@@ -670,6 +671,7 @@ def main():
     except BaseException as error:
         stopped = error
         print(f"Stopped: {type(error).__name__} {error}", flush=True)
+        traceback.print_exc()
         raise
     finally:
         problems = []

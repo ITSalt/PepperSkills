@@ -18,7 +18,7 @@ mod search {
     use windows_sys::Win32::Security::*;
     use windows_sys::Win32::Storage::FileSystem::*;
 
-    const THREADS: usize = 8;
+    const THREADS: usize = 64; // They wait for the disk most of the time.
     /// A link, a junction or a mounted volume: the name stands for another place.
     const SURROGATE: u32 = 0x2000_0000;
 

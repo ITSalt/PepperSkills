@@ -448,7 +448,7 @@ class Process:
     """A program of another account. It ends with this object and with the stand."""
 
     def __init__(self, raw, pid, input_end, output_end):
-        self.raw, self.pid = raw, pid
+        self.raw, self.pid, self.job = raw, pid, None
         self.input = os.fdopen(input_end, "wb", buffering=0)
         self.output = os.fdopen(output_end, "rb")
 
@@ -464,7 +464,10 @@ class Process:
         return self.wait(0) is None
 
     def end(self):
-        """Close its input, which ends every program of the stand, and insist after a while."""
+        """Close its input, which ends every program of the stand, and insist after a while.
+
+        What it has started itself ends with it.
+        """
         with contextlib.suppress(OSError):
             self.input.close()
         if self.wait(10) is None:
@@ -472,6 +475,19 @@ class Process:
                 kernel32.TerminateProcess(self.raw, 1)
             if self.wait(10) is None:
                 raise OSError(f"the program with the PID {self.pid} does not end")
+        job, self.job = self.job, None
+        if job is not None:
+            kernel32.CloseHandle(job)
+
+    def adopt(self):
+        """Put it in a job of its own, which ends when this program does.
+
+        Windows starts it in another job already. One for all would not fit into each of those.
+        """
+        self.job = kernel32.CreateJobObjectW(None, None)
+        limits = JobLimits(flags=0x2000)  # Close the job, end everything in it.
+        kernel32.SetInformationJobObject(self.job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+        kernel32.AssignProcessToJobObject(self.job, self.raw)
 
     def close(self):
         try:
@@ -489,16 +505,13 @@ class Host:
         self.root = ntpath.join(folder, "PvBoundaryStand")
         self.users = ntpath.join(os.environ["SystemDrive"] + "\\", "Users")
         self.service_users = ntpath.join(os.environ["SystemRoot"], "ServiceProfiles")
-        self.job = self.manager = None
+        self.manager = None
         self.stations = []
 
     def prepare(self):
         """Rights that an administrator has to switch on: any file, any process."""
         enable("SeBackupPrivilege", "SeRestorePrivilege", "SeDebugPrivilege")
         self.manager = advapi32.OpenSCManagerW(None, None, 0x3)  # Connect, create.
-        self.job = kernel32.CreateJobObjectW(None, None)
-        limits = JobLimits(flags=0x2000)  # Everything in it ends when this program does.
-        kernel32.SetInformationJobObject(self.job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
 
     # Files
 
@@ -814,7 +827,7 @@ class Host:
             os.close(writer)
         process = Process(started.process, started.pid, sink, reader)
         try:
-            kernel32.AssignProcessToJobObject(self.job, started.process)
+            process.adopt()
             if kernel32.ResumeThread(started.thread) == D(-1).value:
                 raise ctypes.WinError(ctypes.get_last_error())
         except BaseException:
