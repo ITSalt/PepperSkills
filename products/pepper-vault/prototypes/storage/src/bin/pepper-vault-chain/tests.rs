@@ -829,13 +829,15 @@ fn kill_at_each_step(mode: &str, contents: &[Vec<u8>], allowed: &[Block], choice
                     assert_eq!(&running.wait("AT"), step);
                     running.kill();
 
+                    // Opening finishes or undoes what the store had begun. On
+                    // Windows the file has no name for a moment in between.
+                    let blocks = scratch.blocks();
                     // Whole content or none: never a torn file.
                     let live = scratch.live();
                     assert!(
                         live.as_ref().is_none_or(|bytes| contents.contains(bytes)),
                         "{step}"
                     );
-                    let blocks = scratch.blocks();
                     assert!(
                         blocks.iter().all(|block| allowed.contains(block)),
                         "{step}: {blocks:?}"
