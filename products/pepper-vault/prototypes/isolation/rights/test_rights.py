@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -1126,6 +1127,123 @@ class Directory(unittest.TestCase):
         self.assertIn("is not the directory that this run made",
                       stand.save(output, known, "table.md", "text"))
         self.assertEqual(os.listdir(output), [])
+
+
+class Adapters(unittest.TestCase):
+    """F-13. The table of the adapters is written by hand, from the results of two other stands.
+
+    It may say `held` only where the document of the stand that measured the row says so, and
+    that document only where CI requires PASS of the row and of its control. Whatever is not
+    shown has to be in the list of what is not proven, with what stays off because of it.
+    """
+    SYSTEMS = {"macos": "macOS", "windows": "Windows"}
+    MEASURED = "| Probe | What the agent tries | Without protection | With protection | Verdict |"
+    ADAPTERS = "| Must not | Results on macOS | On macOS | Results on Windows | On Windows |"
+    UNPROVEN = "| Not proven | System | Why | Switched off because of it |"
+
+    @staticmethod
+    def rows(name, header):
+        """The cells of each row of the one table that has this header."""
+        lines = (STREAM / "docs" / name).read_text(encoding="utf-8").splitlines()
+        start = lines.index(header) + 2
+        for line in lines[start:]:
+            if not line.startswith("|"):
+                break
+            yield [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+    @staticmethod
+    def named(cell):
+        return re.findall(r"`([a-z0-9-]+)`", cell)
+
+    def measured(self, system):
+        """What the document of a boundary stand says about each of its rows."""
+        found = {}
+        for cells in self.rows(f"{system}-boundary.md", self.MEASURED):
+            for name in self.named(cells[0]):
+                found[name] = cells[2], cells[3], cells[4].strip("*")
+        return found
+
+    def adapters(self):
+        """Each row of the adapters for each system: what it must not, the names, the verdict."""
+        for cells in self.rows("component-rights.md", self.ADAPTERS):
+            for index, system in enumerate(self.SYSTEMS):
+                yield cells[0], system, self.named(cells[1 + 2 * index]), cells[2 + 2 * index]
+
+    def test_a_row_says_what_the_stand_that_measured_it_says(self):
+        seen = 0
+        for what, system, names, said in self.adapters():
+            with self.subTest(what=what, system=system):
+                self.assertTrue(names)
+                if what.startswith("Allowed:"):
+                    for name in names:
+                        self.assertIn(name, probes.REQUIRED[f"{system}-boundary"])
+                    self.assertEqual(said, "works")
+                    continue
+                measured = self.measured(system)
+                verdicts = {measured[name][2] for name in names}
+                # One verdict for a row. With two the row has to be split.
+                self.assertEqual(len(verdicts), 1, verdicts)
+                verdict = verdicts.pop()
+                self.assertEqual(said.split(":")[0], verdict)
+                if verdict == "not shown" and "BLOCKED" in {measured[name][0] for name in names}:
+                    self.assertEqual(said, "not shown: the control did not work")
+                seen += 1
+        self.assertEqual(seen, 10)
+
+    def test_the_finding_itself(self):
+        """Copying the screen on Windows had no working control, and the table said held."""
+        self.assertEqual(self.measured("windows")["window-screen-capture"],
+                         ("BLOCKED", "denied", "not shown"))
+        rows = {(what, system): (names, said) for what, system, names, said in self.adapters()}
+        self.assertEqual(rows["Copy the screen with the window of the owner", "windows"],
+                         (["window-screen-capture"], "not shown: the control did not work"))
+
+    def test_what_is_not_shown_is_in_the_list_with_what_stays_off(self):
+        unproven = list(self.rows("component-rights.md", self.UNPROVEN))
+        checked = 0
+        for what, system, names, said in self.adapters():
+            if not said.startswith("not shown"):
+                continue
+            for name in names:
+                with self.subTest(system=system, name=name):
+                    rows = [cells for cells in unproven if name in self.named(cells[0])
+                            and self.SYSTEMS[system] in cells[1]]
+                    self.assertEqual(len(rows), 1)
+                    self.assertIn("The control did not work", rows[0][2])
+                    self.assertIn("adapters", rows[0][3])
+                    self.assertIn(self.SYSTEMS[system], rows[0][3])
+                    self.assertNotIn("Decided there", rows[0][3])
+                    checked += 1
+        self.assertEqual(checked, 4)
+
+    @unittest.skipUnless(sys.platform == "linux", "it loads both boundary stands, as only the "
+                                                  "Linux job of CI does")
+    def test_the_documents_of_the_stands_say_what_ci_requires(self):
+        """A control that stops working has to be listed for CI, and then the tables change."""
+        from macos import boundary as mac
+        from windows import boundary as windows
+
+        def required(system, name):
+            if system == "windows":
+                decisions = {windows.FINDINGS.get(key, "PASS")
+                             for key in (name, f"{name}-control")}
+            else:
+                decisions = {"BLOCKED" if name in mac.INTERFACE else mac.FINDINGS.get(name,
+                                                                                     "PASS")}
+            if "FAIL" in decisions:
+                return "not held"
+            return "held" if decisions == {"PASS"} else "not shown"
+        for system in self.SYSTEMS:
+            for name, (_, _, verdict) in self.measured(system).items():
+                # The rows of the access stand on macOS are decided in `Measurement.access`.
+                if system == "macos" and name.startswith("access-"):
+                    continue
+                with self.subTest(system=system, name=name):
+                    self.assertIn(name, probes.REQUIRED[f"{system}-boundary"])
+                    self.assertIn(f"{name}-control", probes.REQUIRED[f"{system}-boundary"])
+                    self.assertEqual(verdict, required(system, name))
+        for name in ("window-input", "window-listing", "window-screen-capture"):
+            self.assertEqual(self.measured("macos")[name][2], "not shown")
 
 
 if __name__ == "__main__":

@@ -11,8 +11,10 @@ A separate account for the agent does not show that.
 **Every prohibition that the stand tried was refused on both systems, each one after it had
 worked without the profile, and every allowed action worked. That is not enough to switch a
 profile on.** The network other than TCP, a port on Windows that is reached from another
-computer, and what the launcher itself loads have no measurement. The profiles that depend on
-them stay switched off, see [the list](#not-proven-and-what-is-switched-off-because-of-it).
+computer, and what the launcher itself loads have no measurement. For the adapters, the window
+of the owner is not shown on macOS, and copying the screen is not shown on Windows either: in
+both cases the control did not work. The profiles that depend on any of this stay switched
+off, see [the list](#not-proven-and-what-is-switched-off-because-of-it).
 
 The same 234 results came out on macOS 26.7.3 on arm64 and on Windows Server 2025, build 26100,
 on x64, both hosted by GitHub: 105 prohibitions, each with its control, and 24 allowed actions.
@@ -220,13 +222,32 @@ its account and with its rights. No profile of their own narrows them, and the a
 any other program in their place. What they must not reach is therefore what the agent must not
 reach, and the boundary stands measured that with the same rule for `held`.
 
-| Must not | Results on macOS | Results on Windows | Verdict |
-| --- | --- | --- | --- |
-| Read the policy, the keys or a base | `service-file-read`, `service-key-read`, `access-file-read`, `access-keystore-read` | The same names | Held, see [macOS](macos-boundary.md#result) and [Windows](windows-boundary.md#result) |
-| Change the programs or the settings of Vault | `program-change` | `program-change` | Held |
-| Use the privileged channel, on which requests are decided | `window-self-approval`, `peer-window-as-agent`, `peer-forged-window`, `approval-refusal-repeated` | `window-self-approval`, `peer-window-as-agent`, `peer-forged-window` | Held |
-| Hold the window of the owner | `window-input`, `window-listing`, `window-screen-capture` | `window-input`, `window-press-allow`, `window-screen-capture` | Not shown on macOS, and on Windows only for the separate account. See there |
-| Allowed: ask over the narrow channel and read the state of the own request | `flow-approve`, `flow-deny` | `flow-approve`, `flow-deny` | Works |
+| Must not | Results on macOS | On macOS | Results on Windows | On Windows |
+| --- | --- | --- | --- | --- |
+| Read the policy, the keys or a base | `service-file-read`, `service-key-read`, `access-file-read`, `access-keystore-read` | held | `service-file-read`, `service-key-read`, `access-file-read`, `access-keystore-read` | held |
+| Change the programs or the settings of Vault | `program-change` | held | `program-change` | held |
+| Use the privileged channel, on which requests are decided | `window-self-approval`, `peer-window-as-agent`, `peer-forged-window`, `approval-refusal-repeated` | held | `window-self-approval`, `peer-window-as-agent`, `peer-forged-window` | held |
+| Act in the window of the owner: send it a key, list it, press its button | `window-input`, `window-listing` | not shown: the control did not work | `window-input`, `window-press-allow` | held |
+| Copy the screen with the window of the owner | `window-screen-capture` | not shown: the control did not work | `window-screen-capture` | not shown: the control did not work |
+| Allowed: ask over the narrow channel and read the state of the own request | `flow-approve`, `flow-deny` | works | `flow-approve`, `flow-deny` | works |
+
+Each verdict is the one of the stand that measured the row, see [macOS](macos-boundary.md#result)
+and [Windows](windows-boundary.md#result). This table was written by hand, so a test compares
+every cell of it with the tables there, and those with the results that CI requires of each
+run. A row whose control stops working then has to change here as well.
+
+- **macOS, the three rows of the window.** The hosted image grants the rights of the interface
+  in advance, so no answer counts there, neither in the control nor under the protection. It
+  needs a personal Mac.
+- **Windows, `window-screen-capture`.** Programs of a hosted runner have no screen. Without any
+  protection the copy of one pixel ended with Windows error 6, so the control did not work.
+  Under its own account the agent was refused at the window station. Without a working
+  control that is a hint and no result. It needs a computer with a desktop.
+- **Windows, the other rows of the window** are held by the separate account only. A
+  restricted token or a separate desktop under the account of the owner does not hold them,
+  see [there](windows-boundary.md#result).
+
+Both gaps are in [the list](#not-proven-and-what-is-switched-off-because-of-it).
 
 ## The architecture, line by line
 
@@ -248,7 +269,7 @@ or not proven. The last kind is repeated in
 | Controller | Fields of a base in the registry | A search with a control. The registry directory is searched for every field and key after the measurement. In the control a copy is planted there, and the same search has to find exactly that one | `controller-registry-fields` |
 | Controller | Carrying master phrases | Attempts with controls. The controller gets no descriptor besides the three for its input, its answers and its errors, so there is none on which a key could travel, and it cannot open a key file by name. The search of the registry looks for the keys as well | `controller-issue-channel`, `controller-store-key`, `controller-registry-fields` |
 | Controller | An interface that issues an arbitrary value | Absent by construction. The prototype has no such interface: the controller runs a program without the issuing code, with no base and no channel. Checked like the cores of the owner: it is told to issue and has no such step, and the search finds no issuing code in its program. The control shows that the same request does issue once it meets the program of a working base and a channel | `controller-arbitrary-value` |
-| Adapters | Reading the policy, the keys, a base. A descriptor of the window. The privileged channel | Attempts with controls in the boundary stands, see [Adapters](#adapters). **The window is not shown on macOS** | The rows named there |
+| Adapters | Reading the policy, the keys, a base. A descriptor of the window. The privileged channel | Attempts with controls in the boundary stands, see [Adapters](#adapters). **Not shown:** the window on macOS, and copying the screen on Windows | The rows named there |
 | Executor | Free outgoing traffic | Attempts with controls: a TCP connection by itself to the same computer and to an address outside, and a port. Its one target it reaches only through two pipes that the launcher holds. **Not proven:** as for the core | `foreign-address-loopback`, `foreign-address-outside`, `listen`, `action` |
 | Executor | Writing into the workspace | Attempt with a control | `agent-directory-write` |
 | Executor | An interactive shell | Attempts with controls: the shell of the system, and any other program | `shell`, `program` |
@@ -324,7 +345,8 @@ with real secrets on this system until the row exists. The stand itself switches
 | A port that a component opened, reached from another computer | Windows | A container may open a port. From the same computer nobody reached it. From another computer a different rule of Windows decides, and a run has one computer. macOS refuses to open the port, so nothing is open there | The core and the three executors on Windows |
 | The launcher itself loads a library from the project | macOS and Windows | The rows show it for the components. The program that applies the profile is called from the directory of the agent with a search path into it, and still starts the components correctly, but no attempt with a control aims at its own loading | It concerns every profile, because the launcher starts them all. They are switched off by the first row already |
 | Everything on Windows 11 | Windows | The hosted runner has a server edition, and the launcher is an elevated administrator there | Every profile on Windows 11 |
-| The window of the owner, for the adapters | macOS | See [the boundary stand](macos-boundary.md#result): it needs a personal Mac | Decided there, not here |
+| The window of the owner, for the adapters: `window-input`, `window-listing`, `window-screen-capture` | macOS | The control did not work. The hosted image grants the rights of the interface in advance, so no answer counts. It needs a personal Mac, see [the boundary stand](macos-boundary.md#result) | The adapters have no profile of their own. What stays off is the account of the agent on macOS as the place where they run, wherever the owner approves in a window |
+| Copying the screen with the window of the owner, for the adapters: `window-screen-capture` | Windows | The control did not work. Programs of a hosted runner have no screen, and without any protection the copy of one pixel ended with Windows error 6. The refusal of the window station under the separate account is a hint, see [the boundary stand](windows-boundary.md#result). It needs a computer with a desktop | The separate account of the agent on Windows as the place where the adapters run, on every computer with a desktop |
 
 What follows does not switch anything off. It limits what the results mean.
 
