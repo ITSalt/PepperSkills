@@ -259,6 +259,16 @@ fn one_writer_at_a_time() {
     drop(store);
     scratch.open();
     let other = scratch.shared().join("other.kdbx");
-    let second = Store::open(&other, &scratch.private());
+    // A child that another test is starting holds a copy of the released lock
+    // until it runs its own program.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let second = loop {
+        match Store::open(&other, &scratch.private()) {
+            Err(Error::Busy) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => break result,
+        }
+    };
     assert!(matches!(second, Err(Error::WrongTarget)));
 }
