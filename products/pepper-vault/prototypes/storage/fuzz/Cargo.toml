@@ -1,0 +1,44 @@
+# Manual fuzzing only. Not part of the storage workspace, its check or any build.
+[workspace]
+
+[package]
+name = "pepper-vault-storage-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+aes = "=0.8.4"
+argon2 = "=0.5.3"
+cbc = "=0.1.2"
+chacha20 = "=0.9.1"
+flate2 = "=1.1.11"
+hmac = "=0.12.1"
+libfuzzer-sys = "=0.4.13"
+openvireo-kdbx = "=1.2.2"
+sha2 = "=0.10.9"
+
+[[bin]]
+name = "outer"
+path = "fuzz_targets/outer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "inner"
+path = "fuzz_targets/inner.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xml"
+path = "fuzz_targets/xml.rs"
+test = false
+doc = false
+bench = false

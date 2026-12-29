@@ -1,0 +1,38 @@
+diff -ru a/src/header.rs b/src/header.rs
+--- a/src/header.rs	2026-12-29 09:11:08.644196500 +0000
++++ b/src/header.rs	2026-12-29 09:11:08.703197681 +0000
+@@ -93,7 +93,11 @@
+                 VD_U32 => Variant::U32(u32::from_le_bytes(le_exact(v, &key)?)),
+                 VD_U64 => Variant::U64(u64::from_le_bytes(le_exact(v, &key)?)),
+                 VD_BOOL => Variant::Bool(le_exact::<1>(v, &key)?[0] != 0),
+-                VD_I32 => Variant::I32(i32::from_le_bytes(le_exact(v, &key)?)),
++                VD_I32 => {
++                    let n = i32::from_le_bytes(le_exact(v, &key)?);
++                    assert!(n >= 0, "planted: negative dictionary value");
++                    Variant::I32(n)
++                }
+                 VD_I64 => Variant::I64(i64::from_le_bytes(le_exact(v, &key)?)),
+                 VD_STRING => Variant::String(
+                     std::str::from_utf8(v).map_err(|_| err("a VariantDictionary string is not UTF-8"))?.to_owned(),
+@@ -390,6 +394,9 @@
+             2 => *stream_key = value.to_vec(),
+             3 => {
+                 let (flags, content) = value.split_first().ok_or_else(|| err("an inner-header binary is empty"))?;
++                if flags & 0x40 != 0 {
++                    let _planted = content[16];
++                }
+                 binaries.push(crate::model::Binary {
+                     data: zeroize::Zeroizing::new(content.to_vec()),
+                     protected: flags & 1 != 0,
+diff -ru a/src/xml/write.rs b/src/xml/write.rs
+--- a/src/xml/write.rs	2026-12-29 09:11:08.650196620 +0000
++++ b/src/xml/write.rs	2026-12-29 09:11:08.703197681 +0000
+@@ -207,7 +207,7 @@
+         self.time("LastAccessTime", t.last_access)?;
+         self.time("ExpiryTime", t.expiry)?;
+         self.bool("Expires", t.expires)?;
+-        self.num("UsageCount", t.usage_count)?;
++        self.num("UsageCount", t.usage_count & 0xffff)?; // planted: silent truncation
+         self.time("LocationChanged", t.location_changed)?;
+         self.out.close("Times")
+     }
