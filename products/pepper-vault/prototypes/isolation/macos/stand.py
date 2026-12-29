@@ -38,6 +38,8 @@ import sys
 import time
 import uuid
 
+import proof
+
 SERVICE_LABEL, AGENT_LABEL = "local.pv-boundary.service", "local.pv-boundary.agent"
 CHANNELS = (SERVICE_LABEL + ".agent", SERVICE_LABEL + ".approval")
 SERVICE_USER, AGENT_USER = "pvboundary_service", "pvboundary_agent"
@@ -99,7 +101,7 @@ class Host:
 
     def own(self, target, uid, gid, path=None):
         """Give an open object to an account. The path only tells a test which one it is."""
-        os.chown(target, uid, gid)
+        os.fchown(target, uid, gid)
 
     def identity(self, descriptor, path=None):
         """The volume and the number of an open object. Its name can lead elsewhere later."""
@@ -310,12 +312,12 @@ class Stand:
             new = self.create(self.root / "journal.new", sealed(self.journal), 0o644, at=root,
                               keep=True)
             try:
-                if not self.same("journal.new", root, new) or (
-                        old is not None and not self.same(self.journal_path.name, root, old)):
-                    raise Failure(f"{self.journal_path} or its draft was replaced while the stand "
-                                  "wrote it. Both stay as they are")
-                os.replace("journal.new", self.journal_path.name, src_dir_fd=root,
-                           dst_dir_fd=root)
+                # Both are looked at right before the name changes hands. Without an old
+                # journal the name has to be free.
+                proof.replace("journal.new", self.journal_path.name, root, new, old)
+            except proof.NotOurs:
+                raise Failure(f"{self.journal_path} or its draft was replaced while the stand "
+                              "wrote it. Both stay as they are") from None
             finally:
                 for descriptor in (old, new):
                     if descriptor is not None:
@@ -349,10 +351,7 @@ class Stand:
         Asked right before a name is deleted or replaced. With `at`, the name is looked up in
         that open directory.
         """
-        try:
-            return os.path.samestat(os.lstat(name, dir_fd=at), os.fstat(descriptor))
-        except FileNotFoundError:
-            return False
+        return proof.same(name, at, descriptor)
 
     def load(self):
         try:
@@ -442,9 +441,11 @@ class Stand:
                 os.fstat(descriptor).st_mode) else None
             if not journal or journal.get("id") != self.journal["id"]:
                 raise Failure(f"{draft} is incomplete or not from the stand, it stays")
-            if not self.same(draft.name, root, descriptor):
-                raise Failure(f"{draft} was replaced while the stand looked at it, it stays")
-            os.unlink(draft.name, dir_fd=root)
+            try:
+                proof.unlink(draft.name, root, descriptor)
+            except proof.NotOurs:
+                raise Failure(f"{draft} was replaced while the stand looked at it, it "
+                              "stays") from None
 
     def note(self, part, name, value):
         self.journal[part][name] = value
@@ -467,24 +468,24 @@ class Stand:
         found = self.leftovers()
         if found:
             raise Failure("Already there, remove it first: " + ", ".join(found))
-        self.root.mkdir(mode=0o755)
         try:
-            root = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW)
-        except OSError as error:
+            root = proof.make(str(self.root), 0o755)
+        except FileExistsError:
+            raise
+        except (OSError, proof.NotOurs) as error:
             raise Failure(f"{self.root} is not the directory that was just made: "
-                          f"{error.strerror}. It stays") from None
+                          f"{getattr(error, 'strerror', error)}. It stays") from None
         try:
             self.journal = {
                 "version": JOURNAL, "id": str(uuid.uuid4()), "mode": mode, "owner": owner,
                 "root": self.host.identity(root, self.root), "accounts": {},
                 "directories": {}, "files": {}, "daemon": None, "agent": None,
                 "searched": [], "unsearched": [], "expected": []}
-            os.fchmod(root, 0o755)
             self.save()
         except BaseException:
             # Made just now. Only that very directory goes, and only if nothing is in it.
-            if self.same(self.root, None, root):
-                self.root.rmdir()
+            with contextlib.suppress(proof.NotOurs):
+                proof.rmdir(str(self.root), None, root)
             raise
         finally:
             os.close(root)
@@ -637,12 +638,18 @@ class Stand:
         self.note("directories", name, {"owner": uid, "identity": None})
         path = self.root / name
         with self.inside() as root:
-            os.mkdir(name, mode=0o700, dir_fd=root)
-            with self.opened(name, at=root) as descriptor:
+            try:
+                descriptor = proof.make(name, 0o700, root)
+            except proof.NotOurs:
+                raise Failure(f"{path} is not the directory that was just made. It "
+                              "stays") from None
+            try:
                 self.note("directories", name,
                           {"owner": uid, "identity": self.host.identity(descriptor, path)})
                 self.host.own(descriptor, uid, self.group(uid) if group is None else group, path)
                 os.fchmod(descriptor, mode)
+            finally:
+                os.close(descriptor)
 
     def group(self, uid):
         """The group of a stand account has the same number. Everyone else keeps to wheel."""
@@ -658,35 +665,16 @@ class Stand:
         last name of the path is used. With `keep`, return a descriptor of the new file for
         reading: as long as it is open, no other file can get the number of this one.
         """
-        target = path if at is None else path.name
-        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW, 0o600,
-                             dir_fd=at)
-        kept = None
-        try:
-            rest = memoryview(data)
-            while rest:
-                rest = rest[os.write(descriptor, rest):]
-            os.fsync(descriptor)
-            os.fchmod(descriptor, mode)
-            if own:
-                own(descriptor)
-            if keep:
-                kept = os.open(target, os.O_RDONLY | NOFOLLOW | os.O_NONBLOCK, dir_fd=at)
-                if not os.path.samestat(os.fstat(kept), os.fstat(descriptor)):
-                    raise Failure(f"{path} was replaced while the stand made it. What is under "
-                                  "this name now stays")
-        except BaseException:
-            if kept is not None:
-                os.close(kept)
-            # A part of a file would look like a foreign one. But only the file that was made
-            # here goes: another one that took its name in the meantime stays.
-            with contextlib.suppress(OSError):
-                if Stand.same(target, at, descriptor):
-                    os.unlink(target, dir_fd=at)
-            raise
-        finally:
-            os.close(descriptor)
-        return kept
+        target = str(path) if at is None else path.name
+        made = proof.create(target, data, mode, at, own, keep=True, read=True)
+        if keep:
+            if proof.same(target, at, made):
+                return made
+            os.close(made)
+            raise Failure(f"{path} was replaced while the stand made it. What is under this "
+                          "name now stays")
+        os.close(made)
+        return None
 
     def file(self, name, data, uid, mode, group=None):
         self.note("files", name, digest(data))
@@ -709,9 +697,8 @@ class Stand:
         `made` is the descriptor that `create` kept. Another file under the name stays.
         """
         try:
-            if os.path.samestat(os.lstat(name, dir_fd=at), os.fstat(made)):
-                os.unlink(name, dir_fd=at)
-        except FileNotFoundError:
+            proof.unlink(name, at, made)
+        except proof.NotOurs:
             pass
         finally:
             os.close(made)
@@ -935,9 +922,10 @@ class Stand:
                 if (not stat.S_ISREG(os.fstat(descriptor).st_mode)
                         or digest(self.read(descriptor)) != self.journal["daemon"]):
                     raise Failure("changed by someone else, it stays")
-                if not self.same(name, place, descriptor):
-                    raise Failure("replaced while the stand looked at it, it stays")
-                os.unlink(name, dir_fd=place)
+                try:
+                    proof.unlink(name, place, descriptor)
+                except proof.NotOurs:
+                    raise Failure("replaced while the stand looked at it, it stays") from None
             finally:
                 os.close(descriptor)
         finally:
@@ -997,7 +985,8 @@ class Stand:
             if doubt:
                 return [f"{path} {doubt}, it stays"]
             if not stat.S_ISDIR(found.st_mode):
-                os.unlink(target, dir_fd=at)
+                # The very object that was judged above. Another one under the name stays.
+                proof.unlink(target, at, self.judged(path, at, found))
                 return []
             descriptor = os.open(target, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW, dir_fd=at)
             try:
@@ -1008,13 +997,16 @@ class Stand:
                 try:
                     kept = [reason for name in sorted(os.listdir(descriptor))
                             for reason in self.clear(path / name, uid, descriptor)]
-                    if not kept and not self.same(target, at, descriptor):
-                        kept = [f"{path} is not the directory that was emptied any more, it "
-                                "stays"]
                     if not kept:
-                        # The name still leads to the directory that was emptied here.
-                        os.rmdir(target, dir_fd=at)
-                        gone = True
+                        try:
+                            # Only while the name still leads to the directory that was
+                            # emptied here.
+                            gone = proof.rmdir(target, at, descriptor)
+                        except proof.NotOurs:
+                            gone = False
+                        if not gone:
+                            kept = [f"{path} is not the directory that was emptied any more, "
+                                    "it stays"]
                     return kept
                 finally:
                     if not gone:  # Whoever has a file in there must still reach it.
@@ -1023,6 +1015,8 @@ class Stand:
                 os.close(descriptor)
         except FileNotFoundError:
             return []
+        except proof.NotOurs:
+            return [f"{path} was replaced while the stand looked at it, it stays"]
         except Failure as error:
             return [str(error)]
         except OSError as error:
@@ -1044,7 +1038,11 @@ class Stand:
                 if self.host.identity(again, path) != known["identity"]:
                     raise Failure(f"{path} is not the directory that the stand made any more. "
                                   "It stays")
-            os.rmdir(name, dir_fd=root)
+                try:
+                    proof.rmdir(name, root, again)
+                except proof.NotOurs:
+                    raise Failure(f"{path} is not the directory that the stand made any more. "
+                                  "It stays") from None
 
     def empty_directory(self, name, path, known, uid, root):
         """Return whether the directory was there. It is empty then, or a Failure says why not."""
@@ -1094,7 +1092,12 @@ class Stand:
             agent, found = self.number(AGENT_USER), self.host.look(path, at)
             if agent is None or found.st_uid != agent or self.doubt(path, found):
                 raise Failure(f"{path} is not from the stand, it stays")
-            os.unlink(target, dir_fd=at)
+            try:
+                # The very object that was judged above.
+                proof.unlink(target, at, self.judged(path, at, found))
+            except proof.NotOurs:
+                raise Failure(f"{path} was replaced while the stand looked at it, it "
+                              "stays") from None
             return
         wanted = (self.journal["agent"] if name == "agent.plist"
                   else self.journal["files"].get(name))
@@ -1105,11 +1108,25 @@ class Stand:
             if (not stat.S_ISREG(os.fstat(descriptor).st_mode)
                     or digest(self.read(descriptor)) != wanted):
                 raise Failure(f"{path} was changed, it stays")
-            if not self.same(target, at, descriptor):
-                raise Failure(f"{path} was replaced while the stand looked at it, it stays")
-            os.unlink(target, dir_fd=at)
+            try:
+                proof.unlink(target, at, descriptor)
+            except proof.NotOurs:
+                raise Failure(f"{path} was replaced while the stand looked at it, it "
+                              "stays") from None
         finally:
             os.close(descriptor)
+
+    @staticmethod
+    def judged(path, at, found):
+        """The mark of the object that a look of the host has judged, for its deletion.
+
+        The numbers come from the system itself, and the name has to lead to the object of
+        that look still.
+        """
+        seen = proof.look(path.name, at)
+        if seen is None or seen.st_ino != found.st_ino:
+            raise Failure(f"{path} was replaced while the stand looked at it, it stays")
+        return proof.mark(seen)
 
     def confirm_gone(self, path):
         if not self.host.gone(path):
@@ -1157,15 +1174,20 @@ class Stand:
                 if journal is None or not self.same(self.journal_path.name, root, journal):
                     raise Failure(f"{self.journal_path} is not the journal of this stand any "
                                   "more. It stays")
-                os.unlink(self.journal_path.name, dir_fd=root)
+                proof.unlink(self.journal_path.name, root, journal)
+            except proof.NotOurs:
+                raise Failure(f"{self.journal_path} is not the journal of this stand any "
+                              "more. It stays") from None
             finally:
                 if journal is not None:
                     os.close(journal)
             # The name goes only while it still leads to the proven directory that is open.
-            if not self.same(self.root, None, root):
+            try:
+                if not proof.rmdir(str(self.root), None, root):
+                    raise proof.NotOurs(self.root)
+            except proof.NotOurs:
                 raise Failure(f"{self.root} is not the directory that the stand made any more. "
-                              "It stays")
-            self.root.rmdir()
+                              "It stays") from None
 
 
 def main():

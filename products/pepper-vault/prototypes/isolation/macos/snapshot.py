@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 
+import proof
 from macos import stand
 
 # Places where an installation would show, with the depth to list. A live system changes many
@@ -204,11 +205,30 @@ def compare(host, before, numbers):
     return 0
 
 
+def written(descriptor):
+    """The volume and the number of the snapshot that `take` wrote, as one word."""
+    return ":".join(str(number) for number in proof.mark(descriptor))
+
+
+def taken(file, made=None):
+    """The bytes of the snapshot. With `made`, only of the very file that `take` wrote.
+
+    They are read through one descriptor, whose volume and number are compared first. Another
+    file under the name is not read as a snapshot, and stays.
+    """
+    with open(os.open(file, os.O_RDONLY | stand.NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+        if made is not None and written(source.fileno()) != made:
+            raise stand.Failure(f"{file} is not the file that take wrote. It stays as it is")
+        return source.read()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("action", choices=("take", "compare", "find"))
     parser.add_argument("file", type=Path)
     parser.add_argument("numbers", type=int, nargs="*")
+    parser.add_argument("--made", metavar="VOLUME:NUMBER", help="what `take` printed. `compare` "
+                        "then reads only the very file that `take` wrote")
     options = parser.parse_args()
     if sys.platform != "darwin" or os.geteuid():
         parser.error("this needs macOS and root")
@@ -216,15 +236,20 @@ def main():
     try:
         if options.action == "take":
             state = json.dumps(take(host)).encode()
-            # It lists the accounts of the computer, so only root may read it.
-            stand.Stand.create(options.file, state, 0o600)
+            # It lists the accounts of the computer, so only root may read it. The file is
+            # new, and its volume and number are printed: whoever deletes or compares it
+            # later can tell it from another file under its name.
+            made = proof.create(str(options.file), state, 0o600, keep=True)
+            try:
+                print(written(made))
+            finally:
+                os.close(made)
             return 0
         if options.action == "find":
             found = traces(host, options.numbers, [VOLUME + "/Library"]).found
             print("\n".join(found))
             return 0 if found else LEFT
-        return compare(host, json.loads(options.file.read_text(encoding="utf-8")),
-                       options.numbers)
+        return compare(host, json.loads(taken(options.file, options.made)), options.numbers)
     except (stand.Failure, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f"Not searched: {options.action} stopped. {type(error).__name__}: {error}",
               file=sys.stderr)

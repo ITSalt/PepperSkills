@@ -10,9 +10,37 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import proof
 from windows import build, stand
 
 DOCUMENTS = Path(__file__).resolve().parents[1] / "docs"
+
+
+def moved_aside(directory, target):
+    """Move a directory that the build holds open. False where that cannot be.
+
+    Windows keeps the name of a directory that is held open. There the refusal is the result.
+    """
+    try:
+        directory.rename(target)
+    except PermissionError:
+        if os.name != "nt":
+            raise
+        return False
+    return True
+
+
+def after_first(action):
+    """Patch the removal of `proof`: `action` runs once, after the first object went."""
+    real, done = proof.remove, []
+
+    def remove(name, at, known, directory=False):
+        result = real(name, at, known, directory)
+        if not done:
+            done.append(name)
+            action()
+        return result
+    return patch.object(proof, "remove", remove), done
 
 
 def compiler(fails=False):
@@ -96,7 +124,7 @@ class BuildTests(Case):
 
     def test_a_build_changes_nothing_in_a_directory_that_took_its_name(self):
         """F-1. Every write and the removal after a failure need the directory of this call."""
-        aside = self.base / "aside"
+        aside, kept = self.base / "aside", []
         for fails in (False, True):
             with self.subTest(fails=fails):
                 def run(command, fails=fails, **options):
@@ -104,7 +132,11 @@ class BuildTests(Case):
                     (target / "release").mkdir()
                     for name in stand.PROGRAMS:
                         (target / "release" / f"pvb-{name}.exe").write_bytes(b"program")
-                    self.place.rename(aside)
+                    if not moved_aside(self.place, aside):
+                        kept.append(fails)
+                        if fails:
+                            raise subprocess.CalledProcessError(101, command)
+                        return
                     self.place.mkdir()
                     (self.place / "papers.txt").write_bytes(b"of a person")
                     (self.place / "target").mkdir()
@@ -122,7 +154,14 @@ class BuildTests(Case):
                                   if name.startswith(self.place.name)}
                 with patch.object(build.subprocess, "run", look), \
                         contextlib.redirect_stderr(text):
-                    self.assertEqual(build.main([str(self.place)]), 1)
+                    code = build.main([str(self.place)])
+                if kept:
+                    # Windows kept the name of the open directory: the build went on in it.
+                    self.assertEqual(code, int(fails))
+                    self.main("--remove", self.place)
+                    self.assertEqual(self.tree(), {})
+                    continue
+                self.assertEqual(code, 1)
                 self.assertIn("is not the directory that the build made any more", text.getvalue())
                 self.assertEqual({name: data for name, data in self.tree().items()
                                   if name.startswith(self.place.name)}, before)
@@ -132,21 +171,85 @@ class BuildTests(Case):
                 self.assertEqual(self.main("--remove", aside), (0, ""))
                 shutil.rmtree(self.place)
 
+    def replaced_note(self, fails=False):
+        """A compiler of the test that puts the file of a person under the name of the note."""
+        aside = self.base / "note-of-the-build.json"
+
+        def run(command, **options):
+            target = Path(command[command.index("--target-dir") + 1])
+            (target / "release").mkdir()
+            for name in stand.PROGRAMS:
+                (target / "release" / f"pvb-{name}.exe").write_bytes(b"program")
+            (self.place / build.NOTE).rename(aside)
+            (self.place / build.NOTE).write_bytes(b"of a person")
+            if fails:
+                raise subprocess.CalledProcessError(101, command)
+        return patch.object(build.subprocess, "run", run)
+
+    def test_a_file_that_took_the_name_of_the_note_during_the_compiler_stays(self):
+        """RB-105. The directory is the same, and the next note overwrote the file of a person."""
+        for fails in (False, True):
+            with self.subTest(fails=fails):
+                self.setUp()
+                text = io.StringIO()
+                with self.replaced_note(fails), contextlib.redirect_stderr(text):
+                    self.assertEqual(build.main([str(self.place)]), 1)
+                note = self.place / build.NOTE
+                self.assertEqual(note.read_bytes(), b"of a person")
+                if not fails:
+                    self.assertIn(f"In {self.place}: {build.NOTE} is not the file that the "
+                                  "stand wrote before. It stays as it is", text.getvalue())
+                self.assertIn(f"Not removed: {note} is not from the build, it stays",
+                              text.getvalue())
+                self.assertNotIn("is removed", text.getvalue())
+                # No program went into the directory, and no draft of a note stays.
+                self.assertEqual(os.listdir(self.place), [build.NOTE])
+                # The removal that the owner may type afterwards is no success either.
+                code, text = self.main("--remove", self.place)
+                self.assertEqual(code, 1)
+                self.assertIn("is not the directory that its note is about, or the note cannot "
+                              "be read", text)
+                self.assertEqual(note.read_bytes(), b"of a person")
+                self.doCleanups()
+
+    def test_a_draft_that_was_replaced_is_not_made_the_note(self):
+        """The draft is looked at right before it takes the name of the note."""
+        self.main(self.place)
+        real = proof.replace
+
+        def replace(draft, name, at, new, old):
+            path = self.place / build.DRAFT
+            path.unlink()
+            path.write_bytes(b"of a person")
+            return real(draft, name, at, new, old)
+        with proof.Directory.known(self.place, proof.mark(os.lstat(self.place))) as place, \
+                patch.object(proof, "replace", replace):
+            noted = build.read(place, build.NOTE)
+            place.files[build.NOTE] = noted[1]
+            with self.assertRaisesRegex(build.Replaced, "is not the draft that the stand wrote"):
+                build.note(place, noted[0])
+        self.assertEqual((self.place / build.DRAFT).read_bytes(), b"of a person")
+        self.assertEqual(build.read(proof.Directory.known(
+            self.place, proof.mark(os.lstat(self.place))), build.NOTE)[0], noted[0])
+
     def test_a_removal_stops_when_the_directory_is_replaced(self):
         """F-1. Each deletion needs the directory of the note, not only the first look."""
         self.main(self.place)
-        aside, real, done = self.base / "aside", Path.unlink, []
+        aside, kept = self.base / "aside", []
 
-        def unlink(path, *arguments, **options):
-            real(path, *arguments, **options)
-            if not done:
-                done.append(path)
-                self.place.rename(aside)
-                self.place.mkdir()
-                for other in aside.iterdir():  # The same names with the same content.
-                    (self.place / other.name).write_bytes(other.read_bytes())
-        with patch.object(Path, "unlink", unlink):
+        def replace():
+            if not moved_aside(self.place, aside):
+                kept.append(self.place)
+                return
+            self.place.mkdir()
+            for other in aside.iterdir():  # The same names with the same content.
+                (self.place / other.name).write_bytes(other.read_bytes())
+        patched, done = after_first(replace)
+        with patched:
             code, text = self.main("--remove", self.place)
+        if kept:  # Windows: the directory kept its name, and the build is removed.
+            self.assertEqual((code, text), (0, ""))
+            return
         self.assertEqual(code, 1)
         self.assertIn(f"{self.place} is not the directory of the build any more. Nothing more "
                       "is deleted", text)
@@ -158,15 +261,13 @@ class BuildTests(Case):
     def test_a_file_that_took_the_name_of_the_note_stays(self):
         """The note is read again right before it goes. Another file under its name stays."""
         self.main(self.place)
-        note, real, done = self.place / build.NOTE, Path.unlink, []
+        note = self.place / build.NOTE
 
-        def unlink(path, *arguments, **options):
-            real(path, *arguments, **options)
-            if not done:  # After the first program went.
-                done.append(path)
-                real(note)
-                note.write_bytes(b"of a person")
-        with patch.object(Path, "unlink", unlink):
+        def replace():  # After the first program went.
+            note.unlink()
+            note.write_bytes(b"of a person")
+        patched, _ = after_first(replace)
+        with patched:
             code, text = self.main("--remove", self.place)
         self.assertEqual(code, 1)
         self.assertIn(f"{note} is not the note of the build any more, it stays", text)
@@ -262,17 +363,17 @@ class BuildTests(Case):
                 if count[0] == step:
                     raise KeyboardInterrupt
 
-            def write(name, real=open, count=count, step=step):
-                def opened(path, mode="r", *more, **options):
-                    if "x" in mode and Path(path).name.endswith(".exe"):
+            def write(real=proof.create, count=count, step=step):
+                def created(name, *more, **options):
+                    if Path(name).name.endswith(".exe"):
                         count[0] += 1
                         if count[0] == step:
                             raise KeyboardInterrupt
-                    return real(path, mode, *more, **options)
-                return opened
+                    return real(name, *more, **options)
+                return created
             try:
                 with compiler(), patch.object(build.os, "fsync", tick), \
-                        patch.object(build, "open", write("x"), create=True):
+                        patch.object(proof, "create", write()):
                     build.build(self.place)
             except KeyboardInterrupt:
                 steps += 1
@@ -363,7 +464,7 @@ class DocumentTests(Case):
         self.assertEqual(found, 1)
 
     def test_no_document_deletes_a_tree_by_name(self):
-        """The one exception is a directory that `mktemp -d` made in the same block."""
+        """Not even one that the same block made: that goes by its proof, see `proof`."""
         deletes = re.compile(r"Remove-Item\b.*-Recurse|\brm\s+-\w*r|\brmdir\s+/s|\bdel\s+/s|rd\s+/s",
                              re.IGNORECASE)
         found = []
@@ -373,8 +474,7 @@ class DocumentTests(Case):
                 for line in block.splitlines():
                     if deletes.search(line):
                         found.append((name, line.strip(), block.splitlines()[0]))
-        self.assertEqual(found, [("macos-owner-run.md", 'rm -rf "$work"',
-                                  "if work=$(mktemp -d); then")])
+        self.assertEqual(found, [])
 
 
 if __name__ == "__main__":

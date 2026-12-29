@@ -778,7 +778,7 @@ class ToolBuildTests(unittest.TestCase):
                 (place / "target" / "debug").mkdir(parents=True)
                 for name in ("access-target", "access-taskport"):
                     (place / "target" / "debug" / name).write_bytes(b"inert")
-                scripts = {"cargo": "", "codesign": f"printf work > signed/{foreign}\n"
+                scripts = {"cargo": "", "codesign": f"printf work > '{place}/signed/{foreign}'\n"
                            if foreign else ""}
                 for name, text in scripts.items():
                     (place / "bin" / name).write_text("#!/bin/sh\n" + text)

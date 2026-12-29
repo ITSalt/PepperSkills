@@ -15,8 +15,27 @@ fi
 here=$(cd "$(dirname "$0")" && pwd)
 native=$here/native
 rights=$here/../access/entitlements
-mkdir "$destination" "$destination/open" "$destination/closed" "$destination/common"
+[[ $destination == /* ]] || destination=$PWD/$destination
+# The name must be free: mkdir fails otherwise, and nothing of somebody else is changed. The
+# compiler, cp and codesign write and replace by name. They get names inside the directory
+# that this script has entered, so another directory that takes its name gets nothing. A new
+# directory is empty: one that holds something took the name in the instant after mkdir.
+mkdir "$destination"
 cd "$destination"
+if [[ -n $(ls -A) ]]; then
+    echo "$destination is not the directory that this build made. It stays as it is, and" \
+        "nothing was built there" >&2
+    exit 1
+fi
+mkdir open closed common
+same() {  # The name still leads to the directory that was made and entered above.
+    if ! [[ $destination -ef . ]]; then
+        echo "$destination is not the directory that this build made any more. It stays as" \
+            "it is, and nothing was built there" >&2
+        exit 1
+    fi
+}
+same
 
 compile() {  # OUTPUT SOURCE ARGUMENTS...
     local output=$1 source=$2
@@ -58,3 +77,6 @@ sign common/probe probe --options runtime --entitlements "$rights/debugger.plist
 cp common/core common/core-sandboxed
 sign common/core core
 sign common/core-sandboxed core --entitlements "$native/entitlements/sandbox.plist"
+# The compiler took its time. The programs are in the directory that was made here. Whoever
+# uses them next goes by its name, so say now if that name leads elsewhere.
+same

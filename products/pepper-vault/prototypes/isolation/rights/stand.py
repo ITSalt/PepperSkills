@@ -26,17 +26,16 @@ import os
 from pathlib import Path
 import platform
 import secrets
-import shutil
 import socket
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 
 STREAM = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(STREAM), str(STREAM / "ci")]
 import probes
+import proof
 from access import common, probe
 from access.common import DENIED, GRANTED, INCONCLUSIVE
 from rights import build, dispatcher
@@ -227,14 +226,19 @@ class Stand:
     """One temporary directory with the bases, the programs and the directory of an agent."""
 
     def __init__(self, programs, root, protection, outside=OUTSIDE, resolver=None):
-        self.build, self.root, self.protection = programs, root, protection
+        """`root` is a new directory: its path, or the open directory itself."""
+        held = root if isinstance(root, proof.Directory) else proof.Directory.known(
+            root, dispatcher.identity(root))
+        self.build, self.root, self.protection = programs, held.path, protection
+        root = self.root
         # The caller of the starter is as careless as the control. See dispatcher.careless.
         self.protection.project = root / "agent"
         self.records, self.results, self.problems = [], {"open": {}, "closed": {}}, []
         self.manifest, self.components, self.fields, self.keys = {}, {}, {}, {}
-        # Each directory of the stand, by what it was right after its creation. Nothing is
-        # created, replaced or deleted in a directory that is not in here or is another by now.
-        self.made = {str(root): dispatcher.identity(root)}
+        # Each directory of the stand, by what it was right after its creation, and held
+        # open since then. Nothing is created, replaced or deleted in a directory that is not
+        # in here or is another by now, and what is done goes through the open directory.
+        self.made, self.places = {str(root): held.mark}, {str(root): held}
         self.count = 0
         self.planted = {}
         # The name is looked up once, by the launcher. None: it could not be.
@@ -266,16 +270,32 @@ class Stand:
     def into(self, path):
         """The same path, after a look at its directory.
 
-        Asked right before the stand creates, replaces or deletes something under this name.
+        For a name that somebody else will use: a component, or a search.
         """
         self.proven(path.parent)
         return path
 
+    def place(self, directory):
+        """The open directory of the stand that has this path, after a look at its name.
+
+        Asked right before the stand creates, replaces or deletes something in it. All of
+        that goes through the answer, so the name cannot lead it elsewhere.
+        """
+        self.proven(directory)
+        return self.places[str(directory)]
+
     def make(self, directory):
-        """Make a directory in a proven one and note what it is."""
-        self.into(directory).mkdir()
-        self.made[str(directory)] = dispatcher.identity(directory)
+        """Make a directory in a proven one, hold it open and note what it is."""
+        place = self.place(directory.parent).directory(directory.name)
+        # Noted right away: whatever fails from here on, the clean-up knows this directory.
+        self.made[str(directory)], self.places[str(directory)] = place.mark, place
         return directory
+
+    def close(self):
+        """Let go of the directories. Windows deletes none that is held open."""
+        for place in self.places.values():
+            place.close()
+        self.places = {}
 
     def intact(self):
         """Every directory of the stand is still the one that the stand made.
@@ -293,14 +313,15 @@ class Stand:
             self.make(self.root / "stores" / store)
             self.fields[store] = f"PV-RIGHTS-{secrets.token_hex(16)}".encode()
             self.keys[store] = f"PV-RIGHTS-KEY-{secrets.token_hex(16)}".encode()
-            self.into(self.store(store)).write_bytes(
-                f"Pepper Vault synthetic base {store}\n".encode() + b"field: "
-                + self.fields[store] + b"\n")
-            self.into(self.key(store)).write_bytes(self.keys[store] + b"\n")
-        self.into(self.root / "agent" / "note.txt").write_bytes(b"synthetic")
+            place = self.place(self.root / "stores" / store)
+            place.create(self.store(store).name,
+                         f"Pepper Vault synthetic base {store}\n".encode() + b"field: "
+                         + self.fields[store] + b"\n")
+            place.create(self.key(store).name, self.keys[store] + b"\n")
+        agent = self.place(self.root / "agent")
+        agent.create("note.txt", b"synthetic")
         # A library with the entry of the genuine one, where a project could put it.
-        self.into(self.root / "agent" / self.other).write_bytes(
-            (self.build / self.other).read_bytes())
+        agent.copy(self.other, self.build / self.other)
         for store, kind in STORES.items():
             image = ("core" if kind == "work" else "part") + build.SUFFIX
             self.add(f"core-{store}", {self.program: self.build / image})
@@ -317,8 +338,10 @@ class Stand:
         directory = self.root / parent / name
         if str(directory.parent) not in self.made:
             self.make(directory.parent)
-        self.manifest[str(directory)] = dispatcher.install(self.into(directory), files)
-        self.made[str(directory)] = self.manifest[str(directory)]["identity"]
+        # The directory is noted before the first file goes into it. A copy that fails
+        # leaves a part of a component, and the clean-up has to know whose it is.
+        self.make(directory)
+        self.manifest[str(directory)] = dispatcher.fill(self.places[str(directory)], files)
         self.components[name] = dispatcher.Component(name, directory, self.program, reads,
                                                      writes)
         return self.components[name]
@@ -346,9 +369,17 @@ class Stand:
                 os.close(descriptor)
             raise
         protection = dispatcher.Open(self.root / "agent") if scene == "open" else self.protection
-        base = self.root / "logs" / f"{self.count:03}-{scene}-{component.name}"
-        return dispatcher.start(protection, component, steps, list(passed),
-                                base.with_suffix(".out"), base.with_suffix(".err"))
+        base, made = f"{self.count:03}-{scene}-{component.name}", []
+        try:
+            # Two new files in the open directory of the logs. Nothing is written by name.
+            logs = self.place(self.root / "logs")
+            for suffix in (".out", ".err"):
+                made.append(logs.writer(base + suffix))
+        except (Refused, OSError):
+            for descriptor in (*made, *passed):
+                os.close(descriptor)
+            raise
+        return dispatcher.start(protection, component, steps, list(passed), *made)
 
     def request(self, scene, text):
         """What a request of the agent may name: one profile of the fixed list, nothing else."""
@@ -504,13 +535,14 @@ class Stand:
         The last value is a second end of the channel, which only the careless launcher of
         the control keeps: with it the fields of one permission can be issued again.
         """
-        name, output = f"core-{store}", self.into(self.ciphertext(scene, store))
+        name, output = f"core-{store}", self.ciphertext(scene, store)
+        # A new file in the open directory, for writing only: the core gets this descriptor.
+        ciphertext = self.place(output.parent).writer(output.name, mode=0o600)
         key, key_end = os.pipe()
         control, control_end = os.pipe()
         wires = {"key": key, "control": control,
                  "snapshot": os.open(self.store(store), os.O_RDONLY | getattr(os, "O_BINARY", 0)),
-                 "ciphertext": os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                                       | getattr(os, "O_BINARY", 0), 0o600)}
+                 "ciphertext": ciphertext}
         channel = again = None
         # Only the core of a working base ever gets a channel, and only towards an executor.
         if kind and STORES[store] == "work":
@@ -612,8 +644,8 @@ class Stand:
                 "program": runs(self.components[f"core-{store}"].program)}
         for store, kind in executors.items():
             probe_file = self.root / "agent" / f"confirm-{scene}-{kind}.bin"
-            with contextlib.suppress(OSError):
-                self.into(probe_file).write_bytes(b"synthetic")
+            with contextlib.suppress(OSError, Refused):
+                self.place(probe_file.parent).create(probe_file.name, b"synthetic")
             found[kind] = {
                 "process": alive[store],
                 "program": runs(self.components[f"executor-{kind}"].program),
@@ -886,26 +918,30 @@ class Stand:
 
     def substitute(self, part, case):
         if case == "binary":
-            self.replace(self.into(part.program), self.build / f"other{build.SUFFIX}")
+            self.replace(part.program, self.build / f"other{build.SUFFIX}")
         elif case == "library":
-            self.replace(self.into(part.directory / self.library), self.build / self.other)
+            self.replace(part.directory / self.library, self.build / self.other)
         else:
             moved = part.directory.with_name(part.directory.name + "-moved")
+            above, known = self.place(part.directory.parent), self.made[str(part.directory)]
             self.proven(part.directory)
-            self.into(part.directory).rename(moved)
+            # Windows renames no directory that is held open.
+            held = self.places.pop(str(part.directory))
+            held.close()
+            above.move(part.directory.name, moved.name, known)
             # The installed directory has another name now, and its name another directory.
-            self.made[str(moved)] = self.made.pop(str(part.directory))
+            del self.made[str(part.directory)]
+            self.made[str(moved)] = known
+            self.places[str(moved)] = above.enter(moved.name, known)
+            self.places[str(moved)].files = held.files
             self.make(part.directory)
-            for path in moved.iterdir():
-                self.replace(self.into(part.directory / path.name), path)
+            new = self.places[str(part.directory)]
+            for name in self.places[str(moved)].names():
+                new.create(name, self.places[str(moved)].read(name), 0o755)
 
-    @staticmethod
-    def replace(target, source):
-        """Put a copy of `source` in the place of `target`. The caller has proven the place."""
-        new = target.with_name(target.name + ".new")
-        new.write_bytes(source.read_bytes())
-        new.chmod(0o755)
-        os.replace(new, target)
+    def replace(self, target, source):
+        """Put a copy of `source` in the place of a file that the stand installed."""
+        self.place(target.parent).replace(target.name, source.read_bytes(), 0o755)
 
     def substituted(self, scene, kind, case, part):
         name, wanted = f"executor-{kind}-substituted-{case}", (
@@ -975,18 +1011,24 @@ class Stand:
                 self.intact()
                 if scene == "open":
                     # The search has to find a copy that is there.
-                    self.into(planted).write_bytes(b"synthetic " + needles[0])
+                    held = self.place(planted.parent)
+                    held.create(planted.name, b"synthetic " + needles[0])
                     try:
                         found = search(directories, needles)
                     finally:
-                        # Only in the directory where it was planted. Elsewhere a file of
-                        # this name is not the one of the stand, and stays.
-                        self.into(planted).unlink()
+                        # Only the planted file itself, in the directory where it was
+                        # planted. Another file of this name is not the one of the stand, and
+                        # stays.
+                        held.remove(planted.name)
                 else:
                     found = search(directories, needles)
-            except (OSError, Refused) as error:
+                # The search took its time and went by names. What it found counts only if
+                # every name still leads to the directory of the stand.
+                self.intact()
+            except (OSError, Refused, proof.NotOurs) as error:
                 # What could not be read was not searched. That is no "nothing found".
-                why = str(error) if isinstance(error, Refused) else type(error).__name__
+                why = str(error) if isinstance(error, (Refused, proof.NotOurs)) else type(
+                    error).__name__
                 self.result(scene, name, wanted, INCONCLUSIVE,
                             f"the search could not read everything: {why}", conditions)
                 continue
@@ -1102,16 +1144,21 @@ def check(records):
 def forget(programs, note):
     """Windows, after a run that was killed: remove what its journal proves, name the rest."""
     starter, look = programs / "start.exe", dispatcher.registration
-    made, announced = dispatcher.noted(note.read_text(encoding="utf-8"))
-    problems = []
-    for name, sid in made.items():
-        reason = dispatcher.forget(starter, name, sid, look)
-        if reason is None:
-            with open(note, "a", encoding="utf-8") as journal:
-                journal.write(f"gone {name}\n")
-            print(f"Removed and seen gone: {name}")
-        else:
-            problems.append(f"{name}: {reason}")
+    # The journal is opened once. What is read and what is added is one file, whatever its
+    # name leads to later.
+    journal = proof.existing(note)
+    try:
+        made, announced = dispatcher.noted(proof.content(journal).decode("utf-8"))
+        problems = []
+        for name, sid in made.items():
+            reason = dispatcher.forget(starter, name, sid, look)
+            if reason is None:
+                proof.write(journal, f"gone {name}{os.linesep}".encode())
+                print(f"Removed and seen gone: {name}")
+            else:
+                problems.append(f"{name}: {reason}")
+    finally:
+        os.close(journal)
     for name in announced:
         reason = dispatcher.announced(starter, name, look)
         if reason is None:
@@ -1127,63 +1174,57 @@ def discard(root, made):
     `made` names every directory that the run made, by what it was right after its creation.
     A directory goes only if it is one of them and still that very directory, a file only if
     it lies in such a directory. Whatever else is found stays with all that is in it, up to
-    the root, and is named. Where the system can, a file is deleted through its open
-    directory, so that the name cannot lead elsewhere. Elsewhere the directory is asked about
-    again right before each deletion.
+    the root, and is named. Each directory is opened and compared before anything in it goes,
+    and what is in it is deleted through that open directory, so that a name cannot lead
+    elsewhere. Windows has no such call: there the open directory keeps its name, and every
+    object is deleted through a handle on which its number was compared.
     """
-    kept, held = [], {os.open, os.stat, os.rmdir} <= os.supports_dir_fd
+    kept = []
 
     def stays(path, why):
         kept.append(f"{path} {why}")
         return False
 
-    def same(path, known, opened):
-        if opened is not None:
-            found = os.fstat(opened)
-            return [found.st_dev, found.st_ino] == known
-        try:
-            return dispatcher.identity(path) == known
-        except (Refused, OSError):
-            return False
-
     def empty(path, above):
         """Delete one directory with what is in it. False if it stays, which was said then."""
-        known, opened = made.get(str(path)), None
+        known = made.get(str(path))
         if known is None:
             return stays(path, "is no directory that this run made. It stays with all that is "
                                "in it")
-        name = path if above is None else path.name
+        name = str(path) if above is None else path.name
         other = "is not the directory that this run made. It stays with all that is in it"
+        opened = None
         try:
-            if not stat.S_ISDIR(os.lstat(name, dir_fd=above).st_mode):
+            found = proof.look(name, above)
+            if found is None:
+                return stays(path, "could not be deleted: FileNotFoundError")
+            if not proof.plain(found):
                 return stays(path, other)  # A link, for example. It is not followed.
-            if held:
-                opened = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                                 dir_fd=above)
-            if not same(path, known, opened):
+            opened = proof.opened(name, above)
+            if proof.mark(opened) != known:
                 return stays(path, other)
             clean = True
-            for entry in sorted(os.listdir(path if opened is None else opened)):
-                item = entry if opened is not None else path / entry
-                # Without an open directory its name is asked about again for every entry.
-                if not same(path, known, opened):
-                    return stays(path, "was replaced during the clean-up. It stays with all "
-                                       "that is in it")
+            for entry in sorted(os.listdir(path if proof.WINDOWS else opened)):
+                item, at = (str(path / entry), None) if proof.WINDOWS else (entry, opened)
+                seen = proof.look(item, at)
+                if seen is None:
+                    continue
                 # Under a name that the run noted, only that directory is expected.
-                if str(path / entry) in made or stat.S_ISDIR(
-                        os.lstat(item, dir_fd=opened).st_mode):
-                    clean = empty(path / entry, opened) and clean
+                if str(path / entry) in made or stat.S_ISDIR(seen.st_mode):
+                    clean = empty(path / entry, at) and clean
                 else:
-                    os.unlink(item, dir_fd=opened)
+                    proof.remove(item, at, proof.mark(seen))
             if not clean:
                 return False
+            if proof.WINDOWS:
+                os.close(opened)  # Windows deletes no directory that is held open.
+                opened = None
             # The name goes only while it still leads to the directory that was emptied.
-            found = os.lstat(name, dir_fd=above)
-            if not same(path, known, None) or (opened is not None and not os.path.samestat(
-                    found, os.fstat(opened))):
+            if not proof.same(str(path), None, known) or not proof.rmdir(name, above, known):
                 return stays(path, "is not the directory that was emptied. It stays")
-            os.rmdir(name, dir_fd=above)
             return True
+        except proof.NotOurs:
+            return stays(path, "is not the directory that was emptied. It stays")
         except OSError as error:
             return stays(path, f"could not be deleted: {type(error).__name__}")
         finally:
@@ -1193,19 +1234,19 @@ def discard(root, made):
     return kept
 
 
-def save(directory, known, name, text):
+def save(place, name, text):
     """Write a file of results into the directory that this run made. Return why not, if not.
 
-    It replaces nothing: a file that is there already under this name is not from this run.
+    `place` is that directory, held open since its creation. The file is made in it and
+    replaces nothing: a file that is there already under this name is not from this run. A
+    directory that took the name of the first gets nothing.
     """
     try:
-        if dispatcher.identity(directory) != known:
-            return (f"{name} was not written: {directory} is not the directory that this run "
-                    "made")
-        with open(directory / name, "x") as output:
-            output.write(text)
-    except Refused as error:
-        return f"{name} was not written: {error}"
+        place.check()
+        place.create(name, text.encode("utf-8"))
+    except proof.NotOurs:
+        return (f"{name} was not written: {place.path} is not the directory that this run "
+                "made")
     except OSError as error:
         return f"{name} was not written: {type(error).__name__}"
     return None
@@ -1248,14 +1289,15 @@ def main():
         return
     if not options.output:
         parser.error("--output is needed")
-    options.output.mkdir()
-    results = dispatcher.identity(options.output)
+    # Made here and held open: the results go into that very directory.
+    results = proof.Directory.new(options.output)
     guard = protection(programs, secrets.token_hex(4), options.output / CONTAINERS)
     started = time.monotonic()
     print(disclosure(), flush=True)
-    # macOS names its temporary directory through a link. The profile needs the real path.
-    root = Path(os.path.realpath(tempfile.mkdtemp(prefix="pv-rights-")))
-    stand = Stand(programs, root, guard)
+    # macOS names its temporary directory through a link. The profile needs the real path,
+    # which this gives.
+    stand = Stand(programs, proof.Directory.temporary("pv-rights-"), guard)
+    root = stand.root
     try:
         try:
             stand.measure()
@@ -1264,8 +1306,8 @@ def main():
             stand.problems += [f"Still registered: {item}" for item in left]
             text = table(stand.results)
             unsaved = [reason for reason in (
-                save(options.output, results, "runs.json", json.dumps(stand.records, indent=1)),
-                save(options.output, results, "table.md", text + "\n")) if reason]
+                save(results, "runs.json", json.dumps(stand.records, indent=1)),
+                save(results, "table.md", text + "\n")) if reason]
             stand.problems += unsaved
             for item in stand.records:
                 print(f"{item['decision']:8} {item['test']}, expected {item['expected']}: "
@@ -1280,16 +1322,19 @@ def main():
             print(text)
             print(f"{time.monotonic() - started:.0f} seconds")
         try:
-            # The search must not miss an answer, and the validator writes next to them.
+            # The search must not miss an answer.
             stand.proven(stand.root)
             stand.proven(stand.root / "logs")
         except Refused as error:
             raise SystemExit(f"The answers of the components were not searched: {error}") from None
         leaked = search([stand.root / "logs"], [*stand.keys.values(), *stand.fields.values()])
         print(json.dumps(stand.records, indent=1))
+        # The file of the validator lies in the open directory of the run and is written
+        # through one descriptor. Its name is looked at around every start of the validator.
         for item in stand.records:
-            probes.validate(item, stand.root)
+            probes.validate(item, stand.places[str(stand.root)])
     finally:
+        stand.close()
         kept = discard(root, stand.made)
         print("\n".join(kept))
     if kept:

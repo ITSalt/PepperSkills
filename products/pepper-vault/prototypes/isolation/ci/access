@@ -5,8 +5,8 @@ python=${PYTHON:-python3}
 export PYTHONUTF8=1
 arguments=()
 if [[ $(uname) == Darwin ]]; then
-    tools=$(mktemp -d)
-    trap 'rm -rf "$tools"' EXIT
+    tools=$("$python" -B -m proof new)
+    trap '"$python" -B -m proof discard "$tools" || exit 1' EXIT
     bash ci/macos-tools "$tools/signed"
     export ACCESS_TOOLS=$tools/signed
     arguments+=(--tools "$ACCESS_TOOLS")

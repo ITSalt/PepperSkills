@@ -17,6 +17,7 @@ from access.common import DENIED, GRANTED, INCONCLUSIVE, SYSTEM
 STREAM = Path(__file__).resolve().parent
 sys.path.insert(0, str(STREAM / "ci"))
 import probes
+import proof
 
 TOOLS = os.environ.get("ACCESS_TOOLS")
 
@@ -486,6 +487,9 @@ class ResultSearchTests(unittest.TestCase):
         (self.root / "results" / "runs.json").write_text("[]")
         (self.root / "out").write_text("PASS\n")
         self.captures = {"workspace": self.root / "results", "logs": self.root / "out"}
+        # The driver holds the directory of a scene open, and so does the test.
+        self.held = proof.Directory.known(self.root, proof.mark(proof.look(str(self.root))))
+        self.addCleanup(self.held.close)
         self.known = {field: common.new_marker() for field in stand_module.FIELDS}
 
     def test_every_field_and_encoding_is_found(self):
@@ -508,13 +512,13 @@ class ResultSearchTests(unittest.TestCase):
             probes.scan_results(self.captures, self.known)
 
     def test_live_control_notices_a_partial_search(self):
-        probes.prove_scan(self.captures, self.known, self.root)
+        probes.prove_scan(self.captures, self.known, self.held)
         original = probes.scan_results
 
         def partial(captures, known):
             original(captures, {**known, "registry": common.new_marker()})
         with patch.object(probes, "scan_results", partial), self.assertRaises(SystemExit):
-            probes.prove_scan(self.captures, self.known, self.root)
+            probes.prove_scan(self.captures, self.known, self.held)
 
 
 class PublicationTests(unittest.TestCase):
@@ -533,7 +537,9 @@ class PublicationTests(unittest.TestCase):
                 "markers = pathlib.Path(sys.argv[sys.argv.index('--markers') + 1])\n"
                 "errors = pathlib.Path(sys.argv[sys.argv.index('--errors') + 1])\n"
                 f"known = {self.known!r}\n" + script)
-            with self.assertRaises(SystemExit) as raised, probes.running(root, False, None):
+            with proof.Directory.known(root, proof.mark(proof.look(str(root)))) as held, \
+                    self.assertRaises(SystemExit) as raised, \
+                    probes.running(held, False, None):
                 self.fail("The stand must not count as ready")
         return str(raised.exception)
 

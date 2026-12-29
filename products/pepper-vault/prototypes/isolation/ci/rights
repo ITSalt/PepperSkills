@@ -11,8 +11,9 @@ version=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
 if [[ $(rustc +stable --version 2>/dev/null || true) == "rustc $version "* ]]; then
     export RUSTUP_TOOLCHAIN=stable  # As in check.sh.
 fi
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# Deleted at the end only while its name still leads to this very directory, see proof.py.
+work=$("$python" -B -m proof new)
+trap '"$python" -B -m proof discard "$work" || exit 1' EXIT
 "$python" -B -m rights.build "$work/build"
 # The core of a base of the owner is another program: it must not contain the code that
 # issues fields. The same search has to find that code in the core of a working base.

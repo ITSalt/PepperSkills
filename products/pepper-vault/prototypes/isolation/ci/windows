@@ -12,12 +12,12 @@ if [[ $(rustc +stable --version 2>/dev/null || true) == "rustc $version "* ]]; t
 fi
 cargo clippy --locked -p pvb-windows --all-targets --features robot -- -D warnings
 # The rights of the components. It registers an app container for each of them and removes
-# the registrations at the end. Nothing else is outside its temporary directory. It opens
-# connections to a public address and sends nothing over them.
+# the registrations at the end. Nothing else is outside its temporary directory. It uses the
+# network: see "Run it" in docs/component-rights.md.
 bash ci/rights
 # The measurement uses the window that decides by itself. The normal one must build as well and
 # must not contain the action. The same search has to find it in the test window.
-builds=$(mktemp -d)
+builds=$("$python" -B -m proof new)
 "$python" -B -m windows.build "$builds/normal"
 "$python" -B -m windows.build "$builds/robot" --robot
 PVB_PROGRAMS=$builds/robot "$python" -B -m unittest windows.test_stand windows.test_system \
@@ -37,5 +37,5 @@ for name in normal robot; do
         exit 1
     fi
 done
-rm -rf "$builds"
+"$python" -B -m proof discard "$builds"
 bash ci/access

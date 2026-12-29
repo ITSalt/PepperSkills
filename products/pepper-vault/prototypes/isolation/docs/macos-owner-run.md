@@ -129,23 +129,29 @@ The build contains a program with the debugger entitlement, and the snapshot lis
 of the computer. Both go into a new private directory, which the last command deletes.
 
 ```bash
-if work=$(mktemp -d); then
+if work=$(python3 -B -m proof new); then
     if bash macos/build "$work/build"; then
-        sudo python3 -B -m macos.snapshot take "$work/before.json"
+        made=$(sudo python3 -B -m macos.snapshot take "$work/before.json")
         sudo python3 -B -m macos.stand install --build "$work/build"
         service=$(id -u pvboundary_service)
         agent=$(id -u pvboundary_agent)
         sudo python3 -B -m macos.stand exec --directory / -- /usr/bin/id
         sudo python3 -B -m macos.stand remove
-        sudo python3 -B -m macos.snapshot compare "$work/before.json" "$service" "$agent"
+        sudo python3 -B -m macos.snapshot compare --made "$made" "$work/before.json" "$service" "$agent"
     fi
-    rm -rf "$work"
+    python3 -B -m proof discard "$work"
 fi
 ```
 
-If the build fails, nothing is installed and nothing is asked of `sudo`. `rm -rf` deletes only the
-directory that the first line of this very block made: if that line fails, nothing below it runs,
-whatever `work` was before.
+If the build fails, nothing is installed and nothing is asked of `sudo`. If the first line fails,
+nothing below it runs, whatever `work` was before.
+
+The first line makes the directory and prints its path. The last name of that path ends with the
+volume and the number of the directory. The last line deletes the directory with all that is in
+it, but only while the path still leads to that very directory. If another directory has its
+name by then, the line deletes nothing, says so and ends with an error: look at both before you
+delete anything by hand. `take` prints the volume and the number of the snapshot that it wrote,
+and `compare --made` reads only that very file.
 
 `exec` runs a command as the agent while the protected stand is installed. `compare` ends with
 0 if nothing is left, with 1 if something is, and with 3 if the search was incomplete.

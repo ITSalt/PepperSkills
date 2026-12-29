@@ -21,6 +21,7 @@ from unittest import mock
 STREAM = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(STREAM), str(STREAM / "ci")]
 import probes
+import proof
 from access.common import DENIED, GRANTED, INCONCLUSIVE
 from rights import build, dispatcher, stand
 
@@ -46,6 +47,21 @@ def setUpModule():
 def tearDownModule():
     if BUILT:
         BUILT.cleanup()
+
+
+def moved_aside(directory, target):
+    """Move a directory that the code under test holds open. False where that cannot be.
+
+    Windows keeps the name of a directory that is held open, which is its way to bind what is
+    written to the directory that was made. There the refusal itself is what is checked.
+    """
+    try:
+        directory.rename(target)
+    except PermissionError:
+        if POSIX:
+            raise
+        return False
+    return True
 
 
 def listed(records):
@@ -160,13 +176,20 @@ class Images(unittest.TestCase):
     def test_what_was_installed_is_accepted(self):
         dispatcher.verify(self.directory, self.known)
 
+    @staticmethod
+    def swap(target, source):
+        """What somebody else does: another file under the name of an installed one."""
+        new = target.with_name(target.name + ".new")
+        new.write_bytes(source.read_bytes())
+        os.replace(new, target)
+
     def test_a_replaced_program(self):
-        stand.Stand.replace(self.directory / "program", PROGRAMS / f"other{build.SUFFIX}")
+        self.swap(self.directory / "program", PROGRAMS / f"other{build.SUFFIX}")
         self.refused("program in executor is not the file that was installed")
 
     def test_a_replaced_library(self):
-        stand.Stand.replace(self.directory / "library",
-                            PROGRAMS / build.LIBRARY.format("pv_rights_other"))
+        self.swap(self.directory / "library",
+                  PROGRAMS / build.LIBRARY.format("pv_rights_other"))
         self.refused("library in executor is not the file that was installed")
 
     def test_a_copy_of_the_directory_in_its_place(self):
@@ -195,7 +218,7 @@ class Images(unittest.TestCase):
             return type(caught.exception), caught.exception.about
         with mock.patch.object(dispatcher, "digest", side_effect=PermissionError):
             self.assertEqual(about(), (dispatcher.Unchecked, None))
-        stand.Stand.replace(self.directory / "library", PROGRAMS / f"other{build.SUFFIX}")
+        self.swap(self.directory / "library", PROGRAMS / f"other{build.SUFFIX}")
         self.assertEqual(about(), (dispatcher.Refused, "library"))
         (self.directory / "more").write_bytes(b"synthetic")
         self.assertEqual(about(), (dispatcher.Refused, "files"))
@@ -665,8 +688,10 @@ class Decisions(unittest.TestCase):
         """Each write, replacement and deletion of the launcher itself, after a takeover."""
         changes = {
             "out": lambda: self.stand.core("open", "personal", None, None),
-            "agent": lambda: self.stand.into(self.stand.written_by("open", "check")),
-            "stores/personal": lambda: self.stand.into(self.stand.store("personal")),
+            "agent": lambda: self.stand.place(self.stand.root / "agent").create(
+                "more.bin", b"synthetic"),
+            "stores/personal": lambda: self.stand.place(self.stand.store("personal").parent),
+            "logs": lambda: self.stand.launch("open", self.stand.components["controller"], []),
             "programs": lambda: self.stand.add("another", self.stand.executor_files()),
             "substituted": lambda: self.stand.add("another", self.stand.executor_files(),
                                                   parent="substituted/check-binary"),
@@ -918,7 +943,8 @@ class Datagrams(unittest.TestCase):
             source, sink = os.pipe()
             with TemporaryDirectory(prefix="pv-rights-") as temporary:
                 process = subprocess.Popen([sys.executable, "-c", "pass"])
-                running = dispatcher.Running(process, source, Path(temporary) / "log")
+                log = os.open(Path(temporary) / "log", os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                running = dispatcher.Running(process, source, log)
                 os.write(sink, b"datagram-receive-box\tgranted\t%d\n" % port.getsockname()[1])
                 self.assertEqual(port.recvfrom(64)[0], b"synthetic")
                 os.close(sink)
@@ -1090,7 +1116,8 @@ class Registrations(unittest.TestCase):
         self.guard.register(NAMES[0])
         place = self.note.parent
         moved = place.with_name(place.name + "-moved")
-        place.rename(moved)
+        if not moved_aside(place, moved):
+            return
         self.addCleanup(shutil.rmtree, moved, True)
         place.mkdir()
         self.windows.calls.clear()
@@ -1157,18 +1184,11 @@ class Directory(unittest.TestCase):
         self.aside = Path(os.path.realpath(self.temporary.name)) / "aside"
         self.aside.mkdir()
 
-    def modes(self):
-        """With the open directories of a POSIX system, and by names as on Windows."""
-        if POSIX:
-            yield "descriptors", contextlib.nullcontext()
-        yield "names", mock.patch.object(os, "supports_dir_fd", set())
-
     def each(self):
-        for mode, patch in self.modes():
-            with self.subTest(mode=mode), patch:
-                self.setUp()
-                yield
-                self.doCleanups()
+        """A new directory of a run, for a test that takes several."""
+        self.setUp()
+        yield
+        self.doCleanups()
 
     def replace(self, name, link=False):
         path = self.root / name
@@ -1242,33 +1262,44 @@ class Directory(unittest.TestCase):
             self.assertEqual(stand.discard(self.root, self.made), [])
             self.assertEqual((self.aside / "papers.txt").read_bytes(), b"of a person")
 
+    @unittest.skipUnless(POSIX, "Windows keeps the name of a directory that is being emptied")
     def test_a_directory_that_is_replaced_during_the_clean_up(self):
-        """Asked again right before a name goes. By names, each file asks its directory."""
-        for mode, patch in self.modes():
-            with self.subTest(mode=mode), patch:
-                self.setUp()
-                part, unlink, moved = self.root / "programs" / "part", os.unlink, []
-                (part / "more.bin").write_bytes(b"synthetic")
+        """Asked again right before a name goes."""
+        part, unlink, moved = self.root / "programs" / "part", os.unlink, []
+        (part / "more.bin").write_bytes(b"synthetic")
 
-                def unlinked(name, *, dir_fd=None):  # The test itself deletes nothing else.
-                    unlink(name, dir_fd=dir_fd)
-                    # After the first file of the directory went.
-                    if not moved and Path(name).name == "file.bin" and not (
-                            part / "file.bin").exists():
-                        moved.append(self.replace("programs/part"))
-                with mock.patch.object(os, "unlink", unlinked):
-                    kept = stand.discard(self.root, self.made)
-                self.assertEqual(len(kept), 1, kept)
-                # Through the open directory the rest of its own files went too. By names,
-                # the next file found another directory and nothing more was deleted.
-                self.assertIn({"descriptors": "part is not the directory that was emptied. It "
-                                              "stays",
-                               "names": "part was replaced during the clean-up. It stays with "
-                                        "all that is in it"}[mode], kept[0])
-                self.assertEqual(os.listdir(moved[0]), ["papers.txt"])
-                self.assertEqual(os.listdir(self.aside / "part"),
-                                 [] if mode == "descriptors" else ["more.bin"])
-                self.doCleanups()
+        def unlinked(name, *, dir_fd=None):  # The test itself deletes nothing else.
+            unlink(name, dir_fd=dir_fd)
+            # After the first file of the directory went.
+            if not moved and Path(name).name == "file.bin" and not (
+                    part / "file.bin").exists():
+                moved.append(self.replace("programs/part"))
+        with mock.patch.object(os, "unlink", unlinked):
+            kept = stand.discard(self.root, self.made)
+        self.assertEqual(len(kept), 1, kept)
+        # Through the open directory the rest of its own files went too, and nothing of the
+        # directory that took its name.
+        self.assertIn("part is not the directory that was emptied. It stays", kept[0])
+        self.assertEqual(os.listdir(moved[0]), ["papers.txt"])
+        self.assertEqual(os.listdir(self.aside / "part"), [])
+
+    @unittest.skipIf(POSIX, "the open directories of Windows")
+    def test_a_directory_that_is_being_emptied_keeps_its_name(self):
+        """Windows: nobody can put another directory under the name during the clean-up."""
+        part, seen = self.root / "programs" / "part", []
+        remove = proof.remove
+
+        def removed(name, at, known, directory=False):
+            if Path(name).name == "file.bin" and Path(name).parent == part:
+                try:
+                    part.rename(self.aside / "part")
+                except PermissionError:
+                    seen.append("kept")
+            return remove(name, at, known, directory)
+        with mock.patch.object(proof, "remove", removed):
+            self.assertEqual(stand.discard(self.root, self.made), [])
+        self.assertEqual(seen, ["kept"])
+        self.assertFalse(self.root.exists())
 
     def test_the_whole_way_from_a_refused_start_to_the_end_of_the_clean_up(self):
         """The registry is another directory when the controller is to start. The run goes on
@@ -1323,18 +1354,217 @@ class Directory(unittest.TestCase):
 
     def test_results_go_only_into_the_directory_that_the_run_made(self):
         output = self.aside / "results"
-        output.mkdir()
-        known = dispatcher.identity(output)
-        self.assertIsNone(stand.save(output, known, "runs.json", "[]"))
+        place = proof.Directory.new(output)
+        self.addCleanup(place.close)
+        self.assertIsNone(stand.save(place, "runs.json", "[]"))
         # Nothing of this name is replaced.
-        self.assertIn("FileExistsError", stand.save(output, known, "runs.json", "other"))
+        self.assertIn("FileExistsError", stand.save(place, "runs.json", "other"))
         self.assertEqual((output / "runs.json").read_text(), "[]")
-        output.rename(self.aside / "moved")
-        self.assertIn("was not written", stand.save(output, known, "table.md", "text"))
+        if not moved_aside(output, self.aside / "moved"):
+            return
+        self.assertIn("was not written", stand.save(place, "table.md", "text"))
         output.mkdir()
         self.assertIn("is not the directory that this run made",
-                      stand.save(output, known, "table.md", "text"))
+                      stand.save(place, "table.md", "text"))
         self.assertEqual(os.listdir(output), [])
+        self.assertEqual(os.listdir(self.aside / "moved"), ["runs.json"])
+
+
+class Substituted(unittest.TestCase):
+    """Something else takes a name while the stand lets others work, and nothing of it changes.
+
+    RB-104, RB-107 and RB-102 of the review: each test fails with the code as it was.
+    """
+
+    def setUp(self):
+        self.temporary = TemporaryDirectory(prefix="pv-rights-")
+        self.addCleanup(self.temporary.cleanup)
+        self.work = Path(os.path.realpath(self.temporary.name))
+        self.files = {"program": PROGRAMS / f"part{build.SUFFIX}",
+                      "library": PROGRAMS / build.LIBRARY.format("pv_rights_library")}
+
+    def take_over(self, directory, names):
+        """Another directory under this name, with files of a person under the given names."""
+        if not moved_aside(directory, directory.with_name(directory.name + "-of-the-stand")):
+            return None
+        directory.mkdir()
+        for name in names:
+            (directory / name).write_bytes(b"of a person")
+        return directory
+
+    def during(self, function, count, action):
+        """Patch a call of `proof`: `action` runs right before its call number `count`."""
+        real, calls = getattr(proof, function), []
+
+        def patched(*arguments, **more):
+            calls.append(arguments)
+            if len(calls) == count:
+                action()
+            return real(*arguments, **more)
+        return mock.patch.object(proof, function, patched)
+
+    def test_a_program_directory_that_is_replaced_during_the_copying_gets_nothing(self):
+        """RB-104: the next copy overwrote the library in the directory of a person."""
+        directory, foreign = self.work / "executor-check", []
+        with self.during("create", 2, lambda: foreign.append(
+                self.take_over(directory, ["program", "library"]))):
+            try:
+                dispatcher.install(directory, self.files)
+            except proof.NotOurs as error:
+                self.assertIn("executor-check is not the directory that the stand made",
+                              str(error))
+            else:
+                self.assertFalse(POSIX, "a replaced directory was installed")
+        if foreign[0] is None:  # Windows kept the name, and the files went where they belong.
+            self.assertEqual(sorted(os.listdir(directory)), ["library", "program"])
+            return
+        self.assertEqual(sorted(os.listdir(directory)), ["library", "program"])
+        for name in ("program", "library"):
+            self.assertEqual((directory / name).read_bytes(), b"of a person")
+        # The files of the stand are in the directory that it made, wherever that is now.
+        own = directory.with_name("executor-check-of-the-stand")
+        self.assertEqual((own / "library").read_bytes(), self.files["library"].read_bytes())
+
+    def built(self, action):
+        """`rights.build` with a compiler of the test, which runs `action` in its place."""
+        made = self.work / "target" / "debug"
+        made.mkdir(parents=True)
+        for name in ("rights-part", "rights-core"):
+            (made / name).write_bytes(b"synthetic " + name.encode())
+
+        def compiler(*arguments, **more):
+            action()
+        return (mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(self.work / "target")}),
+                mock.patch.object(build, "PROGRAMS", {"part": "rights-part",
+                                                      "core": "rights-core"}),
+                mock.patch.object(build.subprocess, "run", compiler))
+
+    def test_a_build_directory_that_is_replaced_during_the_compiler_gets_nothing(self):
+        """RB-104, the same in the build: Cargo runs for long."""
+        destination, foreign = self.work / "build", []
+        with contextlib.ExitStack() as patches:
+            for patch in self.built(lambda: foreign.append(
+                    self.take_over(destination, ["part", "core"]))):
+                patches.enter_context(patch)
+            if POSIX:
+                with self.assertRaisesRegex(proof.NotOurs, "build is not the directory that "
+                                            "the stand made"):
+                    build.build(destination)
+            else:
+                build.build(destination)
+        if foreign[0] is None:
+            self.assertEqual(sorted(os.listdir(destination)), ["core", "part"])
+            return
+        for name in ("part", "core"):
+            self.assertEqual((destination / name).read_bytes(), b"of a person")
+        # Seen right after the compiler: nothing was copied anywhere.
+        self.assertEqual(os.listdir(destination.with_name("build-of-the-stand")), [])
+
+    def test_a_build_directory_that_is_replaced_during_the_copying_gets_nothing(self):
+        destination, foreign = self.work / "build", []
+        with contextlib.ExitStack() as patches:
+            for patch in self.built(lambda: None):
+                patches.enter_context(patch)
+            patches.enter_context(self.during("create", 2, lambda: foreign.append(
+                self.take_over(destination, ["part", "core"]))))
+            if POSIX:
+                with self.assertRaisesRegex(proof.NotOurs, "build is not the directory"):
+                    build.build(destination)
+            else:
+                build.build(destination)
+        if foreign[0] is None:
+            return
+        for name in ("part", "core"):
+            self.assertEqual((destination / name).read_bytes(), b"of a person")
+
+    def test_a_build_does_not_use_a_directory_that_is_there(self):
+        destination = self.work / "build"
+        destination.mkdir()
+        (destination / "part").write_bytes(b"of a person")
+        with self.assertRaises(FileExistsError):
+            build.build(destination)
+        self.assertEqual((destination / "part").read_bytes(), b"of a person")
+
+    def record(self, number, decision="PASS"):
+        return {"test": f"isolation/rights-synthetic-{number}", "decision": decision}
+
+    def validator(self, action=lambda: None):
+        """In the place of the shared validator: it reads the file by its name, as that does."""
+        def run(command, **more):
+            action()
+            try:
+                decision = json.loads(Path(command[-1]).read_text())["decision"]
+            except (OSError, ValueError, KeyError, TypeError):
+                return mock.Mock(returncode=2)
+            return mock.Mock(returncode=0 if decision == "PASS" else 1)
+        return mock.patch.object(probes.subprocess, "run", run)
+
+    def test_a_root_that_is_replaced_between_two_records_gets_no_file(self):
+        """RB-107: the validation of the second record overwrote run.json of a person."""
+        root = self.work / "root"
+        with proof.Directory.new(root) as place, self.validator():
+            probes.validate(self.record(1), place)
+            probes.validate(self.record(2, "FAIL"), place)
+            self.assertEqual(json.loads((root / "run.json").read_text()), self.record(2, "FAIL"))
+            if self.take_over(root, ["run.json"]) is None:
+                return
+            with self.assertRaises(SystemExit) as ended:
+                probes.validate(self.record(3), place)
+        self.assertIn("isolation/rights-synthetic-3 was not checked", str(ended.exception))
+        self.assertIn(f"{root / 'run.json'} is not the file that this run wrote",
+                      str(ended.exception))
+        self.assertEqual((root / "run.json").read_bytes(), b"of a person")
+        self.assertEqual(os.listdir(root), ["run.json"])
+
+    def test_a_validator_file_that_is_replaced_in_its_directory_stays(self):
+        """The directory is the same, and only the name of the file leads elsewhere."""
+        root = self.work / "root"
+        with proof.Directory.new(root) as place, self.validator():
+            probes.validate(self.record(1), place)
+            (root / "run.json").rename(root / "moved.json")
+            (root / "run.json").write_bytes(b"of a person")
+            with self.assertRaisesRegex(SystemExit, "is not the file that this run wrote, seen "
+                                        "before the validator"):
+                probes.validate(self.record(2), place)
+        self.assertEqual((root / "run.json").read_bytes(), b"of a person")
+
+    def test_a_root_that_is_replaced_during_the_validator_is_seen_after_it(self):
+        """The validator is another process, and it runs for a while."""
+        root, foreign = self.work / "root", []
+        with proof.Directory.new(root) as place:
+            with self.validator(lambda: foreign.append(self.take_over(root, ["run.json"]))):
+                if POSIX:
+                    with self.assertRaisesRegex(SystemExit, "seen after the validator"):
+                        probes.validate(self.record(1), place)
+                else:
+                    probes.validate(self.record(1), place)
+        if foreign[0] is not None:
+            self.assertEqual((root / "run.json").read_bytes(), b"of a person")
+
+    @unittest.skipUnless(POSIX, "the launcher without a profile, on POSIX systems")
+    def test_a_component_that_was_installed_in_part_is_removed(self):
+        """RB-102: the directory was noted only after the installation, so its part stayed.
+
+        Each step of the installation fails once: making the directory, each copy, and the
+        look after the copying.
+        """
+        steps = {"the directory": ("opened", 1), "the first copy": ("create", 1),
+                 "the second copy": ("create", 2), "the look after the copying": ("same", 1)}
+        for step, (function, count) in steps.items():
+            with self.subTest(step=step):
+                root = self.work / f"run-{function}-{count}"
+                root.mkdir()
+                measured = stand.Stand(PROGRAMS, root, dispatcher.Bare(PROGRAMS / "start"))
+                measured.make(root / "programs")
+
+                def fail():
+                    raise OSError("synthetic failure")
+                with self.during(function, count, fail), self.assertRaises(
+                        (OSError, proof.NotOurs)):
+                    measured.add("executor-check", self.files)
+                measured.close()
+                self.assertEqual(stand.discard(root, measured.made), [])
+                self.assertFalse(root.exists())
 
 
 class Adapters(unittest.TestCase):

@@ -14,13 +14,14 @@ import hashlib
 import os
 from pathlib import Path
 import re
-import shutil
 import socket
 import stat
 import subprocess
 import sys
 import threading
 import time
+
+import proof
 
 WINDOWS = sys.platform == "win32"
 PATIENCE = 60  # Seconds for one component.
@@ -83,14 +84,25 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def fill(place, files):
+    """Copy the files into a new directory that is held open. Return what will be checked.
+
+    Each file is made in that very directory, under a name that nothing has. A directory that
+    took its name during the copying gets nothing, and then nothing is installed.
+    """
+    written = {}
+    for name, source in files.items():
+        data = Path(source).read_bytes()
+        place.create(name, data, 0o755)
+        written[name] = hashlib.sha256(data).hexdigest()
+    place.check()  # The copying took its time.
+    return {"identity": place.mark, "files": written}
+
+
 def install(directory, files):
     """Copy the files into a new directory and return what the launcher will check."""
-    directory.mkdir()
-    made = identity(directory)  # Right after its creation, before anything is in it.
-    for name, source in files.items():
-        shutil.copyfile(source, directory / name)
-        (directory / name).chmod(0o755)
-    return {"identity": made, "files": {name: digest(directory / name) for name in files}}
+    with proof.Directory.new(directory) as place:
+        return fill(place, files)
 
 
 def verify(directory, known):
@@ -225,8 +237,11 @@ class Container(Bare):
     name with `made` is ever removed. A name that the note only announced may be the container
     of somebody else, so it is named and stays.
 
-    The note lies in the directory that the run made for its results. A line goes only into
-    that very directory: another one under its name gets none, and then nothing is registered.
+    The note lies in the directory that the run made for its results. The launcher holds
+    that directory open, makes the note in it under a name that nothing has and writes every
+    line through the descriptor of that creation. Another directory under the name of the
+    first, or another file under the name of the note, gets no line, and then nothing is
+    registered.
     """
     name = "container"
     # The starter passes on the first two. Windows adds the others and points them, like the
@@ -236,7 +251,8 @@ class Container(Bare):
     def __init__(self, starter, tag, note, look=None, project=None):
         super().__init__(starter, project)
         self.tag, self.note, self.look = tag, note, look or registration
-        self.place = identity(note.parent)
+        self.held = proof.Directory.known(note.parent, identity(note.parent))
+        self.journal = None  # The descriptor that made the note.
         self.system = Path(os.environ["SystemRoot"]) / "System32"
         self.registered, self.seen = {}, set()
 
@@ -244,17 +260,17 @@ class Container(Bare):
         return f"pv-rights-{self.tag}-{component.name}"
 
     def write(self, line):
-        try:
-            same = identity(self.note.parent) == self.place
-        except (Refused, OSError):
-            same = False
-        if not same:
-            raise Unchecked(f"the directory of {self.note.name} is not the one that the run "
-                            "made, so nothing is written there")
-        with open(self.note, "a", encoding="utf-8") as note:
-            note.write(line + "\n")
-            note.flush()
-            os.fsync(note.fileno())
+        name = self.note.name
+        if not self.held.here():
+            raise Unchecked(f"the directory of {name} is not the one that the run made, so "
+                            "nothing is written there")
+        if self.journal is None:
+            self.journal = self.held.writer(name)
+        elif self.held.look(name) != self.held.files[name]:
+            raise Unchecked(f"{name} is not the file that the run made, so nothing is written "
+                            "there")
+        proof.write(self.journal, (line + os.linesep).encode())
+        os.fsync(self.journal)
 
     def prepare(self, component):
         """Let the container read its own program, and write where its profile says."""
@@ -412,7 +428,8 @@ class Running:
         self.reader.start()
 
     def read(self, source, log):
-        with os.fdopen(source, "rb") as stream, open(log, "wb") as copy:
+        """`log` is the descriptor of a new file that the caller made for the answers."""
+        with os.fdopen(source, "rb") as stream, os.fdopen(log, "wb") as copy:
             for line in stream:
                 copy.write(line)
                 copy.flush()
@@ -543,7 +560,9 @@ def attempt(port, timeout):
 def start(protection, component, steps, passed, log, errors):
     """Start a component. `passed` are the descriptors of the launcher that it gets.
 
-    They are closed here afterwards, so that the component holds the only copy.
+    They are closed here afterwards, so that the component holds the only copy. `log` and
+    `errors` are descriptors of two new files that the caller made: nothing is written by
+    name here.
     """
     source, output = os.pipe()
     words = [str(component.program), "given", *(str(number(item)) for item in passed)]
@@ -552,7 +571,7 @@ def start(protection, component, steps, passed, log, errors):
     for descriptor in (output, *passed):
         os.set_inheritable(descriptor, True)
     try:
-        with open(errors, "wb") as problems:
+        with os.fdopen(errors, "wb") as problems:
             if WINDOWS:
                 os.set_inheritable(problems.fileno(), True)
             command, options = protection.command(component, words, output, problems.fileno(),
@@ -562,7 +581,8 @@ def start(protection, component, steps, passed, log, errors):
                                        stdout=problems if "startupinfo" in options else output,
                                        stderr=problems, **options)
     except OSError as error:
-        os.close(source)
+        for descriptor in (source, log):
+            os.close(descriptor)
         raise Unchecked(f"the component did not start: {type(error).__name__}") from error
     finally:
         for descriptor in (output, *passed):

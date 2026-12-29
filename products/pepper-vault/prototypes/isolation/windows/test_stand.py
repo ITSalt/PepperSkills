@@ -6,6 +6,7 @@ import io
 import itertools
 import json
 import ntpath
+import os
 from pathlib import Path
 import struct
 import sys
@@ -14,6 +15,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 import uuid
 
+import proof
 from access import common
 from access.common import DENIED, GRANTED, INCONCLUSIVE
 from windows import boundary, stand
@@ -1728,18 +1730,23 @@ class Judgement(unittest.TestCase):
     def test_results_go_only_into_the_directory_that_the_run_made(self):
         with TemporaryDirectory() as temporary:
             output, aside = Path(temporary) / "results", Path(temporary) / "aside"
-            output.mkdir()
-            made = boundary.identity(output)
-            self.assertIsNone(boundary.save(output, made, "runs.json", "[]"))
-            # Nothing of this name is replaced.
-            self.assertIn("FileExistsError", boundary.save(output, made, "runs.json", "other"))
-            self.assertEqual((output / "runs.json").read_text(encoding="utf-8"), "[]")
-            output.rename(aside)
-            self.assertIn("FileNotFoundError", boundary.save(output, made, "table.md", "text"))
-            output.mkdir()
-            self.assertIn("is not the directory that this run made",
-                          boundary.save(output, made, "table.md", "text"))
-            self.assertEqual(list(output.iterdir()), [])
+            with proof.Directory.new(output) as made:
+                self.assertIsNone(boundary.save(made, "runs.json", "[]"))
+                # Nothing of this name is replaced.
+                self.assertIn("FileExistsError", boundary.save(made, "runs.json", "other"))
+                self.assertEqual((output / "runs.json").read_text(encoding="utf-8"), "[]")
+                try:
+                    output.rename(aside)
+                except PermissionError:
+                    # Windows keeps the name of a directory that is held open.
+                    self.assertEqual(os.name, "nt")
+                    return
+                for _ in range(2):  # Nothing has the name, and then another directory.
+                    self.assertIn("is not the directory that this run made",
+                                  boundary.save(made, "table.md", "text"))
+                    output.mkdir(exist_ok=True)
+                self.assertEqual(list(output.iterdir()), [])
+                self.assertEqual([path.name for path in aside.iterdir()], ["runs.json"])
 
     def test_only_a_working_attack_can_be_held(self):
         for without, protected, expected in (

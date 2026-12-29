@@ -16,43 +16,31 @@ fails removes what it made itself, by what it holds in memory, and the lines of 
 `--remove` only after a build of their own that succeeded. If the name was taken, the build has
 made nothing, and a note that lies there is of an earlier build.
 
-Python on Windows cannot work inside an open directory. Every change here goes by name, right
-after a look that the name still holds the directory that the build made. That narrows the time
-in which somebody can put another directory there, and does not close it.
+Every change goes the one way of the stands, see `proof`. The build holds its directory open
+from the creation on, and Windows keeps the name of a directory that is held open. Each
+program and each note is made in that very directory under a name that nothing has. A note
+replaces only the note that this build wrote before: another file under its name stays and
+ends the build. The compiler works for long and by names, so the names are looked at again
+after it. What stays open is the instant between such a look and the call that follows it.
 """
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import stat
 import subprocess
 import sys
 
+import proof
 from windows.stand import PROGRAMS
 
 STREAM = Path(__file__).resolve().parents[1]
 NOTE, DRAFT = "build.json", "build.json.new"
 
 
-def identity(path):
-    """The volume and the number of the object under this name itself, not of a link target."""
-    info = os.lstat(path)
-    return [info.st_dev, info.st_ino]
-
-
 def digest(data):
     return hashlib.sha256(data).hexdigest()
-
-
-def there(path):
-    """Whether anything has this name. An error other than its absence is not an answer."""
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
-        return False
-    return True
 
 
 class Taken(Exception):
@@ -60,7 +48,7 @@ class Taken(Exception):
 
 
 class Replaced(Exception):
-    """The name does not hold the directory that the build made any more."""
+    """A name does not hold what the build made any more."""
 
 
 class Failed(Exception):
@@ -71,158 +59,179 @@ class Failed(Exception):
         self.kept = kept
 
 
-def proven(destination, made):
-    """Whether this name still holds the directory that the build made."""
-    try:
-        return identity(destination) == made["directory"]
-    except FileNotFoundError:
-        return False
-
-
-def check(destination, made):
-    if not proven(destination, made):
-        raise Replaced(f"{destination} is not the directory that the build made any more. "
+def check(place):
+    if not place.here():
+        raise Replaced(f"{place.path} is not the directory that the build made any more. "
                        "Nothing more is changed under this name")
 
 
-def note(destination, made):
-    """Put the note there, or replace it as a whole. A kill leaves the old one or the new one."""
-    draft = destination / DRAFT
-    check(destination, made)
-    with open(draft, "xb") as output:
-        output.write(json.dumps(made, indent=1).encode())
-        output.flush()
-        os.fsync(output.fileno())
-    check(destination, made)
-    os.replace(draft, destination / NOTE)
+def note(place, made):
+    """Put the note there, or replace it as a whole. A kill leaves the old one or the new one.
+
+    The first note needs a free name. A later one replaces the note that this build wrote
+    before, after a look at both the draft and that note. Anything else under one of the two
+    names stays as it is.
+    """
+    check(place)
+    try:
+        place.replace(NOTE, json.dumps(made, indent=1).encode())
+    except proof.NotOurs as error:
+        raise Replaced(f"{error}. Nothing more is changed in {place.path}") from None
 
 
 def build(destination, robot=False):
     """Make the directory and the programs in it. A build that fails removes what it made."""
     try:
-        destination.mkdir()
+        place = proof.Directory.new(destination)
     except FileExistsError:
         raise Taken(f"{destination} exists already. Nothing of it was changed. Use a name that "
                     "is not taken") from None
-    # From here on the directory is of this call, and this is what proves it later.
-    made = {"directory": identity(destination), "target": None, "programs": {}}
+    # From here on the directory is of this call. It is held open, and its mark proves it
+    # later.
+    made = {"directory": place.mark, "target": None, "programs": {}}
     try:
-        fill(destination, made, robot)
+        fill(place, made, robot)
     except Exception as error:
-        raise Failed(error, remove(destination, made)) from error
+        raise Failed(error, remove(destination, made, place)) from error
+    finally:
+        place.close()
 
 
-def fill(destination, made, robot):
-    target = destination / "target"
-    check(destination, made)
-    target.mkdir()
-    made["target"] = identity(target)
-    note(destination, made)
-    # The programs run under accounts that may lack the runtime library of Visual C++.
-    environment = {**os.environ, "RUSTFLAGS": "-C target-feature=+crt-static"}
-    subprocess.run(["cargo", "build", "--locked", "--release", "-p", "pvb-windows", "--target-dir",
-                    str(target), *(["--features", "robot"] if robot else [])], cwd=STREAM,
-                   env=environment, check=True)
-    check(destination, made)
-    if identity(target) != made["target"]:
-        raise Replaced(f"{target} is not the directory that the build made any more")
-    programs = {f"pvb-{name}.exe": (target / "release" / f"pvb-{name}.exe").read_bytes()
-                for name in PROGRAMS}
-    made["programs"] = {name: digest(data) for name, data in programs.items()}
-    note(destination, made)  # Before the first of them is there.
-    for name, data in programs.items():
-        check(destination, made)
-        with open(destination / name, "xb") as output:
-            output.write(data)
-    check(destination, made)
-    if identity(target) != made["target"]:
-        raise Replaced(f"{target} is not the directory that the build made any more")
-    shutil.rmtree(target)
+def fill(place, made, robot):
+    check(place)
+    with place.directory("target") as target:
+        made["target"] = target.mark
+        note(place, made)
+        # The programs run under accounts that may lack the runtime library of Visual C++.
+        environment = {**os.environ, "RUSTFLAGS": "-C target-feature=+crt-static"}
+        subprocess.run(["cargo", "build", "--locked", "--release", "-p", "pvb-windows",
+                        "--target-dir", str(target.path),
+                        *(["--features", "robot"] if robot else [])], cwd=STREAM,
+                       env=environment, check=True)
+        # The compiler took its time and went by names.
+        check(place)
+        if not target.here():
+            raise Replaced(f"{target.path} is not the directory that the build made any more")
+        programs = {f"pvb-{name}.exe": (target.path / "release" / f"pvb-{name}.exe").read_bytes()
+                    for name in PROGRAMS}
+        made["programs"] = {name: digest(data) for name, data in programs.items()}
+        note(place, made)  # Before the first of them is there.
+        for name, data in programs.items():
+            check(place)
+            place.create(name, data)
+        check(place)
+        kept = target.clear()
+        if kept:
+            raise Replaced("; ".join(kept))
     made["target"] = None  # A later directory of that name is not the one that was made here.
-    note(destination, made)
+    note(place, made)
 
 
-def read(path, directory):
-    """The note in this file, if it is one about this very directory. Otherwise None."""
+def read(place, name):
+    """The note in this file, if it is one about this very directory, and the mark of the file.
+
+    Otherwise None. The file is read through one descriptor, which also gives the mark.
+    """
     try:
-        made = json.loads(path.read_bytes())
+        data, known = place.contents(name)
+        made = json.loads(data)
     except (OSError, ValueError):
         return None
     usable = isinstance(made, dict) and isinstance(made.get("programs"), dict)
-    return made if usable and made.get("directory") == identity(directory) else None
+    return (made, known) if usable and made.get("directory") == place.mark else None
 
 
-def remove(destination, made=None):
+def remove(destination, made=None, held=None):
     """Delete what a build made in this directory.
 
     Return None if nothing has this name, else a reason for everything that stays. Without
     `made` the note in the directory is the proof. The build itself passes what it holds in
-    memory: its note may not be there yet.
+    memory and its open directory `held`: its note may not be there yet.
     """
     try:
-        return clear(destination, made)
+        return clear(destination, made, held)
     except OSError as error:
         return [f"{destination}: {error}. Nothing more is deleted, the rest stays"]
 
 
-def clear(destination, made):
-    if not there(destination):
+def clear(destination, made, held):
+    if proof.look(str(destination)) is None:
         return None
-    if made is None:
+    if held is not None:
+        if not held.here():
+            return [f"{destination} is not the directory that the build made any more. It "
+                    "stays with all that is in it"]
+        return emptied(held, made, lambda name: held.look(name) == held.files.get(name))
+    # The directory is opened once and held. Whatever is read and deleted from here on is in
+    # this very directory.
+    with proof.Directory(destination, proof.opened(str(destination))) as place:
         # A build that was killed before its first note was in place has left only the draft.
-        last = NOTE if there(destination / NOTE) else DRAFT
-        if not there(destination / last):
+        last = NOTE if place.look(NOTE) is not None else DRAFT
+        if place.look(last) is None:
             return [f"{destination} has no note of a build, so no build made it. It stays with "
                     "all that is in it"]
-        made = read(destination / last, destination)
-        if made is None:
+        noted = read(place, last)
+        if noted is None:
             return [f"{destination} is not the directory that its note is about, or the note "
                     "cannot be read. It stays with all that is in it"]
-    elif not proven(destination, made):
-        return [f"{destination} is not the directory that the build made any more. It stays "
-                "with all that is in it"]
-    else:
-        last = next((name for name in (NOTE, DRAFT) if there(destination / name)
-                     and read(destination / name, destination) is not None), None)
+        return emptied(place, noted[0], lambda name: True)
+
+
+def emptied(place, made, own):
+    """Delete what `made` proves in the open directory of a build, and then the directory.
+
+    `own` says for a name whether what has it now is what this very call made. A later
+    removal has only the note and takes every name.
+    """
+    destination = place.path
+    last = next((name for name in (NOTE, DRAFT) if own(name) and read(place, name)), None)
     gone = [f"{destination} is not the directory of the build any more. Nothing more is deleted"]
     kept = []
-    for path in sorted(destination.iterdir()):
-        if not proven(destination, made):
+    for name in place.names():
+        if not place.here():
             return kept + gone
+        path = destination / name
         try:
-            found = os.lstat(path)
-            if path.name == last:
+            found = proof.look(*place.at(name))
+            if found is None or name == last:
                 continue
-            if path.name == DRAFT and read(path, destination) is not None:
-                path.unlink()
-            elif path.name == "target" and stat.S_ISDIR(found.st_mode) and (
-                    identity(path) == made.get("target")):
-                shutil.rmtree(path)
-            elif path.name in made["programs"] and stat.S_ISREG(found.st_mode):
-                data = path.read_bytes()
+            noted = read(place, name) if name == DRAFT and own(name) else None
+            if noted is not None:
+                place.remove(name, noted[1])
+            elif name == "target" and proof.plain(found) and (
+                    proof.mark(found) == made.get("target")):
+                kept += place.enter(name, made["target"]).clear()
+            elif name in made["programs"] and stat.S_ISREG(found.st_mode) and own(name):
+                data, known = place.contents(name)
                 # An empty one is a program that the build was about to write.
-                if data and digest(data) != made["programs"][path.name]:
+                if data and digest(data) != made["programs"][name]:
                     kept.append(f"{path} was changed, it stays")
-                elif not proven(destination, made):
+                elif not place.here():
                     return kept + gone
                 else:
-                    path.unlink()
+                    place.remove(name, known)
             else:
                 kept.append(f"{path} is not from the build, it stays")
-        except OSError as error:
+        except (OSError, proof.NotOurs) as error:
             kept.append(f"{path}: {error}, it stays")
     if kept:
         return kept + [f"{destination} stays with what is in it"]
-    if not proven(destination, made):
+    if not place.here():
         return gone
     if last is not None:
         # Read again: the file under this name has to be the note about this directory still.
-        if read(destination / last, destination) is None:
+        noted = read(place, last)
+        try:
+            if noted is None or not place.remove(last, noted[1]):
+                raise proof.NotOurs(last)
+        except proof.NotOurs:
             return [f"{destination / last} is not the note of the build any more, it stays"]
-        (destination / last).unlink()
-    if not proven(destination, made):
+    if not place.here():
         return gone
-    destination.rmdir()
+    try:
+        place.discard()
+    except proof.NotOurs:
+        return gone
     return []
 
 

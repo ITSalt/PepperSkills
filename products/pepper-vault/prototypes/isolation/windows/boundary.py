@@ -13,9 +13,7 @@ import os
 from pathlib import Path
 import platform
 import secrets
-import shutil
 import sys
-from tempfile import TemporaryDirectory
 import threading
 import time
 import traceback
@@ -23,10 +21,11 @@ import traceback
 STREAM = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(STREAM), str(STREAM / "ci")]
 import probes
+import proof
 from access import common, probe
 from access.common import DENIED, GRANTED, INCONCLUSIVE
 from windows import stand as stands
-from windows.build import build, identity
+from windows.build import build
 
 VERSION = "windows-boundary-1"
 LOCKED = "1"  # The reason that the window reports for a locked screen.
@@ -628,22 +627,23 @@ class Measurement:
                 code = self.end_access(controller, base, name, at["code"])
             errors = "\n".join(controller.lines[1:])
         results = Path(at["shared"], "results", "runs.json")
-        with TemporaryDirectory() as temporary:
+        # A new directory of this run, held open. Every copy is a new file in it.
+        with proof.temporary("pv-") as place:
             # Nothing of it is shown before it was searched for every marker.
-            root = Path(temporary)
-            for name in ("errors", "results"):
-                (root / name).mkdir()
-            for name, data in kept.items():
-                (root / name).write_bytes(data)
-            (root / "errors/stand.err").write_text(errors, encoding="utf-8")
-            shutil.copyfile(Path(at["private"], "markers.json"), root / "markers.json")
-            # The probe makes both of them new, or it ends with an error and they are not its own.
-            found = ended == 0 and results.is_file()
-            if found:
-                self.stand.adopt(f"{base}/shared/results")
-                self.stand.adopt(f"{base}/shared/results/runs.json")
-                shutil.copyfile(results, root / "results/runs.json")
-            probes.search(root, text.encode(), root / "results" if found else None)
+            root = place.path
+            with place.directory("errors") as wrong, place.directory("results") as copied:
+                for name, data in kept.items():
+                    place.create(name, data)
+                wrong.create("stand.err", errors.encode("utf-8"))
+                place.copy("markers.json", Path(at["private"], "markers.json"))
+                # The probe makes both of them new, or it ends with an error and they are not
+                # its own.
+                found = ended == 0 and results.is_file()
+                if found:
+                    self.stand.adopt(f"{base}/shared/results")
+                    self.stand.adopt(f"{base}/shared/results/runs.json")
+                    copied.copy("runs.json", results)
+            probes.search(place, text.encode(), root / "results" if found else None)
         print(text)
         if code or not found or base in self.outside:
             raise stands.Failure(f"The access stand ended with {code}, the probe with {ended}. "
@@ -847,17 +847,17 @@ def check(records, hosted):
     return wrong
 
 
-def save(directory, made, name, text):
+def save(place, name, text):
     """Write a file of results into the directory that this run made. Return why not, if not.
 
-    `made` is what that directory was right after its creation. Another one under its name
-    gets nothing, and nothing is replaced.
+    `place` is that directory, held open since its creation. The file is made in it under a
+    name that nothing has. Another directory under the name of the first gets nothing.
     """
     try:
-        if identity(directory) != made:
-            return f"{name} was not written: {directory} is not the directory that this run made"
-        with open(directory / name, "x", encoding="utf-8") as output:
-            output.write(text)
+        if not place.here():
+            return (f"{name} was not written: {place.path} is not the directory that this run "
+                    "made")
+        place.create(name, text.encode("utf-8"))
     except OSError as error:
         return f"{name} was not written: {type(error).__name__}"
     return None
@@ -881,9 +881,11 @@ def carry_out(measurement, programs, person):
 
 @contextlib.contextmanager
 def built(hosted):
-    with TemporaryDirectory(prefix="pv-") as temporary:
-        build(Path(temporary) / "build", hosted)
-        yield Path(temporary) / "build"
+    # A new directory of this run. It goes at the end with the build in it, but only while
+    # its name still leads to it.
+    with proof.temporary("pv-") as place:
+        build(place.path / "build", hosted)
+        yield place.path / "build"
 
 
 def main():
@@ -896,8 +898,8 @@ def main():
     from windows import system
     if not system.elevated():
         parser.error("run this as an administrator")
-    options.output.mkdir(parents=True)
-    made = identity(options.output)
+    # Made here and held open: the results go into that very directory.
+    made = proof.Directory.new(options.output, above=True)
     hosted, started, host = common.disposable(), time.monotonic(), system.Host()
     if hosted:  # Nobody watches it. Show where it hangs, the runner is thrown away then.
         faulthandler.dump_traceback_later(1200, exit=True)
@@ -910,16 +912,17 @@ def main():
     finally:
         text = table(measurement.results)
         unsaved = [reason for reason in (
-            save(options.output, made, "runs.json", json.dumps(measurement.records, indent=1)),
-            save(options.output, made, "table.md", text + "\n")) if reason]
+            save(made, "runs.json", json.dumps(measurement.records, indent=1)),
+            save(made, "table.md", text + "\n")) if reason]
         measurement.show()
         print("\n".join([*unsaved, text, f"{time.monotonic() - started:.0f} seconds"]),
               flush=True)
     if unsaved:
         raise SystemExit("The results were not written, see above")
-    with TemporaryDirectory() as temporary:
+    # A directory of its own for the file of the validator, held open for all records.
+    with proof.temporary("pv-check-") as checked:
         for item in measurement.records:
-            probes.validate(item, Path(temporary))
+            probes.validate(item, checked)
     wrong = check(measurement.records, hosted)
     if wrong:
         text = "\n".join(f"{key}: {value}" for key, value in wrong.items())
