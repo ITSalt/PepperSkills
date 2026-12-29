@@ -131,10 +131,13 @@ fn what_is_reread_from_disk_goes_through_the_codec() {
             .save(&key(), &accepted(1, &first()), &edits, NOW)
             .err()
     };
-    let reread = |error: &Error| match error {
-        Error::Refused(failure) => failure.step == Step::Reread,
-        _ => false,
-    };
+    fn reread(error: &Error) -> bool {
+        match error {
+            Error::Refused(failure) => failure.step == Step::Reread,
+            Error::Unaccepted { cause, .. } | Error::AfterAcceptance { cause, .. } => reread(cause),
+            _ => false,
+        }
+    }
     // In memory, then the staged file: the file stays as it was.
     for (failing, step) in [(1, Step::Check), (2, Step::Reread)] {
         let scratch = Scratch::adopted();
@@ -353,6 +356,10 @@ fn a_lost_copy_of_the_accepted_revision_blocks_and_can_be_mended() {
     let verified = scratch.open().verify(&key()).unwrap();
     assert_eq!(verified.good, [id(&second())]);
     assert_eq!(verified.damaged, [id(&first())]);
+    fs::remove_file(scratch.copy(&first())).unwrap();
+    let verified = scratch.open().verify(&key()).unwrap();
+    assert_eq!(verified.missing, [id(&first())]);
+    assert_eq!(verified.damaged, []);
 }
 
 /// RB-93: the conflict is the only block. While the decision about it is not
@@ -405,16 +412,24 @@ fn a_damaged_waiting_copy_is_mended_or_named() {
     compare(&mut vault, Choice::Accepted, Choice::File).unwrap();
     let theirs = id(&foreign());
     let copy = scratch.waiting(&foreign());
-    let waiting = |vault: &mut Vault<Toy>, damaged| {
-        let expected = [Waiting {
-            id: theirs,
-            damaged,
-        }];
-        assert_eq!(vault.status().waiting, expected);
+    let waiting = |vault: &mut Vault<Toy>, copy| {
+        assert_eq!(vault.status().waiting, [Waiting { id: theirs, copy }]);
     };
-    waiting(&mut vault, false);
+    waiting(&mut vault, WaitingCopy::Good);
+    // It cannot be read for a moment. That is no damage.
+    let name = copy.clone();
+    let hook = move |request: &Request| match request.name == "open" && request.path == name {
+        true => Reply::Refuse(ErrorKind::PermissionDenied),
+        false => Reply::Go,
+    };
+    hooked(hook, || {
+        waiting(
+            &mut vault,
+            WaitingCopy::Unreadable("permission denied".into()),
+        );
+    });
     fs::write(&copy, b"damaged").unwrap();
-    waiting(&mut vault, true);
+    waiting(&mut vault, WaitingCopy::Damaged);
     // The file still holds it.
     let compared = compare(&mut vault, Choice::Accepted, Choice::File).unwrap();
     assert_eq!(compared.second.id, theirs);
@@ -630,10 +645,11 @@ fn the_state_belongs_to_one_file_and_lies_apart_from_it() {
     // Next to the file it would be synchronized with it.
     let scratch = Scratch::new();
     let before = scratch.everything();
-    for state in ["state", "deeper/state"] {
+    // The last one gets there through a directory that does not exist.
+    for state in ["shared/state", "shared/deeper/state", "new/../shared/state"] {
         let place = Place {
             file: scratch.file(),
-            state: scratch.root.join("shared").join(state),
+            state: scratch.root.join(state),
         };
         match Vault::set_up(place, Toy::default(), &key()).err() {
             Some(Error::File(FileError::StateNotApart)) => (),
@@ -642,6 +658,7 @@ fn the_state_belongs_to_one_file_and_lies_apart_from_it() {
     }
     assert_eq!(scratch.everything(), before);
     assert!(!scratch.root.join("shared/state").exists());
+    assert!(!scratch.root.join("new").exists());
 }
 
 /// Messages name fingerprints and reasons, never a value.

@@ -19,6 +19,7 @@ use system::{Reply, Request, hooked};
 mod decisions;
 mod faults;
 mod interruptions;
+mod probes;
 mod races;
 mod registry;
 mod rights;
@@ -221,7 +222,10 @@ impl Scratch {
         for (path, _) in self.everything() {
             let name = path.file_name().unwrap().to_str().unwrap();
             assert!(
-                !name.starts_with(".pv-") && !name.ends_with(".tmp") && !name.starts_with("save-"),
+                ![".pv-", "save-", "rest-"]
+                    .iter()
+                    .any(|start| name.starts_with(start))
+                    && !name.ends_with(".tmp"),
                 "{at}: left {name}"
             );
         }
@@ -263,6 +267,8 @@ impl Scratch {
         assert!(found.good.len() >= 2, "{at}");
         // The operation that begins with a damaged copy.
         assert!(found.damaged.is_empty() || at.starts_with("mend the copy"));
+        // Where no claim is free, the last look removes what the save left.
+        self.blocks();
         self.assert_clean(at);
     }
 
@@ -306,6 +312,24 @@ fn files_below(directory: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     }
     found.sort();
     found
+}
+
+/// A copy of a state directory that is as closed as the original.
+fn copy_closed(from: &Path, to: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+        .create(to)
+        .unwrap();
+    #[cfg(windows)]
+    fs::create_dir(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let copy = to.join(path.file_name().unwrap());
+        match path.is_dir() {
+            true => copy_closed(&path, &copy),
+            false => drop(fs::copy(&path, &copy).unwrap()),
+        }
+    }
 }
 
 fn replace_by_rename(file: &Path, bytes: &[u8]) {
@@ -360,6 +384,11 @@ fn overtaken(scratch: &Scratch) {
         }
         other => panic!("{other:?}"),
     }
+    drop(vault);
+    // Where the system does not tell who can write to the displaced file, it
+    // rests until here.
+    scratch.blocks();
+    scratch.assert_clean("overtaken");
 }
 
 /// The state before the operation of a mode.
@@ -473,6 +502,63 @@ fn requests(mode: &str) -> Vec<Request> {
     let (_, result) = hooked(note, || attempt(mode, &scratch));
     result.unwrap_or_else(|e| panic!("{mode}: {e}"));
     receiver.try_iter().collect()
+}
+
+/// Where a request is in a whole operation.
+fn position(mode: &str, name: &str) -> usize {
+    let all = requests(mode);
+    all.iter().position(|r| r.to_string() == name).unwrap()
+}
+
+/// The answer of an operation and the next look at the disk tell one story,
+/// whatever was refused or interrupted in between.
+fn assert_agrees(
+    mode: &str,
+    result: &Result<bool, Error>,
+    before: &Before,
+    now: &Status,
+    scratch: &Scratch,
+    at: &str,
+) {
+    let at = format!("{at}, then {now:?}");
+    let live = scratch.live().map(|live| id(&live));
+    let wanted = id(&wanted(mode));
+    match result {
+        Ok(_) if ["compare", "recover"].contains(&mode) => (),
+        Ok(_) => {
+            assert_eq!(now.blocks, [], "{at}");
+            assert_eq!(now.accepted.unwrap().id, wanted, "{at}");
+            assert_eq!(live, Some(wanted), "{at}");
+        }
+        Err(Error::Unaccepted { written, .. }) => {
+            assert_eq!((*written, live), (wanted, Some(wanted)), "{at}");
+            assert_eq!(now.accepted, before.accepted, "{at}");
+            assert!(!now.blocks.is_empty(), "{at}");
+        }
+        Err(Error::Uncertain { written, .. }) => {
+            assert_eq!((*written, live), (wanted, Some(wanted)), "{at}");
+            let next = now.accepted.map(|row| row.id) == Some(wanted);
+            assert!(next || now.accepted == before.accepted, "{at}");
+        }
+        Err(Error::AfterAcceptance { accepted, .. } | Error::ChangedAfter { accepted, .. }) => {
+            assert_eq!(accepted.id, wanted, "{at}");
+            assert_eq!(now.accepted, Some(*accepted), "{at}");
+        }
+        Err(Error::Conflict(conflict)) => {
+            assert!(now.blocks.contains(&Block::Conflict(conflict.clone())));
+            assert_eq!(now.accepted, before.accepted, "{at}");
+        }
+        // The file may have been replaced. Nothing is accepted.
+        Err(Error::File(FileError::Unconfirmed(_))) => {
+            assert_eq!(now.accepted, before.accepted, "{at}");
+        }
+        // Nothing happened.
+        Err(_) if mode == "recover" => (),
+        Err(_) => {
+            assert_eq!(now.accepted, before.accepted, "{at}");
+            assert_eq!(live, before.live, "{at}");
+        }
+    }
 }
 
 /// What an interruption of any kind must leave, whatever the step was: each
@@ -619,6 +705,10 @@ fn child() {
         let _vault = scratch.open();
         say("HELD");
         std::thread::park_timeout(std::time::Duration::from_secs(60));
+        return;
+    }
+    if ["wander", "relative"].contains(&mode.as_str()) {
+        probes::relative(&mode, &scratch);
         return;
     }
     #[cfg(unix)]

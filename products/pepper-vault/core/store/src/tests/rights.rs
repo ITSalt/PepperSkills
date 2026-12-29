@@ -73,8 +73,11 @@ fn everything_that_is_made_is_closed_to_others() {
     }
     let (sender, receiver) = std::sync::mpsc::channel();
     let mut seen = BTreeSet::new();
+    let file = scratch.file();
     let hook = move |request: &Request| {
-        let writes = ["write", "sqlite-write", "lock"].contains(&request.name);
+        // The lock of the database itself is asked for under its name.
+        let writes = ["write", "sqlite-write", "lock"].contains(&request.name)
+            && request.path.file_name() != file.file_name();
         // Once for each kind of file: the look is slow on Windows.
         if writes && seen.insert(request.to_string()) {
             sender
@@ -237,6 +240,7 @@ fn a_directory_without_rights_leaves_the_original() {
             vault.decide(&key(), &back).unwrap();
         }
         assert_eq!(vault.status().accepted, Some(base), "{directory}");
+        vault.status();
         scratch.assert_clean(directory);
     }
     drop(vault);
@@ -320,6 +324,8 @@ fn an_evicted_file_blocks_without_being_read() {
 /// runs with flushes that reach the disk.
 #[test]
 fn every_flush_is_requested_in_its_place() {
+    // Where the system does not tell, the displaced file rests.
+    let resting = cfg!(target_os = "macos");
     let published = |draft: &str, name: &str| {
         [
             format!("flush-file {draft}"),
@@ -327,6 +333,7 @@ fn every_flush_is_requested_in_its_place() {
             format!("flush-entry {name}"),
         ]
     };
+    let rests = published("rest-*.tmp", "rest-*");
     let kept = ["flush-file *.kdbx", "flush-entry *.kdbx"].map(String::from);
     let committed = [
         "sqlite-flush registry.sqlite-journal",
@@ -339,7 +346,12 @@ fn every_flush_is_requested_in_its_place() {
         &published("save-*.tmp", "save-*"),
         &published(".pv-*.tmp", ".pv-*.new"),
         &["exchange vault.kdbx", "flush-entry vault.kdbx"].map(String::from),
-        &["flush-removal shared", "flush-removal store"].map(String::from),
+        &["flush-removal shared".to_owned()],
+        match resting {
+            true => &rests[..],
+            false => &[],
+        },
+        &["flush-removal store".to_owned()],
         &published("*.kdbx.tmp", "*.kdbx"),
         // The replaced revision, then the new one.
         &committed.map(String::from),

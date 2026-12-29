@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
@@ -27,11 +28,26 @@ impl Request {
             "list",
             "no-download",
             "inspect",
+            "claim",
             "open",
             "read",
             "lock",
             "sqlite-open",
             "sqlite-read",
+        ]
+        .contains(&self.name)
+            || self.only_asks()
+    }
+
+    /// SQLite asks about a file or its lock, right next to a request that
+    /// opens, reads or writes it.
+    pub fn only_asks(&self) -> bool {
+        [
+            "sqlite-access",
+            "sqlite-size",
+            "sqlite-lock",
+            "sqlite-unlock",
+            "sqlite-reserved",
         ]
         .contains(&self.name)
     }
@@ -67,6 +83,20 @@ type Hook = Box<dyn FnMut(&Request) -> Reply>;
 thread_local! {
     static HOOK: Cell<Option<Hook>> = const { Cell::new(None) };
     static LAST: Cell<&'static str> = const { Cell::new("") };
+    static REST: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+/// Tests do not wait: the next operation removes a resting file.
+pub fn rest_time() -> Duration {
+    REST.get()
+}
+
+/// Run `action` while files rest for this time.
+pub fn resting<T>(time: Duration, action: impl FnOnce() -> T) -> T {
+    let before = REST.replace(time);
+    let result = action();
+    REST.set(before);
+    result
 }
 
 /// Run `action` while `hook` sees every request of this thread.
@@ -165,6 +195,7 @@ pub fn watch_sqlite() {
             wrapper.zName = c"pepper-vault-watched".as_ptr();
             wrapper.xOpen = Some(open);
             wrapper.xDelete = Some(delete);
+            wrapper.xAccess = Some(access);
             assert_eq!(sqlite3_vfs_register(wrapper, 1), SQLITE_OK);
         }
     });
@@ -253,6 +284,20 @@ unsafe extern "C" fn delete(_: *mut sqlite3_vfs, name: *const c_char, sync: c_in
     }
 }
 
+unsafe extern "C" fn access(
+    _: *mut sqlite3_vfs,
+    name: *const c_char,
+    flags: c_int,
+    out: *mut c_int,
+) -> c_int {
+    unsafe {
+        let layer = REAL.get().unwrap().0;
+        watched("sqlite-access", &named(name), SQLITE_IOERR_ACCESS, || {
+            (*layer).xAccess.unwrap()(layer, name, flags, out)
+        })
+    }
+}
+
 unsafe extern "C" fn close(file: *mut sqlite3_file) -> c_int {
     unsafe {
         let (inner, methods) = real(file);
@@ -304,23 +349,42 @@ unsafe extern "C" fn flush(f: *mut sqlite3_file, flags: c_int) -> c_int {
 }
 
 unsafe extern "C" fn file_size(f: *mut sqlite3_file, size: *mut i64) -> c_int {
-    let (inner, methods) = unsafe { real(f) };
-    unsafe { methods.xFileSize.unwrap()(inner, size) }
+    unsafe {
+        let (inner, methods) = real(f);
+        watched("sqlite-size", path_of(f), SQLITE_IOERR_FSTAT, || {
+            methods.xFileSize.unwrap()(inner, size)
+        })
+    }
 }
 
 unsafe extern "C" fn lock(f: *mut sqlite3_file, level: c_int) -> c_int {
-    let (inner, methods) = unsafe { real(f) };
-    unsafe { methods.xLock.unwrap()(inner, level) }
+    unsafe {
+        let (inner, methods) = real(f);
+        watched("sqlite-lock", path_of(f), SQLITE_IOERR_LOCK, || {
+            methods.xLock.unwrap()(inner, level)
+        })
+    }
 }
 
 unsafe extern "C" fn unlock(f: *mut sqlite3_file, level: c_int) -> c_int {
-    let (inner, methods) = unsafe { real(f) };
-    unsafe { methods.xUnlock.unwrap()(inner, level) }
+    unsafe {
+        let (inner, methods) = real(f);
+        watched("sqlite-unlock", path_of(f), SQLITE_IOERR_UNLOCK, || {
+            methods.xUnlock.unwrap()(inner, level)
+        })
+    }
 }
 
 unsafe extern "C" fn reserved(f: *mut sqlite3_file, out: *mut c_int) -> c_int {
-    let (inner, methods) = unsafe { real(f) };
-    unsafe { methods.xCheckReservedLock.unwrap()(inner, out) }
+    unsafe {
+        let (inner, methods) = real(f);
+        watched(
+            "sqlite-reserved",
+            path_of(f),
+            SQLITE_IOERR_CHECKRESERVEDLOCK,
+            || methods.xCheckReservedLock.unwrap()(inner, out),
+        )
+    }
 }
 
 unsafe extern "C" fn control(f: *mut sqlite3_file, op: c_int, argument: *mut c_void) -> c_int {

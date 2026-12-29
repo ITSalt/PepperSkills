@@ -3,13 +3,14 @@
 //! This module only orders the steps of the codec, the files and the
 //! registry. It refuses to go on when the file, the registry and the copy of
 //! the accepted revision do not tell one story.
-use crate::files::{Conflict, Digest, Error as FileError, Files, Version, existing};
+use crate::files::{Check, Conflict, Digest, Error as FileError, Files, Version, existing};
 use crate::os;
 use crate::prepare::{Failure, Step, prepare};
 use crate::registry::{Accepted, Error as RegistryError, Registry};
 use pepper_vault_codec::{Codec, Difference, Edit, Key, Refusal};
 use std::fmt;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 /// How many foreign versions may wait for the owner's decision at a time.
 /// Each takes up to `LIMIT` bytes of the state directory.
@@ -18,8 +19,10 @@ pub const WAITING: usize = 4;
 /// One database file and its state directory.
 ///
 /// The state must lie outside synchronization and belongs to this file
-/// alone. To give one file always the same state directory is the caller's
-/// duty: writers with different ones do not exclude each other.
+/// alone. Relative paths are resolved once, when the vault is opened. To give
+/// one file always the same state directory is the caller's duty: writers
+/// with different ones exclude each other, but each knows only the revisions
+/// that it accepted itself.
 #[derive(Clone, Debug)]
 pub struct Place {
     pub file: PathBuf,
@@ -27,6 +30,23 @@ pub struct Place {
 }
 
 impl Place {
+    /// The same place with the paths that they mean now.
+    fn resolved(&self) -> std::result::Result<Self, FileError> {
+        let name = self.file.file_name().ok_or(FileError::NotRegular)?;
+        let parent = match self.file.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        let parent = os::absolute(parent).map_err(|error| match error.kind() {
+            ErrorKind::NotFound => FileError::NoDirectory,
+            _ => FileError::Io(error),
+        })?;
+        Ok(Self {
+            file: parent.join(os::spelled(&parent.join(name))?),
+            state: os::resolve(&self.state)?,
+        })
+    }
+
     fn registry(&self) -> PathBuf {
         self.state.join("registry.sqlite")
     }
@@ -129,17 +149,25 @@ pub enum Error {
     Refused(Failure),
     /// The edits were made for another revision than the accepted one.
     Stale(Accepted),
-    /// Nothing was accepted: the file is not what the decision is for. Look
-    /// and compare again, then decide with the new fingerprints.
+    /// Nothing was accepted: the file is not what the decision is for, or no
+    /// longer what was written. Look and compare again, then decide with the
+    /// new fingerprints.
     FileChanged {
         expected: Disk,
         file: Disk,
     },
-    /// The decision is recorded for the version that it names, and the file
-    /// was changed while it was written. It is blocked again.
+    /// This revision is recorded, and the file was changed while it was
+    /// written. It is blocked again.
     ChangedAfter {
         accepted: Accepted,
         file: Disk,
+    },
+    /// The registry holds this revision, and another step failed: the last
+    /// flush of the registry, the copy, the closing of a decided conflict or
+    /// a look at the file. The next look tells whether something blocks.
+    AfterAcceptance {
+        accepted: Accepted,
+        cause: Box<Error>,
     },
     /// Another writer changed or removed the file. Every version is kept,
     /// none is chosen.
@@ -147,6 +175,12 @@ pub enum Error {
     /// The file holds this version, but the registry does not say so. The
     /// next look finds the file blocked.
     Unaccepted {
+        written: Digest,
+        cause: Box<Error>,
+    },
+    /// The file holds this version, and the registry failed so that nobody
+    /// knows whether it says so. The next look tells.
+    Uncertain {
         written: Digest,
         cause: Box<Error>,
     },
@@ -190,6 +224,12 @@ impl fmt::Display for Error {
             Self::Conflict(conflict) => write!(f, "nothing accepted: conflict {conflict}"),
             Self::Unaccepted { written, cause } => {
                 write!(f, "written but not accepted: {written}: {cause}")
+            }
+            Self::Uncertain { written, cause } => {
+                write!(f, "written, and perhaps accepted: {written}: {cause}")
+            }
+            Self::AfterAcceptance { accepted, cause } => {
+                write!(f, "accepted {}, but not completed: {cause}", accepted.id)
             }
             Self::AlreadySetUp => f.write_str("already set up"),
             Self::UnknownVersion(id) => write!(f, "no copy of {id}"),
@@ -251,12 +291,15 @@ impl Decision {
     }
 }
 
-/// The accepted database, decrypted.
+/// The accepted database, decrypted. After a save or a decision it means that
+/// the new version is flushed, that everything it displaced was read and is
+/// kept, that the registry holds the revision, and that the last look found
+/// the file, the registry and the copy in agreement.
 pub struct Opened<S> {
     pub accepted: Accepted,
     pub snapshot: S,
-    /// Everything is written and accepted, but a flush or the cleanup failed.
-    /// The next operation repeats it.
+    /// Temporary files that are still there, and why. The next operation
+    /// looks at them again.
     pub unfinished: Option<FileError>,
 }
 
@@ -265,14 +308,25 @@ pub struct Opened<S> {
 pub struct Verified {
     pub good: Vec<Digest>,
     pub damaged: Vec<Digest>,
+    /// Accepted once, and no copy is there.
+    pub missing: Vec<Digest>,
 }
 
 /// A foreign version that waits for a decision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Waiting {
     pub id: Digest,
+    pub copy: WaitingCopy,
+}
+
+/// The state of the copy of a waiting version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WaitingCopy {
+    Good,
     /// Nothing can be decided for it any more. `forget` drops it.
-    pub damaged: bool,
+    Damaged,
+    /// It could not be read now, for this reason. It may be good.
+    Unreadable(String),
 }
 
 /// What the disk says right now. No password is needed for it.
@@ -342,6 +396,14 @@ fn refused(step: Step) -> impl Fn(Refusal) -> Error {
     move |refusal| Error::Refused(Failure { step, refusal })
 }
 
+/// The registry holds the revision, and this step failed.
+fn after<E: Into<Error>>(accepted: Accepted) -> impl Fn(E) -> Error {
+    move |cause| Error::AfterAcceptance {
+        accepted,
+        cause: Box::new(cause.into()),
+    }
+}
+
 fn state(error: impl fmt::Display) -> Block {
     Block::State(error.to_string())
 }
@@ -358,6 +420,7 @@ pub struct Vault<C> {
 impl<C: Codec> Vault<C> {
     /// Adopt an existing database: the first accepted revision.
     pub fn set_up(place: Place, codec: C, key: &Key) -> Result<(Self, Opened<C::Snapshot>)> {
+        let place = place.resolved()?;
         if place.begun()? {
             return Err(Error::AlreadySetUp);
         }
@@ -379,9 +442,9 @@ impl<C: Codec> Vault<C> {
         if os::exists(&vault.place.registry())? {
             return Err(Error::AlreadySetUp);
         }
-        let live = vault.placed(Disk::Version(read.id), key, &snapshot)?;
-        let mut registry = Registry::create(&vault.place.registry())?;
-        let accepted = vault.accept(&mut registry, None, &live)?;
+        let check = |bytes: &[u8]| vault.codec.check(bytes, key, &snapshot);
+        let accepted = vault.accept(None, None, &read, &check)?;
+        vault.last_look(accepted)?;
         let opened = Opened {
             accepted,
             snapshot,
@@ -392,21 +455,21 @@ impl<C: Codec> Vault<C> {
 
     /// Take the lock. The database may be blocked all the same: see `status`.
     pub fn open(place: Place, codec: C) -> Result<Self> {
-        let blocked = |block| Error::Blocked(vec![block]);
-        // Opening the files makes the state directory. Only the setup may.
-        if !place.begun().map_err(|error| blocked(state(error)))? {
-            return Err(blocked(Block::NotSetUp));
-        }
-        let files = Files::open(&place.file, &place.state);
-        let files = files.map_err(|error| {
-            blocked(match error {
+        let blocked = |error| {
+            Error::Blocked(vec![match error {
                 FileError::Busy => Block::Busy,
                 FileError::OtherFile => Block::OtherFile,
                 FileError::StateNotApart => Block::StateNotApart,
                 FileError::NoDirectory => Block::DirectoryMissing,
                 error => state(error),
-            })
-        })?;
+            }])
+        };
+        let place = place.resolved().map_err(blocked)?;
+        // Opening the files makes the state directory. Only the setup may.
+        if !place.begun().map_err(|error| blocked(error.into()))? {
+            return Err(Error::Blocked(vec![Block::NotSetUp]));
+        }
+        let files = Files::open(&place.file, &place.state).map_err(blocked)?;
         // A failure is found again and named by the next operation.
         let _ = files.recover();
         Ok(Self {
@@ -518,7 +581,12 @@ impl<C: Codec> Vault<C> {
         });
         let waiting = waiting.into_iter().map(|id| Waiting {
             id,
-            damaged: !matches!(self.files.waiting.get(&id), Ok(Some(_))),
+            copy: match self.files.waiting.get(&id) {
+                Ok(Some(_)) => WaitingCopy::Good,
+                Err(FileError::Damaged(_)) => WaitingCopy::Damaged,
+                Ok(None) => WaitingCopy::Unreadable("it is gone".into()),
+                Err(error) => WaitingCopy::Unreadable(error.to_string()),
+            },
         });
         Status {
             accepted: found.accepted,
@@ -550,7 +618,7 @@ impl<C: Codec> Vault<C> {
         edits: &[Edit],
         now: i64,
     ) -> Result<Opened<C::Snapshot>> {
-        let mut state = self.ready()?;
+        let state = self.ready()?;
         if state.accepted != *base {
             return Err(Error::Stale(state.accepted));
         }
@@ -559,14 +627,13 @@ impl<C: Codec> Vault<C> {
         let check = |bytes: &[u8]| self.codec.check(bytes, key, prepared.snapshot());
         let live = Some(&state.live);
         let written = self.files.replace(live, prepared.file(), false, &check)?;
-        let version = written.version;
-        // The file itself, reread after the exchange.
-        let unaccepted = |cause: Error| Error::Unaccepted {
-            written: version.id,
-            cause: Box::new(cause),
-        };
-        check(&version.bytes).map_err(|refusal| unaccepted(refused(Step::Reread)(refusal)))?;
-        let accepted = self.accept(&mut state.registry, Some(&state.accepted), &version)?;
+        let accepted = self.accept(
+            Some(state.registry),
+            Some(state.accepted),
+            &written.version,
+            &check,
+        )?;
+        self.last_look(accepted)?;
         Ok(Opened {
             accepted,
             snapshot: prepared.into_snapshot(),
@@ -574,48 +641,122 @@ impl<C: Codec> Vault<C> {
         })
     }
 
-    /// Keep a copy of what is about to be accepted, then record it.
+    /// Accept the version that was read from the file: keep a copy, look at
+    /// the file again, record the revision. The caller then takes the
+    /// `last_look`.
+    ///
+    /// `check` finds the expected snapshot in what was reread. Without a
+    /// `registry` a new one is made. An accepted version that is in place
+    /// again is not recorded anew.
     fn accept(
         &self,
-        registry: &mut Registry,
-        current: Option<&Accepted>,
+        registry: Option<Registry>,
+        current: Option<Accepted>,
         version: &Version,
+        check: Check,
     ) -> Result<Accepted> {
-        let recorded = self
-            .files
-            .copies
-            .keep(version)
-            .map_err(Error::from)
-            .and_then(|()| Ok(registry.accept(current, version.id)?));
-        recorded.map_err(|cause| Error::Unaccepted {
-            written: version.id,
-            cause: Box::new(cause),
-        })
+        let written = version.id;
+        // The accepted version may be in place again.
+        let again = current.filter(|current| current.id == written);
+        let failed = |cause: Error| match again {
+            Some(accepted) => after(accepted)(cause),
+            None => Error::Unaccepted {
+                written,
+                cause: Box::new(cause),
+            },
+        };
+        // Writing the copy takes the longest, so it is not done after the
+        // look.
+        let kept = self.files.copies.keep(version);
+        kept.map_err(|error| failed(error.into()))?;
+        let expected = Disk::Version(written);
+        match self.files.live() {
+            Ok(Some(live)) if live.id == written => {
+                check(&live.bytes).map_err(|refusal| failed(refused(Step::Reread)(refusal)))?
+            }
+            Ok(other) => {
+                let file = Disk::of(&other);
+                return Err(Error::FileChanged { expected, file });
+            }
+            Err(error) => return Err(failed(error.into())),
+        }
+        // After this look only the state directory is written.
+        if let Some(accepted) = again {
+            return Ok(accepted);
+        }
+        let registry = match registry {
+            Some(registry) => registry,
+            // Not before: a decision that does not count makes no registry.
+            None => {
+                Registry::create(&self.place.registry()).map_err(|error| failed(error.into()))?
+            }
+        };
+        self.record(registry, current, written)
     }
 
-    /// The last look at the file before something is accepted: it must hold
-    /// the expected version, and the codec must find the snapshot in it.
-    fn placed(&self, expected: Disk, key: &Key, snapshot: &C::Snapshot) -> Result<Version> {
-        let live = self.files.live()?;
-        match live {
-            Some(live) if Disk::Version(live.id) == expected => {
-                let checked = self.codec.check(&live.bytes, key, snapshot);
-                checked.map_err(refused(Step::Reread))?;
-                Ok(live)
-            }
-            other => Err(Error::FileChanged {
-                expected,
-                file: Disk::of(&other),
+    /// Record the next revision. An error of the registry does not tell
+    /// whether the commit went through, so look.
+    fn record(
+        &self,
+        mut registry: Registry,
+        current: Option<Accepted>,
+        written: Digest,
+    ) -> Result<Accepted> {
+        let cause = match registry.accept(current.as_ref(), written) {
+            Ok(accepted) => return Ok(accepted),
+            Err(cause) => cause,
+        };
+        drop(registry);
+        let path = self.place.registry();
+        let next = Accepted {
+            revision: current.map_or(0, |current| current.revision) + 1,
+            id: written,
+        };
+        let found = Registry::open(&path).and_then(|registry| registry.accepted());
+        match found {
+            // It did, but a flush may be missing. To repeat it proves
+            // nothing: a system may report a lost write only once.
+            Ok(Some(found)) if found == next => Err(after(next)(cause)),
+            Ok(_) => Err(Error::Unaccepted {
+                written,
+                cause: Box::new(cause.into()),
+            }),
+            Err(_) => Err(Error::Uncertain {
+                written,
+                cause: Box::new(cause.into()),
             }),
         }
     }
 
+    /// The last step of everything that accepts a revision. A writer that
+    /// comes after it is found by the next operation. Say what is known now,
+    /// not a success.
+    fn last_look(&self, accepted: Accepted) -> Result<()> {
+        let live = self.files.live().map_err(after(accepted))?;
+        match Disk::of(&live) {
+            file if file == Disk::Version(accepted.id) => Ok(()),
+            file => Err(Error::ChangedAfter { accepted, file }),
+        }
+    }
+
     /// Check the file, the registry and every kept copy against each other.
-    /// A damaged copy of an earlier version is no block: it is named here.
+    /// A lost or damaged copy of an earlier version is no block: it is named
+    /// here.
     pub fn verify(&mut self, key: &Key) -> Result<Verified> {
-        self.read(key)?;
-        let mut found = Verified::default();
-        for id in self.files.copies.list()? {
+        let state = self.ready()?;
+        self.codec
+            .open(&state.live.bytes, key)
+            .map_err(refused(Step::Open))?;
+        let copies = self.files.copies.list()?;
+        let mut missing: Vec<_> = state.registry.rows()?;
+        missing.retain(|(_, row)| !copies.contains(&row.id));
+        let mut found = Verified {
+            missing: missing.into_iter().map(|(_, row)| row.id).collect(),
+            ..Verified::default()
+        };
+        found.missing.sort_unstable();
+        found.missing.dedup();
+        for id in copies {
             // Compares the fingerprint of the content with the name.
             match self.files.copies.get(&id) {
                 Ok(Some(_)) => found.good.push(id),
@@ -760,58 +901,33 @@ impl<C: Codec> Vault<C> {
         let snapshot = self.codec.open(&chosen.bytes, key);
         let snapshot = snapshot.map_err(refused(Step::Open))?;
         let accept = Disk::Version(decision.accept);
+        let check = |bytes: &[u8]| self.codec.check(bytes, key, &snapshot);
         let mut unfinished = None;
-        if file == accept {
-            // The copy of what is about to be accepted. Writing it takes the
-            // longest, so it is done before the last look, not after it.
-            self.files.copies.keep(&chosen)?;
-        } else {
-            let check = |bytes: &[u8]| self.codec.check(bytes, key, &snapshot);
+        if file != accept {
             let live = found.live.as_ref();
             // The files are compared once more with what the owner saw, and
             // what is displaced is kept.
-            let written = self.files.replace(live, &chosen.bytes, true, &check);
-            unfinished = match written {
-                Ok(written) => written.unfinished,
+            match self.files.replace(live, &chosen.bytes, true, &check) {
+                Ok(written) => unfinished = written.unfinished,
                 Err(FileError::Appeared) => {
                     let file = Disk::of(&self.files.live()?);
                     return Err(Error::FileChanged { expected, file });
                 }
                 Err(error) => return Err(error.into()),
-            };
-        }
-        // After this look only the state directory is written.
-        let placed = self.placed(accept, key, &snapshot)?;
-        // Not before: a decision that does not count makes no registry.
-        let mut registry = match found.registry {
-            Some(registry) => registry,
-            None => Registry::create(&self.place.registry())?,
-        };
-        let accepted = match found.accepted {
-            // Nothing new to record: the accepted revision is in place again.
-            Some(accepted) if accepted.id == placed.id => {
-                self.files.copies.keep(&placed)?;
-                accepted
             }
-            current => self.accept(&mut registry, current.as_ref(), &placed)?,
-        };
+        }
+        let accepted = self.accept(found.registry, found.accepted, &chosen, &check)?;
         // Only now is the decision carried out. An interruption before this
         // leaves the conflict open, so the state never looks settled.
         for conflict in &found.conflicts {
-            self.files.close(conflict)?;
+            self.files.close(conflict).map_err(after(accepted))?;
         }
         // The copies hold what was accepted and what was displaced. The next
         // comparison repeats this if it fails here.
-        let settled = self.settle_waiting();
-        // A writer that came after the last look is found by the next
-        // operation in any case. Say it now, not with a success.
-        let file = Disk::of(&self.files.live()?);
-        if file != accept {
-            return Err(Error::ChangedAfter { accepted, file });
-        }
-        if let Err(Error::File(error)) = settled {
+        if let Err(Error::File(error)) = self.settle_waiting() {
             unfinished = unfinished.or(Some(error));
         }
+        self.last_look(accepted)?;
         Ok(Opened {
             accepted,
             snapshot,

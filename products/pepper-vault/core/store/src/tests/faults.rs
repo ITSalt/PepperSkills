@@ -9,6 +9,9 @@ enum Style {
     FromHere,
     /// Only this one, and it was carried out all the same.
     Late,
+    /// This one and every later one of its kind for the same file. The rest
+    /// of the system works.
+    Same,
 }
 
 const KINDS: [ErrorKind; 3] = [
@@ -17,7 +20,7 @@ const KINDS: [ErrorKind; 3] = [
     ErrorKind::Other,
 ];
 
-const STYLES: [Style; 3] = [Style::Once, Style::FromHere, Style::Late];
+const STYLES: [Style; 4] = [Style::Once, Style::FromHere, Style::Late, Style::Same];
 
 test_each! { refused_anywhere:
     set_up "set up",
@@ -34,22 +37,30 @@ test_each! { refused_anywhere:
 }
 
 /// Refuse every request in turn. The operation must fail, or say what it
-/// left unfinished, and lose nothing.
+/// left unfinished, and lose nothing. The next look must confirm its answer.
 fn refused_anywhere(mode: &str) {
     let requests = requests(mode);
     let passed = Mutex::new(BTreeSet::new());
     in_lanes(requests.len() * STYLES.len(), |round| {
         let (index, style) = (round / STYLES.len(), STYLES[round % STYLES.len()]);
+        let text = requests[index].to_string();
+        let again = |later: &Request| later.to_string() == text;
+        if matches!(style, Style::Same) && !requests[index + 1..].iter().any(again) {
+            // The same as once.
+            return;
+        }
         let kind = KINDS[round / 2 % KINDS.len()];
         let scratch = prepared(mode);
         let before = Before::of(mode, &scratch);
         let mut count = 0;
-        let hook = move |_: &Request| {
+        let same = text.clone();
+        let hook = move |request: &Request| {
             count += 1;
             match style {
                 Style::Once if count == index + 1 => Reply::Refuse(kind),
                 Style::FromHere if count > index => Reply::Refuse(kind),
                 Style::Late if count == index + 1 => Reply::Late(kind),
+                Style::Same if count > index && request.to_string() == same => Reply::Refuse(kind),
                 _ => Reply::Go,
             }
         };
@@ -58,22 +69,19 @@ fn refused_anywhere(mode: &str) {
         let at = format!("{mode}, {style:?} {kind} at {index} {request}: {result:?}");
         // The same writer goes on as soon as the system works again.
         if let Some(mut vault) = vault {
-            let blocks = vault.status().blocks;
+            let status = vault.status();
+            assert_agrees(mode, &result, &before, &status, &scratch, &at);
+            // Resting files go with the next look.
+            vault.status();
             scratch.assert_clean(&at);
-            if result.is_ok() && !["compare", "recover"].contains(&mode) {
-                assert_eq!(blocks, [], "{at}");
-                assert_eq!(vault.status().accepted.unwrap().id, id(&wanted(mode)));
-            }
         }
         if let Ok(unfinished) = result
             && mode != "recover"
         {
             // A change of the disk that was refused is never passed over. The
-            // lock file is there already, and the first flush of the exchange
-            // is repeated.
-            let known = ["create lock", "flush-entry vault.kdbx"];
+            // lock file is there already.
             assert!(
-                unfinished || request.only_looks() || known.contains(&request.to_string().as_str()),
+                unfinished || request.only_looks() || text == "create lock",
                 "{at}"
             );
             passed.lock().unwrap().insert(request.to_string());
@@ -83,7 +91,7 @@ fn refused_anywhere(mode: &str) {
     });
     let passed = passed.into_inner().unwrap();
     report(&format!(
-        "{mode}: each of {} requests refused once, from there on, and late. \
+        "{mode}: each of {} requests refused once, from there on, always and late. \
          Went through all the same: {}",
         requests.len(),
         Vec::from_iter(passed).join(", ")

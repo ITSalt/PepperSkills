@@ -16,5 +16,5 @@ pub use prepare::{Failure, Prepared, Step, prepare};
 pub use registry::{Accepted, Error as RegistryError};
 pub use vault::{
     Block, Choice, Compared, Comparison, Decision, Disk, Error, Opened, Place, Side, Status, Vault,
-    Verified, WAITING, Waiting,
+    Verified, WAITING, Waiting, WaitingCopy,
 };

@@ -1,9 +1,11 @@
 //! Every request to the system. Nothing else in this crate asks for one,
 //! apart from SQLite. The operations at the end differ between systems.
-use crate::files::{Error, LIMIT};
+use crate::files::{Digest, Error, LIMIT};
+use std::ffi::OsString;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 /// One request by its name. The test build lists the requests of an
 /// operation here, and stops or refuses each of them in turn.
@@ -25,7 +27,29 @@ fn sync(file: &File) -> io::Result<()> {
 #[cfg(test)]
 use crate::tests::system::sync;
 
+/// How long a displaced file rests where the system cannot tell whether
+/// another program has it open.
+#[cfg(not(test))]
+fn rest_time() -> Duration {
+    Duration::from_secs(30)
+}
+
+#[cfg(test)]
+use crate::tests::system::rest_time;
+
 pub use system::*;
+
+/// Whether another program can still write to a file that has lost its name.
+pub enum Claim {
+    /// No other program has it open for writing, and none can open it so
+    /// while this is held.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Free(Sole),
+    /// Another program has it open for writing.
+    Open,
+    /// The system or this volume does not tell.
+    Unknown,
+}
 
 /// What the directory says about a file, without opening it.
 pub struct State {
@@ -44,6 +68,47 @@ pub fn random() -> io::Result<[u8; 8]> {
 
 pub fn absolute(path: &Path) -> io::Result<PathBuf> {
     call("resolve", path, || fs::canonicalize(path))
+}
+
+/// The place that a path means now, also if its end is not there yet. It
+/// stays the same when the working directory changes. `..` never leads out of
+/// a directory that does not exist.
+pub fn resolve(path: &Path) -> io::Result<PathBuf> {
+    fn known(path: &Path) -> io::Result<PathBuf> {
+        match absolute(path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            found => return found,
+        }
+        let (Some(parent), Some(last)) = (path.parent(), path.components().next_back()) else {
+            return Err(ErrorKind::NotFound.into());
+        };
+        let parent = known(parent)?;
+        if last == Component::ParentDir {
+            return Ok(parent.parent().unwrap_or(&parent).to_owned());
+        }
+        // Without the missing part this may be there after all.
+        let place = parent.join(last);
+        match absolute(&place) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(place),
+            found => found,
+        }
+    }
+    known(&std::path::absolute(path)?)
+}
+
+/// The name of a file as its directory spells it. Where the case does not
+/// count, a caller may spell it differently. A link keeps its own name.
+pub fn spelled(path: &Path) -> io::Result<OsString> {
+    call("resolve", path, || {
+        let given = path.file_name().unwrap_or_default().to_owned();
+        Ok(match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => fs::canonicalize(path)
+                .ok()
+                .and_then(|path| Some(path.file_name()?.to_owned()))
+                .unwrap_or(given),
+            _ => given,
+        })
+    })
 }
 
 pub fn exists(path: &Path) -> io::Result<bool> {
@@ -139,6 +204,30 @@ pub fn exchange(target: &Path, stage: &Path, displaced: &Path) -> io::Result<()>
     call("exchange", target, || swap(target, stage, displaced))
 }
 
+/// Ask before reading the file that is to be removed, and hold the answer
+/// until it is gone. A program that is just closing it gets a moment.
+pub fn claim(path: &Path) -> Claim {
+    let claim = call("claim", path, || {
+        for _ in 0..20 {
+            match claimed(path)? {
+                Claim::Open => std::thread::sleep(Duration::from_millis(5)),
+                claim => return Ok(claim),
+            }
+        }
+        Ok(Claim::Open)
+    });
+    claim.unwrap_or(Claim::Unknown)
+}
+
+/// The record of a resting file is old enough.
+pub fn rested(record: &Path) -> io::Result<bool> {
+    call("look", record, || {
+        let age = fs::metadata(record)?.modified()?.elapsed();
+        // None if the clock went back: wait on.
+        Ok(age.unwrap_or_default() >= rest_time())
+    })
+}
+
 /// Remove a file if it is there.
 pub fn remove(path: &Path) -> io::Result<()> {
     call("remove", path, || match fs::remove_file(path) {
@@ -180,11 +269,38 @@ pub fn try_lock(file: &File, path: &Path) -> io::Result<bool> {
     })
 }
 
+/// Take the lock of the database itself, or return `None` if somebody holds
+/// it. It does not depend on the state directory, leaves nothing next to the
+/// file, and the system releases it when the process dies.
+pub fn lock_database(file: &Path) -> io::Result<Option<DatabaseLock>> {
+    call("lock", file, || try_lock_database(file))
+}
+
+/// The name of a lock. Two spellings that differ in case mean one file on
+/// some volumes, so they share a lock on all of them.
+fn lock_name(file: &str) -> String {
+    let id = Digest::of(file.to_lowercase().as_bytes());
+    let test = if cfg!(test) { "-test" } else { "" };
+    format!("pepper-vault{test}-{id}")
+}
+
 #[cfg(unix)]
 mod system {
     use super::*;
     use rustix::fs::{CWD, RenameFlags, renameat_with};
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    /// Two names for one database, and a writer needs both. The directory by
+    /// its number also finds it under another mount point. The path also
+    /// finds it on volumes that do not keep their numbers.
+    fn lock_names(file: &Path) -> io::Result<[String; 2]> {
+        let parent = fs::metadata(file.parent().unwrap_or(file))?;
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        Ok([
+            lock_name(&file.to_string_lossy()),
+            lock_name(&format!("{}:{}:{name}", parent.dev(), parent.ino())),
+        ])
+    }
 
     pub(super) fn create_closed(path: &Path) -> io::Result<File> {
         let file = File::options()
@@ -285,17 +401,96 @@ mod system {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
+    pub use linux::{DatabaseLock, Sole};
+    #[cfg(not(target_os = "macos"))]
+    pub(super) use linux::{claimed, try_lock_database};
     #[cfg(target_os = "macos")]
-    pub use macos::NoDownload;
+    pub use macos::{DatabaseLock, NoDownload, Sole};
     #[cfg(target_os = "macos")]
-    pub(super) use macos::{evicted_or, inspect};
+    pub(super) use macos::{claimed, evicted_or, inspect, try_lock_database};
+
+    #[cfg(not(target_os = "macos"))]
+    mod linux {
+        use super::*;
+        use std::ffi::c_int;
+        use std::os::fd::AsRawFd;
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+        // fcntl.h and signal.h.
+        const F_SETSIG: c_int = 10;
+        const F_SETLEASE: c_int = 1024;
+        const F_RDLCK: c_int = 0;
+        const SIGURG: c_int = 23;
+        const EAGAIN: i32 = 11;
+
+        unsafe extern "C" {
+            fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
+        }
+
+        /// A read lease. The system grants it only if nobody has the file
+        /// open or mapped for writing, and makes a new writer wait.
+        pub struct Sole {
+            _lease: File,
+        }
+
+        impl Sole {
+            pub fn confirm(&self, _: &Path, _: &[u8]) -> bool {
+                true
+            }
+        }
+
+        pub fn claimed(path: &Path) -> io::Result<Claim> {
+            if !fs::symlink_metadata(path)?.is_file() {
+                return Ok(Claim::Unknown);
+            }
+            let file = File::open(path)?;
+            let fd = file.as_raw_fd();
+            // The system tells the holder about a waiting writer by a signal
+            // that ends the process unless it is one that is ignored.
+            // SAFETY: the descriptor is open and both arguments are integers.
+            let result = unsafe {
+                match fcntl(fd, F_SETSIG, SIGURG) {
+                    0 => fcntl(fd, F_SETLEASE, F_RDLCK),
+                    failed => failed,
+                }
+            };
+            if result == 0 {
+                return Ok(Claim::Free(Sole { _lease: file }));
+            }
+            match io::Error::last_os_error() {
+                error if error.raw_os_error() == Some(EAGAIN) => Ok(Claim::Open),
+                error => Err(error),
+            }
+        }
+
+        /// Sockets with abstract names: no file, and gone with the process.
+        /// Nothing is ever read from them.
+        pub struct DatabaseLock {
+            _names: [UnixDatagram; 2],
+        }
+
+        pub fn try_lock_database(file: &Path) -> io::Result<Option<DatabaseLock>> {
+            let [path, number] = lock_names(file)?;
+            let bind =
+                |name: String| UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(name)?);
+            let both = bind(path).and_then(|path| Ok([path, bind(number)?]));
+            match both {
+                Ok(_names) => Ok(Some(DatabaseLock { _names })),
+                Err(error) if error.kind() == ErrorKind::AddrInUse => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+    }
 
     #[cfg(target_os = "macos")]
     mod macos {
         use super::*;
-        use std::ffi::{c_int, c_void};
+        use std::ffi::{OsStr, c_char, c_int, c_void};
         use std::os::fd::AsRawFd;
         use std::os::macos::fs::MetadataExt;
+        use std::os::unix::ffi::OsStrExt;
 
         // sys/resource.h and sys/stat.h. See Apple TN3150.
         const MATERIALIZE_DATALESS_FILES: c_int = 3;
@@ -303,13 +498,84 @@ mod system {
         const OFF: c_int = 1;
         const DATALESS: u32 = 0x4000_0000;
         const EDEADLK: i32 = 11;
+        // unistd.h.
+        const CS_DARWIN_USER_CACHE_DIR: c_int = 65538;
 
         unsafe extern "C" {
+            fn confstr(name: c_int, to: *mut c_char, length: usize) -> usize;
             fn getiopolicy_np(kind: c_int, scope: c_int) -> c_int;
             fn setiopolicy_np(kind: c_int, scope: c_int, policy: c_int) -> c_int;
             fn acl_init(count: c_int) -> *mut c_void;
             fn acl_set_fd(fd: c_int, acl: *mut c_void) -> c_int;
             fn acl_free(object: *mut c_void) -> c_int;
+        }
+
+        /// macOS has no lease and no way to share a file without writing. So
+        /// no claim is ever free, and nobody makes one of these.
+        #[allow(dead_code)]
+        pub struct Sole;
+
+        impl Sole {
+            pub fn confirm(&self, _: &Path, _: &[u8]) -> bool {
+                false
+            }
+        }
+
+        pub fn claimed(_: &Path) -> io::Result<Claim> {
+            Ok(Claim::Unknown)
+        }
+
+        /// Locked files in a directory that the system keeps for this user.
+        /// They stay: a second writer could lock a new one next to a held one.
+        pub struct DatabaseLock {
+            _files: [File; 2],
+        }
+
+        /// It depends on the user and on no variable of the environment.
+        fn lock_directory() -> io::Result<PathBuf> {
+            let mut path = [0_u8; 1024];
+            // SAFETY: the buffer has the length that is passed.
+            let length = unsafe {
+                confstr(
+                    CS_DARWIN_USER_CACHE_DIR,
+                    path.as_mut_ptr().cast(),
+                    path.len(),
+                )
+            };
+            // The length counts the zero at the end.
+            match path.get(..length.wrapping_sub(1)) {
+                Some(path) if path.starts_with(b"/") => {
+                    Ok(Path::new(OsStr::from_bytes(path)).join("pepper-vault-locks"))
+                }
+                _ => Err(io::Error::other("no directory for the locks")),
+            }
+        }
+
+        pub fn try_lock_database(file: &Path) -> io::Result<Option<DatabaseLock>> {
+            let directory = lock_directory()?;
+            create_closed_directory(&directory)?;
+            close_directory(&directory)?;
+            let lock = |name: String| {
+                let path = directory.join(name);
+                let file = match create_closed(&path) {
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                        File::options().read(true).write(true).open(&path)?
+                    }
+                    made => made?,
+                };
+                match file.try_lock() {
+                    Ok(()) => Ok(Some(file)),
+                    Err(TryLockError::WouldBlock) => Ok(None),
+                    Err(TryLockError::Error(error)) => Err(error),
+                }
+            };
+            let [path, number] = lock_names(file)?;
+            let Some(path) = lock(path)? else {
+                return Ok(None);
+            };
+            Ok(lock(number)?.map(|number| DatabaseLock {
+                _files: [path, number],
+            }))
         }
 
         /// A directory can pass its access list on regardless of the mode.
@@ -388,15 +654,17 @@ mod system {
 #[cfg(windows)]
 mod system {
     use super::*;
+    use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::FromRawHandle;
-    use std::path::{Component, Prefix};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::Prefix;
     use std::ptr::{null, null_mut};
-    use std::time::Duration;
     use windows_sys::Wdk::Storage::FileSystem::RtlSetThreadPlaceholderCompatibilityMode;
     use windows_sys::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_UNABLE_TO_REMOVE_REPLACED,
-        GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree,
+        ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_SHARING_VIOLATION,
+        ERROR_UNABLE_TO_REMOVE_REPLACED, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+        LocalFree,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -405,12 +673,17 @@ mod system {
         DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, SetFileSecurityW,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FindClose, FindFirstFileW, MoveFileExW, ReplaceFileW,
-        WIN32_FIND_DATAW,
+        CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FindClose,
+        FindFirstFileW, MoveFileExW, ReplaceFileW, SetFileInformationByHandle, WIN32_FIND_DATAW,
     };
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateMutexW(security: *const c_void, owned: i32, name: *const u16) -> *mut c_void;
+    }
 
     /// Only the owner gets access, without entries inherited from above. For
     /// an elevated process the owner is the Administrators group.
@@ -528,6 +801,81 @@ mod system {
                 )
             })
         })
+    }
+
+    /// A handle that shares no writing. Windows opens it only if no other
+    /// handle can write, and refuses such handles while it is held.
+    pub struct Sole(File);
+
+    impl Sole {
+        /// A program can map a file, close its handle and go on writing. The
+        /// old way to remove a file fails then. So prepare that removal, take
+        /// it back, and see that the content is still the one that was read.
+        pub fn confirm(&self, path: &Path, read: &[u8]) -> bool {
+            let confirmed = call("claim", path, || {
+                let dispose = |remove: bool| {
+                    let info = FILE_DISPOSITION_INFO {
+                        DeleteFile: remove as _,
+                    };
+                    // SAFETY: the handle is open and may delete, and the
+                    // buffer has the type and the size of this class.
+                    succeeded(unsafe {
+                        SetFileInformationByHandle(
+                            self.0.as_raw_handle(),
+                            FileDispositionInfo,
+                            (&raw const info).cast(),
+                            size_of::<FILE_DISPOSITION_INFO>() as u32,
+                        )
+                    })
+                };
+                dispose(true)?;
+                dispose(false)?;
+                let mut now = Vec::new();
+                (&self.0).take(LIMIT + 1).read_to_end(&mut now)?;
+                Ok(now == read)
+            });
+            confirmed.unwrap_or(false)
+        }
+    }
+
+    pub(super) fn claimed(path: &Path) -> io::Result<Claim> {
+        let file = File::options()
+            .access_mode(GENERIC_READ | DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(path);
+        match file {
+            Ok(file) => Ok(Claim::Free(Sole(file))),
+            Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
+                Ok(Claim::Open)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// A named object of the system that exists while a process has it open.
+    /// Nobody waits for it as a mutex, so it belongs to no thread.
+    pub struct DatabaseLock {
+        _name: OwnedHandle,
+    }
+
+    pub(super) fn try_lock_database(file: &Path) -> io::Result<Option<DatabaseLock>> {
+        let name = wide(&format!(r"Global\{}", lock_name(&file.to_string_lossy())));
+        // SAFETY: the string ends with zero, no security attributes are
+        // passed, and the checked handle has one owner.
+        unsafe {
+            let handle = CreateMutexW(null(), 0, name.as_ptr());
+            let state = io::Error::last_os_error().raw_os_error();
+            if handle.is_null() {
+                return match state {
+                    // It belongs to another user.
+                    Some(code) if code == ERROR_ACCESS_DENIED as i32 => Ok(None),
+                    code => Err(io::Error::from_raw_os_error(code.unwrap_or_default())),
+                };
+            }
+            let handle = OwnedHandle::from_raw_handle(handle);
+            let new = state != Some(ERROR_ALREADY_EXISTS as i32);
+            Ok(new.then_some(DatabaseLock { _name: handle }))
+        }
     }
 
     /// Windows documents no flush for a directory.

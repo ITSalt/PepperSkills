@@ -1,6 +1,6 @@
 //! Replaces the one encrypted file of a store so that no version is lost,
 //! and keeps verified copies. This layer treats a file as opaque bytes.
-use crate::os;
+use crate::os::{self, Claim, DatabaseLock};
 use pepper_vault_codec::Refusal;
 use std::fmt;
 use std::fs::File;
@@ -82,8 +82,13 @@ pub enum Error {
     Appeared,
     /// A kept copy does not hold the version that it is named after.
     Damaged(Digest),
-    /// The file was replaced, but not confirmed. What it holds is not known.
+    /// The file was replaced or may have been, and a step that has to follow
+    /// failed: the flush, or the look at the file or at what it displaced.
+    /// Nothing is accepted.
     Unconfirmed(Box<Error>),
+    /// Another program still has the replaced file open for writing. The file
+    /// stays under a temporary name, and every operation looks at it again.
+    StillOpen,
     /// The file was not changed. Temporary files may remain until the next
     /// operation.
     Io(io::Error),
@@ -92,6 +97,12 @@ pub enum Error {
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
+    }
+}
+
+impl From<ErrorKind> for Error {
+    fn from(kind: ErrorKind) -> Self {
+        Self::Io(kind.into())
     }
 }
 
@@ -113,6 +124,7 @@ impl fmt::Display for Error {
             Self::Appeared => f.write_str("another writer put a file there"),
             Self::Damaged(id) => write!(f, "the copy {id} is damaged"),
             Self::Unconfirmed(cause) => write!(f, "replaced but not confirmed: {cause}"),
+            Self::StillOpen => f.write_str("another program has the replaced file open"),
             Self::Io(error) => write!(f, "{error}"),
         }
     }
@@ -170,6 +182,15 @@ pub fn existing(path: &Path) -> Result<Option<Version>> {
     }
 }
 
+/// The version in one of our temporary names. On Windows a scanner may hold
+/// it for a moment.
+fn slot(path: &Path) -> Result<Option<Version>> {
+    os::patient(|| match existing(path) {
+        Err(Error::Io(error)) => Err(error),
+        found => Ok(found),
+    })?
+}
+
 /// Write a closed draft, flush it, reread it and give it its final name.
 fn publish(draft: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = os::create(draft)?;
@@ -181,7 +202,7 @@ fn publish(draft: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
         os::flush(&file, draft)?;
         drop(file);
         if os::read(draft)? != bytes {
-            return Err(Error::Io(ErrorKind::InvalidData.into()));
+            return Err(ErrorKind::InvalidData.into());
         }
         os::rename(draft, path)?;
         Ok(os::flush_entry(path)?)
@@ -259,26 +280,31 @@ impl Copies {
 /// Look at a complete version that was reread from disk.
 pub type Check<'a> = &'a dyn Fn(&[u8]) -> std::result::Result<(), Refusal>;
 
-/// What is in the file after a replacement, read back from it.
+/// A replacement that went through: the file is flushed and holds the new
+/// version, and what it displaced was read and is the expected one.
 pub struct Written {
+    /// Read back from the file.
     pub version: Version,
-    /// Why a flush or the cleanup failed. The next operation repeats it.
+    /// Why the cleanup did not end. The next operation repeats it.
     pub unfinished: Option<Error>,
 }
 
 /// The single local writer of one file.
 pub struct Files {
     target: PathBuf,
-    /// Holds the lock, the markers of unfinished replacements and the
-    /// conflict records.
+    /// Holds the lock, the markers of unfinished replacements, the records of
+    /// resting files and the conflict records.
     private: PathBuf,
     /// Accepted and displaced versions. Nothing removes one.
     pub copies: Copies,
     /// Foreign versions that wait for the owner's decision.
     pub waiting: Copies,
-    // Released by the system when the process dies. Never delete the lock
-    // file: a second writer could then lock a new one next to the held one.
-    _lock: File,
+    // The system releases both locks when the process dies. The first one
+    // belongs to the file, whatever the state directory is.
+    _database: DatabaseLock,
+    // Of the state directory. Never delete the lock file: a second writer
+    // could then lock a new one next to the held one.
+    _state: File,
 }
 
 /// One replacement, as its marker describes it.
@@ -290,8 +316,17 @@ struct Save {
     /// Versions observed by this process, including our own.
     seen: Vec<Version>,
     conflict: bool,
-    /// The file was flushed after the exchange. Recovery cannot know.
-    flushed: bool,
+    /// The files were exchanged and flushed. Recovery cannot know.
+    exchanged: bool,
+}
+
+/// What the directory holds after `settle`.
+struct Settled {
+    /// The file, or why it cannot be read.
+    live: Result<Option<Version>>,
+    conflict: Option<Conflict>,
+    /// A cleanup failed, or a displaced file is still open elsewhere.
+    unfinished: Option<Error>,
 }
 
 /// Temporary names next to the file. They do not depend on its name, which
@@ -305,6 +340,23 @@ struct Slots {
     displaced: PathBuf,
 }
 
+/// The content of a temporary name, and who can still change it.
+struct Held {
+    path: PathBuf,
+    claim: Claim,
+    version: Version,
+}
+
+impl Held {
+    /// The version is final: nobody can write to the file any more.
+    fn sole(&self) -> bool {
+        match &self.claim {
+            Claim::Free(sole) => sole.confirm(&self.path, &self.version.bytes),
+            Claim::Open | Claim::Unknown => false,
+        }
+    }
+}
+
 impl Files {
     /// Where the state directory records which file it belongs to.
     fn binding(state: &Path) -> PathBuf {
@@ -315,42 +367,31 @@ impl Files {
         os::exists(&Self::binding(state))
     }
 
-    /// Take the lock. `recover` then finishes what a killed process left.
+    /// Take the locks. `recover` then finishes what a killed process left.
+    /// Both paths are resolved: see `Place::resolved`.
     pub fn open(file: &Path, state: &Path) -> Result<Self> {
-        let name = file.file_name().ok_or(Error::NotRegular)?;
-        let parent = match file.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
-        let parent = os::absolute(parent).map_err(|error| match error.kind() {
-            ErrorKind::NotFound => Error::NoDirectory,
-            _ => Error::Io(error),
-        })?;
+        let parent = file.parent().ok_or(Error::NotRegular)?;
         // Before anything is made in a directory that may be synchronized.
-        let mut above = state;
-        while !above.as_os_str().is_empty() && !os::exists(above)? {
-            above = above.parent().unwrap_or(Path::new(""));
-        }
-        let above = match above.as_os_str().is_empty() {
-            true => os::absolute(Path::new("."))?,
-            false => os::absolute(above)?,
-        };
-        if above.starts_with(&parent) {
+        if state.starts_with(parent) {
             return Err(Error::StateNotApart);
         }
+        // Before anything is made or changed at all.
+        let database = Self::wait(|| os::lock_database(file))?;
         os::private_directory(state)?;
-        let state = os::absolute(state)?;
         let private = state.join("store");
         os::private_directory(&private)?;
-        let lock = Self::lock(&private.join("lock"))?;
+        let path = private.join("lock");
+        let lock = os::open_lock(&path)?;
+        Self::wait(|| Ok(os::try_lock(&lock, &path)?.then_some(())))?;
         let files = Self {
-            target: parent.join(name),
+            target: file.to_owned(),
             private,
             copies: Copies::open(state.join("copies"))?,
             waiting: Copies::open(state.join("waiting"))?,
-            _lock: lock,
+            _database: database,
+            _state: lock,
         };
-        files.bind(&Self::binding(&state))?;
+        files.bind(&Self::binding(state))?;
         Ok(files)
     }
 
@@ -358,16 +399,17 @@ impl Files {
     /// another thread is just starting holds a copy of its descriptor until
     /// it runs its own program, and Windows releases the lock of a killed
     /// one late. So a second writer is reported after a short wait only.
-    fn lock(path: &Path) -> Result<File> {
-        let lock = os::open_lock(path)?;
+    fn wait<T>(attempt: impl Fn() -> io::Result<Option<T>>) -> Result<T> {
         let deadline = Instant::now() + PATIENCE;
-        while !os::try_lock(&lock, path)? {
+        loop {
+            if let Some(lock) = attempt()? {
+                return Ok(lock);
+            }
             if Instant::now() >= deadline {
                 return Err(Error::Busy);
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        Ok(lock)
     }
 
     fn bind(&self, binding: &Path) -> Result<()> {
@@ -394,11 +436,7 @@ impl Files {
         let name = file.file_name().unwrap_or_default().to_string_lossy();
         let name = name.to_lowercase();
         let (stem, ending) = name.rsplit_once('.').unwrap_or((&name, ""));
-        let directory = match file.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
-        let mut names = os::list(directory)?;
+        let mut names = os::list(file.parent().unwrap_or(file))?;
         names.retain(|other| {
             let other = other.to_lowercase();
             // Our own temporary names begin with ".pv-".
@@ -417,12 +455,13 @@ impl Files {
             .collect())
     }
 
-    /// The fingerprints in a marker or a conflict record.
+    /// The fingerprints in a marker, or in the record of a conflict or of a
+    /// resting file.
     fn record(&self, name: &str) -> Result<Vec<Digest>> {
         let bytes = os::read(&self.private.join(name))?;
         let (digests, rest) = bytes.as_chunks::<32>();
         if digests.is_empty() || !rest.is_empty() {
-            return Err(Error::Io(ErrorKind::InvalidData.into()));
+            return Err(ErrorKind::InvalidData.into());
         }
         Ok(digests.iter().copied().map(Digest).collect())
     }
@@ -435,7 +474,7 @@ impl Files {
                 ours: *ours,
                 theirs: theirs.to_vec(),
             }),
-            _ => Err(Error::Io(ErrorKind::InvalidData.into())),
+            _ => Err(ErrorKind::InvalidData.into()),
         };
         self.records("conflict-")?.into_iter().map(read).collect()
     }
@@ -478,15 +517,25 @@ impl Files {
             ours: ours.id,
             seen: vec![ours],
             conflict: false,
-            flushed: false,
+            exchanged: false,
         };
-        let replaced = self.exchange(&mut save, new, check);
-        match (replaced, self.settle(&save)) {
-            (_, Ok(Some(conflict))) => Err(Error::Conflict(conflict)),
-            (Ok(version), settled) => Ok(Written {
-                version,
-                unfinished: settled.err(),
-            }),
+        let exchanged = self.exchange(&mut save, new, check);
+        match (exchanged, self.settle(&save)) {
+            (_, Ok(settled)) if settled.conflict.is_some() => {
+                Err(settled.conflict.map_or(Error::Unsettled, Error::Conflict))
+            }
+            (Ok(()), Ok(settled)) => match settled.live {
+                Ok(Some(version)) if version.id == save.ours => Ok(Written {
+                    version,
+                    unfinished: settled.unfinished,
+                }),
+                // Only for a file that was brought back: otherwise both are
+                // a conflict.
+                Ok(Some(_)) => Err(Error::Appeared),
+                Ok(None) => Err(Error::Unconfirmed(Box::new(ErrorKind::NotFound.into()))),
+                Err(cause) => Err(Error::Unconfirmed(cause.into())),
+            },
+            (Ok(()), Err(cause)) => Err(Error::Unconfirmed(cause.into())),
             // Another writer was seen before the exchange and the record of
             // it could not be written.
             (Err(Error::Unsettled), Err(cause)) => Err(cause),
@@ -495,17 +544,18 @@ impl Files {
         }
     }
 
-    fn exchange(&self, save: &mut Save, new: &[u8], check: Check) -> Result<Version> {
+    /// Put the new version in the place of the file and flush it. `settle`
+    /// then looks at the result.
+    fn exchange(&self, save: &mut Save, new: &[u8], check: Check) -> Result<()> {
         // The marker names the slots, so recovery touches only our own files
         // in a directory shared with other programs.
-        let mut marker = save.base.map_or(Vec::new(), |base| base.0.to_vec());
-        marker.extend(save.ours.0);
-        publish_in(&self.private, &format!("save-{}", save.id), &marker)?;
+        let known: Vec<_> = save.base.into_iter().chain([save.ours]).collect();
+        self.write_record(&format!("save-{}", save.id), &known)?;
         let slots = self.slots(&save.id);
         publish(&slots.draft, &slots.stage, new)?;
         let staged = read(&slots.stage)?;
         if staged.id != save.ours {
-            return Err(Error::Io(ErrorKind::InvalidData.into()));
+            return Err(ErrorKind::InvalidData.into());
         }
         check(&staged.bytes).map_err(Error::Rejected)?;
         let live = self.live()?;
@@ -526,60 +576,59 @@ impl Files {
         };
         if let Err(error) = placed {
             return Err(match self.live() {
-                // It went through all the same.
-                Ok(Some(live)) if live.id == save.ours => {
-                    Error::Unconfirmed(Box::new(error.into()))
-                }
                 _ if error.kind() == ErrorKind::AlreadyExists => Error::Appeared,
-                _ => error.into(),
+                Ok(live) if live.as_ref().map(|live| live.id) == save.base => error.into(),
+                // It went through all the same, or nobody knows.
+                _ => Error::Unconfirmed(Box::new(error.into())),
             });
         }
-        // The names have changed, so a failed flush no longer means that
-        // nothing was written. Reread first, then settle() repeats the flush
-        // and reports it.
-        save.flushed = os::patient(|| os::flush_entry(&self.target)).is_ok();
-        match self.live() {
-            Ok(Some(live)) if live.id == save.ours => Ok(live),
-            Ok(_) if save.base.is_none() => Err(Error::Appeared),
-            Ok(live) => {
-                save.conflict = true;
-                save.seen.extend(live);
-                // Unless settle() records the conflict. If it cannot, the
-                // next operation does.
-                Err(Error::Unconfirmed(Error::Unsettled.into()))
-            }
-            Err(error) => Err(Error::Unconfirmed(error.into())),
-        }
+        // Not repeated: a system may report a lost write only once.
+        os::patient(|| os::flush_entry(&self.target))
+            .map_err(|error| Error::Unconfirmed(Box::new(error.into())))?;
+        save.exchanged = true;
+        Ok(())
     }
 
-    /// Finish or undo what a crash or a failed cleanup left.
+    /// Finish or undo what a crash or a failed cleanup left, and look at the
+    /// resting files.
     pub fn recover(&self) -> Result<()> {
         for directory in [&self.private, &self.copies.0, &self.waiting.0] {
             remove_drafts(directory)?;
         }
+        // Not those that settle() is about to lay down.
+        let resting = self.records("rest-")?;
         for id in self.records("save-")? {
             let (base, ours) = match self.record(&format!("save-{id}"))?.as_slice() {
                 [ours] => (None, *ours),
                 [base, ours] => (Some(*base), *ours),
-                _ => return Err(Error::Io(ErrorKind::InvalidData.into())),
+                _ => return Err(ErrorKind::InvalidData.into()),
             };
-            self.settle(&Save {
+            let settled = self.settle(&Save {
                 id,
                 base,
                 ours,
                 seen: Vec::new(),
                 conflict: false,
-                flushed: false,
+                exchanged: false,
             })?;
+            match settled.unfinished {
+                None | Some(Error::StillOpen) => (),
+                Some(error) => return Err(error),
+            }
+        }
+        for id in resting {
+            self.look_again(&id)?;
         }
         Ok(())
     }
 
     /// Bring the directory to a state without our temporary files. Content
     /// that is neither the base nor ours belongs to another writer: keep it.
-    fn settle(&self, save: &Save) -> Result<Option<Conflict>> {
+    ///
+    /// An error means that something was not seen or not kept, and the marker
+    /// stays. After that, only the cleanup is left.
+    fn settle(&self, save: &Save) -> Result<Settled> {
         let slots = self.slots(&save.id);
-        os::remove(&slots.draft)?;
         // ReplaceFile stopped between its two renames. Undo the first one.
         // Without the stage, the replacement had completed and somebody
         // removed the file later: do not bring it back.
@@ -593,60 +642,159 @@ impl Files {
             }
             os::patient(|| os::flush_entry(&self.target))?;
         }
+        let held = self.hold(&slots)?;
         let name = format!("conflict-{}", save.id);
         let recorded = os::exists(&self.private.join(&name))?;
         let mut conflict = save.conflict || recorded;
         let mut found = save.seen.clone();
-        match self.live() {
+        found.extend(held.iter().map(|slot| slot.version.clone()));
+        // After the slots: this is the last look before the file counts as
+        // written.
+        let live = self.live();
+        match &live {
             Ok(Some(live)) => {
-                // Our content is in place, but its flush failed or the
-                // process died before it.
-                if live.id == save.ours && !save.flushed {
+                // The process died before the flush of our content.
+                if live.id == save.ours && !save.exchanged {
                     os::patient(|| os::flush_entry(&self.target))?;
                 }
-                found.push(live);
+                // Also if it went back to the base.
+                conflict |= save.exchanged && live.id != save.ours;
+                found.push(live.clone());
             }
             Ok(None) => conflict = true,
-            // Evicted or replaced by something else. The next look reports
-            // it. The slots alone decide what may be removed.
+            // Evicted or replaced by something else. The caller says so. The
+            // slots alone decide what may be removed.
             Err(_) => (),
-        }
-        for slot in [&slots.stage, &slots.displaced] {
-            found.extend(existing(slot)?);
         }
         let foreign = |id: &Digest| Some(*id) != save.base && *id != save.ours;
         conflict |= found.iter().any(|version| foreign(&version.id));
+        let mut known = vec![save.base.unwrap_or(save.ours), save.ours];
         let mut outcome = None;
         // A file that was brought back displaced nothing. Whatever is in its
         // place now is there for the owner to see.
-        if let Some(base) = save.base.filter(|_| conflict) {
+        if save.base.is_some() && conflict {
             for version in &found {
                 self.copies.keep(version)?;
             }
-            let mut theirs = Vec::new();
-            if recorded {
-                theirs.extend(self.record(&name)?.into_iter().skip(2));
-            }
-            theirs.extend(found.iter().map(|version| version.id));
-            theirs.retain(foreign);
-            theirs.sort_unstable();
-            theirs.dedup();
-            let record = [&[base, save.ours], &theirs[..]].concat();
-            let bytes: Vec<u8> = record.iter().flat_map(|id| id.0).collect();
-            publish_in(&self.private, &name, &bytes)?;
-            outcome = Some(Conflict {
-                id: save.id.clone(),
-                base,
-                ours: save.ours,
-                theirs,
-            });
+            let theirs = found.iter().map(|version| version.id).filter(foreign);
+            let conflict = self.record_conflict(&save.id, &known, theirs.collect())?;
+            known.extend(&conflict.theirs);
+            outcome = Some(conflict);
         }
-        os::patient(|| os::remove(&slots.stage))?;
-        os::patient(|| os::remove(&slots.displaced))?;
+        let marker = format!("save-{}", save.id);
+        let cleaned = os::remove(&slots.draft)
+            .map_err(Error::from)
+            .and_then(|()| self.lay_down(&save.id, &marker, held, &known));
+        Ok(Settled {
+            live,
+            conflict: outcome,
+            unfinished: cleaned.err(),
+        })
+    }
+
+    /// Read what our temporary names hold, after asking who can write to it.
+    fn hold(&self, slots: &Slots) -> Result<Vec<Held>> {
+        let mut held = Vec::new();
+        for path in [&slots.stage, &slots.displaced] {
+            let claim = os::claim(path);
+            if let Some(version) = slot(path)? {
+                let path = path.clone();
+                held.push(Held {
+                    path,
+                    claim,
+                    version,
+                });
+            }
+        }
+        Ok(held)
+    }
+
+    /// Remove the files that nobody can write to any more, then the record
+    /// of the replacement. A displaced file that somebody may have open rests
+    /// until `look_again`: a late write to it would be lost otherwise.
+    fn lay_down(&self, id: &str, marker: &str, held: Vec<Held>, known: &[Digest]) -> Result<()> {
+        let (mut resting, mut open) = (false, false);
+        for slot in &held {
+            if slot.sole() {
+                os::patient(|| os::remove(&slot.path))?;
+            } else {
+                resting = true;
+                open |= matches!(slot.claim, Claim::Open);
+            }
+        }
+        drop(held);
         os::flush_removal(self.target.parent().unwrap_or(&self.target))?;
-        os::remove(&self.private.join(format!("save-{}", save.id)))?;
+        if resting {
+            self.write_record(&format!("rest-{id}"), known)?;
+        }
+        os::remove(&self.private.join(marker))?;
         os::flush_removal(&self.private)?;
-        Ok(outcome)
+        match open {
+            true => Err(Error::StillOpen),
+            false => Ok(()),
+        }
+    }
+
+    /// Read a resting file again. A version that arrived in it meanwhile is
+    /// kept and is a conflict. The file goes when the system says that nobody
+    /// can write to it, or, where it cannot say, after it has rested.
+    fn look_again(&self, id: &str) -> Result<()> {
+        let record = format!("rest-{id}");
+        let mut known = self.record(&record)?;
+        let mut left = false;
+        for slot in self.hold(&self.slots(id))? {
+            let changed = !known.contains(&slot.version.id);
+            if changed {
+                self.copies.keep(&slot.version)?;
+                self.record_conflict(id, &known[..2.min(known.len())], vec![slot.version.id])?;
+                known.push(slot.version.id);
+                // The rest begins anew with it.
+                self.write_record(&record, &known)?;
+            }
+            let rested =
+                matches!(slot.claim, Claim::Unknown) && os::rested(&self.private.join(&record))?;
+            if slot.sole() || rested {
+                os::patient(|| os::remove(&slot.path))?;
+            } else {
+                left = true;
+            }
+        }
+        if !left {
+            os::flush_removal(self.target.parent().unwrap_or(&self.target))?;
+            os::remove(&self.private.join(&record))?;
+            os::flush_removal(&self.private)?;
+        }
+        Ok(())
+    }
+
+    /// Write or extend the record of a conflict about `[base, ours]`.
+    fn record_conflict(
+        &self,
+        id: &str,
+        about: &[Digest],
+        mut theirs: Vec<Digest>,
+    ) -> Result<Conflict> {
+        let [base, ours] = *about else {
+            return Err(ErrorKind::InvalidData.into());
+        };
+        let name = format!("conflict-{id}");
+        if os::exists(&self.private.join(&name))? {
+            theirs.extend(self.record(&name)?.into_iter().skip(2));
+        }
+        theirs.sort_unstable();
+        theirs.dedup();
+        self.write_record(&name, &[&[base, ours], &theirs[..]].concat())?;
+        Ok(Conflict {
+            id: id.to_owned(),
+            base,
+            ours,
+            theirs,
+        })
+    }
+
+    fn write_record(&self, name: &str, digests: &[Digest]) -> Result<()> {
+        let bytes: Vec<u8> = digests.iter().flat_map(|id| id.0).collect();
+        publish_in(&self.private, name, &bytes)
     }
 
     fn slots(&self, id: &str) -> Slots {
