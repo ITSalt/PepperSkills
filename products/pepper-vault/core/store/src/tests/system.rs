@@ -132,8 +132,9 @@ pub fn sync(file: &std::fs::File) -> io::Result<()> {
     }
 }
 
-/// Our part of an open file. The file of the wrapped layer follows it.
-#[repr(C, align(16))]
+/// Our part of an open file. The file of the wrapped layer follows it. SQLite
+/// aligns the whole to eight bytes, so nothing here may ask for more.
+#[repr(C)]
 struct Wrapped {
     methods: *const sqlite3_io_methods,
     path: *mut PathBuf,
