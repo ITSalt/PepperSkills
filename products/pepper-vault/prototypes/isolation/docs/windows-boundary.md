@@ -105,6 +105,13 @@ installation, a removal without a problem, a search in this very removal, no dif
 could not be read, and an access probe that was seen to clean up.
 [The list](windows-owner-run.md#what-removal-deletes) says what the removal may delete and why.
 
+- **A directory of the stand is proven before something is made in it, not only before it is removed.**
+  The stand opens every directory between its root and the new object, compares each with its number
+  in the journal and keeps them open meanwhile. Such a handle asks for the right to list the directory.
+  One that only reads attributes does not keep the name: a test on a real Windows renamed a directory
+  that was held that way. Two things still go by name. The number of a new directory is read by a
+  second opening right after its creation. And an access list is set by the path of a directory that
+  is held, and Windows passes it on to whatever is below at that time.
 - **The search for names is complete, the search for owners is not.** Names are compared everywhere. The
   owner is read only from objects that changed since the day before the installation. A program that sets
   such a time back on purpose would escape that.

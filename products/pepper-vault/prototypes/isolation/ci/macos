@@ -5,7 +5,8 @@ if [[ ${GITHUB_ACTIONS:-} == true ]]; then
     "${PYTHON:-python3}" -m pip install --quiet --disable-pip-version-check jsonschema==4.25.1
 fi
 "${PYTHON:-python3}" -B -m unittest macos.test_stand
-# The rights of the components. It needs no administrator and installs nothing.
+# The rights of the components. It needs no administrator and installs nothing. It opens
+# connections to a public address and sends nothing over them.
 bash ci/rights
 # The measurement uses the window that decides by itself. The normal one must build as well and
 # must not contain the action. The same search has to find it in the test window.

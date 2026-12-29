@@ -220,4 +220,5 @@ The probes above ask what an account can reach. Three stands build on them.
   probes and with attacks on the approval channel.
 - [The rights of the Vault components](docs/component-rights.md): a core for each base,
   executors and the controller, each under its own profile. `bash ci/rights` builds and tests
-  it, and measures it on macOS and Windows.
+  it, and measures it on macOS and Windows. The measurement opens a few TCP connections to a
+  public address and sends nothing over them.
