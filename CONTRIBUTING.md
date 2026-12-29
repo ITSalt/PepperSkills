@@ -107,6 +107,14 @@ When you add a skill, also add a row to the **Skills** table in the root
 5. **Review.** A maintainer will respond within a few days. Changes may be
    requested; please rebase rather than merge `main` into your branch.
 
+**Short checks for Pepper Vault.** `.github/workflows/check.yml` runs short on a pull
+request into `main` that changes only `products/pepper-vault/**`, `docs/pepper-vault/**` or
+`.github/workflows/pepper-vault.yml`: it keeps the checks that read the whole repository
+(`bash scripts/check.sh --repository-only`) and leaves out the plugin tests and package
+builds. Any other path, a symbolic link or a doubt means the full run. Every push to `main`
+gets the full run, so it also covers a Vault change right after the merge. The rule is in
+`scripts/ci_scope.py`; a pull request is judged by the version already in `main`.
+
 **Merge rule.** Anyone may open a pull request, agents included. Only the
 maintainer merges into `main`, after review: `.github/CODEOWNERS` requests the
 maintainer's review on every pull request, and branch protection on `main`
