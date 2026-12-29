@@ -71,8 +71,11 @@ and the window under the account of the owner and without caller checks.
   [The procedure](macos-owner-run.md#how-it-ends) says what to expect on a personal Mac. The
   system log keeps its entries about the accounts. `launchctl print user/NUMBER` still answered
   for a removed account, with the same number of lines as for one that never existed.
-- **What removal may delete.** It runs as root, so it needs a proof for each object: a digest, a
-  GUID, or an account number that owned nothing before and that no other account has now. The
+- **What removal may delete or change.** It runs as root, so it needs a proof for each object: a
+  digest, a GUID, the volume and file number that a directory of the stand had right after its
+  creation, or an account number that owned nothing before and that no other account has now. A
+  directory under a name of the stand that is another directory keeps its rights, its owner and its
+  content, and the result is not PASS. The
   number counts only on the volume of the stand, in a place that was searched completely before the
   installation, and for an object that is not older than the stand. One function does the search
   before the installation and the one that removal uses. If in doubt, the object stays and is

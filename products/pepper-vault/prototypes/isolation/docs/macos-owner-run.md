@@ -31,11 +31,17 @@ doubt, the object stays, `remove` prints its full path and ends with code 1.
 | Object | Proof |
 | --- | --- |
 | Programs, settings, launchd file | The digest in the journal of the stand. A changed file stays |
+| Directories of the stand, `/Library/PvBoundaryStand` itself included | The volume and the file number that the directory had right after the stand made it. `remove` compares them on the open directory. Another directory under the same name stays as it is, with its rights, its owner and what is in it |
 | Accounts | The GUID and the number that the stand gave them |
 | Processes and files of the agent | Its account number, if the account still has it and no other account does. The stand takes only numbers that own nothing in the cleaned directories before the installation. A directory that could not be searched then, another volume and a file older than the stand are not cleaned |
 | Jobs of launchd | The file that defines the job, with its digest in the journal. Another job with the same label keeps running |
 | Data of an interrupted measurement | None is needed, `remove` only names it |
 | Anything else in these places | None, it stays |
+
+**`remove` also changes rights, and only of directories that passed this check.** While it empties
+a directory of the stand, it sets the mode to 0700 and the owner to root, so that nobody can put
+anything in meanwhile. The same holds for a directory that a stand account made inside its own
+one. If something has to stay in there, the directory gets its former mode and owner back.
 
 The accounts and the journal go last, and only if nothing else is left. So `remove` can be
 repeated until it has nothing more to say.
@@ -152,6 +158,8 @@ It can be repeated. What to do depends on what it says:
 | `was not searched before the installation`, `is older than the stand` | It has the number of the agent, but may be of an account that you once removed. Look at it, move it away or delete it, then run `remove` again |
 | `from another version of the stand`, `from an early version` | Nothing was changed. `git reflog` shows what was checked out when you installed. Check for other volumes [as before a run](#before-the-run), because earlier versions do not. Then check that version out, run `remove` there and return |
 | `is not the job of this stand` | Something else uses this label. Find out what it is before you stop it |
+| `is not the directory that the stand made` | Somebody put another directory or a link where the stand had its own. Nothing of it was changed. Find the directory of the stand and put it back under this name, or move the other one away, then run `remove` again. If that message is about `/Library/PvBoundaryStand` itself, `remove` did nothing at all |
+| `The journal announced it, but does not show that the stand made it` | The installation was killed while it made this directory, or somebody else made it. Look at it. If it is empty and yours to delete, `sudo rmdir` with its full path, then run `remove` again |
 | `was changed`, `incomplete` | An interrupted installation can leave a part of a file. Delete it if it is not yours, then run `remove` again |
 | `no journal` | Look at what it lists and decide yourself. An empty `/Library/PvBoundaryStand` can go with `sudo rmdir /Library/PvBoundaryStand` |
 

@@ -9,6 +9,8 @@ and runs everything as the owner, to show that the attacks work without the boun
 The journal names every object before it is created. Removal deletes an object only with proof:
 
 - a file by its digest in the journal,
+- a directory of the stand by the volume and the number that it had right after its creation.
+  They are compared on the open directory, before its rights, its owner or its content change,
 - an account by the GUID and the number that the stand gave it,
 - what a stand account wrote by its number, which no other account has now. This counts only on
   the volume of the stand, in a place that was searched completely before the installation, and
@@ -39,7 +41,7 @@ CHANNELS = (SERVICE_LABEL + ".agent", SERVICE_LABEL + ".approval")
 SERVICE_USER, AGENT_USER = "pvboundary_service", "pvboundary_agent"
 # Each account gets the first number from here on that nothing uses.
 NUMBERS = {SERVICE_USER: range(400, 499), AGENT_USER: range(700, 799)}
-JOURNAL = 3  # The format. Another number for every change, removal must never guess a key.
+JOURNAL = 4  # The format. Another number for every change, removal must never guess a key.
 OUTPUT = ("io/out", "io/err", "io/status")
 PROGRAMS = {"service": "{mode}/service", "window": "{mode}/window", "client": "common/client",
             "probe": "common/probe", "target": "common/target",
@@ -47,6 +49,8 @@ PROGRAMS = {"service": "{mode}/service", "window": "{mode}/window", "client": "c
 # macOS gives home directories to the group staff, so its members may enter those of others.
 FORBIDDEN_GROUPS = {"wheel", "admin", "staff", "_developer"}
 FAILED = 70  # Exit code of the stand itself, to tell it from that of a command of the agent.
+UNCONFIRMED = ("The journal announced it, but does not show that the stand made it. It may be from "
+               "somebody else, so it stays")
 NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
@@ -90,8 +94,14 @@ class Host:
                           f"{answer.returncode}: {answer.stderr.strip()[-300:]}")
         return answer
 
-    def own(self, target, uid, gid):
+    def own(self, target, uid, gid, path=None):
+        """Give an open object to an account. The path only tells a test which one it is."""
         os.chown(target, uid, gid)
+
+    def identity(self, descriptor, path=None):
+        """The volume and the number of an open object. Its name can lead elsewhere later."""
+        info = os.fstat(descriptor)
+        return [info.st_dev, info.st_ino]
 
     # Looking at files
 
@@ -296,9 +306,16 @@ class Stand:
 
     def load(self):
         try:
-            data = self.journal_path.read_bytes()
+            with self.opened(self.root) as root:
+                found = self.host.identity(root, self.root)
+                with open(os.open(self.journal_path.name, os.O_RDONLY | NOFOLLOW | os.O_NONBLOCK,
+                                  dir_fd=root), "rb") as source:
+                    data = source.read()
         except FileNotFoundError:
             raise Failure("The stand is not installed") from None
+        except OSError as error:
+            raise Failure(f"{self.root} or its journal cannot be opened: {error.strerror}. "
+                          "Nothing was done, everything stays") from None
         journal = unsealed(data)
         if journal is None:
             raise Failure(f"{self.journal_path} is damaged, was changed or is from an early "
@@ -308,8 +325,21 @@ class Stand:
             raise Failure(f"{self.journal_path} is from another version of the stand. Nothing was "
                           "done, everything stays. Check out the version that installed it and "
                           "use its remove")
+        if journal.get("root") != found:
+            raise Failure(f"{self.root} is not the directory that the stand made. Nothing was "
+                          "done, everything stays")
         self.journal = journal
         return journal
+
+    @staticmethod
+    @contextlib.contextmanager
+    def opened(path, at=None):
+        """A directory itself, never what a link in its place leads to."""
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW, dir_fd=at)
+        try:
+            yield descriptor
+        finally:
+            os.close(descriptor)
 
     def remove_draft(self):
         """Delete a draft of the journal that a killed process left.
@@ -347,11 +377,14 @@ class Stand:
         if found:
             raise Failure("Already there, remove it first: " + ", ".join(found))
         self.root.mkdir(mode=0o755)
-        self.journal = {"version": JOURNAL, "id": str(uuid.uuid4()), "mode": mode, "owner": owner,
-                        "accounts": {}, "directories": {}, "files": {}, "daemon": None,
-                        "agent": None, "searched": [], "unsearched": [], "expected": []}
         try:
-            self.root.chmod(0o755)
+            with self.opened(self.root) as root:
+                self.journal = {
+                    "version": JOURNAL, "id": str(uuid.uuid4()), "mode": mode, "owner": owner,
+                    "root": self.host.identity(root, self.root), "accounts": {},
+                    "directories": {}, "files": {}, "daemon": None, "agent": None,
+                    "searched": [], "unsearched": [], "expected": []}
+                os.fchmod(root, 0o755)
             self.save()
         except BaseException:
             self.root.rmdir()  # Made just now. It fails if anything is in there.
@@ -498,11 +531,18 @@ class Stand:
         return number
 
     def directory(self, name, uid, mode, group=None):
-        self.note("directories", name, uid)
+        """Make a directory and note which one it is, before it gets its owner and its rights.
+
+        A name can lead to another directory later. Removal touches only the one noted here.
+        """
+        self.note("directories", name, {"owner": uid, "identity": None})
         path = self.root / name
         path.mkdir(mode=0o700)
-        self.host.own(path, uid, self.group(uid) if group is None else group)
-        path.chmod(mode)
+        with self.opened(path) as descriptor:
+            self.note("directories", name,
+                      {"owner": uid, "identity": self.host.identity(descriptor, path)})
+            self.host.own(descriptor, uid, self.group(uid) if group is None else group, path)
+            os.fchmod(descriptor, mode)
 
     def group(self, uid):
         """The group of a stand account has the same number. Everyone else keeps to wheel."""
@@ -510,23 +550,28 @@ class Stand:
         return uid if uid in numbers else 0
 
     @staticmethod
-    def create(path, data, mode):
+    def create(path, data, mode, own=None):
+        """Write a new file. Its rights and its owner are set on the file that was made here.
+
+        Its directory may belong to an account that could put another object under the name.
+        """
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW, 0o600)
         try:
             with open(descriptor, "wb") as output:
                 output.write(data)
                 output.flush()
                 os.fsync(output.fileno())
-            path.chmod(mode)
+                os.fchmod(output.fileno(), mode)
+                if own:
+                    own(output.fileno())
         except BaseException:
             path.unlink()  # Just created here. A part of a file would look like a foreign one.
             raise
 
     def file(self, name, data, uid, mode, group=None):
         self.note("files", name, digest(data))
-        path = self.root / name
-        self.create(path, data, mode)
-        self.host.own(path, uid, self.group(uid) if group is None else group)
+        path, gid = self.root / name, self.group(uid) if group is None else group
+        self.create(path, data, mode, lambda descriptor: self.host.own(descriptor, uid, gid, path))
 
     def replace(self, name, data):
         (self.root / name).unlink()
@@ -564,9 +609,9 @@ class Stand:
         deadline, status, made = time.monotonic() + timeout, "", []
         try:
             for path in output.values():
-                self.create(path, b"", 0o600)
+                self.create(path, b"", 0o600, lambda descriptor, path=path: self.host.own(
+                    descriptor, number, number, path))
                 made.append(path)
-                self.host.own(path, number, number)
             self.create(plist, job, 0o644)
             made.append(plist)
             self.host.load(plist)
@@ -771,7 +816,12 @@ class Stand:
             return [f"{path}: {error.strerror}, it stays"]
 
     def remove_directory(self, name):
-        path = self.root / name
+        """Empty and delete a directory of the stand, if it is the one that the stand made.
+
+        The volume and the number of the open directory have to be those of the journal. Another
+        directory under this name keeps its rights, its owner and all that is in it.
+        """
+        path, known = self.root / name, self.journal["directories"][name]
         uid = self.number({"service": SERVICE_USER, "agent": AGENT_USER}.get(name))
         try:
             if self.host.look(path).st_dev != self.host.look(self.root).st_dev:
@@ -779,6 +829,18 @@ class Stand:
             descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW)
         except FileNotFoundError:
             return
+        except OSError as error:
+            raise Failure(f"{path} is not the directory that the stand made: {error.strerror}. "
+                          "It stays") from None
+        try:
+            if known["identity"] is None:
+                raise Failure(f"{path} stays. {UNCONFIRMED}")
+            if self.host.identity(descriptor, path) != known["identity"]:
+                raise Failure(f"{path} is not the directory that the stand made. It stays with "
+                              "what is in it, nothing of it was changed")
+        except BaseException:
+            os.close(descriptor)
+            raise
         before = os.fstat(descriptor)
         try:
             # From here on nobody else can change names in it. Its parent belongs to root.

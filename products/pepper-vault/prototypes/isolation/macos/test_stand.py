@@ -114,10 +114,13 @@ class FakeHost(stand.Host):
         self.miss(seen, directory, "Operation not permitted")
         return seen
 
-    def own(self, target, uid, gid):
+    def own(self, target, uid, gid, path=None):
         self.step()
-        if not isinstance(target, int):
-            self.owners[Path(target)] = uid
+        if path is not None or not isinstance(target, int):
+            self.owners[Path(path or target)] = uid
+
+    def identity(self, descriptor, path=None):
+        return [self.device(Path(path)), os.fstat(descriptor).st_ino]
 
     def owner(self, path):
         while path not in self.owners and path != path.parent:
@@ -284,9 +287,25 @@ class InstallTests(StandCase):
 
     def test_a_part_of_a_file_does_not_stay(self):
         path = self.host.root.parent / "part"
-        with patch.object(Path, "chmod", side_effect=OSError(28, "")), self.assertRaises(OSError):
+        with patch.object(stand.os, "fchmod", side_effect=OSError(28, "")), \
+                self.assertRaises(OSError):
             stand.Stand.create(path, b"x", 0o600)
         self.assertFalse(path.exists())
+
+    def test_rights_and_owner_go_to_the_file_that_was_made(self):
+        """RB-63, the same for files: not to whatever has the name a moment later."""
+        self.install("open")
+        path, aside, seen = self.host.root / "bin/more", self.host.root / "bin/aside", []
+
+        def swap(descriptor):
+            path.rename(aside)
+            path.write_bytes(b"of a person")
+            path.chmod(0o600)
+            seen.append(os.fstat(descriptor).st_ino)
+        stand.Stand.create(path, b"x", 0o755, swap)
+        self.assertEqual(seen, [aside.stat().st_ino])
+        self.assertEqual((aside.stat().st_mode & 0o777, path.stat().st_mode & 0o777),
+                         (0o755, 0o600))
 
     def test_names_that_exist_are_never_taken_over(self):
         def record(kind, name):
@@ -663,6 +682,88 @@ class RemovalTests(StandCase):
                              *(self.host.root / name.split("/")[0] for name in names)):
                     self.assertIn(f"{path}: no journal proves", problems)
 
+    def replaced(self, name):
+        """Move a directory of the stand aside and put another one in its place, with a file."""
+        path, aside = self.host.root / name, self.host.root.parent / f"aside-{name}"
+        path.rename(aside)
+        path.mkdir(mode=0o751)
+        (path / "letter.txt").write_bytes(b"of a person")
+        self.host.owners[path] = OWNER
+        return path, aside
+
+    def test_a_replaced_directory_stays_as_it_is(self):
+        """RB-63. The name is that of the stand, the directory is not."""
+        for name in ("owner", "agent", "service", "bin", "io"):
+            with self.subTest(name=name):
+                self.setUp()
+                self.install()
+                inside = sorted(path.name for path in (self.host.root / name).iterdir())
+                path, aside = self.replaced(name)
+                before = path.stat()
+                problems = " ".join(self.remove())
+                self.assertIn(f"{path} is not the directory that the stand made", problems)
+                after = path.stat()
+                self.assertEqual((after.st_mode, after.st_ino, self.host.owner(path)),
+                                 (before.st_mode, before.st_ino, OWNER))
+                self.assertEqual((path / "letter.txt").read_bytes(), b"of a person")
+                self.assertEqual(sorted(found.name for found in aside.iterdir()), inside)
+                self.assertTrue(self.stand.journal_path.exists())
+                self.assertIn(stand.AGENT_USER, self.host.records["Users"])
+                # The person puts the directory of the stand back. Then nothing is left.
+                shutil.rmtree(path)
+                aside.rename(path)
+                self.assertEqual(self.remove(), [])
+                self.assert_clean()
+
+    def test_an_empty_directory_in_the_place_of_one_of_the_stand_stays(self):
+        """RB-63, as it was found: removal deleted the empty one and reported success."""
+        self.install()
+        path, aside = self.host.root / "owner", self.host.root.parent / "aside"
+        path.rename(aside)
+        path.mkdir(mode=0o755)
+        self.assertIn("is not the directory that the stand made", " ".join(self.remove()))
+        self.assertEqual(path.stat().st_mode & 0o777, 0o755)
+        self.assertTrue((aside / "note.bin").exists())
+
+    def test_a_link_in_the_place_of_a_directory_is_not_followed(self):
+        self.install()
+        path, aside = self.host.root / "owner", self.host.root.parent / "aside"
+        path.rename(aside)
+        path.symlink_to(aside)
+        self.assertIn(f"{path} is not the directory that the stand made", " ".join(self.remove()))
+        self.assertTrue(path.is_symlink())
+        self.assertTrue((aside / "note.bin").exists())
+
+    def test_a_directory_that_was_announced_but_not_noted_stays(self):
+        """A kill between the creation and the note in the journal. Nothing proves whose it is."""
+        self.install()
+        journal = json.loads(self.stand.journal_path.read_text())
+        journal.pop("seal")
+        journal["directories"]["owner"]["identity"] = None
+        self.stand.journal_path.write_bytes(stand.sealed(journal))
+        problems = " ".join(self.remove())
+        self.assertIn(f"{self.host.root / 'owner'} stays. The journal announced it", problems)
+        self.assertTrue((self.host.root / "owner/note.bin").exists())
+
+    def test_another_directory_in_the_place_of_the_stand(self):
+        """The journal is a copy, but this is not the directory that it was written in."""
+        self.install()
+        root, aside = self.host.root, self.host.root.parent / "aside"
+        root.rename(aside)
+        root.mkdir()
+        shutil.copyfile(aside / "journal.json", root / "journal.json")
+        (root / "owner").mkdir()
+        (root / "owner/letter.txt").write_bytes(b"of a person")
+        before = sorted(str(path) for path in root.rglob("*"))
+        for action in (self.remove, lambda: stand.Stand(self.host).confirm(),
+                       lambda: stand.Stand(self.host).expect(["/x"]),
+                       lambda: stand.Stand(self.host).execute(["true"], "/", 1)):
+            with self.assertRaisesRegex(stand.Failure, "is not the directory that the stand made"):
+                action()
+        self.assertEqual(sorted(str(path) for path in root.rglob("*")), before)
+        self.assertEqual(json.loads((root / "journal.json").read_text()),
+                         json.loads((aside / "journal.json").read_text()))
+
     def test_a_changed_file_of_the_stand_stays(self):
         """F-2. The digest counts for every file, the settings and the secrets included."""
         for name in ("config.plist", "bin/client", "service/secret.bin", "service/service.key",
@@ -860,8 +961,9 @@ class VolumeTests(StandCase):
     def test_an_older_object_that_was_moved_here(self):
         """Its old place was never searched, the new one was."""
         self.install()
-        for place in (self.host.shared[0], self.host.folders / "zz",
-                      self.host.root / "agent"):
+        # The directory of the agent first. Once a removal has deleted it, another one of that
+        # name would not be that of the stand any more.
+        for place in (self.host.root / "agent", self.host.shared[0], self.host.folders / "zz"):
             letter = self.letter(place)
             self.host.older.add(letter)
             self.assertRegex(" ".join(self.remove()), f"{letter} is older than the stand")
@@ -1249,6 +1351,25 @@ class ProcedureTests(MacCase):
             self.assertNotIn(f"older than the stand: {old}", text)
             self.assertEqual(records["isolation/removal"]["decision"], "FAIL")
         self.assertEqual(aside.read_bytes(), b"of a person")
+
+    def test_a_directory_that_was_replaced_during_the_run_is_no_success(self):
+        """RB-63. An older empty directory is put where the stand had its own."""
+        root, aside = self.host.root, self.home / "aside"
+        old = self.home / "older"
+        old.mkdir(mode=0o755)
+        self.host.owners[old] = OWNER
+
+        def replace():
+            (root / "owner").rename(aside)
+            old.rename(root / "owner")
+        error, text, records = self.owner_run(replace)
+        self.assertIsNotNone(error)
+        self.assertIn(f"{root / 'owner'} is not the directory that the stand made", str(error))
+        self.assertNotEqual(records["isolation/removal"]["decision"], "PASS")
+        self.assertEqual((root / "owner").stat().st_mode & 0o777, 0o755)
+        self.assertEqual(self.host.owner(root / "owner"), OWNER)
+        self.assertTrue((aside / "note.bin").exists())
+        self.assertTrue((root / "journal.json").exists())
 
     def test_the_snapshot_never_overwrites(self):
         target = self.home / "file"
