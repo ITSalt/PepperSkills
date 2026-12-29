@@ -49,7 +49,10 @@ duplicate-field. KeePassXC 2.8.0 refuses such files if the earlier value is
 not empty, and read_entry could return either value. Repeated attachment
 names are still accepted and kept. A value with a Compressed attribute fails
 with compression, because only KDBX 3.1 defines it and the codec would expand
-it after the limit check.
+it after the limit check. Any namespace fails with namespace, two live entries
+with one UUID with duplicate-entry, and any difference between the fields that
+the codec and the reader see with reader-disagreement. These three stop the
+file at open, before anything can be read. See adapter-report.txt.
 The XML parser rejects DTDs including external subsets in database and key
 XML. Comments and processing instructions in database XML block writing.
 
@@ -115,9 +118,11 @@ The limit is therefore about 20,000 such entries on a busy host, where the
 90 seconds run out, and about 50,000 on a quiet one, where the worker's
 2 GiB of address space run out. 52,000 entries failed with 2 GiB and passed
 with 4 GiB. Entries with history, notes or attachments should lower both
-numbers. In these trials the exhausted address space was reported as panic
-or invalid, not as memory. Either way nothing is released. Most of the
-memory belongs to the Python worker, so a native guard needs its own
+numbers. The comparison at open, added after these measurements, took about 2
+s more for 20,000 entries and no more memory. 50,000 still passed, in 79 s at
+a load of about 10. In these trials the exhausted address space was reported
+as panic or invalid, not as memory. Either way nothing is released. Most of
+the memory belongs to the Python worker, so a native guard needs its own
 measurement.
 
 Process memory after close
@@ -147,24 +152,24 @@ serialization. It pauses again after close, return from _evaluate and
 gc.collect(), so the caller's input locals have also gone out of scope.
 The native open command runs separately on the same frame. It pauses
 after ov_kdbx::read and again after the model, composite key and request
-have dropped, just before returning the empty reply. The feature adds
+have dropped, just before returning the digest of the listing. The feature adds
 checkpoints only. Normal codec children exit too early to sample this way.
 
 The parent counts exact contiguous byte matches in each readable mapping
 except kernel vvar pages, including stacks, native heaps and freed blocks
-that remain mapped. Three runs with fresh markers gave these same counts
-in one environment on this host. Counts change with allocation patterns,
+that remain mapped. Repeated runs with fresh markers gave the same counts
+within one environment on this host. Counts change with allocation patterns,
 build options and the environment. A range shows both environments tried.
 
 value                       adapter           codec
                           open  closed     open  dropped
 protected password           3       3        1        0
-group notes                  9       9        1        0
-old history title           10      10        2        1
+group notes                7-8     7-8        1        0
+old history title          8-9     8-9        2        1
 master password              2       1        2        1
 raw Argon2id output          0       0        1        1
 complete XML key file        2       1        2        1
-decoded key file bytes     0-2     0-2        1        0
+decoded key file bytes     0-1     0-1        1        0
 positive control             2       2        1        1
 
 The reference-count test checks object ownership on close and failed
@@ -172,8 +177,9 @@ reopen. It misses separate copies and bytes left in released allocations.
 Here all three adapter plaintext counts survived close. Even the raw
 derived key remained visible in the codec after drop. The decoded key file
 bytes are not reliably absent from the adapter either. The system Python
-3.12.3 kept two copies, open and closed, in every run. The same interpreter
-started through a virtual environment kept none. Treat that key as present
+3.12.3 kept one copy, open and closed, in every run, and two before open
+compared the fields. The same interpreter started through a virtual
+environment kept none. Treat that key as present
 until the process exits. Zero means no exact match at that checkpoint in that
 run, never proof of absence. This cannot detect fragments, other encodings,
 registers or copies outside the sampled mappings. Only process exit releases

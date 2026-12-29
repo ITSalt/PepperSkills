@@ -6,7 +6,9 @@ Result
 
 The library alone corrupts data in some damaged files and must not be called
 directly. Behind the guard (policy.py, adapter.py, worker.py) no input was
-found that crashed the caller, changed the source or lost data silently.
+found that crashed the caller, changed the source or lost data silently on
+save. The runs did not check what the guard lets a caller read. A review found
+that gap, see defect 8. The guard now confirms every readable field.
 adapter-report.txt draws the conclusion. This is evidence from random testing
 of one version on Linux, with the limits listed at the end.
 
@@ -16,19 +18,19 @@ dependencies contain some, and AddressSanitizer reported nothing.
 Defects in the library
 ----------------------
 
-Every item has a minimal input in test_fuzz.py. The stream check runs it
-against the bare library and through worker.trial. Item 7 is the exception:
-the check runs it only through worker.trial, because the library alone needs
-about a minute per file. Upstream has published no later version. None of
-this has been reported to the authors.
+Items 1 to 7 have a minimal input in test_fuzz.py. The stream check runs it
+against the bare library and through worker.trial, except item 7, which it
+runs only through worker.trial, because the library alone needs about a
+minute per file. The inputs for item 8 are in test_release.py and go through
+the adapter, which is where a caller reads. Upstream has published no later
+version. None of this has been reported to the authors.
 
 1. A saved file that cannot be opened again. Element and attribute names keep
    everything after their first colon, and the rest is written back. Unknown
    <a:b:c> becomes <b:c>, then <c>. Unknown <::> becomes <:>, which the
    library refuses, so the whole saved database is lost to it. A single
    prefix disappears together with its namespace. Data corruption. Guard:
-   invalid, before the codec runs, or read-only with reason xml-extension
-   for a well-formed prefix.
+   invalid or namespace, before the codec runs.
 2. Control characters vanish. The reader accepts characters that XML 1.0
    forbids, raw or as references, and the writer drops them without an error.
    Data corruption. Guard: invalid, before the codec runs.
@@ -56,6 +58,16 @@ this has been reported to the authors.
    349-byte file with Argon2 at 1 GiB and 16 passes took 67 s and 1 GiB, on
    a busy host. It ends, so this is a long delay and not a hang. Guard:
    profile and kdf-limit, before the codec runs.
+
+8. Files read as something they do not say. The library matches names without
+   their prefix, so x:Entry or x:String passes for the real one, and the
+   declaration xmlns:Protected="True" passes for the attribute and makes it
+   decrypt plain text into garbage. It accepts Protected="true", keeps the
+   last of several Value elements and joins text around unknown children. A
+   missing UUID becomes nil and a missing Value becomes empty. Misread data.
+   The guard opened such files read-only or as loss, and read_entry released
+   the library's version. Guard now: namespace, duplicate-entry or
+   reader-disagreement at open, before any read.
 
 Not defects, but different from the guard: the library opens and saves
 attachments that point to missing content, and groups nested up to its limit
@@ -196,6 +208,25 @@ authentication 6, kdf-limit 4, signature 4, recycle-bin 4
 invalid means that one of the Python readers stopped, usually on malformed
 XML.
 
+After the read check
+--------------------
+
+The guard changed after these runs, so the counts above belong to the version
+before it. To see what else it refuses now, 600 new files, 200 per target, went
+through both versions of the guard with their own release codecs. They were made
+as above with seed 901, from the repository seeds and generated references
+instead of grown corpora.
+
+  561   same answer, including all 143 writable files
+   39   read-only before, refused at open now
+
+All 39 lack a UUID (27), a Key or a Value (10), hold a UUID of another length
+(1) or repeat an entry (1). No file was refused for a harmless property.
+fuzz_worker.py now also reads one random field of every file that opens and
+compares it with dom_reader.py. Another 145 runs with seeds 831 and 833, 100 s
+each, opened 52 files, saved 27 and found no wrong value. The long runs were
+not repeated, because the library and the fuzz targets are unchanged.
+
 What this does not prove
 ------------------------
 
@@ -204,6 +235,8 @@ What this does not prove
   The final runs missed defect 1, which was already known, for this reason.
 * Anything about other versions, operating systems, architectures or the two
   other codecs.
+* Reading, in the runs before the read check. Their oracles compared the
+  library with itself or a saved file with its source, never a released value.
 * Edits. Only open and save of an unchanged database were exercised. Adding,
   changing or deleting entries through the library was not.
 * Real client files beyond the synthetic fixtures, or files above 16 KiB
