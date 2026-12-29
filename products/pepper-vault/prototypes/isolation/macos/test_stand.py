@@ -1114,16 +1114,27 @@ class MacCase(StandCase):
         return subprocess.CompletedProcess(arguments, code or 0, *(
             stream.buffer.getvalue().decode() for stream in (output, errors)))
 
-    def by_hand(self, title):
-        """Interpret the lines of a section. An unknown one fails, so none is left out."""
-        values, answers = {}, {}
+    def by_hand(self, title, fails=False):
+        """Interpret the lines of a section. An unknown one fails, so none is left out.
+
+        A build that fails leaves its directory without a program, as a compiler error does.
+        """
+        values, answers, skipping = {}, {}, False
         for line in self.blocks(title):
+            line, inside = line.strip(), line.startswith("    ")
+            if inside and skipping:
+                continue
             words = shlex.split(line)
             words = [re.sub(r"\$(\w+)", lambda match: values[match[1]], word) for word in words]
-            if line == "work=$(mktemp -d)":
+            if line == "fi":
+                skipping = False
+            elif line == "work=$(mktemp -d)":
                 values["work"] = str(self.work)
-            elif words[:2] == ["bash", "macos/build"]:
-                shutil.copytree(self.build, words[2])
+            elif line in ('if bash macos/build "$work/build"; then',
+                          'bash macos/build "$work/build"'):
+                place = Path(values["work"]) / "build"
+                place.mkdir() if fails else shutil.copytree(self.build, place)
+                skipping = fails and line.startswith("if ")
             elif match := re.fullmatch(r"(\w+)=\$\(id -u (\w+)\)", line):
                 values[match[1]] = str(self.host.accounts("Users")[match[2]])
             elif words[:4] == ["sudo", "python3", "-B", "-m"]:
@@ -1237,6 +1248,13 @@ class ProcedureTests(MacCase):
                                         "macos.snapshot compare"), 0))
         self.assertIn("uid=", answers["macos.stand exec"].stdout)
         self.assertIn("are the same", answers["macos.snapshot compare"].stdout)
+        self.assertFalse(self.work.exists())
+        self.work.mkdir()
+        self.assert_clean()
+
+    def test_a_failed_build_installs_nothing(self):
+        """RB-79 on this system: the lines stop, and only their own directory goes."""
+        self.assertEqual(self.by_hand("Install and remove by hand", fails=True), {})
         self.assertFalse(self.work.exists())
         self.work.mkdir()
         self.assert_clean()

@@ -130,16 +130,20 @@ of the computer. Both go into a new private directory, which the last command de
 
 ```bash
 work=$(mktemp -d)
-bash macos/build "$work/build"
-sudo python3 -B -m macos.snapshot take "$work/before.json"
-sudo python3 -B -m macos.stand install --build "$work/build"
-service=$(id -u pvboundary_service)
-agent=$(id -u pvboundary_agent)
-sudo python3 -B -m macos.stand exec --directory / -- /usr/bin/id
-sudo python3 -B -m macos.stand remove
-sudo python3 -B -m macos.snapshot compare "$work/before.json" "$service" "$agent"
+if bash macos/build "$work/build"; then
+    sudo python3 -B -m macos.snapshot take "$work/before.json"
+    sudo python3 -B -m macos.stand install --build "$work/build"
+    service=$(id -u pvboundary_service)
+    agent=$(id -u pvboundary_agent)
+    sudo python3 -B -m macos.stand exec --directory / -- /usr/bin/id
+    sudo python3 -B -m macos.stand remove
+    sudo python3 -B -m macos.snapshot compare "$work/before.json" "$service" "$agent"
+fi
 rm -rf "$work"
 ```
+
+If the build fails, nothing is installed and nothing is asked of `sudo`. The last line deletes only
+the directory that the first line made.
 
 `exec` runs a command as the agent while the protected stand is installed. `compare` ends with
 0 if nothing is left, with 1 if something is, and with 3 if the search was incomplete.
