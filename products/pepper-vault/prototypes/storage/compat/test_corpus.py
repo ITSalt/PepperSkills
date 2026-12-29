@@ -15,6 +15,8 @@ LIVE = "Entry[JHYQ9N7dSrckfQfb2hnIHA==]"
 TRASH = "Group[4G2jBDS5BKBjoTQT344vFA==]"
 DISCARDED = "Entry[H8xLNxQcEr29Jt3ps4J00w==]"
 ICON = "Icon[wtS0RqRM5U+rjgEVDiTdJA==]"
+# Pinned in references/ under the passwords of the generated cases.
+REFERENCES = ("v40", "v41", "no-bin", "empty", "keyfile", "rich", "public")
 
 
 class Fixtures(unittest.TestCase):
@@ -146,6 +148,16 @@ class Fixtures(unittest.TestCase):
             pinned = Path(__file__).with_name("empty-values.kdbx").read_bytes()
             self.assertEqual(snapshot("empty-values"), corpus.agree(
                 pinned, manifest["empty-values"]["password"].encode(), None))
+            # The small references that the save chain cycles on every system.
+            pinned = Path(__file__).with_name("references")
+            self.assertEqual(sorted(path.name for path in pinned.iterdir()), sorted(
+                ["marker.keyx"] + [case + ".kdbx" for case in REFERENCES]))
+            self.assertEqual((pinned / "marker.keyx").read_bytes(), (root / "marker.keyx").read_bytes())
+            for case in REFERENCES:
+                with self.subTest(reference=case):
+                    keyfile = (root / "marker.keyx").read_bytes() if manifest[case]["keyfile"] else None
+                    self.assertEqual(snapshot(case), corpus.agree(
+                        (pinned / f"{case}.kdbx").read_bytes(), manifest[case]["password"].encode(), keyfile))
             self.assertEqual({k for k, v in manifest.items() if v["status"] == "loss"},
                              {"uuid", "protection", "unicode", "newlines", "history",
                               "attachment", "metadata", "tags", "recycle", "deleted",
