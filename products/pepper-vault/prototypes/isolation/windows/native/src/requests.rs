@@ -8,7 +8,15 @@ enum State {
     Pending,
     Succeeded,
     Denied,
-    Expired,
+    Expired(End),
+}
+
+/// What ended a request that nobody decided.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum End {
+    Deadline,
+    Suspension,
+    WindowGone,
 }
 
 impl State {
@@ -17,7 +25,17 @@ impl State {
             State::Pending => "pending",
             State::Succeeded => "succeeded",
             State::Denied => "denied",
-            State::Expired => "expired",
+            State::Expired(_) => "expired",
+        }
+    }
+
+    /// Only the service knows which of two things came first.
+    fn reason(self) -> &'static str {
+        match self {
+            State::Expired(End::Deadline) => "deadline",
+            State::Expired(End::Suspension) => "suspension",
+            State::Expired(End::WindowGone) => "window gone",
+            other => other.text(),
         }
     }
 }
@@ -50,20 +68,30 @@ impl Desk {
         self.gone
     }
 
-    /// Nobody can approve any more: drop what is pending and close every agent channel.
-    fn withdraw(&mut self) {
-        self.approver = None;
-        self.gone += 1;
+    fn expire(&mut self, end: End, due: impl Fn(&Request) -> bool) {
         for request in &mut self.requests {
-            if request.state == State::Pending {
-                request.state = State::Expired;
+            if request.state == State::Pending && due(request) {
+                request.state = State::Expired(end);
             }
         }
     }
 
-    pub fn left(&mut self, peer: Peer) {
+    /// Before anything else happens. What comes after the deadline did not end the request.
+    fn pass(&mut self, now: u64) {
+        self.expire(End::Deadline, |request| now >= request.deadline);
+    }
+
+    /// Nobody can approve any more: drop what is pending and close every agent channel.
+    fn withdraw(&mut self, end: End) {
+        self.approver = None;
+        self.gone += 1;
+        self.expire(end, |_| true);
+    }
+
+    pub fn left(&mut self, peer: Peer, now: u64) {
+        self.pass(now);
         if peer.approval && self.approver == Some(peer.number) {
-            self.withdraw();
+            self.withdraw(End::WindowGone);
         }
     }
 
@@ -75,11 +103,7 @@ impl Desk {
         now: u64,
         fresh: impl FnOnce() -> String,
     ) -> Option<String> {
-        for request in &mut self.requests {
-            if request.state == State::Pending && now >= request.deadline {
-                request.state = State::Expired;
-            }
-        }
+        self.pass(now);
         let mut words = message.split(' ');
         let verb = words.next().unwrap_or_default();
         let (id, choice) = (words.next().unwrap_or_default(), words.next());
@@ -101,8 +125,9 @@ impl Desk {
                 });
                 format!("pending\t{id}")
             }
-            "status" => match self.requests.iter().find(|request| request.id == id) {
-                Some(request) => request.state.text().into(),
+            "status" | "reason" => match self.requests.iter().find(|request| request.id == id) {
+                Some(request) if verb == "status" => request.state.text().into(),
+                Some(request) => request.state.reason().into(),
                 None => "unknown request".into(),
             },
             _ => "refused: verb".into(),
@@ -116,7 +141,7 @@ impl Desk {
                 format!("attached\t{}\t{}", std::process::id(), self.effects)
             }
             "suspend" => {
-                self.withdraw();
+                self.withdraw(End::Suspension);
                 "suspended".into()
             }
             "next" => {
@@ -206,12 +231,13 @@ mod tests {
         }
         assert_eq!(ask(&mut desk, peer, "status r1", 1), "pending");
         assert_eq!(ask(&mut desk, peer, "status r2", 1), "unknown request");
+        assert_eq!(ask(&mut desk, WINDOW, "reason r1", 1), "refused: verb");
     }
 
     #[test]
     fn without_a_person_everything_ends() {
         for leave in [
-            |desk: &mut Desk| desk.left(WINDOW),
+            |desk: &mut Desk| desk.left(WINDOW, 1),
             |desk: &mut Desk| {
                 assert_eq!(ask(desk, WINDOW, "suspend", 1), "suspended");
             },
@@ -232,12 +258,13 @@ mod tests {
     #[test]
     fn another_connection_does_not_end_the_approval() {
         let mut desk = pending();
-        desk.left(Peer {
+        let other = Peer {
             number: 7,
             ..WINDOW
-        });
+        };
+        desk.left(other, 1);
         let peer = agent(&desk);
-        desk.left(peer);
+        desk.left(peer, 1);
         assert_eq!(ask(&mut desk, peer, "status r1", 1), "pending");
     }
 
@@ -250,6 +277,51 @@ mod tests {
             "not pending"
         );
         assert_eq!(desk.effects, 0);
+    }
+
+    #[test]
+    fn the_reason_is_what_came_first() {
+        type Act = fn(&mut Desk, u64);
+        let steps: [(Act, &str); 4] = [
+            (
+                |desk, now| _ = ask(desk, WINDOW, "decide r1 allow", now),
+                "succeeded",
+            ),
+            (
+                |desk, now| _ = ask(desk, WINDOW, "decide r1 deny", now),
+                "denied",
+            ),
+            (
+                |desk, now| _ = ask(desk, WINDOW, "suspend", now),
+                "suspension",
+            ),
+            (|desk, now| desk.left(WINDOW, now), "window gone"),
+        ];
+        for (act, reason) in steps {
+            for (now, expected) in [
+                (LIFETIME - 1, reason),
+                (LIFETIME, "deadline"),
+                (LIFETIME + 1, "deadline"),
+            ] {
+                // The window may have noticed the deadline or not. The answer is the same.
+                for polled in [false, true] {
+                    let mut desk = pending();
+                    let peer = agent(&desk);
+                    assert_eq!(ask(&mut desk, peer, "reason r1", 1), "pending");
+                    if polled {
+                        ask(&mut desk, WINDOW, "next", now);
+                    }
+                    act(&mut desk, now);
+                    ask(&mut desk, WINDOW, "suspend", now + 1); // Too late to be the reason.
+                    let peer = agent(&desk);
+                    assert_eq!(ask(&mut desk, peer, "reason r1", now + 2), expected);
+                    assert_eq!(
+                        ask(&mut desk, peer, "reason r2", now + 2),
+                        "unknown request"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

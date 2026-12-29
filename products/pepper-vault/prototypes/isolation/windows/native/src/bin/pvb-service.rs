@@ -38,6 +38,11 @@ mod service {
         desk.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Seconds since the computer was started. They run on during sleep.
+    fn now() -> u64 {
+        unsafe { GetTickCount64() / 1000 }
+    }
+
     fn converse(known: &Settings, desk: &Mutex<Desk>, pipe: &Handle, peer: Peer) {
         while let Ok(message) = sys::receive(pipe) {
             let caller = sys::pipe_caller(pipe).ok();
@@ -47,8 +52,7 @@ mod service {
                 let _ = sys::receive(pipe); // Until the client has read it and leaves.
                 return;
             }
-            let now = unsafe { GetTickCount64() } / 1000; // Runs on during sleep.
-            let answer = lock(desk).answer(peer, &message, now, random);
+            let answer = lock(desk).answer(peer, &message, now(), random);
             if answer.is_none_or(|text| sys::send(pipe, &text).is_err()) {
                 return;
             }
@@ -78,7 +82,7 @@ mod service {
                     born: lock(&desk).gone(),
                 };
                 converse(&known, &desk, &current, peer);
-                lock(&desk).left(peer);
+                lock(&desk).left(peer, now());
             });
         }
     }

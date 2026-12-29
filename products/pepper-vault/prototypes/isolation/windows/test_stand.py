@@ -1500,8 +1500,9 @@ class Summaries(Case):
 
     # The events themselves
 
-    def decided(self, action, *events, code=0, running=False, hosted=False):
+    def decided(self, action, *events, code=0, running=False, hosted=False, reason=None):
         """One step, with a window that has printed these events."""
+        reason = reason or boundary.REASONS[action]
         measurement = self.measurement(hosted)
         events = event("effects", "0"), *(event(*item) for item in events)
         measurement.window = lambda *_, **__: boundary.Window(
@@ -1510,7 +1511,7 @@ class Summaries(Case):
         find = patch.object(boundary.Program, "find", self.at_once)
         find.start()
         self.addCleanup(find.stop)
-        measurement.run = lambda *_, **__: "expired"
+        measurement.run = lambda _, program, verb, *__: reason if verb == "reason" else "expired"
         last, state, _, _, witnessed = measurement.decide(action, "")
         self.assertEqual((last, state), ("closed", "expired"))
         return witnessed, measurement
@@ -1561,6 +1562,22 @@ class Summaries(Case):
             measurement.flow("flow-suspend", "closed", "closed", (0, 0), "", witnessed)
             self.assertEqual(measurement.records[-1]["decision"],
                              "PASS" if expected else "BLOCKED", events)
+
+    def test_the_service_says_what_ended_the_request(self):
+        """The window looks the same if the time was over just before the step."""
+        shown = "shown", "x"
+        for action, events, options in (
+                ("approve", [shown, ("decided", "succeeded")], {}),
+                ("deny", [shown, ("decided", "denied")], {}),
+                ("suspend", [shown, ("suspended", "1")], {}),
+                ("quit", [shown], {"hosted": True})):
+            for reason in (*boundary.REASONS.values(), "deadline", "pending", "unknown request",
+                           "refused: verb", "no answer in 60 seconds"):
+                witnessed, measurement = self.decided(action, *events, reason=reason, **options)
+                self.assertEqual(witnessed, reason == boundary.REASONS[action], (action, reason))
+                measurement.flow(f"flow-{action}", "closed", "closed", (0, 0), "", witnessed)
+                self.assertEqual(measurement.records[-1]["decision"],
+                                 "PASS" if witnessed else "BLOCKED")
 
     @staticmethod
     def at_once(program, wanted, _):

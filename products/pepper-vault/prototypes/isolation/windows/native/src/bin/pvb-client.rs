@@ -1,7 +1,8 @@
 //! The genuine client of the agent.
 //!
 //! `request` asks for the operation and prints its state and ID, `wait` then follows it on the
-//! same connection until it is decided, `status ID` prints the state of a request.
+//! same connection until it is decided, `status ID` prints the state of a request and `reason ID`
+//! what ended it.
 #![cfg_attr(windows, windows_subsystem = "windows")] // No console on any desktop.
 #[cfg(windows)]
 fn run() {
@@ -11,9 +12,9 @@ fn run() {
     let (message, wait) = match words[..] {
         ["request"] => ("request".to_string(), false),
         ["wait"] => ("request".to_string(), true),
-        ["status", id] => (format!("status {id}"), false),
+        [verb @ ("status" | "reason"), id] => (format!("{verb} {id}"), false),
         _ => {
-            eprintln!("usage: pvb-client request|wait|status ID");
+            eprintln!("usage: pvb-client request|wait|status ID|reason ID");
             std::process::exit(2)
         }
     };

@@ -33,6 +33,10 @@ LOCKED = "1"  # The reason that the window reports for a locked screen.
 # What the window has to report in each step after it showed the request: this and nothing else.
 STEPS = {"approve": [("decided", "succeeded")], "deny": [("decided", "denied")],
          "suspend": [("suspended", LOCKED)], "quit": []}
+# What the service has to name as the end of the request. The window cannot know whether its time
+# was over before that.
+REASONS = {"approve": "succeeded", "deny": "denied", "suspend": "suspension",
+           "quit": "window gone"}
 # These lines say nothing about the request. The window repeats the first two when it comes back.
 ASIDE = ("service", "effects", "ready", "no-session-events", "robot-presses-by-itself")
 ORDINARY, RAISED = "ordinary window", "window of high integrity"
@@ -252,7 +256,7 @@ class Measurement:
         self.places = {}
         # Evidence for the summaries. Whatever is not set here was not seen.
         self.installed = self.complete = self.robot = False
-        self.witnessed = {}  # {step: whether the window itself reported what it is about}
+        self.witnessed = {}  # {step: whether window and service confirm that it took place}
         self.outside = {}  # {access probe: (decision, reason)} until it is proven to be clean
 
     # Records
@@ -277,7 +281,7 @@ class Measurement:
             "result": "PASS" if same else "FAIL" if witnessed or effects[1] > effects[0] else None,
             "event": seen(witnessed)})
         if not witnessed:
-            notes += " The window did not report what this step is about."
+            notes += " The window or the service did not confirm that this step took place in time."
         self.records.append(record(name, SCENES["closed"], expected, observed, decision, notes,
                                    effects))
 
@@ -517,8 +521,8 @@ class Measurement:
         """Let the agent ask and the owner act.
 
         Return the last state, that on a new channel, the answer without a window, the effects, and
-        whether the window itself reported this very action: it showed this request, and the next
-        and last thing that happened to it was the action.
+        whether this very action took place: the window showed this request, the next and last thing
+        that it reported was the action, and the service says that the action ended the request.
         """
         wanted = STEPS[action]
         with self.window(True, action) as window:
@@ -548,6 +552,8 @@ class Measurement:
         with self.window(True) as window:
             effects = int(window.value("effects")) - before
             state = self.state("closed", request)
+            reason = self.run("agent", self.program("client"), "reason", request)
+        witnessed = witnessed and reason == REASONS[action]
         return lines[-1], state, late, effects, witnessed
 
     def flows(self):
