@@ -859,6 +859,7 @@ dependencies = [
  "keepass",
  "neotales-keepass",
  "openvireo-kdbx",
+ "sha2 0.10.9",
 ]
 
 [[package]]

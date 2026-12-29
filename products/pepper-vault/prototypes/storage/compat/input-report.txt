@@ -4,10 +4,9 @@ Linux input trials
 Decision and scope
 ------------------
 
-Keep production use disabled. See adapter-report.txt for the revised
-recommendation, dependency risks and fallback. Only synthetic trials were run.
-No fuzzing was performed. The recommendation remains withdrawn pending
-fuzzing results. Crash and corruption coverage is incomplete.
+Keep production use disabled. See adapter-report.txt for the recommendation,
+dependency risks and fallback, and fuzz-report.txt for the fuzzing runs and
+the defects they found. Only synthetic trials were run.
 
 Use worker.trial(data, password, keyfile) for one bounded OpenVireo open
 and trial serialization. The parent sends two little-endian u32-sized
@@ -16,15 +15,23 @@ plaintext field is returned. A successful response has read_only set to
 null or a refusal code. Failures use error. The private codec transport
 and direct fixture API have no independent process budget.
 
+The parent reads at most 4 KiB of reply and accepts one JSON object with
+exactly a verdict and the two memory figures. Anything else, including an
+unknown code, returns protocol. It waits for the worker process itself, so
+a descendant that inherited the pipe cannot delay the verdict. The whole
+process group is killed on every path, before the worker is reaped. A
+descendant that starts its own session would escape. The codec does not.
+
 The Linux prototype assumes 1 MiB per credential component, 2 GiB of
 virtual address space per process and 90 seconds wall time for the group.
 The codec inherits the address-space and zero core-file limits. This is
 a per-process budget. Aggregate RSS and OS isolation remain separate
-concerns. The timeout kills the worker process group. The parent maps an
-abnormal worker exit to panic and a handled allocation failure to memory.
-A native abort may instead surface as codec or panic. Tests inject a worker
-exception, a 256 MiB allocation under a 128 MiB cap and a deadline expiry.
-The parent verifies the source digest and opens another input afterwards.
+concerns. The parent maps an abnormal worker exit to panic and a handled
+allocation failure to memory. A native abort may instead surface as codec
+or panic. Tests inject a worker exception, a killed worker with a running
+descendant, malformed and oversized replies, a 256 MiB allocation under a
+128 MiB cap and a deadline expiry. The parent verifies the source digest and
+opens another input afterwards.
 
 Input and write checks
 ----------------------
@@ -37,6 +44,15 @@ assumed. The decompressed size is unavailable before KDF and authentication.
 Count all members, including the inner header, in at most 1 MiB reads up to
 the first excess byte. Only then rewind to materialize records. Repeated
 binary attachments are valid. Repeated inner stream IDs or keys fail.
+Repeated String names inside one live or historical entry fail with
+duplicate-field. KeePassXC 2.8.0 refuses such files if the earlier value is
+not empty, and read_entry could return either value. Repeated attachment
+names are still accepted and kept. A value with a Compressed attribute fails
+with compression, because only KDBX 3.1 defines it and the codec would expand
+it after the limit check. Any namespace fails with namespace, two live entries
+with one UUID with duplicate-entry, and any difference between the fields that
+the codec and the reader see with reader-disagreement. These three stop the
+file at open, before anything can be read. See adapter-report.txt.
 The XML parser rejects DTDs including external subsets in database and key
 XML. Comments and processing instructions in database XML block writing.
 
@@ -78,6 +94,37 @@ The 256 MiB expanded input passes, but reserialization exceeds the expanded
 budget. The one-unit excess cases fail before derive for file and KDF
 settings and before invoking the native codec for inflated data.
 
+Number of entries
+-----------------
+
+With KDBX_PROBE set as above, run
+
+    python3 -B entry_trial.py 100 20000 50000
+
+Each entry has a title, user name and protected password, no history and no
+attachment. Groups hold 100 entries. One flat group of 20,000 or 40,000 took
+the same time. Seconds for one worker.trial with a release codec, on a shared
+host with 16 cores, at load averages of about 8 and about 20.
+
+entries   expanded KiB   worker KiB   load 8   load 20
+ 10,000          8,388      420,720       19         -
+ 20,000         16,786      836,336       33        88
+ 25,000         20,984            -        -   timeout
+ 40,000         33,581    1,583,848       58   timeout
+ 50,000         41,979    1,959,740       70         -
+ 60,000         50,377            -    panic         -
+
+The limit is therefore about 20,000 such entries on a busy host, where the
+90 seconds run out, and about 50,000 on a quiet one, where the worker's
+2 GiB of address space run out. 52,000 entries failed with 2 GiB and passed
+with 4 GiB. Entries with history, notes or attachments should lower both
+numbers. The comparison at open, added after these measurements, took about 2
+s more for 20,000 entries and no more memory. 50,000 still passed, in 79 s at
+a load of about 10. In these trials the exhausted address space was reported
+as panic or invalid, not as memory. Either way nothing is released. Most of
+the memory belongs to the Python worker, so a native guard needs its own
+measurement.
+
 Process memory after close
 --------------------------
 
@@ -105,30 +152,36 @@ serialization. It pauses again after close, return from _evaluate and
 gc.collect(), so the caller's input locals have also gone out of scope.
 The native open command runs separately on the same frame. It pauses
 after ov_kdbx::read and again after the model, composite key and request
-have dropped, just before returning the empty reply. The feature adds
+have dropped, just before returning the digest of the listing. The feature adds
 checkpoints only. Normal codec children exit too early to sample this way.
 
 The parent counts exact contiguous byte matches in each readable mapping
 except kernel vvar pages, including stacks, native heaps and freed blocks
-that remain mapped. Three runs with fresh markers gave these same counts
-on this host. Counts can change with allocation patterns and build options.
+that remain mapped. Repeated runs with fresh markers gave the same counts
+within one environment on this host. Counts change with allocation patterns,
+build options and the environment. A range shows both environments tried.
 
 value                       adapter           codec
                           open  closed     open  dropped
 protected password           3       3        1        0
-group notes                  9       9        1        0
-old history title           10      10        2        1
+group notes                7-8     7-8        1        0
+old history title          8-9     8-9        2        1
 master password              2       1        2        1
 raw Argon2id output          0       0        1        1
 complete XML key file        2       1        2        1
-decoded key file bytes       0       0        1        0
+decoded key file bytes     0-1     0-1        1        0
 positive control             2       2        1        1
 
 The reference-count test checks object ownership on close and failed
 reopen. It misses separate copies and bytes left in released allocations.
 Here all three adapter plaintext counts survived close. Even the raw
-derived key remained visible in the codec after drop. Zero means no exact
-match at that checkpoint. This cannot detect fragments, other encodings,
-registers or copies outside the sampled mappings. Only process exit
-releases the entire address space. Keep one worker per trial and let each
+derived key remained visible in the codec after drop. The decoded key file
+bytes are not reliably absent from the adapter either. The system Python
+3.12.3 kept one copy, open and closed, in every run, and two before open
+compared the fields. The same interpreter started through a virtual
+environment kept none. Treat that key as present
+until the process exits. Zero means no exact match at that checkpoint in that
+run, never proof of absence. This cannot detect fragments, other encodings,
+registers or copies outside the sampled mappings. Only process exit releases
+the entire address space. Keep one worker per trial and let each
 codec exit. Neither close nor process exit promises physical erasure.

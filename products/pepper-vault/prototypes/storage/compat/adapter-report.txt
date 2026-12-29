@@ -4,10 +4,26 @@ KDBX codec trials on synthetic snapshots
 Decision
 --------
 
-Withdraw the provisional recommendation for openvireo-kdbx 1.2.2 pending
-further evidence. Keep production writes disabled. The guarded codec still
-expands the largest reference beyond the write budget. The deterministic
-input trials below provide no fuzzing evidence or proof of memory erasure.
+Recommend openvireo-kdbx 1.2.2 for further development only together with the
+guard in policy.py, adapter.py and worker.py. Do not call the library without
+it. Keep production writes disabled. Fuzzing and review found defects in the
+library that change, lose or misread data in damaged or unusual files, and
+upstream has no newer release. The guard releases a field only if its own
+reading of the file agrees with the library, and saves only what it has
+compared. test_fuzz.py and test_release.py check that. See fuzz-report.txt for
+the runs, the defects and what they leave open.
+
+Withdraw the recommendation if any of these stops being true:
+
+* The guard, or a port of it that passes the same tests, wraps every call.
+  Both comparisons with an independent reading are essential, the one at open
+  and the one of the saved file.
+* No input is known that passes the guard with corrupted or misread data.
+* The dependency gate passes and the pin still builds.
+
+The guarded codec still expands the largest reference beyond the write budget.
+Nothing here proves memory erasure.
+
 OpenVireo preserved all existing semantic values on the writable
 references, including empty values, both kinds of line breaks, protection,
 ordered history, binary flags and repeated metadata. Seven inputs produced
@@ -15,14 +31,16 @@ verified ciphertext. The other seven stayed read-only. The two alternatives
 did not cover the writable set. This is a Linux experiment. It establishes
 neither desktop nor mobile interoperability.
 
-Maintenance risk is high. On 2026-12-28 the upstream repository was 43 days
-old (created 2026-11-15), with one listed contributor and one crate release,
-1.2.2 on 2026-11-29. Sources checked for this snapshot were
+Maintenance risk is high. On 2026-12-29 the upstream repository was 44 days
+old (created 2026-11-15), with one listed contributor, one crate release,
+1.2.2 on 2026-11-29, and no push since 2026-11-28. Sources checked for this
+snapshot were
 https://api.github.com/repos/openvireo/openvireo-core ,
 https://api.github.com/repos/openvireo/openvireo-core/contributors and
 https://index.crates.io/op/en/openvireo-kdbx .
-If maintenance stops, freeze the pin, keep writes disabled and evaluate
-the KeePassXC bridge below against the same corpus and limits. Require
+If maintenance stops or the recommendation is withdrawn, freeze the pin,
+keep writes disabled and evaluate the next candidate, the KeePassXC bridge
+below, against the same corpus, limits and fuzz-report.txt inputs. Require
 an owner for security updates before considering a maintained fork.
 
 Reproduction
@@ -83,6 +101,56 @@ is permitted. allowed.json remains empty. A repeat generation of v41 from
 the first save has zero differences. This assumption is limited to fixture
 trials and needs broader client verification before any product decision.
 
+What may be read
+----------------
+
+A read-only reason stops copy and save. It says nothing about reading, so
+reading has its own condition. At open the codec lists every live entry and
+every field that read_entry could return: entry UUID, field name, value and
+protection. It returns only a SHA-256 digest of that list. policy.released
+computes the same digest from reader.py, which shares no parser with the
+library. If they differ, open fails with reader-disagreement and nothing can
+be read, copied or saved. The comparison covers the whole file, so one bad
+entry closes all of them.
+
+Two rules come first, because the comparison could not name the cause or
+settle the question:
+
+* namespace. Any namespace declaration, prefix or xml: name fails. The library
+  drops prefixes and would take x:String for String. It even takes the
+  declaration xmlns:Protected="True" for the attribute Protected and decrypts
+  plain text, while ElementTree does not show that declaration at all.
+* duplicate-entry. Two live entries with one UUID fail, because read_entry
+  returns the first one it meets.
+
+These files used to open. Nothing in the format needs any of this, and every
+reference database opens, reads and saves as before. An entry without a UUID,
+or a field without Key or Value, also fails now. The library invents a nil
+UUID or an empty text for them.
+
+Every read-only reason leaves a file whose live fields have been confirmed:
+
+public           Outer public data. Not part of any entry.
+outer-extension  Unknown outer field. Authenticated, not part of any entry.
+profile          Other costs or no compression. Both readers used them.
+inner-extension  Unknown inner field, attachment flag or inner stream. With a
+                 different stream the values disagree and open fails instead.
+xml-extension    Unknown element or attribute, comment or processing
+                 instruction. Harmless only if every field still agrees.
+recycle-bin      The bin reference is dangling or ambiguous. Reading does not
+                 use it.
+loss             The trial save changed something. Reading uses the source.
+reader-disagreement, inflated-limit, inner-header, truncated and other
+  policy codes   The trial output failed a check. The source had passed it.
+reused-randomness, save, open, codec, panic
+                 The codec failed while saving. The read values had already
+                 been confirmed. The worker reports codec and panic as errors.
+
+read_entry returns only live String fields. Attachments, custom data, history
+and group data are never released, so open does not compare them. A port that
+releases them must add them to the listing. copy and save need a writable
+snapshot, whose saved form has been compared as a whole.
+
 Client-written snapshots
 ------------------------
 
@@ -122,9 +190,10 @@ the client's import behavior. Android was not exercised.
 Interface and checks
 --------------------
 
-compat/adapter.py provides the in-process fixture interface. Instantiate Adapter with a
-candidate name. open(bytes, password_bytes, optional_key_file_bytes) freezes
-the snapshot. read_entry(uuid_bytes, field_name) returns the requested field.
+compat/adapter.py provides the in-process fixture interface. Instantiate
+Adapter with a candidate name. open(bytes, password_bytes,
+optional_key_file_bytes) freezes the snapshot and confirms what may be read.
+read_entry(uuid_bytes, field_name) returns the requested field.
 copy(revision) returns the original encrypted bytes. save(revision) returns
 a checked new snapshot. A stale revision, failed reopen or close prevents
 reuse. The revision identifies immutable input, with no filesystem replacement,
@@ -134,7 +203,7 @@ the raw libraries. Never call the transport as a guarded writer.
 
 Before any read result, reader.py verifies the header and every block MAC
 including the final empty block and rejects trailing data. The adapter also
-requires native open. The preflight examines the original fields, including
+requires native open and a matching listing. The preflight examines the original fields, including
 dictionary types and duplicates, XML children by parent, attributes and
 inner header IDs before native model conversion can hide extensions.
 Nonempty public data blocks copy and write. Both outer end forms read.
