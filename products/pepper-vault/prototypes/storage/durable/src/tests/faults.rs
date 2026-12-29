@@ -214,15 +214,38 @@ fn temporary_files_are_closed_to_others() {
         );
     }
     let after = rights(&scratch.target());
-    // ReplaceFile carries the rights of the replaced file over.
-    #[cfg(windows)]
-    assert_eq!(after, before);
     #[cfg(unix)]
     assert_eq!(after, "-rw------- +0");
     report(&format!(
         "rights: temporary {}, file before {before}, after {after}",
         seen[0]
     ));
+}
+
+/// ReplaceFile merges the rights of both files. A file that its owner closed
+/// must not open up to those whom only the directory admits.
+#[test]
+#[cfg(windows)]
+fn a_closed_file_stays_closed() {
+    let scratch = Scratch::with_old();
+    let icacls = |path: &Path, arguments: &[&str]| {
+        let output = Command::new("icacls").arg(path).args(arguments).output();
+        assert!(output.unwrap().status.success());
+    };
+    icacls(&scratch.shared(), &["/grant", "*S-1-1-0:(OI)(CI)(R)"]);
+    let probe = scratch.shared().join("probe");
+    fs::write(&probe, "synthetic").unwrap();
+    assert!(rights(&probe).contains("Everyone:(I)"));
+    // Keep only the entries of the user and the system.
+    icacls(&scratch.target(), &["/inheritance:d"]);
+    icacls(&scratch.target(), &["/remove", "*S-1-1-0"]);
+    let before = rights(&scratch.target());
+    assert!(!before.contains("Everyone"));
+    let store = scratch.open();
+    store.save(&store.read().unwrap(), &new(), &whole).unwrap();
+    let after = rights(&scratch.target());
+    report(&format!("closed file: before {before}, after {after}"));
+    assert!(!after.contains("Everyone"), "{after}");
 }
 
 #[test]
