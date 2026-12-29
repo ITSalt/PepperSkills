@@ -3,7 +3,10 @@
 `python3 -B -m rights.stand --build DIRECTORY --output NEW_DIRECTORY`
 
 DIRECTORY comes from `rights.build`. Run it as the owner, not as root. Everything is synthetic
-and lives in one new temporary directory, which is deleted at the end. Nothing is installed.
+and lives in one new temporary directory, which is deleted at the end. No program is installed.
+On Windows each component needs a registered app container. The run registers them, writes
+their names into `containers.txt` in NEW_DIRECTORY first, and removes them at the end. After a
+run that was killed, `--build DIRECTORY --forget NEW_DIRECTORY/containers.txt` removes them.
 """
 import argparse
 import contextlib
