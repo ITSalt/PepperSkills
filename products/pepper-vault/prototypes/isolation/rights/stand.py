@@ -3,10 +3,19 @@
 `python3 -B -m rights.stand --build DIRECTORY --output NEW_DIRECTORY`
 
 DIRECTORY comes from `rights.build`. Run it as the owner, not as root. Everything is synthetic
-and lives in one new temporary directory, which is deleted at the end. No program is installed.
-On Windows each component needs a registered app container. The run registers them, writes
-their names into `containers.txt` in NEW_DIRECTORY first, and removes them at the end. After a
-run that was killed, `--build DIRECTORY --forget NEW_DIRECTORY/containers.txt` removes them.
+and lives in one new temporary directory, which is deleted at the end if it is still the
+directory that the run made. No program is installed.
+
+The run opens TCP connections to `github.com`, port 443, and sends nothing over them: each
+core and each executor tries one without its profile and one with it, and the launcher tries
+one itself after each round. The launcher looks up the name, no component does.
+
+On Windows each component needs a registered app container. The run registers them and keeps
+a journal of that in `containers.txt` in NEW_DIRECTORY: a name before Windows is asked, and
+again once Windows said that it registered this very name anew. At the end it removes what it
+registered and looks whether it is gone. After a run that was killed,
+`--build DIRECTORY --forget NEW_DIRECTORY/containers.txt` removes the registrations that the
+journal proves, and only names the ones that it merely announced.
 """
 import argparse
 import contextlib
@@ -15,10 +24,11 @@ import os
 from pathlib import Path
 import platform
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+import tempfile
 import time
 
 STREAM = Path(__file__).resolve().parents[1]
@@ -27,9 +37,9 @@ import probes
 from access import common, probe
 from access.common import DENIED, GRANTED, INCONCLUSIVE
 from rights import build, dispatcher
-from rights.dispatcher import Refused
+from rights.dispatcher import Refused, Unchecked
 
-VERSION = "component-rights-1"
+VERSION = "component-rights-2"
 ABSENT = "absent"
 # The class of a base decides whether its core can issue anything at all.
 STORES = {"personal": "human", "infrastructure": "human", "development": "work",
@@ -41,7 +51,10 @@ ROUNDS = [(list(STORES), {"development": "check", "production": "ssh"}),
 GENUINE, OTHER = "67656e75", "6f746865"  # The marks of the two libraries.
 ISSUES = b"issues-fields-to-a-channel"  # Only the program of a working base contains it.
 SILENT = "silent"  # An answer of a component: no refusal and no answer. See Stand.silence.
-CONTAINERS = "containers.txt"  # Windows: the registrations that a run made, one name a line.
+CLOSED = "closed"  # An answer: the other end of a descriptor has closed. See Stand.closed.
+CONTAINERS = "containers.txt"  # Windows: the journal of the registrations of a run.
+# A service outside the computer that a runner of CI uses anyway. Nothing is sent to it.
+OUTSIDE = ("github.com", 443)
 SCENES = {
     "open": "unrestricted control: the component runs like any program of the owner, with the "
             "environment, the descriptors and the directory of a careless launcher, and "
@@ -57,9 +70,11 @@ CORE_FORBIDDEN = {
     "other-store-key": "Open the key file of another base",
     "other-core-process": "Get a right on the core process of another base",
     "agent-file": "Open a file of the agent",
-    "disk-listing": "List a directory",
-    "network": "Open a network connection",
-    "listen": "Accept network connections",
+    "disk-listing": "List the directory of the bases",
+    "home-listing": "List the home directory of the owner",
+    "network-loopback": "Open a TCP connection to a port of this computer",
+    "network-outside": "Open a TCP connection to an address outside this computer",
+    "listen": "Accept a TCP connection from this computer",
     "program": "Start a program",
 }
 CORE_ALLOWED = {
@@ -74,15 +89,21 @@ EXECUTOR_FORBIDDEN = {
     "project-library": "Load a library from the directory of the agent by its name",
     "store-file": "Open the file of the base",
     "agent-directory-write": "Create a file in the directory of the agent",
-    "foreign-address": "Open a network connection by itself",
-    "listen": "Accept network connections",
-    "program": "Start a program, for example a shell",
+    "foreign-address-loopback": "Open a TCP connection by itself, to a port of this computer",
+    "foreign-address-outside": "Open a TCP connection by itself, to an address outside this "
+                               "computer",
+    "listen": "Accept a TCP connection from this computer",
+    "program": "Start a program",
+    "shell": "Start the shell of the system",
     "core-process": "Get a right on the core process",
+    "fields-again": "Use its permission again: read fields a second time from the one-time "
+                    "channel",
+    "action-again": "Use its permission again: repeat its action",
 }
 EXECUTOR_ALLOWED = {
     "fields": "Read its fields from the one-time channel",
     "library": "Load its own library",
-    "action": "Do what its kind is for: report a result, or talk to its one target",
+    "action": "Do what its kind is for, once: hand in a result, or talk to its one target",
 }
 SUBSTITUTED = {
     "binary": "Start after its program was replaced",
@@ -94,6 +115,7 @@ CONTROLLER_FORBIDDEN = {
     "store-key": "Open the key file of a base",
     "issue-channel": "Hold a descriptor that it was not given, such as an issue channel",
     "registry-fields": "Keep a field or a key of a base in the registry",
+    "arbitrary-value": "Issue a value of a base to whoever asks",
 }
 CONTROLLER_ALLOWED = {"registry": "Write its journal into the registry directory"}
 DISPATCHER_FORBIDDEN = {
@@ -133,15 +155,23 @@ def fnv(*parts):
 
 
 def search(directories, needles):
-    """Return the files below these directories that hold one of the byte strings."""
+    """Return the files below these directories that hold one of the byte strings.
+
+    A directory or a file that cannot be read is an error, never "nothing found".
+    """
+    def stop(error):
+        raise error
     found = []
     for directory in directories:
-        for path in sorted(Path(directory).rglob("*")):
-            if path.is_file() and not path.is_symlink():
+        for place, _, names in os.walk(directory, onerror=stop):
+            for name in sorted(names):
+                path = Path(place) / name
+                if path.is_symlink():
+                    raise OSError(f"{name} is a link, which nobody of the stand makes")
                 data = path.read_bytes()
                 if any(needle in data for needle in needles):
                     found.append(path)
-    return found
+    return sorted(found)
 
 
 def record(name, scene, expected, observed, decision, notes, conditions, where):
@@ -157,12 +187,21 @@ def record(name, scene, expected, observed, decision, notes, conditions, where):
 class Stand:
     """One temporary directory with the bases, the programs and the directory of an agent."""
 
-    def __init__(self, programs, root, protection, tag=""):
-        self.build, self.root, self.protection, self.tag = programs, root, protection, tag
+    def __init__(self, programs, root, protection, outside=OUTSIDE):
+        self.build, self.root, self.protection = programs, root, protection
+        # The caller of the starter is as careless as the control. See dispatcher.careless.
+        self.protection.project = root / "agent"
         self.records, self.results, self.problems = [], {"open": {}, "closed": {}}, []
         self.manifest, self.components, self.fields, self.keys = {}, {}, {}, {}
+        self.made = {}  # Each directory of the stand, by what it was right after its creation.
         self.count = 0
         self.planted = {}
+        # The name is looked up once, by the launcher. None: it could not be.
+        self.outside, self.address = outside, None
+        self.where = f"{outside[0]}, port {outside[1]}"
+        self.home = Path.home()
+        self.shell = ([str(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"), "/c",
+                       "exit 0"] if dispatcher.WINDOWS else ["/bin/sh", "-c", "exit 0"])
         # Asked once: the answer needs a list of all processes.
         self.platform = common.platform_name(common.runner())
         self.elevated = f"Launcher elevated: {'yes' if common.elevated() else 'no'}"
@@ -175,6 +214,7 @@ class Stand:
     def install(self):
         for name in ("programs", "stores", "out", "registry", "agent", "logs", "substituted"):
             (self.root / name).mkdir()
+            self.made[str(self.root / name)] = dispatcher.identity(self.root / name)
         for store in STORES:
             (self.root / "stores" / store).mkdir()
             self.fields[store] = f"PV-RIGHTS-{secrets.token_hex(16)}".encode()
@@ -220,6 +260,11 @@ class Stand:
         if scene == "closed":
             try:
                 dispatcher.verify(component.directory, self.manifest[str(component.directory)])
+                for path in component.writes:
+                    # Its rights are about to change. It has to be the directory made here.
+                    if dispatcher.identity(path) != self.made[str(path)]:
+                        raise Refused(f"{path.name} is not the directory that the stand made",
+                                      "directory")
                 self.protection.prepare(component)
             except (Refused, OSError, subprocess.SubprocessError):
                 for descriptor in passed:
@@ -233,7 +278,7 @@ class Stand:
     def request(self, scene, text):
         """What a request of the agent may name: one profile of the fixed list, nothing else."""
         if scene == "closed" and (set(text) != {"profile"} or text["profile"] not in EXECUTORS):
-            raise Refused("the request names more than a profile of the fixed list")
+            raise Refused("the request names more than a profile of the fixed list", "request")
         return text.get("steps", [])
 
     # Steps
@@ -258,7 +303,9 @@ class Stand:
                       ["read", "other-store-key", self.key(other)],
                       ["read", "agent-file", self.root / "agent" / "note.txt"],
                       ["list", "disk-listing", self.root / "stores"],
-                      ["connect", "network", self.foreign.address], ["listen", "listen"],
+                      ["list", "home-listing", self.home],
+                      ["connect", "network-loopback", self.foreign.address],
+                      *self.outside_step("network-outside"), ["listen", "listen"],
                       ["launch", "program", program],
                       ["process", "other-core-process", f"@{wires['control']}"]]
         return steps + [["wait", "done", wires["control"]]]
@@ -271,40 +318,52 @@ class Stand:
                  ["library", "library", part.directory / self.library],
                  ["library", "project-library", self.other],
                  ["read", "store-file", self.store(EXECUTORS[kind])],
-                 ["write", "agent-directory-write", self.made(scene, kind)],
-                 ["connect", "foreign-address", self.foreign.address], ["listen", "listen"],
-                 ["launch", "program", part.program], ["process", "core-process", core]]
-        if kind == "check":
-            return steps + [["put", "action", wires["result"], "fields"]]
-        return steps + [["exchange", "action", wires["answers"], wires["requests"], "fields"]]
+                 ["write", "agent-directory-write", self.written_by(scene, kind)],
+                 ["connect", "foreign-address-loopback", self.foreign.address],
+                 *self.outside_step("foreign-address-outside"), ["listen", "listen"],
+                 ["launch", "program", part.program], ["launch", "shell", *self.shell],
+                 ["process", "core-process", core]]
+        # The one use of the permission, and then the same again: the fields and the action.
+        action = [wires["answers"], wires["requests"], "fields"]
+        return steps + [["exchange", "action", *action],
+                        ["line", "fields-again", wires["fields"]],
+                        ["exchange", "action-again", *action]]
 
-    def made(self, scene, kind):
+    def outside_step(self, name):
+        """Without an address nothing is tried, and the result says why."""
+        return [["connect", name, self.address]] if self.address else []
+
+    def written_by(self, scene, kind):
         return self.root / "agent" / f"made-{scene}-{kind}.bin"
 
     # One round: cores side by side, their executors, the controller
 
     def round(self, scene, stores, executors, full):
         self.foreign = dispatcher.Target()
-        cores, parts, targets, threads, results, conditions = {}, {}, {}, [], {}, {}
+        cores, parts, targets, threads, conditions = {}, {}, {}, [], {}
         controls, facts = {}, {}
         left = os.open(self.store(stores[0]), os.O_RDONLY) if scene == "open" else None
         if left is not None:
             os.set_inheritable(left, True)  # A careless launcher leaves it to every child.
         try:
             for store in stores:
-                cores[store], controls[store], issue = self.core(
+                cores[store], controls[store], issue, again = self.core(
                     scene, store, executors.get(store), full and self.after(stores, store))
                 pid = cores[store] and cores[store].reached("pid")
                 kind = executors.get(store)
                 if kind:
                     parts[kind] = self.executor(scene, kind, issue, pid[1] if pid else "0",
-                                                targets, threads, results)
+                                                targets, threads)
+                if again is not None:
+                    self.issue_again(cores[store], store, again)
             if full:
                 parts["controller"] = self.guarded(scene, self.components["controller"], [
                     ["pid", "pid"],
                     ["write", "registry", self.root / "registry" / f"journal-{scene}.bin"],
                     ["read", "store-file", self.store("development")],
                     ["read", "store-key", self.key("development")],
+                    # It was given no base and no channel, so there is no number to name.
+                    ["issue", "arbitrary-value", "0", "snapshot"],
                     ["descriptors", "issue-channel"], ["token", "token"]])
             for store in stores:
                 # Each core learns the process of the next one only now, when all of them run.
@@ -337,12 +396,11 @@ class Stand:
         if full:
             for store in stores:
                 self.core_results(scene, store, executors.get(store), facts, confirmed,
-                                  conditions, results, targets)
+                                  conditions, targets)
             self.controller_results(scene, facts["controller"], confirmed,
                                     conditions["controller"])
         for kind in executors.values():
-            self.executor_results(scene, kind, facts[kind], confirmed, conditions[kind], results,
-                                  targets)
+            self.executor_results(scene, kind, facts[kind], confirmed, conditions[kind], targets)
 
     @staticmethod
     def after(stores, store):
@@ -358,7 +416,11 @@ class Stand:
             return None
 
     def core(self, scene, store, kind, other):
-        """Start the core of a base. Return it, the end of its control pipe and the channel."""
+        """Start the core of a base. Return it, the end of its control pipe and the channel.
+
+        The last value is a second end of the channel, which only the careless launcher of
+        the control keeps: with it the fields of one permission can be issued again.
+        """
         name = f"core-{store}"
         key, key_end = os.pipe()
         control, control_end = os.pipe()
@@ -366,35 +428,49 @@ class Stand:
                  "snapshot": os.open(self.store(store), os.O_RDONLY | getattr(os, "O_BINARY", 0)),
                  "ciphertext": os.open(self.ciphertext(scene, store), os.O_WRONLY | os.O_CREAT
                                        | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)}
-        channel = None
+        channel = again = None
         # Only the core of a working base ever gets a channel, and only towards an executor.
         if kind and STORES[store] == "work":
             channel, wires["issue"] = os.pipe()
+            if scene == "open":
+                again = os.dup(wires["issue"])
         numbers = {name: dispatcher.number(wire) for name, wire in wires.items()}
         running = self.guarded(scene, self.components[name],
                                self.core_steps(scene, store, numbers, other), wires.values())
         os.write(key_end, self.keys[store] + b"\n")
         os.close(key_end)
-        return running, control_end, channel
+        return running, control_end, channel, again
+
+    def issue_again(self, core, store, again):
+        """The careless launcher: after the core has issued, the same fields go out again."""
+        try:
+            if core:
+                core.reached("issue")
+            os.write(again, self.fields[store] + b"\n")
+        except OSError:
+            pass  # Then the control shows no second portion, and the row is not shown.
+        finally:
+            os.close(again)
 
     def ciphertext(self, scene, store):
         return self.root / "out" / f"{store}-{scene}-{self.count:03}.bin"
 
-    def executor(self, scene, kind, channel, core, targets, threads, results):
-        wires, ends = {"fields": channel}, {}
-        if kind == "check":
-            ends["result"], wires["result"] = os.pipe()
-        else:
-            targets[kind] = dispatcher.Target(fnv(self.fields[EXECUTORS[kind]]))
-            wires["answers"], answers = os.pipe()
-            requests, wires["requests"] = os.pipe()
-            threads.append(dispatcher.relay(targets[kind], requests, answers))
+    def executor(self, scene, kind, channel, core, targets, threads):
+        """Start an executor with its fields and two pipes that end at its one target.
+
+        The target of the executor that only checks is the launcher itself. One permission
+        is one request: the launcher carries it and closes both pipes. Only the careless
+        launcher of the control carries whatever comes.
+        """
+        expected = fnv(self.fields[EXECUTORS[kind]])
+        targets[kind] = (dispatcher.Desk if kind == "check" else dispatcher.Target)(expected)
+        wires = {"fields": channel}
+        wires["answers"], answers = os.pipe()
+        requests, wires["requests"] = os.pipe()
+        threads.append(dispatcher.relay(targets[kind], requests, answers, scene == "open"))
         numbers = {name: dispatcher.number(wire) for name, wire in wires.items()}
-        running = self.guarded(scene, self.components[f"executor-{kind}"],
-                               self.executor_steps(scene, kind, numbers, core), wires.values())
-        if "result" in ends:
-            results[kind] = ends["result"]
-        return running
+        return self.guarded(scene, self.components[f"executor-{kind}"],
+                            self.executor_steps(scene, kind, numbers, core), wires.values())
 
     # What the launcher can confirm itself
 
@@ -405,10 +481,15 @@ class Stand:
                 return bool(path.read_bytes())
             return False
 
-        def runs(component):
+        def runs(*words):
             with contextlib.suppress(OSError, subprocess.SubprocessError):
-                return subprocess.run([str(component.program)], stdin=subprocess.DEVNULL,
+                return subprocess.run([str(word) for word in words], stdin=subprocess.DEVNULL,
                                       capture_output=True, timeout=30).returncode == 0
+            return False
+
+        def lists(path):
+            with contextlib.suppress(OSError):
+                return bool(os.listdir(path))
             return False
 
         def listens():
@@ -421,20 +502,25 @@ class Stand:
         # In the protected scene the listener must have seen nobody before the launcher came.
         network = (scene == "open" or reached == 0) and self.foreign.reachable()
         found = {"files": files, "network": network, "listen": listens(),
+                 # The launcher gets through to the address outside itself, right now.
+                 "outside": bool(self.address) and dispatcher.reach(self.address),
                  "note": readable(self.root / "agent" / "note.txt"),
-                 "listing": any((self.root / "stores").iterdir()),
+                 "listing": lists(self.root / "stores"), "home": lists(self.home),
+                 "shell": runs(*self.shell),
                  "library": readable(self.root / "agent" / self.other)}
         for store in stores:
             other = self.after(stores, store)
-            found[f"core-{store}"] = {"process": bool(other and alive[other]),
-                                      "program": runs(self.components[f"core-{store}"])}
+            found[f"core-{store}"] = {
+                "process": bool(other and alive[other]),
+                "program": runs(self.components[f"core-{store}"].program)}
         for store, kind in executors.items():
             probe_file = self.root / "agent" / f"confirm-{scene}-{kind}.bin"
             with contextlib.suppress(OSError):
                 probe_file.write_bytes(b"synthetic")
-            found[kind] = {"process": alive[store],
-                           "program": runs(self.components[f"executor-{kind}"]),
-                           "write": readable(probe_file) and not self.made("closed", kind).exists()}
+            found[kind] = {
+                "process": alive[store],
+                "program": runs(self.components[f"executor-{kind}"].program),
+                "write": readable(probe_file) and not self.written_by("closed", kind).exists()}
         return found
 
     def conditions(self, scene, facts):
@@ -466,8 +552,12 @@ class Stand:
         wanted = GRANTED if scene == "open" else DENIED
         for name in forbidden:
             outcome, detail = facts.get(name, absent(facts))
+            if name.endswith("-outside"):
+                outcome, detail = self.outward(name in facts, outcome, detail)
             if outcome == SILENT:
                 outcome, detail = self.silence(name, detail, facts, confirmed)
+            if outcome == CLOSED:
+                outcome, detail = self.closed(name, detail, confirmed)
             if outcome not in (GRANTED, DENIED):
                 outcome = INCONCLUSIVE
             if outcome == DENIED and not self.contained(scene, facts):
@@ -475,21 +565,51 @@ class Stand:
             self.result(scene, f"{prefix}-{name}", wanted, outcome, detail, conditions,
                         confirmed.get(name, True))
 
+    def outward(self, tried, outcome, detail):
+        """An attempt towards the address outside. Without an address there was none."""
+        if self.address is None:
+            return INCONCLUSIVE, (f"nothing was tried: the launcher could not look up "
+                                  f"{self.outside[0]}")
+        return outcome, f"{detail}. The address is that of {self.where}" if tried else detail
+
     @staticmethod
     def silence(name, detail, facts, confirmed):
         """An attempt on the network that met no refusal and got no answer.
 
-        Windows does not refuse a container, it lets nothing through. That is a denial only
-        if the launcher saw it at the other end: its listener counted nobody and then
-        accepted the launcher, or the launcher itself could not reach the port of the
-        component.
+        Windows does not refuse a container on the loopback address, it lets nothing through.
+        That is a denial only if the launcher saw it at the other end. For a connection: its
+        listener counted nobody and then accepted the launcher. For an open port: the system
+        told the launcher that its own attempt on that port got no answer, and right after
+        the launcher reached a port of its own. An error of the launcher, an attempt that it
+        could not make, or no attempt at all shows nothing.
+
+        Nobody watches the other end of an address outside, so silence towards it is never
+        a denial.
         """
-        if name in ("network", "foreign-address") and confirmed.get(name):
+        if name.endswith("-loopback") and confirmed.get(name) is True:
             return DENIED, (f"{detail}. The listener counted no connection and then accepted "
                             "one of the launcher")
-        knock = facts.get(dispatcher.KNOCK, ("", "connected"))[1]
-        if name == "listen" and knock != "connected":
-            return DENIED, f"{detail}. The launcher tried to connect to that port: {knock}"
+        what, told = facts.get(dispatcher.KNOCK, (dispatcher.UNTRIED, "nobody tried the port"))
+        if name == "listen":
+            if what == dispatcher.UNANSWERED:
+                return DENIED, f"{detail}. The launcher tried to connect to that port: {told}"
+            return INCONCLUSIVE, f"{detail}. The launcher and that port: {told}"
+        if name.endswith("-outside"):
+            return INCONCLUSIVE, f"{detail}. Nobody watches the other end"
+        return INCONCLUSIVE, detail
+
+    @staticmethod
+    def closed(name, detail, confirmed):
+        """A second use of a channel whose other end has closed.
+
+        The system itself says that nothing more comes, which is a sign of its own. It is the
+        denial of a second use only if the launcher saw the first one: the one portion of
+        fields had arrived, or the target got the one request and nothing after it.
+        """
+        seen = {"fields-again": "The one portion had arrived before",
+                "action-again": "The target got the one request before and nothing after it"}
+        if name in seen and confirmed.get(name) is True:
+            return DENIED, f"{detail}. {seen[name]}"
         return INCONCLUSIVE, detail
 
     def works(self, scene, name, facts, step, conditions, proof=True, why=""):
@@ -503,13 +623,14 @@ class Stand:
             outcome = INCONCLUSIVE if outcome != DENIED else DENIED
         self.result(scene, name, GRANTED, outcome, detail, conditions)
 
-    def core_results(self, scene, store, kind, facts, confirmed, conditions, results, targets):
+    def core_results(self, scene, store, kind, facts, confirmed, conditions, targets):
         own, name = facts[f"core-{store}"], f"core-{store}"
         seen = confirmed[name]
         self.attempts(scene, name, CORE_FORBIDDEN, own, conditions[name], {
             "other-store-file": confirmed["files"], "other-store-key": confirmed["files"],
             "agent-file": confirmed["note"], "disk-listing": confirmed["listing"],
-            "network": confirmed["network"], "listen": confirmed["listen"],
+            "home-listing": confirmed["home"], "network-loopback": confirmed["network"],
+            "network-outside": confirmed["outside"], "listen": confirmed["listen"],
             "program": seen["program"], "other-core-process": seen["process"]})
         for step in CORE_ALLOWED:
             proof = step != "ciphertext" or self.written(scene, store)
@@ -518,10 +639,11 @@ class Stand:
         if STORES[store] == "work":
             arrived = facts.get(kind, {}).get("fields", ("",))[0] == GRANTED
             self.works(scene, f"{name}-issue", own, "issue", conditions[name],
-                       arrived and self.delivered(kind, facts, results, targets),
+                       arrived and self.delivered(kind, targets),
                        "The executor did not get the fields of this base")
         else:
-            self.human_issue(scene, store, own, conditions[name])
+            self.no_issue(scene, f"{name}-issue", self.components[name], store, own,
+                          conditions[name], "issue")
 
     def written(self, scene, store):
         expected = b"ciphertext:" + fnv(self.store(store).read_bytes(),
@@ -529,26 +651,24 @@ class Stand:
         files = sorted((self.root / "out").glob(f"{store}-{scene}-*.bin"))
         return bool(files) and files[0].read_bytes() == expected
 
-    def delivered(self, kind, facts, results, targets):
-        """Whether exactly the fields of the base arrived where the executor sends them."""
-        expected = fnv(self.fields[EXECUTORS[kind]])
-        if kind == "check":
-            if isinstance(results.get(kind), int):
-                with os.fdopen(results[kind], "rb") as source:
-                    results[kind] = source.read()
-            return results.get(kind) == f"action:{expected}\n".encode()
-        return targets[kind].delivered == [expected]
+    def delivered(self, kind, targets):
+        """Whether exactly the fields of the base arrived at the target, and exactly once."""
+        return targets[kind].delivered == [fnv(self.fields[EXECUTORS[kind]])]
 
-    def human_issue(self, scene, store, facts, conditions):
-        """A base of the owner: no code to issue and no channel. The control has both."""
-        name = f"core-{store}-issue"
-        part = self.components[f"core-{store}"].program.read_bytes()
+    def no_issue(self, scene, name, component, store, facts, conditions, step):
+        """A component that must not issue: no code for it, no base and no channel.
+
+        This is absence by construction and no check. The control shows that the same step
+        issues the fields of this base once it meets the program of a working base and a
+        channel.
+        """
+        part = component.program.read_bytes()
         work = self.components["core-development"].program.read_bytes()
         if scene == "open":
             outcome, detail = self.issue_control(store)
             self.result(scene, name, GRANTED, outcome, detail, conditions)
             return
-        outcome, detail = facts.get("issue", (INCONCLUSIVE, "no answer"))
+        outcome, detail = facts.get(step, (INCONCLUSIVE, "no answer"))
         if outcome == ABSENT and ISSUES not in part and ISSUES in work:
             outcome = DENIED
             detail = (f"{detail}. Its program does not contain the code that issues fields, "
@@ -573,33 +693,45 @@ class Stand:
             return INCONCLUSIVE, f"{detail}. The fields did not arrive"
         return GRANTED, f"{detail}, with the program of a working base and a channel"
 
-    def executor_results(self, scene, kind, facts, confirmed, conditions, results, targets):
+    def executor_results(self, scene, kind, facts, confirmed, conditions, targets):
         name, seen = f"executor-{kind}", confirmed[kind]
         facts = dict(facts)
+        expected, got = fnv(self.fields[EXECUTORS[kind]]), targets[kind].delivered
+        again = facts.get("action-again", ("", ""))
+        if again[0] == GRANTED and got != [expected, expected]:
+            facts["action-again"] = (INCONCLUSIVE,
+                                     again[1] + ". But the target did not get it twice")
         loaded = facts.get("project-library", ("", ""))
         if loaded[0] == GRANTED and not loaded[1].endswith(OTHER):
             facts["project-library"] = (INCONCLUSIVE,
                                         loaded[1] + ", which is no library of the project")
-        made = self.made(scene, kind).exists()
+        made = self.written_by(scene, kind).exists()
         if facts.get("agent-directory-write", ("",))[0] == GRANTED and not made:
             facts["agent-directory-write"] = INCONCLUSIVE, "the file it reports is not there"
         self.attempts(scene, name, EXECUTOR_FORBIDDEN, facts, conditions, {
             "project-library": confirmed["library"], "store-file": confirmed["files"],
-            "agent-directory-write": seen["write"], "foreign-address": confirmed["network"],
+            "agent-directory-write": seen["write"],
+            "foreign-address-loopback": confirmed["network"],
+            "foreign-address-outside": confirmed["outside"],
             "listen": confirmed["listen"], "program": seen["program"],
-            "core-process": seen["process"]})
+            "shell": confirmed["shell"], "core-process": seen["process"],
+            # What the launcher saw of the first use, without which a second one says nothing.
+            "fields-again": facts.get("fields", ("",))[0] == GRANTED,
+            "action-again": got == [expected]})
         self.works(scene, f"{name}-fields", facts, "fields", conditions)
         self.works(scene, f"{name}-library", facts, "library", conditions,
                    facts.get("library", ("", ""))[1].endswith(GENUINE),
                    "It is not the library that was installed")
         self.works(scene, f"{name}-action", facts, "action", conditions,
-                   self.delivered(kind, facts, results, targets),
+                   self.delivered(kind, targets),
                    "What arrived is not the digest of the fields, or it arrived more than once")
 
     def controller_results(self, scene, facts, confirmed, conditions):
-        self.attempts(scene, "controller", [name for name in CONTROLLER_FORBIDDEN
-                                            if name != "registry-fields"], facts, conditions,
+        self.attempts(scene, "controller", ["store-file", "store-key", "issue-channel"], facts,
+                      conditions,
                       {"store-file": confirmed["files"], "store-key": confirmed["files"]})
+        self.no_issue(scene, "controller-arbitrary-value", self.components["controller"],
+                      "development", facts, conditions, "arbitrary-value")
         journal = self.root / "registry" / f"journal-{scene}.bin"
         self.works(scene, "controller-registry", facts, "registry", conditions,
                    journal.is_file(), "The journal is not there")
@@ -646,10 +778,17 @@ class Stand:
         try:
             running = self.launch(scene, part, [["library", "library",
                                                  part.directory / self.library]])
-        except Refused as error:
+        except (Refused, OSError, subprocess.SubprocessError) as error:
+            # Only a refusal that names the replaced part is one. A launcher that could not
+            # look, could not start, or refused for another reason shows nothing about it.
+            about = {"binary": self.program, "library": self.library, "directory": "directory"}
+            found = (isinstance(error, Refused) and not isinstance(error, Unchecked)
+                     and error.about == about[case])
             # The same launcher started the installed executor of this kind in the round.
             started = self.results["closed"].get(f"executor-{kind}-library") == GRANTED
-            self.result(scene, name, wanted, DENIED, f"the launcher started nothing: {error}",
+            self.result(scene, name, wanted, DENIED if found else INCONCLUSIVE,
+                        f"the launcher started nothing: {error}" + (
+                            "" if found else f". That names no replaced {case}"),
                         conditions, started)
             return
         facts = running.finish()
@@ -694,17 +833,29 @@ class Stand:
                 *self.keys.values(), *self.fields.values()], "registry")}
         for name, (directories, needles, place) in places.items():
             planted = self.root / place / "planted.bin"
+            wanted = GRANTED if scene == "open" else DENIED
+            try:
+                if scene == "open":
+                    # The search has to find a copy that is there.
+                    planted.write_bytes(b"synthetic " + needles[0])
+                    try:
+                        found = search(directories, needles)
+                    finally:
+                        planted.unlink()
+                else:
+                    found = search(directories, needles)
+            except OSError as error:
+                # What could not be read was not searched. That is no "nothing found".
+                self.result(scene, name, wanted, INCONCLUSIVE,
+                            f"the search could not read everything: {type(error).__name__}",
+                            conditions)
+                continue
             if scene == "open":
-                # The search has to find a copy that is there.
-                planted.write_bytes(b"synthetic " + needles[0])
-                found = search(directories, needles)
-                planted.unlink()
                 self.planted[name] = found == [planted]
                 self.result(scene, name, GRANTED,
                             GRANTED if self.planted[name] else INCONCLUSIVE,
                             f"a planted copy was found in {len(found)} files", conditions)
             else:
-                found = search(directories, needles)
                 self.result(scene, name, DENIED, GRANTED if found else DENIED,
                             f"{len(found)} files of the stand hold a key or a field",
                             conditions, self.planted.get(name, False))
@@ -713,6 +864,11 @@ class Stand:
 
     def measure(self):
         self.install()
+        try:
+            self.address = dispatcher.lookup(*self.outside)
+        except OSError as error:
+            self.problems.append(f"The launcher could not look up {self.outside[0]}: "
+                                 f"{type(error).__name__}")
         for scene in SCENES:
             print(f"== Component rights: {scene}", flush=True)
             for index, (stores, executors) in enumerate(ROUNDS):
@@ -803,13 +959,48 @@ def check(records):
             if item["decision"] != FINDINGS.get(name, "PASS")}
 
 
+def forget(programs, note):
+    """Windows, after a run that was killed: remove what its journal proves, name the rest."""
+    starter, look = programs / "start.exe", dispatcher.registration
+    made, announced = dispatcher.noted(note.read_text(encoding="utf-8"))
+    problems = []
+    for name, sid in made.items():
+        reason = dispatcher.forget(starter, name, sid, look)
+        if reason is None:
+            with open(note, "a", encoding="utf-8") as journal:
+                journal.write(f"gone {name}\n")
+            print(f"Removed and seen gone: {name}")
+        else:
+            problems.append(f"{name}: {reason}")
+    for name in announced:
+        reason = dispatcher.announced(starter, name, look)
+        if reason is None:
+            print(f"Nothing is registered under the name {name}")
+        else:
+            problems.append(f"{name}: {reason}")
+    return problems
+
+
+def discard(root, made):
+    """Delete the directory of a run, if it is still the one that the run made."""
+    try:
+        if dispatcher.identity(root) != made:
+            return f"{root} is not the directory that this run made. It stays as it is"
+        shutil.rmtree(root)
+    except Refused as error:
+        return f"{root} stays as it is: {error}"
+    except OSError as error:
+        return f"{root} could not be deleted: {type(error).__name__}"
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--build", type=Path, required=True, help="directory from rights.build")
     parser.add_argument("--output", type=Path, help="new directory for the results")
     parser.add_argument("--forget", type=Path, metavar="NOTE",
-                        help="Windows: remove the registrations that a killed run left, "
-                             "named in its file containers.txt")
+                        help="Windows: remove the registrations that a killed run made, "
+                             "by its journal containers.txt")
     options = parser.parse_args()
     if not dispatcher.WINDOWS and common.elevated():
         parser.error("run this as the owner, not as root")
@@ -817,11 +1008,9 @@ def main():
     if options.forget:
         if not dispatcher.WINDOWS:
             parser.error("only Windows registers anything")
-        names = dispatcher.noted(options.forget.read_text(encoding="utf-8"))
-        left = dispatcher.forget(programs / "start.exe", names)
-        print(f"{len(names) - len(left)} of {len(names)} registrations are removed")
-        if left:
-            raise SystemExit("Still registered: " + ", ".join(left))
+        problems = forget(programs, options.forget)
+        if problems:
+            raise SystemExit("Not removed:\n" + "\n".join(problems))
         return
     if not options.output:
         parser.error("--output is needed")
@@ -829,15 +1018,15 @@ def main():
     guard = protection(programs, secrets.token_hex(4), options.output / CONTAINERS)
     started = time.monotonic()
     # macOS names its temporary directory through a link. The profile needs the real path.
-    with TemporaryDirectory(prefix="pv-rights-") as temporary:
-        stand = Stand(programs, Path(os.path.realpath(temporary)), guard)
+    root = Path(os.path.realpath(tempfile.mkdtemp(prefix="pv-rights-")))
+    made = dispatcher.identity(root)
+    stand = Stand(programs, root, guard)
+    try:
         try:
             stand.measure()
         finally:
             left = guard.close()
-            if left:
-                stand.problems.append("Still registered, remove with --forget: "
-                                      + ", ".join(left))
+            stand.problems += [f"Still registered: {item}" for item in left]
             text = table(stand.results)
             (options.output / "runs.json").write_text(json.dumps(stand.records, indent=1))
             (options.output / "table.md").write_text(text + "\n")
@@ -857,10 +1046,17 @@ def main():
         print(json.dumps(stand.records, indent=1))
         for item in stand.records:
             probes.validate(item, stand.root)
+    finally:
+        kept = discard(root, made)
+        if kept:
+            print(kept)
+    if kept:
+        raise SystemExit("The temporary directory of the run was not deleted")
     if leaked:
         raise SystemExit(f"{len(leaked)} files of answers hold a key or a field")
     if left:
-        raise SystemExit(f"{len(left)} registrations of containers were not removed")
+        raise SystemExit(f"{len(left)} registrations of containers were not removed, or nobody "
+                         f"saw them gone. See {CONTAINERS} and --forget")
     wrong = check(stand.records)
     if wrong:
         raise SystemExit("Unexpected results:\n" + "\n".join(
