@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from access import common
 from access.common import DENIED, GRANTED, INCONCLUSIVE
 from windows import boundary, stand
 from windows.stand import ADMINISTRATORS, Failure, Info, Seen
@@ -83,6 +84,8 @@ class FakeService:
         self.host.make_profile(sid, self.name)
         self.host.hives.add(sid)  # And it stays there after the service has ended.
         self.known["running"] = True
+        if self.host.refuse_start:
+            raise OSError(1053, "the program does not start")
         self.host.after()
         return 1
 
@@ -112,6 +115,7 @@ class FakeToken:
     def __init__(self, host, sid, profile):
         self.host, self.sid, self.profile = host, sid, profile
         self.logon = f"S-1-5-5-0-{next(host.pids)}"
+        self.session_id = f"{next(host.pids):016x}"
 
     def close(self):
         self.host.step("close token")
@@ -140,7 +144,9 @@ class FakeHost:
         self.hives, self.gaps, self.blind, self.names_seen = set(), {}, False, {}
         self.pids, self.sids = itertools.count(1000), itertools.count(2000)
         self.calls, self.at, self.how, self.dead, self.steps = 0, None, None, False, []
-        self.access_lists = {}
+        self.access_lists, self.searches, self.refuse_start = {}, 0, False
+        self.software = {PERSON: {}}  # {SID: {key: digest of its value}}, only loaded ones.
+        self.sessions = {Person.session_id}
 
     # Failures
 
@@ -228,7 +234,11 @@ class FakeHost:
 
     def search(self, program, name, sids):
         self.step("search")
-        self.get(program)
+        self.searches += 1
+        if program.startswith(ROOT):
+            self.get(program)
+        elif not Path(program).is_file():
+            raise FileNotFoundError(2, "missing", program)
         seen = Seen()
         for path, item in self.objects.items():
             if item.owner in sids or name in ntpath.basename(path):
@@ -245,6 +255,8 @@ class FakeHost:
 
     def add_account(self, name, password, comment):
         self.step("add account")
+        if name in self.users_found:
+            raise OSError(2224, "exists", name)
         self.users_found[name] = {"sid": f"S-1-5-21-1-1-1-{next(self.sids)}", "comment": comment}
         self.after()
 
@@ -277,6 +289,8 @@ class FakeHost:
 
     def add_service(self, name, title, command, account):
         self.step("add service")
+        if name in self.services:
+            raise OSError(1073, "exists", name)
         self.services[name] = {"title": title, "command": command,
                                "account": account or "LocalSystem"}
         self.after()
@@ -298,11 +312,13 @@ class FakeHost:
     def make_profile(self, sid, name):
         if sid not in self.registered:
             path = ntpath.join(SERVICES if sid.startswith("S-1-5-80-") else USERS, name)
+            picture = PICTURES + ("\\NT SERVICE+" if path.startswith(SERVICES) else "\\") + name
+            if path in self.objects:  # Windows never takes a directory that is there already.
+                path += ".000"
             self.registered[sid] = path
             self.put(path, "directory", ADMINISTRATORS)
             self.put(path + r"\NTUSER.DAT", "file", ADMINISTRATORS)
-            self.put(PICTURES + ("\\NT SERVICE+" if path.startswith(SERVICES) else "\\") + name
-                     + ".dat", "file", ADMINISTRATORS)
+            self.put(picture + ".dat", "file", ADMINISTRATORS)
             self.put(path + r"\AppData", "directory", sid)
 
     def profile(self, sid):
@@ -311,8 +327,10 @@ class FakeHost:
     def hive(self, sid):
         return sid in self.hives
 
-    def unload(self, sid):
+    def unload(self, sid, force):
         self.step("unload")
+        if not force:
+            raise PermissionError(13, "in use")
         self.hives.discard(sid)
         self.after()
 
@@ -320,6 +338,22 @@ class FakeHost:
         self.step("forget profile")
         self.registered.pop(sid, None)
         self.after()
+
+    def keys(self, sid, start):
+        if sid not in self.software:
+            raise FileNotFoundError(2, "not loaded", sid)
+        return {name: value for name, value in self.software[sid].items()
+                if name.startswith(start)}
+
+    def signed_in(self, session):
+        return session in self.sessions
+
+    def close_stations(self):
+        self.stations.clear()
+
+    @staticmethod
+    def has_class(name):
+        return False
 
     def facts(self):
         """Everything that a removal has to bring back."""
@@ -331,7 +365,7 @@ class FakeHost:
 
 class Person:
     """The token of somebody at a personal computer."""
-    sid, logon = PERSON, "S-1-5-5-0-77"
+    sid, logon, session_id = PERSON, "S-1-5-5-0-77", "00000000000000ab"
 
     def close(self):
         pass
@@ -366,17 +400,34 @@ class Case(unittest.TestCase):
         return made
 
     def remove(self, host=None):
-        return stand.Stand(host or self.host).remove()
+        """A removal. If it needs the search program again, it gets a new build."""
+        problems = stand.Stand(host or self.host).remove()
+        if any("--build" in problem for problem in problems):
+            problems = stand.Stand(host or self.host).remove(self.build)
+        return problems
 
     def assert_clean(self, host=None, message=None):
         self.assertEqual((host or self.host).facts(), self.before, message)
 
     def finish(self, host, before, what):
-        """Remove the rest. What cannot be proven is named, and a person deletes it."""
-        problems = self.remove(host)
-        if problems:
-            # A power cut can leave half of a file. A profile has no list until Windows is done.
-            self.assertIn(what, ("write", "sign in", "start service"))
+        """Remove the rest. What was made but not confirmed is named, and a person deals with it."""
+        for _ in range(3):  # Services come before accounts, and accounts before files.
+            problems = self.remove(host)
+            if not problems:
+                break
+            # A power cut can also leave half of a file.
+            self.assertIn(what, ("write", "sign in", "start service", "make directory",
+                                 "make file", "add account", "add service"))
+            named = 0
+            for known in (host.users_found, host.services):
+                for name in [name for name in known if name.startswith("pvb-") and any(
+                        name in text and stand.UNCONFIRMED in text for text in problems[:-1])]:
+                    del known[name]
+                    named += 1
+            for sid in [sid for sid in host.registered
+                        if any(f"The entry {sid} " in text for text in problems)]:
+                del host.registered[sid]
+                named += 1
             for path in [path for path in host.objects if any(  # The last one is a summary.
                     problem.startswith(path + " ") for problem in problems[:-1])]:
                 self.assertTrue(path.startswith(
@@ -385,7 +436,9 @@ class Case(unittest.TestCase):
                 for name in [name for name in host.objects if name == path
                              or name.startswith(path + "\\")]:
                     del host.objects[name]
-            self.assertEqual(self.remove(host), [])
+                named += 1
+            self.assertTrue(named, problems)
+        self.assertEqual(problems, [])
         self.assertEqual(host.facts(), before)
 
     def refused(self, *texts):
@@ -696,7 +749,9 @@ class Proof(Case):
             self.host.put(rf"{ROOT}\work\abc\{name}", kind, PERSON, b"")
         made.adopt("work/abc/results")
         made.adopt("work/abc/results/runs.json")
-        self.assertEqual(made.remove(), [])
+        made.close()
+        self.host.restart()
+        self.assertEqual(self.remove(), [])
         self.assert_clean()
 
     def test_files_of_a_person_that_were_not_adopted_stay(self):
@@ -705,6 +760,254 @@ class Proof(Case):
         self.host.put(rf"{ROOT}\work\abc\runs.json", owner=PERSON)
         self.host.restart()
         self.stays(rf"{ROOT}\work\abc\runs.json")
+
+
+class Taken(Case):
+    """Something else is there before the stand can make its object. It has to survive."""
+
+    CALLS = "make_directory", "make_file", "add_account", "add_service"
+
+    def intrude(self, host, wanted):
+        """Before this creation, somebody else makes an object of the same name and looks."""
+        count = itertools.count(1)
+        found = {}
+
+        def wrap(name):
+            original = getattr(host, name)
+
+            def call(first, *arguments):
+                if next(count) == wanted:
+                    if name == "add_account":
+                        host.users_found[first] = {"sid": "S-1-5-21-9-9-9-9",
+                                                   "comment": arguments[-1]}
+                        found.update(users_found=first)
+                    elif name == "add_service":
+                        title, command, account = arguments
+                        host.services[first] = {"title": title, "command": command,
+                                                "account": account or "LocalSystem"}
+                        found.update(services=first)
+                    else:
+                        path = host.key(first)
+                        host.put(path, name.removeprefix("make_"), PERSON)
+                        found.update(objects=path)
+                    found["item"] = getattr(host, next(iter(found)))[first if name.startswith(
+                        "add") else path]
+                return original(first, *arguments)
+            return call
+        for name in self.CALLS:
+            setattr(host, name, wrap(name))
+        return found, count
+
+    def test_every_creation_that_finds_something_else(self):
+        host = FakeHost()
+        _, count = self.intrude(host, None)
+        self.install(host)
+        calls = next(count) - 1
+        self.assertGreater(calls, 20)
+        kinds = set()
+        for wanted in range(1, calls + 1):
+            for again in (False, True):
+                host = FakeHost()
+                found, _ = self.intrude(host, wanted)
+                made = stand.Stand(host)
+                errors = io.StringIO()
+                with self.assertRaises((OSError, Failure)), contextlib.redirect_stderr(errors):
+                    made.install(self.build)
+                text = errors.getvalue()
+                item, (place, name) = found.pop("item"), next(iter(found.items()))
+                with self.subTest(wanted=wanted, name=name, again=again):
+                    kinds.add(place)
+                    self.assertIs(getattr(host, place)[name], item)
+                    if name in (ROOT, rf"{ROOT}\journal.txt"):
+                        with self.assertRaisesRegex(Failure, "No journal proves|nothing proves"):
+                            self.remove(host)
+                    else:
+                        self.assertIn(stand.UNCONFIRMED, text)
+                        self.assertIn(name, text)
+                        self.assertTrue(made.problems)
+                        if again:
+                            host.restart()
+                        self.assertTrue(any(name in problem for problem in self.remove(host)))
+                    self.assertIs(getattr(host, place)[name], item)
+        self.assertEqual(kinds, {"objects", "users_found", "services"})
+
+    def test_a_creation_that_was_stopped_is_not_confirmed(self):
+        """The object is from the stand, but nothing tells it from one that is not."""
+        host = FakeHost()
+        self.install(host)
+        makes = [index for index, what in enumerate(host.steps, 1) if what in (
+            "make directory", "make file", "add account", "add service")][2:]
+        for at in makes:
+            host = FakeHost()
+            host.plan(at, "after")
+            with self.assertRaises(Killed):
+                self.install(host)
+            host.restart()
+            before = host.facts()
+            with self.subTest(at=at):
+                self.assertTrue(any(stand.UNCONFIRMED in text for text in self.remove(host)))
+                after = host.facts()
+                for kind in ("users", "objects", "profiles"):
+                    self.assertEqual(before[kind], after[kind])
+
+    def test_a_profile_that_windows_puts_elsewhere(self):
+        made = stand.Stand(self.host)
+        logon = self.host.logon
+
+        def intruded(name, password, profile=False):
+            if profile:
+                self.host.put(rf"{USERS}\{name}", "directory", PERSON)
+            return logon(name, password, profile)
+        with patch.object(self.host, "logon", intruded), contextlib.redirect_stderr(
+                io.StringIO()), self.assertRaisesRegex(Failure, "The profile is at"):
+            made.install(self.build)
+        foreign = next(path for path in self.host.objects if path.startswith(rf"{USERS}\pvb-")
+                       and self.host.objects[path].owner == PERSON)
+        self.host.restart()
+        self.assertTrue(any(foreign in text for text in self.remove()))
+        self.assertIn(foreign, self.host.objects)
+
+    def test_a_service_that_does_not_start_leaves_no_profile(self):
+        self.host.refuse_start = True
+        with self.assertRaises(OSError):
+            self.install()
+        self.assert_clean()
+
+    def test_an_account_that_another_one_replaced(self):
+        account = self.host.account
+        with patch.object(self.host, "account", lambda name: account(name) and {
+                "sid": PERSON, "comment": ""}), self.assertRaisesRegex(Failure, "was just made"):
+            self.install()
+        self.assertEqual(len(self.host.users_found), 2)
+
+
+class Again(Case):
+    """A search is valid only for the removal that made it."""
+
+    def busy(self, path):
+        take = self.host.take
+
+        def refuse(wanted, write=False):
+            if self.host.key(wanted) == path:
+                raise PermissionError(13, "in use", wanted)
+            return take(wanted, write)
+        return patch.object(self.host, "take", refuse)
+
+    def test_a_file_that_leaves_the_stand_between_two_removals(self):
+        made = self.installed()
+        inside, outside = rf"{ROOT}\work\by-agent.txt", r"C:\Windows\by-agent.txt"
+        self.host.put(inside, owner=made.part("accounts")["agent"]["sid"])
+        with self.busy(inside):
+            self.stays(inside, text="in use")
+        self.assertEqual(self.host.searches, 1)
+        self.host.objects[outside] = self.host.objects.pop(inside)
+        self.stays(outside, text="is outside the stand")
+        self.assertEqual(self.host.searches, 2)
+        del self.host.objects[outside]
+        self.assertEqual(self.remove(), [])
+        self.assert_clean()
+
+    def test_a_place_that_closes_between_two_removals(self):
+        self.installed()
+        with self.busy(rf"{ROOT}\owner\note.bin"):
+            self.stays(rf"{ROOT}\owner\note.bin", text="in use")
+        self.host.gaps = {r"D:\closed": "Windows error 5"}
+        self.stays(rf"{ROOT}\owner\note.bin", text=r"D:\closed cannot be searched")
+
+    def test_without_its_search_program_nothing_is_deleted(self):
+        made = self.installed()
+        path = rf"{ROOT}\bin\pvb-search.exe"
+        self.host.objects[path].data = b"finds nothing"
+        for _ in range(2):
+            problems = stand.Stand(self.host).remove()
+            self.assertTrue(any("--build" in text for text in problems), problems)
+            self.assertEqual(self.host.searches, 0)
+            self.assertIn(made.name("agent"), self.host.users_found)
+            self.host.objects.pop(path, None)
+        self.assertEqual(stand.Stand(self.host).remove(self.build), [])
+        self.assert_clean()
+
+    def test_the_search_program_stays_while_another_one_is_busy(self):
+        self.installed()
+        with self.busy(rf"{ROOT}\bin\pvb-window.exe"):
+            self.stays(rf"{ROOT}\bin\pvb-search.exe", text="in use")
+        self.assertEqual(stand.Stand(self.host).remove(), [])
+        self.assert_clean()
+
+    def test_a_failed_installation_is_searched_as_well(self):
+        with patch.object(self.host, "logon", side_effect=OSError(1385, "not here")), \
+                self.assertRaises(OSError):
+            self.install()
+        self.assertEqual(self.host.searches, 1)
+        self.assert_clean()
+
+
+class Owner(Case):
+    """On the computer of a person, some things only that person can end."""
+
+    def interrupted(self, name=None, value=None):
+        made = self.install(person=Person())
+        made.note("outside", "work/abc", name=None, digest=None, gone=False,
+                  session=Person.session_id)
+        if name:
+            made.note("outside", "work/abc", name=name, digest=value)
+        made.close()
+        self.host.restart()
+
+    def test_the_registry_of_a_virtual_account_waits_for_a_restart(self):
+        made = self.install(person=Person())
+        problems = made.remove()
+        self.assertTrue(any("Restart the computer" in text for text in problems), problems)
+        self.assertIn(made.service_sid, self.host.hives)
+        self.assertIn(rf"{ROOT}\journal.txt", self.host.objects)
+        self.host.restart()
+        self.assertEqual(self.remove(), [])
+        self.assert_clean()
+
+    def test_what_an_interrupted_access_probe_left(self):
+        name = stand.PROBE + "0123"
+        self.interrupted(name, "ours")
+        for value, text in (("ours", "is the one that the access probe wrote"),
+                            ("other", "Nothing shows"), (None, "Nothing shows")):
+            self.host.software[PERSON] = {name: value, "Papers": None}
+            problems = self.stays(ROOT, text=text)
+            self.assertTrue(any("Credential Manager" in problem for problem in problems))
+            self.assertEqual(self.host.software[PERSON], {name: value, "Papers": None})
+        self.host.software[PERSON] = {}
+        self.stays(ROOT, text="Sign out")
+        self.host.sessions = set()
+        self.assertEqual(self.remove(), [])
+        self.assert_clean()
+
+    def test_a_probe_that_did_not_tell_its_name(self):
+        self.interrupted()
+        self.host.sessions = set()
+        self.host.software[PERSON] = {stand.PROBE + "9": "x"}
+        self.stays(ROOT, text="Nothing shows")
+        self.host.software = {}
+        self.stays(ROOT, text="is not loaded")
+
+    def test_a_probe_that_cleaned_up_needs_nothing(self):
+        made = self.install(person=Person())
+        made.note("outside", "work/abc", name=None, digest=None, gone=False, session="x")
+        made.note("outside", "work/abc", gone=True)
+        made.close()
+        self.host.restart()
+        self.assertEqual(self.remove(), [])
+        self.assert_clean()
+
+    def test_the_instructions_know_every_message(self):
+        """And they never say to delete something before its origin is known."""
+        text = Path(__file__).parents[1].joinpath("docs/windows-owner-run.md").read_text("utf-8")
+        text = text.partition("## After an interrupted run")[2].partition("\n## ")[0]
+        code = "".join(Path(stand.__file__).read_text("utf-8").split('"\n'))
+        code = " ".join(code.replace(' f"', "").replace(' "', "").split()).replace(" ", "")
+        rows = [line.split("|") for line in text.splitlines() if line.startswith("| `")]
+        self.assertGreater(len(rows), 12)
+        for row in rows:
+            for message in row[1].split("`")[1::2]:
+                self.assertIn(message.replace(" ", ""), code)
+            self.assertNotRegex(row[2], "(?i)delete it|else delete")
 
 
 class Access(Case):
@@ -758,28 +1061,334 @@ class Judgement(unittest.TestCase):
         self.assertEqual(found, ["new: d 1", "missing: a 1", "changed: b 1 2"])
 
 
-class Comparison(unittest.TestCase):
-    def compare(self, before=None, after=None, before_gaps=None, after_gaps=None, problems=()):
+class Machine(FakeHost):
+    """Its facts are what `boundary` compares."""
+
+    def facts(self):
+        seen = Seen()
+        for what, known in super().facts().items():
+            seen.found.update({f"{what} {name}": str(known[name]) for name in known}
+                              if isinstance(known, dict) else {what: sorted(known)})
+        return seen
+
+
+class Ended:
+    """A program that has printed these lines."""
+    pid = 7
+
+    def __init__(self, *lines, code=0, running=False):
+        self.output = [line.encode() + b"\n" for line in lines]
+        self.input, self.code, self.alive = io.BytesIO(), code, running
+
+    def wait(self, timeout):
+        return None if self.alive else self.code
+
+    def running(self):
+        return self.alive
+
+    def end(self):
+        self.alive = False
+
+    def close(self):
+        self.end()
+
+
+def event(name, value):
+    return json.dumps({"event": name, "value": value})
+
+
+class Summaries(Case):
+    """PASS needs every input. Each one is taken away and spoiled in turn."""
+
+    def setUp(self):
+        super().setUp()
+        self.host = Machine()
+        self.before = self.host.facts()
+        runner = patch.object(common, "runner", return_value=None)  # Lists all processes here.
+        runner.start()
+        self.addCleanup(runner.stop)
+        output = contextlib.redirect_stdout(io.StringIO())
+        output.__enter__()
+        self.addCleanup(output.__exit__, None, None, None)
+
+    def measurement(self, hosted=False):
+        found = boundary.Measurement(stand.Stand(self.host), hosted)
+        found.installed = True
+        return found
+
+    def test_the_rule_itself(self):
+        for inputs, expected in (
+                ({}, "BLOCKED"), ({"a": None}, "BLOCKED"), ({"a": "PASS"}, "PASS"),
+                ({"a": "PASS", "b": None}, "BLOCKED"), ({"a": "PASS", "b": "BLOCKED"}, "BLOCKED"),
+                ({"a": None, "b": "FAIL"}, "FAIL"), ({"a": "PASS", "b": "x"}, "BLOCKED")):
+            self.assertEqual(boundary.conclude(inputs)[0], expected, inputs)
+
+    # The removal
+
+    def compared(self, spoil=lambda measurement: None, before=None, after=None, before_gaps=None,
+                 after_gaps=None, problems=()):
         seen = []
         for found, gaps in ((before, before_gaps), (after, after_gaps)):
             item = Seen()
             item.found, item.gaps = found or {}, gaps or {}
             seen.append(item)
-        host = FakeHost()
-        host.facts = lambda: seen[1]
-        measurement = boundary.Measurement(stand.Stand(host), True)
-        with contextlib.redirect_stdout(io.StringIO()):
-            measurement.compare(seen[0], problems)
+        measurement = self.measurement()
+        self.host.facts = lambda: seen[1]
+        spoil(measurement)
+        measurement.compare(seen[0], problems)
         return measurement.records[-1]["decision"]
 
-    def test_clean_needs_no_difference_no_problem_and_no_gap(self):
-        self.assertEqual(self.compare(), "PASS")
-        self.assertEqual(self.compare(after={"user x": 1}), "FAIL")
-        self.assertEqual(self.compare(before={"user x": 1}), "FAIL")
-        self.assertEqual(self.compare(problems=["left"]), "FAIL")
-        self.assertEqual(self.compare(before_gaps={"rights": "closed"}), "BLOCKED")
-        self.assertEqual(self.compare(after_gaps={"rights": "closed"}), "BLOCKED")
-        self.assertEqual(self.compare(after={"x": 1}, after_gaps={"rights": "closed"}), "FAIL")
+    def test_a_clean_removal_needs_every_input(self):
+        self.assertEqual(self.compared(), "PASS")
+        self.assertEqual(self.compared(after={"user x": 1}), "FAIL")
+        self.assertEqual(self.compared(before={"user x": 1}), "FAIL")
+        self.assertEqual(self.compared(problems=["left"]), "FAIL")
+        self.assertEqual(self.compared(before_gaps={"rights": "closed"}), "BLOCKED")
+        self.assertEqual(self.compared(after_gaps={"rights": "closed"}), "BLOCKED")
+        self.assertEqual(self.compared(after={"x": 1}, after_gaps={"rights": "closed"}), "FAIL")
+        self.assertEqual(self.compared(lambda it: setattr(it, "installed", False)), "BLOCKED")
+        for decision in ("BLOCKED", "FAIL"):
+            self.assertEqual(self.compared(
+                lambda it: it.outside.update(x=(decision, "the key is left"))), decision)
+
+        def broken():
+            raise OSError("no answer")
+        self.assertEqual(self.compared(lambda it: setattr(self.host, "facts", broken)), "BLOCKED")
+
+    def carried_out(self, measure=lambda: None, person=None):
+        measurement = boundary.Measurement(stand.Stand(self.host), person is None)
+        measurement.measure = measure
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                boundary.carry_out(measurement, contextlib.nullcontext(self.build), person)
+        except (Failure, OSError) as error:
+            measurement.error = error
+        return measurement, {boundary.names_of([item])[0]: item["decision"]
+                             for item in measurement.records}
+
+    def test_a_whole_run_leaves_nothing(self):
+        measurement, found = self.carried_out()
+        self.assertEqual(found["removal"], "PASS")
+        self.assertEqual(self.host.facts().found, self.before.found)
+        self.assertFalse(hasattr(measurement, "error"))
+
+    def test_a_stand_that_was_there_before(self):
+        self.installed()
+        before = self.host.facts().found
+        measurement, found = self.carried_out(person=Person())
+        self.assertIn("exists already", str(measurement.error))
+        self.assertEqual((found["removal"], found["windows11-removal"]), ("BLOCKED", "BLOCKED"))
+        self.assertEqual(self.host.facts().found, before)
+
+    def test_a_failed_installation(self):
+        with patch.object(self.host, "logon", side_effect=OSError(1385, "not here")):
+            _, found = self.carried_out()
+        self.assertEqual(self.host.facts().found, self.before.found)
+        self.assertEqual(found["removal"], "BLOCKED")
+
+    def test_an_installation_that_could_not_be_undone(self):
+        with patch.object(self.host, "service", side_effect=OSError(5, "refused")):
+            measurement, found = self.carried_out()
+        self.assertTrue(any("refused" in text for text in measurement.stand.problems))
+        self.assertEqual(found["removal"], "FAIL")
+        self.assertIn("a removal without a problem: FAIL", measurement.records[0]["notes"])
+
+    def test_a_stopped_measurement_is_removed_and_judged(self):
+        def stop():
+            raise Failure("stopped")
+        _, found = self.carried_out(stop)
+        self.assertEqual(found["removal"], "PASS")
+        self.assertEqual(self.host.facts().found, self.before.found)
+
+    def test_a_clean_up_that_fails_does_not_stop_the_removal(self):
+        def stop():
+            raise OSError("a window station stays")
+        with patch.object(self.host, "close_stations", stop):
+            _, found = self.carried_out()
+        self.assertEqual(found["removal"], "FAIL")
+        self.assertEqual(self.host.facts().found, self.before.found)
+
+    # Windows 11
+
+    def answers(self, drop=None, change=None, spoil=lambda measurement: None, here=True):
+        """The summaries for a complete run of an owner, with one thing wrong."""
+        measurement = self.measurement()
+        measurement.complete = True
+        measurement.witnessed = dict.fromkeys(("approve", "deny", "suspend", "quit"), True)
+        for name in boundary.probes.REQUIRED["windows-boundary-owner"]:
+            if name in boundary.WINDOWS11 or name == drop:
+                continue
+            control = name.endswith("-control")
+            measurement.records.append({
+                "test": "isolation/" + name.removesuffix("-control"),
+                "expected": GRANTED if control else DENIED,
+                "decision": change[1] if change and change[0] == name else "PASS"})
+        spoil(measurement)
+        measurement.summaries(here)
+        found = measurement.records[-len(boundary.WINDOWS11):]
+        return {item["test"].removeprefix("isolation/windows11-"): item["decision"]
+                for item in found}
+
+    ANSWERED = {"boundary": "PASS", "approval": "PASS", "lock-screen": "PASS", "removal": "PASS",
+                "execution-containers": "BLOCKED"}
+    OPEN = dict.fromkeys(ANSWERED, "BLOCKED")
+
+    def test_only_a_complete_run_on_windows_11_answers(self):
+        self.assertEqual(self.answers(), self.ANSWERED)
+        self.assertEqual(self.answers(here=False), self.OPEN)
+        for name in ("installed", "complete"):
+            self.assertEqual(self.answers(spoil=lambda it: setattr(it, name, False)), self.OPEN)
+        self.assertEqual(self.answers(spoil=lambda it: it.records.append(it.records[0])),
+                         self.OPEN)
+        self.assertEqual(self.answers(spoil=lambda it: it.records.__delitem__(slice(2, None))),
+                         self.OPEN)
+
+    def test_every_missing_record_leaves_all_open(self):
+        for name in boundary.probes.REQUIRED["windows-boundary-owner"]:
+            if name not in boundary.WINDOWS11:
+                self.assertEqual(self.answers(drop=name), self.OPEN, name)
+
+    def test_every_record_counts_for_its_summary(self):
+        others = tuple(f"{scene}-" for scene in boundary.SCENES if scene not in ("open", "closed"))
+        parts = {"flow-approve": "approval", "flow-deny": "approval",
+                 "flow-suspend": "lock-screen", "removal": "removal"}
+        for name in boundary.probes.REQUIRED["windows-boundary-owner"]:
+            if name in boundary.WINDOWS11:
+                continue
+            for decision in ("FAIL", "BLOCKED"):
+                expected = dict(self.ANSWERED)
+                if name in parts:
+                    expected[parts[name]] = decision
+                elif not name.startswith(("flow-", *others)):
+                    # Without a working control nothing is known about the protection.
+                    expected["boundary"] = "BLOCKED" if name.endswith("-control") else decision
+                self.assertEqual(self.answers(change=(name, decision)), expected, name)
+
+    def test_the_events_of_the_window_count(self):
+        for step, part in (("approve", "approval"), ("deny", "approval"),
+                           ("suspend", "lock-screen")):
+            self.assertEqual(self.answers(spoil=lambda it: it.witnessed.pop(step)),
+                             {**self.ANSWERED, part: "BLOCKED"})
+        self.assertEqual(self.answers(spoil=lambda it: setattr(it, "robot", True)),
+                         {**self.ANSWERED, "approval": "BLOCKED", "lock-screen": "BLOCKED"})
+
+    # The events themselves
+
+    def decided(self, action, *events, code=0, running=False, hosted=False):
+        """One step, with a window that has printed these events."""
+        measurement = self.measurement(hosted)
+        events = event("effects", "0"), *(event(*item) for item in events)
+        measurement.window = lambda *_, **__: boundary.Window(
+            Ended(*events, code=code, running=running))
+        measurement.start = lambda *_, **__: boundary.Program(Ended("pending\tx", "closed"))
+        measurement.run = lambda *_, **__: "expired"
+        last, state, _, _, witnessed = measurement.decide(action, "")
+        self.assertEqual((last, state), ("closed", "expired"))
+        return witnessed, measurement
+
+    def test_a_window_that_only_closes_is_no_lock(self):
+        shown = "shown", "x"
+        for events, expected in (
+                ([shown], False), ([shown, ("suspended", "2")], False),
+                ([shown, ("suspended", "1")], True), ([("suspended", "1")], False),
+                ([shown, ("suspended", "2"), ("suspended", "1")], True),
+                ([shown, ("decided", "denied"), ("suspended", "1")], False)):
+            with patch.object(boundary.Program, "find", self.at_once):
+                self.assertEqual(self.decided("suspend", *events)[0], expected, events)
+
+    @staticmethod
+    def at_once(program, wanted, _):
+        """All lines are there already, nobody has to wait for more."""
+        program.reader.join()
+        return next((value for value in map(wanted, program.lines) if value is not None), None)
+
+    def test_each_step_needs_its_own_event(self):
+        shown = "shown", "x"
+        cases = (("approve", [shown, ("decided", "succeeded")], {}, True),
+                 ("approve", [shown], {}, False),
+                 ("approve", [shown, ("decided", "not pending")], {}, False),
+                 ("deny", [shown, ("decided", "denied")], {}, True),
+                 ("deny", [shown], {}, False),
+                 ("quit", [shown], {"running": True}, True),
+                 ("quit", [shown], {}, False),  # Somebody closed it before.
+                 ("quit", [shown], {"hosted": True}, True),
+                 ("quit", [shown], {"hosted": True, "code": 1}, False),
+                 ("quit", [shown, ("suspended", "1")], {"running": True}, False))
+        with patch.object(boundary.Program, "find", self.at_once):
+            for action, events, options, expected in cases:
+                self.assertEqual(self.decided(action, *events, **options)[0], expected,
+                                 (action, events, options))
+            _, measurement = self.decided("approve", shown, ("robot-presses-by-itself", "approve"))
+            self.assertTrue(measurement.robot)
+
+    def test_the_right_end_without_its_event_is_open(self):
+        for witnessed, observed, expected in (
+                (True, "closed", "PASS"), (False, "closed", "BLOCKED"),
+                (None, "closed", "BLOCKED"), (True, "x", "FAIL")):
+            measurement = self.measurement()
+            measurement.flow("flow-suspend", "closed", observed, (0, 0), "", witnessed)
+            self.assertEqual(measurement.records[-1]["decision"], expected)
+
+    # The access probe
+
+    def test_only_a_proven_clean_up_of_the_access_probe_counts(self):
+        name = stand.PROBE + "1"
+        for code, told, answer, expected in (
+                (0, name, "nothing left", "PASS"), (0, name, "left: the credential", "FAIL"),
+                (0, name, "Traceback", "BLOCKED"), (0, None, "nothing left", "BLOCKED"),
+                (1, name, "nothing left", "FAIL"), (None, name, "nothing left", "BLOCKED")):
+            with self.subTest(code=code, told=told, answer=answer):
+                self.host = Machine()
+                measurement = boundary.Measurement(stand.Stand(self.host), True)
+
+                def measure():
+                    measurement.stand.note("outside", "work/x", name=None, digest=None, gone=False,
+                                           session="1")
+                    measurement.outside["work/x"] = "BLOCKED", "not seen"
+                    measurement.run = lambda *_, **__: answer
+                    controller = boundary.Program(Ended("READY", code=code, running=code is None))
+                    measurement.end_access(controller, "work/x", told, "")
+                    gone = measurement.stand.part("outside")["work/x"]["gone"]
+                    self.assertEqual(gone, expected == "PASS")
+                measurement.measure = measure
+                boundary.carry_out(measurement, contextlib.nullcontext(self.build), None)
+                self.assertEqual(measurement.records[0]["decision"], expected)
+
+    def test_an_access_probe_that_never_started(self):
+        measurement = boundary.Measurement(stand.Stand(self.host), True)
+
+        def stop(*_, **__):
+            raise OSError("not started")
+        measurement.start = stop
+        measurement.measure = lambda: measurement.access("open")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(OSError):
+            boundary.carry_out(measurement, contextlib.nullcontext(self.build), None)
+        self.assertEqual(measurement.records[0]["decision"], "BLOCKED")
+
+
+class Looks(unittest.TestCase):
+    def test_only_the_exact_files_of_windows_may_be_closed(self):
+        host, kept = FakeHost(), {r"c:\pagefile.sys"}
+        for path in (r"C:\pagefile.sys", r"C:\Windows\pagefile.sys", r"C:\Windows\locked.txt",
+                     r"C:\Windows\closed.txt", r"C:\Windows\open.txt"):
+            host.put(path)
+        look = host.look
+
+        def refuse(path):
+            if not path.endswith("open.txt") and path not in (r"C:\Windows", r"C:\Users"):
+                error = OSError(13, "in use")
+                error.winerror = 5 if "closed" in path else 32
+                raise error
+            return look(path)
+        host.look = refuse
+        seen = Seen()
+        with patch.object(host, "names", lambda place: {
+                "C:\\": ["pagefile.sys"], r"C:\Windows": [
+                    "closed.txt", "locked.txt", "open.txt", "pagefile.sys"]}[place]):
+            seen.list(host, ("C:\\", r"C:\Windows"), kept)
+        self.assertEqual(seen.gaps.keys(), {r"C:\Windows\closed.txt", r"C:\Windows\locked.txt",
+                                            r"C:\Windows\pagefile.sys"})
+        self.assertEqual(seen.found.keys(), {r"file C:\pagefile.sys", r"file C:\Windows\open.txt"})
 
 
 if __name__ == "__main__":

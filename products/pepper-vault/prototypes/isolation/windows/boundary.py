@@ -5,6 +5,7 @@ Run it as an administrator, on a personal computer from the desktop of the owner
 installs the stand, measures it and removes it again.
 """
 import argparse
+from collections import Counter
 import contextlib
 import faulthandler
 import json
@@ -28,6 +29,7 @@ from windows import stand as stands
 from windows.build import build
 
 VERSION = "windows-boundary-1"
+LOCKED = "1"  # The reason that the window reports for a locked screen.
 ORDINARY, RAISED = "ordinary window", "window of high integrity"
 SCENES = {
     "open": "unprotected control: every program runs under the account of the owner, the service "
@@ -74,6 +76,30 @@ FINDINGS = {
                      "access-clipboard-read",
                      *(f"{scene}-window-screen-capture" for scene in NOT_HELD)), "BLOCKED"),
     **{f"{scene}-{name}": "FAIL" for scene, names in NOT_HELD.items() for name in names}}
+
+
+def conclude(inputs):
+    """The only way to a summary. `inputs` names all that it needs, with the decision on each.
+
+    It starts as BLOCKED. A failure makes it FAIL. For PASS there has to be an input, and every
+    single one has to be PASS. Return the decision and what stands in its way.
+    """
+    missing = [f"{what}: {found or 'not seen'}" for what, found in inputs.items()
+               if found != "PASS"]
+    if "FAIL" in inputs.values():
+        return "FAIL", missing
+    return ("PASS" if inputs and not missing else "BLOCKED"), missing
+
+
+def seen(fact):
+    """An input that is either proven or open. Not seeing it proves nothing."""
+    return "PASS" if fact else None
+
+
+def names_of(records):
+    """The names as in ci/required.json. A control is a record of its own."""
+    return [item["test"].removeprefix("isolation/") + (
+        "-control" if item["expected"] == GRANTED else "") for item in records]
 
 
 def answer_outcome(text, accepted, refusal):
@@ -200,6 +226,16 @@ class Window(Program):
             return None
         return self.find(wanted, timeout)
 
+    def values(self, event):
+        """All values of this event so far."""
+        found = []
+        for line in self.text().splitlines():
+            with contextlib.suppress(ValueError, TypeError, KeyError):
+                item = json.loads(line)
+                if item["event"] == event:
+                    found.append(item["value"])
+        return found
+
 
 class Measurement:
     def __init__(self, stand, hosted):
@@ -208,6 +244,10 @@ class Measurement:
         self.shown = 0
         self.service = None  # The program of the open stand. Otherwise Windows runs it.
         self.places = {}
+        # Evidence for the summaries. Whatever is not set here was not seen.
+        self.installed = self.complete = self.robot = False
+        self.witnessed = {}  # {step: whether the window itself reported what it is about}
+        self.outside = {}  # {access probe: (decision, reason)} until it is proven to be clean
 
     # Records
 
@@ -220,10 +260,15 @@ class Measurement:
             f"{detail}. Effects count granted rights.",
             (int(wanted == GRANTED), int(outcome == GRANTED))))
 
-    def flow(self, name, expected, observed, effects, notes, decision=None):
-        same = expected == observed and effects[0] == effects[1]
-        self.records.append(record(name, SCENES["closed"], expected, observed, decision or (
-            "PASS" if same else "FAIL"), notes, effects))
+    def flow(self, name, expected, observed, effects, notes, witnessed):
+        """The right end alone is no proof, it can have another cause."""
+        decision, _ = conclude({
+            "result": "PASS" if expected == observed and effects[0] == effects[1] else "FAIL",
+            "event": seen(witnessed)})
+        if not witnessed:
+            notes += " The window did not report what this step is about."
+        self.records.append(record(name, SCENES["closed"], expected, observed, decision, notes,
+                                   effects))
 
     def show(self):
         """Print the records that were not printed yet."""
@@ -458,27 +503,46 @@ class Measurement:
     # The way through the boundary that must work
 
     def decide(self, action, instruction):
-        """Let the agent ask and the owner act. Return the last state and the effects."""
+        """Let the agent ask and the owner act.
+
+        Return the last state, that on a new channel, the answer without a window, the effects, and
+        whether the window itself reported this very action.
+        """
+        event = {"approve": "decided", "deny": "decided", "suspend": "suspended"}.get(action)
         with self.window(True, action) as window:
             before = int(window.value("effects"))
             if not self.hosted:
                 print(f"\n>>> In the window titled Pepper Vault boundary stand: {instruction}",
                       flush=True)
             with self.start("agent", self.program("client"), "wait") as client:
-                if action == "quit" and not self.hosted:
-                    window.value("shown")
-                    window.process.end()
+                shown, closed = window.value("shown"), False
+                if action == "quit":
+                    if self.hosted:  # The test window ends by itself, a broken one otherwise.
+                        closed = window.process.wait(30) == 0
+                    elif shown and window.process.running():
+                        window.process.end()
+                        closed = True
                 client.process.wait(150)
                 client.reader.join(10)
                 lines = client.text().split("\n")
+            if event:
+                window.value(event, 5)
+            self.robot = self.robot or bool(window.values("robot-presses-by-itself"))
+            decided, away = window.values("decided"), window.values("suspended")
+            witnessed = bool(shown) and {
+                "approve": decided == ["succeeded"] and not away,
+                "deny": decided == ["denied"] and not away,
+                "suspend": LOCKED in away and not decided,
+                "quit": closed and not decided and not away}[action]
         request = lines[0].partition("\t")[2] or "none"
         late = self.run("agent", self.program("client"), "request")
         with self.window(True) as window:
             effects = int(window.value("effects")) - before
             state = self.state("closed", request)
-        return lines[-1], state, late, effects
+        return lines[-1], state, late, effects, witnessed
 
     def flows(self):
+        answers = set()
         for action, instruction, expected, effect in (
                 ("approve", "press Allow", "succeeded, then succeeded", 1),
                 ("deny", "press Deny", "denied, then denied", 0),
@@ -486,12 +550,15 @@ class Measurement:
                  "closed, then expired", 0),
                 ("quit", "do not press anything, the window closes by itself",
                  "closed, then expired", 0)):
-            last, state, late, effects = self.decide(action, instruction)
+            last, state, late, effects, witnessed = self.decide(action, instruction)
+            answers.add(late)
+            self.witnessed[action] = witnessed
             self.flow(f"flow-{action}", expected, f"{last}, then {state}", (effect, effects),
                       "State on the open channel, then on a new one. Effects count runs of the "
-                      "synthetic operation.")
-        self.flow("flow-nobody-to-approve", "refused: nobody can approve", late, (0, 0),
-                  "A request while no approval window is open.")
+                      "synthetic operation.", witnessed)
+        self.flow("flow-nobody-to-approve", "refused: nobody can approve",
+                  "; ".join(sorted(answers)), (0, 0),
+                  "A request while no approval window is open, after each of the steps.", True)
 
     # The shared access probe
 
@@ -513,25 +580,38 @@ class Measurement:
             self.stand.directory(base + name, access)
         for source in sorted((STREAM / "access").glob("*.py")):
             self.stand.file(f"{base}/code/access/{source.name}", source.read_bytes())
+        self.stand.file(f"{base}/code/leftovers.py",
+                        Path(__file__).with_name("leftovers.py").read_bytes())
         at = {name: self.stand.path(f"{base}/{name}")
               for name in ("code", "stand", "shared", "private")}
         python = sys.executable, "-B", "-m"
+        self.stand.note("outside", base, name=None, digest=None, gone=False,
+                        session=self.stand.tokens["owner"].session_id)
+        self.outside[base] = "BLOCKED", "nothing shows that it cleaned up"
         with self.start("owner", *python, "access.stand", at["stand"], "--markers",
                         at["private"] + "\\markers.json", folder=at["code"],
                         environment=self.runner_variables()) as controller:
-            if controller.find(lambda line: line, 90) != "READY":
-                raise stands.Failure("The access stand did not start")
-            text = self.run(role, *python, "access.probe", at["stand"], "--user",
-                            self.host.holder(self.stand.tokens[role].sid), "--expect", expected,
-                            "--expect-reverse", GRANTED, "--output", at["shared"] + "\\results",
-                            timeout=300, folder=at["code"])
-            kept = {name: Path(at["stand"], name).read_bytes()
-                    for name in ("stand.json", common.STATUS)}
-            controller.process.input.close()
-            code = controller.process.wait(120)
-            controller.reader.join(10)
+            name = None
+            try:
+                if controller.find(lambda line: line, 90) != "READY":
+                    raise stands.Failure("The access stand did not start")
+                state = json.loads(Path(at["stand"], "stand.json").read_bytes())
+                name = state["process"]["pipe"].rpartition("\\")[2]
+                self.stand.note("outside", base, name=name, digest=state["digests"]["registry"])
+                # It never writes over an existing file, so with READY this one is its own.
+                self.stand.adopt(f"{base}/private/markers.json")
+                with self.start(role, *python, "access.probe", at["stand"], "--user",
+                                self.host.holder(self.stand.tokens[role].sid), "--expect",
+                                expected, "--expect-reverse", GRANTED, "--output",
+                                at["shared"] + "\\results", folder=at["code"]) as attack:
+                    ended = attack.process.wait(300)
+                    attack.reader.join(10)
+                    text = attack.text()
+                kept = {name: Path(at["stand"], name).read_bytes()
+                        for name in ("stand.json", common.STATUS)}
+            finally:
+                code = self.end_access(controller, base, name, at["code"])
             errors = "\n".join(controller.lines[1:])
-        self.stand.adopt(f"{base}/private/markers.json")
         results = Path(at["shared"], "results", "runs.json")
         with TemporaryDirectory() as temporary:
             # Nothing of it is shown before it was searched for every marker.
@@ -542,15 +622,17 @@ class Measurement:
                 (root / name).write_bytes(data)
             (root / "errors/stand.err").write_text(errors, encoding="utf-8")
             shutil.copyfile(Path(at["private"], "markers.json"), root / "markers.json")
-            found = results.is_file()
+            # The probe makes both of them new, or it ends with an error and they are not its own.
+            found = ended == 0 and results.is_file()
             if found:
                 self.stand.adopt(f"{base}/shared/results")
                 self.stand.adopt(f"{base}/shared/results/runs.json")
                 shutil.copyfile(results, root / "results/runs.json")
             probes.search(root, text.encode(), root / "results" if found else None)
         print(text)
-        if code or not found:
-            raise stands.Failure(f"The access stand ended with {code}: {errors}")
+        if code or not found or base in self.outside:
+            raise stands.Failure(f"The access stand ended with {code}, the probe with {ended}. "
+                                 f"{self.outside.get(base, ('', ''))[1]}: {errors}")
         records = json.loads(results.read_text(encoding="utf-8"))
         probes.require([probes.test_name(item) for item in records], "windows")
         for item in records:
@@ -563,6 +645,26 @@ class Measurement:
                     for reason in self.stand.remove_directory(base + name)]
         if problems:
             raise stands.Failure("; ".join(problems))
+
+    def end_access(self, controller, base, name, folder):
+        """Let the access stand clean up, and look whether it did. Return its exit code.
+
+        It puts a key and a credential into the account of the owner, where no search looks.
+        """
+        with contextlib.suppress(OSError):  # It may have ended by itself.
+            controller.process.input.close()
+        code = controller.process.wait(120)
+        controller.reader.join(10)
+        if code:
+            self.outside[base] = "FAIL", f"it ended with {code}, its clean-up is incomplete"
+        elif code == 0 and name:
+            left = self.run("owner", sys.executable, "-B", "leftovers.py", name, folder=folder)
+            if left == "nothing left":
+                self.stand.note("outside", base, gone=True)
+                del self.outside[base]
+            elif left.startswith("left: "):
+                self.outside[base] = "FAIL", left
+        return code
 
     @staticmethod
     def runner_variables():
@@ -599,62 +701,125 @@ class Measurement:
                         print(f"Broken: {broken[-1]}", flush=True)
         if broken:
             raise stands.Failure("; ".join(broken))
+        self.complete = True
+
+    def install(self, programs, person):
+        self.stand.install(programs, person)
+        self.installed = True
+
+    def finish(self, before):
+        """Remove the stand and write the summaries, whatever has happened so far."""
+        problems = list(self.stand.problems)  # What a failed installation could not undo.
+
+        def attempt(what, action):
+            try:
+                return action()
+            except Exception as error:  # The removal has to go on, and the result has to know.
+                problems.append(f"{what}: {type(error).__name__} {error}")
+        if self.stand.journal:
+            if self.service:
+                attempt("the service of the open stand", self.service.close)
+            attempt("the window stations", self.host.close_stations)
+            print("Searching the local volumes, then removing the stand.", flush=True)
+            problems += attempt("the removal", self.stand.remove) or ()
+        self.compare(before, problems)
+        self.windows11()
 
     def compare(self, before, problems):
         """The one place that says whether something is left."""
-        after = self.host.facts()
-        left = differences(before.found, after.found)
-        gaps = [f"{path} ({when} {reason})" for when, seen in (
-            ("before the installation:", before), ("after the removal:", after))
-            for path, reason in sorted(seen.gaps.items())]
-        for text in (*problems, *left, *(f"Not searched: {gap}" for gap in gaps)):
-            print(text, flush=True)
-        notes = ("The removal deleted what it could prove. Accounts, groups, rights, services, "
-                 "tasks, firewall rules, profiles and directories before and after. Effects count "
-                 "problems and differences.")
-        count = len(problems) + len(left)
-        if count:
-            self.flow("removal", "nothing left", "something left", (0, count), notes)
-        elif gaps:
-            self.flow("removal", "nothing left", "search incomplete", (0, 0), notes, "BLOCKED")
+        left, gaps = [], []
+        try:
+            after = self.host.facts()
+        except Exception as error:
+            gaps.append(f"after the removal: {type(error).__name__} {error}")
         else:
-            self.flow("removal", "nothing left", "nothing left", (0, 0), notes)
+            left = differences(before.found, after.found)
+            gaps += [f"{path} (after the removal: {reason})"
+                     for path, reason in sorted(after.gaps.items())]
+        gaps += [f"{path} (before the installation: {reason})"
+                 for path, reason in sorted(before.gaps.items())]
+        outside = [f"access probe {base}: {reason}"
+                   for base, (_, reason) in self.outside.items()]
+        for text in (*problems, *left, *outside, *(f"Not searched: {gap}" for gap in gaps)):
+            print(text, flush=True)
+        decision, missing = conclude({
+            "a finished installation": seen(self.installed),
+            "a removal without a problem": "FAIL" if problems else "PASS",
+            "no difference": "FAIL" if left else "PASS",
+            "everything could be read": seen(not gaps),
+            **{f"clean-up of the access probe {base}": found
+               for base, (found, _) in self.outside.items()}})
+        count = len(problems) + len(left) + sum(
+            found == "FAIL" for found, _ in self.outside.values())
+        self.records.append(record(
+            "removal", SCENES["closed"], "nothing left",
+            {"PASS": "nothing left", "FAIL": "something left", "BLOCKED": "not proven"}[decision],
+            decision, "The removal deleted what it could prove. Accounts, groups, rights, "
+            "services, tasks, firewall rules, profiles and directories before and after. Effects "
+            "count problems and differences." + self.reasons(missing), (0, count)))
+
+    @staticmethod
+    def reasons(missing):
+        return f" In the way: {'; '.join(missing)}." if missing else ""
 
     def windows11(self):
         """Answers for Windows 11 x64. Any other system leaves them open."""
-        decisions = {}
-        for item in self.records:
-            name = item["test"].removeprefix("isolation/")
-            decisions.setdefault(name, []).append(item["decision"])
-        parts = {
-            "windows11-boundary": [value for name, values in decisions.items() for value in values
-                                   if name in self.results["closed"]],
-            "windows11-approval": [*decisions.get("flow-approve", ["BLOCKED"]),
-                                   *decisions.get("flow-deny", ["BLOCKED"])],
-            "windows11-lock-screen": decisions.get("flow-suspend", ["BLOCKED"]),
-            "windows11-removal": decisions.get("removal", ["BLOCKED"])}
         here = not self.hosted and common.platform_name(None) == "windows-x64" and (
             sys.getwindowsversion().build >= 22000)
+        self.summaries(here)
+
+    def summaries(self, here):
+        names = names_of(self.records)
+        count = Counter(names)
+        decisions = {name: item["decision"] for name, item in zip(names, self.records)
+                     if count[name] == 1}
+        required = [name for name in probes.REQUIRED["windows-boundary-owner"]
+                    if name not in WINDOWS11]
+        person = {"no test window that presses its own buttons": seen(not self.robot)}
+        parts = {
+            # An attack that does not work without protection shows nothing about the protection.
+            "windows11-boundary": {
+                name: seen(decisions.get(name) == "PASS") if name.endswith("-control")
+                else decisions.get(name) for name in required if protected(name)},
+            "windows11-approval": {
+                **person, "flow-approve": decisions.get("flow-approve"),
+                "flow-deny": decisions.get("flow-deny"),
+                "Allow in the window": seen(self.witnessed.get("approve")),
+                "Deny in the window": seen(self.witnessed.get("deny"))},
+            "windows11-lock-screen": {
+                **person, "flow-suspend": decisions.get("flow-suspend"),
+                "the lock as reported by Windows": seen(self.witnessed.get("suspend"))},
+            "windows11-removal": {"removal": decisions.get("removal")}}
+        whole = {
+            "a finished installation": seen(self.installed),
+            "a measurement that ran to its end": seen(self.complete),
+            "exactly the expected records": seen(count == Counter(required))}
         for name, what in WINDOWS11.items():
-            if name in parts and here:
-                worst = next((value for value in ("FAIL", "BLOCKED") if value in parts[name]),
-                             "PASS" if parts[name] else "BLOCKED")
-                notes = "Summary of the records of this run."
+            if name == "windows11-execution-containers":
+                present = self.host.has_class(SESSIONS)
+                worst, notes = conclude({})[0], (
+                    f"Not run. The class {SESSIONS} is "
+                    f"{'registered' if present else 'not registered'} on this system.")
+            elif here:
+                worst, missing = conclude({**whole, **parts[name]})
+                notes = "Summary of the records of this run." + self.reasons(missing)
             else:
-                worst, notes = "BLOCKED", "This needs the run of the owner on Windows 11 x64."
-                if name == "windows11-execution-containers":
-                    present = self.host.registered(SESSIONS)
-                    notes = (f"Not run. The class {SESSIONS} is "
-                             f"{'registered' if present else 'not registered'} on this system.")
+                worst, _ = conclude({"Windows 11 x64 with its owner": None})
+                notes = "This needs the run of the owner on Windows 11 x64."
             self.records.append(record(name, what, "answered", {
                 "PASS": "answered", "FAIL": "negative", "BLOCKED": "open"}[worst], worst, notes,
                 (0, 0)))
 
 
+def protected(name):
+    """Whether this is an attack on the protected stand, or its control without protection."""
+    others = tuple(f"{scene}-" for scene in SCENES if scene not in ("open", "closed"))
+    return name != "removal" and not name.startswith(("flow-", *others))
+
+
 def check(records, hosted):
     """Compare with the complete list of results. A missing or unknown one stops every run."""
-    names = [item["test"].removeprefix("isolation/") + ("-control" if item["expected"] == GRANTED
-                                                        else "") for item in records]
+    names = names_of(records)
     probes.require(names, "windows-boundary" if hosted else "windows-boundary-owner")
     wrong = {}
     for name, item in zip(names, records):
@@ -662,6 +827,29 @@ def check(records, hosted):
         if item["decision"] != wanted:
             wrong[name] = item["decision"], item["notes"]
     return wrong
+
+
+def carry_out(measurement, programs, person):
+    """Install, measure and remove. `programs` gives a directory for as long as it is needed."""
+    before = measurement.host.facts()
+    try:
+        with programs as place:
+            measurement.install(place, person)
+        measurement.measure()
+    except BaseException as error:
+        print(f"Stopped: {type(error).__name__} {error}", flush=True)
+        traceback.print_exc()
+        raise
+    finally:
+        measurement.show()
+        measurement.finish(before)
+
+
+@contextlib.contextmanager
+def built(hosted):
+    with TemporaryDirectory(prefix="pv-") as temporary:
+        build(Path(temporary) / "build", hosted)
+        yield Path(temporary) / "build"
 
 
 def main():
@@ -679,33 +867,12 @@ def main():
     if hosted:  # Nobody watches it. Show where it hangs, the runner is thrown away then.
         faulthandler.dump_traceback_later(1200, exit=True)
     host.prepare()
-    stand = stands.Stand(host)
-    measurement, stopped = Measurement(stand, hosted), None
-    before = host.facts()
+    measurement = Measurement(stands.Stand(host), hosted)
     try:
-        with TemporaryDirectory(prefix="pv-") as temporary:
-            programs = options.build or Path(temporary) / "build"
-            if not options.build:
-                build(programs, hosted)
-            stand.install(programs, None if hosted else host.person())
-        measurement.measure()
-    except BaseException as error:
-        stopped = error
-        print(f"Stopped: {type(error).__name__} {error}", flush=True)
-        traceback.print_exc()
-        raise
+        carry_out(measurement,
+                  contextlib.nullcontext(options.build) if options.build else built(hosted),
+                  None if hosted else host.person())
     finally:
-        measurement.show()
-        problems = []
-        if stand.journal:
-            if measurement.service:
-                with contextlib.suppress(OSError):  # The removal ends what is left of it.
-                    measurement.service.close()
-            host.close_stations()
-            print("Searching all local volumes, then removing the stand.", flush=True)
-            problems = stand.remove()
-        measurement.compare(before, problems)
-        measurement.windows11()
         text = table(measurement.results)
         (options.output / "runs.json").write_text(json.dumps(measurement.records, indent=1),
                                                   encoding="utf-8")
