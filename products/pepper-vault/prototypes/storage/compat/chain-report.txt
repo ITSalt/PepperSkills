@@ -85,9 +85,27 @@ What an edit is predicted to do:
   delete one         the reference of this entry
 
 Every edit of an existing entry also keeps its old state as one more item of
-its history and sets LastModificationTime and LastAccessTime. Nothing else may
-differ. test_edit.py writes the place of each edit out by hand, apart from
-the prediction, and compares it with an independent reading:
+its history and sets LastModificationTime and LastAccessTime. Nothing else
+that the snapshot holds may differ. The snapshot of compat/README.txt does
+not hold everything, and what it does not hold is not compared, neither here
+nor by the compare command:
+
+* the order of groups, of entries within a group, of custom icons and of
+  deleted objects. They are keyed by identity. The order of fields, of
+  history items and of auto-type associations is held and compared;
+* content of the binary pool that no entry and no history item refers to;
+* the formatting of the XML;
+* the outer file apart from its version and public custom data: salts,
+  seeds, compression, the end marker and the KDF costs.
+
+An edit that reordered entries or changed unreferenced content would pass.
+No test here looks for that.
+
+test_edit.py writes the place of each edit out by hand, apart from the
+prediction, and compares it with an independent reading. It runs on Linux
+only, like the other Python suites of the guard. On macOS and Windows the
+edits run through the command with the guard in the way (tests/chain.rs),
+but nothing there reads the result independently of the guard:
 
 * every kind on each of the seven writable references (v40, v41, keepassxc,
   no-bin, empty, empty-values, keyfile), one after another on the same file;
@@ -207,9 +225,10 @@ tests/chain.rs runs the built command with the real guard on every system:
 * open, show, change a field, save, verify, compare on each of the seven
   writable references, then a second cycle with an attachment. The edit
   reports, and compare between the versions lists, the place of the edit and
-  nothing else, from the first save on. compare reads both versions as a save
-  would write them, so the defaults that the first save of a foreign file
-  only spells out are not differences. adapter-report.txt lists them.
+  nothing else that the snapshot holds, from the first save on. compare
+  reads both versions as a save would write them, so the defaults that the
+  first save of a foreign file only spells out are not differences.
+  adapter-report.txt lists them.
 * every kind of edit through the command on v41;
 * rich and public, which a save would damage: shown, read, every edit
   refused, the file unchanged;
@@ -232,6 +251,11 @@ Outside Linux the two Python readers take Argon2id, AES-CBC and ChaCha20 from
 the probe, that is from the crates that the library uses. There the readers
 check the parsing of the library independently, not its primitives.
 test_primitives.py compares the two sources on Linux.
+
+What ran where: the independent comparison of edits (test_edit.py with the
+references, the random sequences and the fifteen wrong codecs) and the other
+Python suites of the guard ran on Linux only. tests/chain.rs and the tests
+with the stand-in guard ran on Linux, macOS and Windows.
 
 The artifact
 ------------
