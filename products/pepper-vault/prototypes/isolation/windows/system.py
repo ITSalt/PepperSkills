@@ -584,6 +584,16 @@ class Host:
         access = 0x80010000 | (0x40000000 if write else 0)
         return File(path, access, 3 if info.kind == "directory" else 1 if write else 0, 3)
 
+    def hold(self, path):
+        """Open a directory so that it keeps its name, and ask for nothing else.
+
+        Unlike `take` this asks for no right to delete it and none to read what is in it. To
+        pass an access list on to what is below, Windows opens the directory again. That fails
+        while somebody holds such a right, and `allow` would set the list of the directory
+        alone. Nobody else can rename or delete the directory meanwhile.
+        """
+        return File(path, 0x00020080, 3, 3)  # Read its access list and its attributes.
+
     def allow(self, path, sddl):
         """Set the access list. Windows passes it on to what is below."""
         dacl, present, default = P(), B(), B()

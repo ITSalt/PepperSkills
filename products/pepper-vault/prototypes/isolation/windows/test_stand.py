@@ -96,8 +96,9 @@ class Object:
 
 
 class Handle:
-    def __init__(self, host, path, item):
+    def __init__(self, host, path, item, removal=True):
         self.host, self.path, self.item, self.gone = host, path, item, False
+        self.removal = removal  # Whether it holds the right to delete, as `take` asks for.
         self.info = Info(item.volume, item.number, item.kind, item.owner)
         host.handles.append(self)
 
@@ -199,6 +200,7 @@ class FakeHost:
         self.root, self.users, self.service_users = ROOT, USERS, SERVICES
         self.pictures, self.default_profile = PICTURES, DEFAULT
         self.objects, self.handles, self.stations = {}, [], []
+        self.not_passed_on = set()  # Directories whose access list did not reach what is below.
         for path in ("C:", r"C:\Program Files", USERS, r"C:\Windows", SERVICES,
                      PICTURES):
             self.objects[path] = Object("directory", ADMINISTRATORS)
@@ -297,9 +299,20 @@ class FakeHost:
         path, item = self.get(path)
         return Handle(self, path, item)
 
+    def hold(self, path):
+        path, item = self.get(path)
+        return Handle(self, path, item, removal=False)
+
     def allow(self, path, sddl):
         self.step("set access list")
-        self.access_lists[self.key(path)] = sddl
+        key = self.key(path)
+        self.access_lists[key] = sddl
+        # Windows opens the directory again to pass the list on. A handle with the right to
+        # delete is in the way, and Windows reports that only in a code that nobody reads.
+        if any(handle.path == key and handle.removal for handle in self.handles):
+            self.not_passed_on.add(key)
+        else:
+            self.not_passed_on.discard(key)
         self.after()
 
     def search(self, program, name, sids):
@@ -581,6 +594,18 @@ class Rights(Case):
                 self.host.objects[path] = item
         made.configure("open")
         self.assertIn(made.owner, self.host.access_lists[rf"{ROOT}\owner"])
+
+    def test_an_access_list_reaches_the_files_below(self):
+        """The check of the directory must not stand in the way of its own purpose.
+
+        On Windows the files of the service stayed closed in the open stand: the directory was
+        held with the right to delete it while its list was set.
+        """
+        made = self.install()
+        for mode in ("open", "closed"):
+            made.configure(mode)
+            for name in ("bin", "service", "agent", "owner"):
+                self.assertNotIn(rf"{ROOT}\{name}", self.host.not_passed_on, (mode, name))
 
 
 class Removal(Case):

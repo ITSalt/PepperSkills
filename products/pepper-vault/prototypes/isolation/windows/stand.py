@@ -465,7 +465,7 @@ class Stand:
         its name cannot lead to another one.
         """
         path, known = self.path(name), self.part("directories")[name]
-        with self.host.take(path) as held:
+        with self.host.hold(path) as held:
             if known["number"] is None or [held.info.volume, held.info.number, held.info.kind] != [
                     self.held.info.volume, known["number"], "directory"]:
                 raise Failure(f"{path} is not the directory that the stand made, its rights stay "
