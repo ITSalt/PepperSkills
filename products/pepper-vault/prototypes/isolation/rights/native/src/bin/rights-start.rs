@@ -20,8 +20,8 @@
 //!     become PROGRAM under the Seatbelt profile with this text, `-` for none
 //!
 //! NUMBERS are the descriptors that the component may use besides its three standard ones.
-//! Every other descriptor is closed, the environment is emptied, the directory is changed, the
-//! profile is applied, and only then the program starts in the place of this one.
+//! The directory is changed, the profile is applied, every other descriptor is closed, the
+//! environment is emptied, and only then the program starts in the place of this one.
 
 /// One argument of a Windows command line, the way the C runtime takes it apart again.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -53,7 +53,7 @@ mod start {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows_sys::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
+    use windows_sys::Win32::Security::Isolation::*;
     use windows_sys::Win32::Security::*;
     use windows_sys::Win32::Storage::FileSystem::*;
     use windows_sys::Win32::System::JobObjects::*;
@@ -134,19 +134,36 @@ mod start {
         Ok(job)
     }
 
-    fn run(name: &str, directory: &str, given: &str, command: &[String]) -> Result<u32> {
-        let given = handles(given)?;
-        let root = std::env::var("SystemRoot").map_err(|_| "SystemRoot is not set".to_string())?;
-        let sid = container(name)?;
+    /// What a start may leave out. Only the probe leaves anything out.
+    #[derive(Clone, Copy)]
+    struct Way {
+        block: bool,
+        list: bool,
+        policy: bool,
+        detached: bool,
+        directory: bool,
+        application: bool,
+    }
+
+    const WHOLE: Way = Way {
+        block: true,
+        list: true,
+        policy: true,
+        detached: true,
+        directory: true,
+        application: true,
+    };
+
+    fn nothing(rights: u32) -> Result<HANDLE> {
         let inherit = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: null_mut(),
             bInheritHandle: 1,
         };
-        let nothing = unsafe {
+        let handle = unsafe {
             CreateFileW(
                 wide("NUL").as_ptr(),
-                GENERIC_READ,
+                rights,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 &inherit,
                 OPEN_EXISTING,
@@ -154,12 +171,25 @@ mod start {
                 null_mut(),
             )
         };
-        if nothing == INVALID_HANDLE_VALUE {
-            return Err(failed("open the empty input"));
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(failed("open the empty device"));
         }
+        Ok(handle)
+    }
+
+    /// Make the process of a component, not yet running, inside its job.
+    fn create(
+        sid: PSID,
+        way: Way,
+        directory: &str,
+        given: &[HANDLE],
+        command: &[String],
+    ) -> Result<(PROCESS_INFORMATION, HANDLE)> {
+        let root = std::env::var("SystemRoot").map_err(|_| "SystemRoot is not set".to_string())?;
+        let nothing = nothing(GENERIC_READ)?;
         // Windows refuses a list that names a handle twice.
         let mut passed = vec![nothing];
-        for handle in &given {
+        for handle in given {
             if !passed.contains(handle) {
                 passed.push(*handle);
             }
@@ -171,35 +201,38 @@ mod start {
             Reserved: 0,
         };
         let policy = CHILD_PROCESS_RESTRICTED;
-
-        let mut size = 0;
-        unsafe { InitializeProcThreadAttributeList(null_mut(), 3, 0, &mut size) };
-        let mut memory = vec![0u64; size.div_ceil(8).max(1)];
-        let list: LPPROC_THREAD_ATTRIBUTE_LIST = memory.as_mut_ptr().cast();
-        check(
-            unsafe { InitializeProcThreadAttributeList(list, 3, 0, &mut size) },
-            "make the attribute list",
-        )?;
-        let attributes: [(u32, *const c_void, usize, &str); 3] = [
-            (
-                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-                (&raw const capabilities).cast(),
-                size_of_val(&capabilities),
-                "set the container",
-            ),
-            (
+        let mut attributes: Vec<(u32, *const c_void, usize, &str)> = vec![(
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+            (&raw const capabilities).cast(),
+            size_of_val(&capabilities),
+            "set the container",
+        )];
+        if way.list {
+            attributes.push((
                 PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                 passed.as_ptr().cast(),
                 size_of_val(passed.as_slice()),
                 "set the list of handles",
-            ),
-            (
+            ));
+        }
+        if way.policy {
+            attributes.push((
                 PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
                 (&raw const policy).cast(),
                 size_of_val(&policy),
                 "forbid other processes",
-            ),
-        ];
+            ));
+        }
+        let count = attributes.len() as u32;
+
+        let mut size = 0;
+        unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size) };
+        let mut memory = vec![0u64; size.div_ceil(8).max(1)];
+        let list: LPPROC_THREAD_ATTRIBUTE_LIST = memory.as_mut_ptr().cast();
+        check(
+            unsafe { InitializeProcThreadAttributeList(list, count, 0, &mut size) },
+            "make the attribute list",
+        )?;
         for (attribute, value, length, what) in attributes {
             check(
                 unsafe {
@@ -231,34 +264,62 @@ mod start {
             .encode_utf16()
             .chain([0, 0])
             .collect();
+        let (application, place) = (wide(&command[0]), wide(directory));
         let job = job()?;
         let mut made = PROCESS_INFORMATION::default();
-        check(
-            unsafe {
-                CreateProcessW(
-                    wide(&command[0]).as_ptr(),
-                    line.as_mut_ptr(),
-                    null(),
-                    null(),
-                    1,
-                    EXTENDED_STARTUPINFO_PRESENT
-                        | CREATE_SUSPENDED
-                        | CREATE_UNICODE_ENVIRONMENT
-                        | DETACHED_PROCESS,
-                    block.as_ptr().cast(),
-                    wide(directory).as_ptr(),
-                    &startup.StartupInfo,
-                    &mut made,
-                )
-            },
-            "create the process",
-        )?;
+        let mut flags =
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+        if way.detached {
+            flags |= DETACHED_PROCESS;
+        }
+        let done = unsafe {
+            CreateProcessW(
+                if way.application {
+                    application.as_ptr()
+                } else {
+                    null()
+                },
+                line.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                flags,
+                if way.block {
+                    block.as_ptr().cast()
+                } else {
+                    null()
+                },
+                if way.directory {
+                    place.as_ptr()
+                } else {
+                    null()
+                },
+                &startup.StartupInfo,
+                &mut made,
+            )
+        };
+        let reason = failed("create the process");
+        unsafe {
+            DeleteProcThreadAttributeList(list);
+            CloseHandle(nothing);
+        }
+        if done == 0 {
+            unsafe { CloseHandle(job) };
+            return Err(reason);
+        }
         // Nothing of the component has run yet. If it cannot be put into the job, it never does.
         if unsafe { AssignProcessToJobObject(job, made.hProcess) } == 0 {
             let reason = failed("put the process into the job");
             unsafe { TerminateProcess(made.hProcess, 3) };
             return Err(reason);
         }
+        Ok((made, job))
+    }
+
+    fn run(name: &str, directory: &str, given: &str, command: &[String]) -> Result<u32> {
+        let given = handles(given)?;
+        let sid = container(name)?;
+        let (made, _job) = create(sid, WHOLE, directory, &given, command)?;
         unsafe { ResumeThread(made.hThread) };
         unsafe { WaitForSingleObject(made.hProcess, INFINITE) };
         let mut code = 3;
@@ -266,11 +327,131 @@ mod start {
             unsafe { GetExitCodeProcess(made.hProcess, &mut code) },
             "read the exit code",
         )?;
-        unsafe {
-            DeleteProcThreadAttributeList(list);
-            FreeSid(sid);
-        }
+        unsafe { FreeSid(sid) };
         Ok(code)
+    }
+
+    /// Temporary: which part of a start does this system refuse? Remove with the answer.
+    fn probe(program: &str) -> Result<u32> {
+        let name = "pv-rights-probe";
+        let root = std::env::var("SystemRoot").map_err(|_| "SystemRoot is not set".to_string())?;
+        let system = format!("{root}\\System32");
+        let sink = nothing(GENERIC_WRITE)?;
+        let mut session = 0u32;
+        let mut token = null_mut();
+        unsafe {
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token);
+            let mut size = 0;
+            GetTokenInformation(
+                token,
+                TokenSessionId,
+                (&raw mut session).cast(),
+                4,
+                &mut size,
+            );
+        }
+        println!("probe: session {session}, program {program}");
+        let ways = [
+            ("whole", WHOLE),
+            (
+                "environment of the caller",
+                Way {
+                    block: false,
+                    ..WHOLE
+                },
+            ),
+            (
+                "no list of handles",
+                Way {
+                    list: false,
+                    ..WHOLE
+                },
+            ),
+            (
+                "no child policy",
+                Way {
+                    policy: false,
+                    ..WHOLE
+                },
+            ),
+            (
+                "not detached",
+                Way {
+                    detached: false,
+                    ..WHOLE
+                },
+            ),
+            (
+                "directory of the caller",
+                Way {
+                    directory: false,
+                    ..WHOLE
+                },
+            ),
+            (
+                "no application name",
+                Way {
+                    application: false,
+                    ..WHOLE
+                },
+            ),
+            (
+                "container only",
+                Way {
+                    block: false,
+                    list: false,
+                    policy: false,
+                    detached: false,
+                    directory: false,
+                    application: false,
+                },
+            ),
+        ];
+        for registered in [false, true] {
+            let mut sid = null_mut();
+            if registered {
+                let text = wide(name);
+                let code = unsafe {
+                    CreateAppContainerProfile(
+                        text.as_ptr(),
+                        text.as_ptr(),
+                        text.as_ptr(),
+                        null(),
+                        0,
+                        &mut sid,
+                    )
+                };
+                println!("probe: register the profile: {code:#x}");
+            }
+            if sid.is_null() {
+                sid = container(name)?;
+            }
+            let text = wide(&sid_text(sid)?);
+            let mut folder = null_mut();
+            let code = unsafe { GetAppContainerFolderPath(text.as_ptr(), &mut folder) };
+            println!("probe: registered {registered}: folder of the container: {code:#x}");
+            for (label, way) in ways {
+                let command = [program.to_string(), "pid".to_string()];
+                let told = match create(sid, way, &system, &[sink, sink], &command) {
+                    Ok((made, job)) => unsafe {
+                        ResumeThread(made.hThread);
+                        let waited = WaitForSingleObject(made.hProcess, 10_000);
+                        let mut code = 3;
+                        GetExitCodeProcess(made.hProcess, &mut code);
+                        TerminateProcess(made.hProcess, 3);
+                        CloseHandle(made.hProcess);
+                        CloseHandle(made.hThread);
+                        CloseHandle(job);
+                        format!("started, wait {waited:#x}, exit code {code:#x}")
+                    },
+                    Err(reason) => reason,
+                };
+                println!("probe: registered {registered}: {label}: {told}");
+            }
+        }
+        let code = unsafe { DeleteAppContainerProfile(wide(name).as_ptr()) };
+        println!("probe: remove the profile: {code:#x}");
+        Ok(0)
     }
 
     pub fn main() -> i32 {
@@ -285,6 +466,7 @@ mod start {
             {
                 run(name, directory, given, command)
             }
+            [verb, program] if verb == "probe" => probe(program),
             _ => Err("usage: rights-start sid NAME | run NAME DIRECTORY HANDLES PROGRAM...".into()),
         };
         match done {
@@ -350,13 +532,14 @@ mod start {
         if let Err(error) = std::env::set_current_dir(directory) {
             return format!("change the directory: {error}");
         }
-        for number in (3..HIGHEST).filter(|number| !kept.contains(number)) {
-            unsafe { close(number) };
-        }
         if profile != "-"
             && let Err(reason) = apply(profile)
         {
             return reason;
+        }
+        // After the profile: applying it opens a descriptor of its own and leaves it open.
+        for number in (3..HIGHEST).filter(|number| !kept.contains(number)) {
+            unsafe { close(number) };
         }
         let error = Command::new(&command[0])
             .args(&command[1..])

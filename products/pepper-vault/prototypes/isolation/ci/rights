@@ -26,6 +26,20 @@ if grep -q 'issues-fields-to-a-channel' "$work/build/part$suffix"; then
     exit 1
 fi
 PV_RIGHTS_PROGRAMS=$work/build "$python" -B -m unittest rights.test_rights
+if [[ -n $suffix ]]; then
+    # Temporary: which part of a start in a container does this system refuse?
+    "$python" -B - "$work/build" <<'PROBE'
+import pathlib, subprocess, sys
+build = pathlib.Path(sys.argv[1]).resolve()
+start = str(build / "start.exe")
+sid = subprocess.run([start, "sid", "pv-rights-probe"], check=True, capture_output=True,
+                     text=True).stdout.strip()
+subprocess.run(["icacls", str(build), "/grant", f"*{sid}:(OI)(CI)(RX)"], check=True,
+               capture_output=True)
+done = subprocess.run([start, "probe", str(build / "part.exe")], capture_output=True, text=True)
+print(done.stdout, done.stderr, done.returncode)
+PROBE
+fi
 if [[ $(uname) != Linux ]]; then
     "$python" -B -m rights.stand --build "$work/build" --output "$work/results"
 fi
