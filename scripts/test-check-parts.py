@@ -102,8 +102,13 @@ def composition_problems(jobs, listed=commands):
 
 def is_data(path, content, executable):
     name = Path(path).name
-    known = name in inventory.DATA_NAMES or Path(path).suffix in inventory.DATA_SUFFIXES
+    known = name in inventory.DATA_NAMES or Path(path).suffix.lower() in inventory.DATA_SUFFIXES
     return known and not executable and not content.startswith(b'#!')
+
+
+def is_eval(path):
+    """A file of an evaluation suite: data by its form, but something has to run it."""
+    return 'evals' in Path(path.lower()).parent.parts
 
 
 def repository():
@@ -129,7 +134,7 @@ def started():
 
 
 def repository_problems(files):
-    lists = {'COMMANDS or the steps': started(), 'NOT_RUN': set(inventory.NOT_RUN),
+    lists = {'COMMANDS or the steps': started(), 'NOT_RUN': set(inventory.NOT_RUN), 'EVALS': set(inventory.EVALS),
              'PROGRAMS': inventory.PROGRAMS, 'LINKS': inventory.LINKS}
     problems, listed = [], Counter(path for paths in lists.values() for path in paths)
     problems += [f'{path}: is in several lists of {LISTS}' for path, count in listed.items() if count > 1]
@@ -138,15 +143,20 @@ def repository_problems(files):
     problems += [f'{prefix}: has no files, remove it from OWN_CHECKS in {LISTS}' for prefix in inventory.OWN_CHECKS
                  if not any(path.startswith(prefix) for path in files)]
     problems += [f'{name}: NOT_RUN in {LISTS} needs a reason' for name, reason in inventory.NOT_RUN.items() if not reason]
+    problems += [f'{path}: EVALS in {LISTS} names a command that is not in COMMANDS: {command}'
+                 for path, command in inventory.EVALS.items() if command not in COMMANDS]
     for path, (kind, content) in files.items():
         if path.startswith(inventory.OWN_CHECKS):
             continue
         if (kind == 'link') != (path in inventory.LINKS):
             problems.append(f'{path}: unknown symbolic link, see LINKS in {LISTS}')
+        elif path not in listed and is_eval(path):
+            problems.append(f'{path}: unknown evaluation suite. Run it from scripts/check.sh and add it to EVALS in {LISTS} '
+                            'with that command, or to NOT_RUN with the reason why nothing can run it')
         elif path not in listed and not is_data(path, content, kind == 'executable'):
-            problems.append(f'{path}: unknown file. Run a test from scripts/check.sh and add the command to COMMANDS in '
-                            f'{LISTS}; name one that cannot run there in NOT_RUN with the reason, and a file that is '
-                            'not a test in PROGRAMS. A new kind of data belongs to DATA_SUFFIXES or DATA_NAMES')
+            problems.append(f'{path}: unknown file. If it is not a test, add this line to PROGRAMS in {LISTS}:\n{path}\n'
+                            'Run a test from scripts/check.sh and add the command to COMMANDS; name one that cannot run '
+                            'there in NOT_RUN with the reason. A new kind of data belongs to DATA_SUFFIXES or DATA_NAMES')
     return problems
 
 
@@ -158,9 +168,13 @@ def digest(content):
 def archive_problems(archives, selected, files):
     """Compare {archive: {path: content}} and the suites selected from them with the inventories."""
     expected = [f'suite {archive}: {path}' for archive, paths in ARCHIVE_SUITES.items() for path in paths]
-    problems = difference('archives', ARCHIVE_SUITES, archives, 'ARCHIVE_SUITES')
+    plugins = [path.split('/')[1] for path in files if re.fullmatch(r'plugins/[^/]+/plugin\.json', path)]
+    pairs = {f'{name}{suffix}' for name in plugins for suffix in ('.zip', '.plugin.zip')}
+    problems = difference('archives', pairs | set(ARCHIVE_SUITES), archives, 'ARCHIVE_SUITES')
     problems += difference('test-packages.py', expected, selected, 'ARCHIVE_SUITES')
     programs = {digest(files[path][1]) for path in inventory.PROGRAMS if path in files}
+    evals = {digest(files[path][1]) for path in {*inventory.EVALS, *inventory.NOT_RUN} if path in files and is_eval(path)}
+    sources = {digest(content): path for path, (_, content) in files.items()}
     for (archive, path), reason in inventory.ARCHIVE_NOT_RUN.items():
         if path not in archives.get(archive, {}):
             problems.append(f'{archive}: {path}: does not exist, remove it from ARCHIVE_NOT_RUN in {LISTS}')
@@ -171,11 +185,18 @@ def archive_problems(archives, selected, files):
         copies = {digest(contents[path]) for path in suites if path in contents}
         for path, content in contents.items():
             if (path in ARCHIVE_SUITES.get(archive, []) or (archive, path) in inventory.ARCHIVE_NOT_RUN
-                    or is_data(path, content, False) or digest(content) in copies | programs):
+                    or digest(content) in copies | programs):
                 continue
-            problems.append(f'{archive}: {path}: unknown file. Run a test through scripts/test-packages.py and add it to '
-                            f'ARCHIVE_SUITES in {LISTS}; name one that cannot run there in ARCHIVE_NOT_RUN with the '
-                            'reason, and a file that is not a test in PROGRAMS')
+            if is_eval(path):
+                if digest(content) not in evals:
+                    problems.append(f'{archive}: {path}: unknown evaluation suite. Add its source to EVALS in {LISTS}')
+                continue
+            if is_data(path, content, False):
+                continue
+            source = sources.get(digest(content), 'the path of its source')
+            problems.append(f'{archive}: {path}: unknown file. If it is not a test, add this line to PROGRAMS in {LISTS}:\n'
+                            f'{source}\nRun a test through scripts/test-packages.py and add it to ARCHIVE_SUITES; name '
+                            'one that cannot run there in ARCHIVE_NOT_RUN with the reason')
     return problems
 
 
@@ -234,23 +255,30 @@ def cached(*args):
 
 
 class Sweep(unittest.TestCase):
+    def assert_none(self, problems):
+        """Print every problem in full: a contributor copies the missing line from here."""
+        if problems:
+            self.fail(f'{len(problems)} problems\n' + '\n'.join(problems))
+
     def sweep(self, count, cases):
-        """Every case gives problems that name everything it broke; exactly `count` cases ran."""
-        ran = 0
+        """`count` cases ran, and each gives problems that name what it broke, which no other case names."""
+        ran = []
         for problems, *names in cases:
-            ran += 1
+            ran.append(tuple(map(str, names)))
             with self.subTest(names[0]):
-                for name in names:
-                    self.assertTrue([p for p in problems if str(name) in p], f'{name} is not named in {problems}')
-        self.assertGreater(ran, 0, 'the sweep ran no case')
-        self.assertEqual(ran, count)
+                for name in ran[-1]:
+                    self.assertTrue([p for p in problems if name in p], f'{name} is not named in {problems}')
+        self.assertTrue(ran, 'the sweep ran no case')
+        self.assertEqual(len(ran), count)
+        self.assertEqual(len(set(ran)), len(ran), 'several cases expect the same')
 
 
 class Composition(Sweep):
     MATRICES = ('orchestrator-runtime', *inventory.PART_SYSTEMS)
+    STEPS = len(inventory.RUNTIME_STEPS) + len(inventory.PART_SYSTEMS) * len(inventory.PART_STEPS)
 
     def test_full_run_is_complete(self):
-        self.assertEqual(composition_problems(JOBS), [])
+        self.assert_none(composition_problems(JOBS))
         self.assertEqual(set(map(str, WORKFLOW)), {'name', 'True', 'permissions', 'jobs'})  # True is `on`.
 
     def test_sweep_without_cases_fails(self):
@@ -272,8 +300,10 @@ class Composition(Sweep):
                             target = jobs[system]['strategy']['matrix']['include'][number]
                             target['parts'] = ' '.join(p for p in leg['parts'].split() if p != part)
                         lost = [line for line in cached('--part', part) if line not in BUILDS]
-                        yield (self.changed(change), system, *(f'{system} commands: missing: {c}.' for c in lost))
-        self.sweep(3 * 7, cases())
+                        yield (self.changed(change), f'{system} machines: missing: {leg}',
+                               *(f'{system} commands: missing: {c}.' for c in lost))
+        parts = [part for leg in inventory.PART_MACHINES for part in leg['parts'].split()]
+        self.sweep(len(inventory.PART_SYSTEMS) * len(parts), cases())
 
     def test_a_machine_that_is_gone_is_noticed(self):
         def cases():
@@ -282,7 +312,7 @@ class Composition(Sweep):
                     def change(jobs):
                         del jobs[name]['strategy']['matrix']['include'][number]
                     yield self.changed(change), f'{name} machines: missing: {leg}'
-        self.sweep(4 + 3 * 2, cases())
+        self.sweep(len(inventory.RUNTIME_MACHINES) + len(inventory.PART_SYSTEMS) * len(inventory.PART_MACHINES), cases())
 
     def test_a_missing_step_is_noticed(self):
         def cases():
@@ -291,7 +321,7 @@ class Composition(Sweep):
                     def change(jobs):
                         del jobs[name]['steps'][number]
                     yield self.changed(change), f'{name} steps: missing: {described(step)}'
-        self.sweep(17 + 3 * 6, cases())
+        self.sweep(self.STEPS, cases())
 
     def test_a_changed_step_is_noticed(self):
         changes = {'if': 'false', 'shell': 'sh', 'run': 'true', 'continue-on-error': True, 'env': {'A': 'b'},
@@ -302,8 +332,9 @@ class Composition(Sweep):
                     for key, value in changes.items():
                         def change(jobs):
                             jobs[name]['steps'][number][key] = value
-                        yield self.changed(change), f'{name} steps: missing: {described(step)}'
-        self.sweep((17 + 3 * 6) * len(changes), cases())
+                        yield (self.changed(change), f'{name} steps: missing: {described(step)}',
+                               f'{name} steps: unknown: {described({**step, key: value})}')
+        self.sweep(self.STEPS * len(changes), cases())
 
     def test_other_changes_of_a_job_are_noticed(self):
         def cases():
@@ -315,7 +346,7 @@ class Composition(Sweep):
                 yield (self.changed(lambda jobs: jobs[name]['steps'].append({'run': 'new test'})),
                        f"{name} steps: unknown: ('new test'")
             yield self.changed(lambda jobs: jobs.update(extra={})), 'jobs: unknown: extra'
-        self.sweep(4 * 6 + 1, cases())
+        self.sweep(len(self.MATRICES) * 6 + 1, cases())
 
     def test_a_missing_command_is_noticed(self):
         def cases():
@@ -323,7 +354,7 @@ class Composition(Sweep):
                 problems = composition_problems(JOBS, lambda *args: [c for c in cached(*args) if c != gone])
                 yield (problems, *(f'{where}: missing: {gone}.' for where in
                                    ('check.sh', *(f'{name} commands' for name in inventory.PART_SYSTEMS))))
-        self.sweep(49, cases())
+        self.sweep(len(COMMANDS), cases())
 
     def test_a_command_outside_every_part_is_refused(self):
         text = (ROOT / 'scripts/check.sh').read_text(encoding='utf-8')
@@ -339,26 +370,44 @@ class Composition(Sweep):
                         self.assertIn('unknown part', result.stdout)
 
     def test_every_test_file_is_in_the_complete_run(self):
-        self.assertEqual(repository_problems(FILES), [])
+        self.assert_none(repository_problems(FILES))
         self.assertEqual(inventory.OWN_CHECKS, ci_scope().DIRECTORIES)
 
     def test_an_unknown_file_is_noticed(self):
-        directories = sorted({os.path.dirname(path) for path in started() | set(inventory.NOT_RUN) | inventory.PROGRAMS})
+        listed = started() | set(inventory.NOT_RUN) | inventory.PROGRAMS
+        directories = sorted({os.path.dirname(path) for path in listed if not is_eval(path)}
+                             | {'.github', 'tests', 'plugins/pepper-unknown/codex', 'products/other'})
+        names = ('new_selftest.py', 'ordinary_name.py', 'suite.mjs', 'without_suffix')
+        others = {'a.md': ('executable', b''), 'b.txt': ('file', b'#!/bin/sh\n')}
         def cases():
-            for directory in ['.github', 'tests', 'plugins/pepper-new/codex', 'products/other', *directories]:
-                for name in ('new_selftest.py', 'ordinary_name.py', 'suite.mjs', 'without_suffix'):
+            for directory in directories:
+                for name in names:
                     path = f'{directory}/{name}'
-                    yield repository_problems({**FILES, path: ('file', b'assert False')}), f'{path}: unknown file'
-            for path, entry in {'a.md': ('executable', b''), 'b.txt': ('file', b'#!/bin/sh\n')}.items():
+                    yield (repository_problems({**FILES, path: ('file', b'assert False')}),
+                           f'{path}: unknown file', f'\n{path}\n')
+            for path, entry in others.items():
                 yield repository_problems({**FILES, path: entry}), f'{path}: unknown file'
             yield repository_problems({**FILES, 'c.md': ('link', b'scripts')}), 'c.md: unknown symbolic link'
-        self.sweep((4 + 11) * 4 + 3, cases())
+        self.sweep(len(directories) * len(names) + len(others) + 1, cases())
+
+    def test_an_unknown_evaluation_suite_is_noticed(self):
+        # F-6: next to the known suites, below them, and in a plugin that has none.
+        directories = sorted({os.path.dirname(path) for path in FILES if is_eval(path)}
+                             | {'plugins/pepper-unknown/evals', 'plugins/pepper-unknown/Evals/deep'})
+        names = ('regression.json', 'cases.yaml', 'README.md')
+        self.sweep(len(directories) * len(names), (
+            (repository_problems({**FILES, f'{directory}/{name}': ('file', b'{}')}),
+             f'{directory}/{name}: unknown evaluation suite') for directory in directories for name in names))
+        path = next(iter(inventory.EVALS))
+        with patch.dict(inventory.EVALS, {path: 'python nothing.py'}):
+            self.assertIn(f'{path}: EVALS in {LISTS} names a command that is not in COMMANDS',
+                          repository_problems(FILES)[0])
 
     def test_an_entry_without_its_file_is_noticed(self):
-        entries = [*started(), *inventory.NOT_RUN, *inventory.PROGRAMS, *inventory.LINKS]
+        entries = [*started(), *inventory.NOT_RUN, *inventory.PROGRAMS, *inventory.LINKS, *inventory.EVALS]
         self.sweep(len(entries), ((repository_problems({p: f for p, f in FILES.items() if p != path}),
                                    f'{path}: does not exist') for path in entries))
-        self.sweep(2, ((repository_problems({p: f for p, f in FILES.items() if not p.startswith(prefix)}),
+        self.sweep(len(inventory.OWN_CHECKS), ((repository_problems({p: f for p, f in FILES.items() if not p.startswith(prefix)}),
                         f'{prefix}: has no files') for prefix in inventory.OWN_CHECKS))
 
     def test_usage(self):
@@ -390,10 +439,10 @@ class Archives(Sweep):
         self.assertTrue(all(self.calls), 'a call without a group would repeat every suite')
         self.assertEqual(self.selected(packages(), *self.calls), self.expected)
         self.assertEqual(self.selected(packages()), self.expected)
-        self.assertEqual(sum(self.expected.values()), 31)
+        self.assertTrue(self.expected)
 
     def test_inventory_covers_every_file_of_the_archives(self):
-        self.assertEqual(archive_problems(self.archives, self.selected(packages(), *self.calls), FILES), [])
+        self.assert_none(archive_problems(self.archives, self.selected(packages(), *self.calls), FILES))
 
     def broken(self, archive=None, path=None, content=None, gone=None):
         """The problems after a change: `path` of `archive` gets `content` or goes, or a suite is not selected."""
@@ -405,22 +454,30 @@ class Archives(Sweep):
         return archive_problems(archives, self.expected - Counter([gone]), FILES)
 
     def test_a_suite_that_does_not_run_is_noticed(self):
-        self.sweep(31, ((self.broken(gone=suite), f'missing: {suite}.') for suite in self.expected))
+        self.sweep(len(self.expected), ((self.broken(gone=suite), f'missing: {suite}.') for suite in self.expected))
 
     def test_an_unknown_file_in_an_archive_is_noticed(self):
-        # In every directory with code, whatever the name; in archives without code, in a new one.
-        def cases():
-            for archive, files in self.archives.items():
-                directories = {os.path.dirname(path) for path, content in files.items()
-                               if not is_data(path, content, False)} | {'new'}
-                for directory in sorted(directories):
-                    for name in ('new_selftest.py', 'ordinary_name.py', 'suite.mjs'):
-                        yield (self.broken(archive, f'{directory}/{name}', b'assert False'),
-                               f'{archive}: {directory}/{name}: unknown file')
-        self.sweep((8 + 8) * 3, cases())  # Eight archives, eight directories with code.
+        # In every directory with code, whatever the name, and in a new one of every archive.
+        directories = [(archive, directory) for archive, files in self.archives.items() for directory in sorted(
+            {os.path.dirname(path) for path, content in files.items() if not is_data(path, content, False)} | {'new'})]
+        names = ('new_selftest.py', 'ordinary_name.py', 'suite.mjs')
+        self.assertEqual({archive for archive, _ in directories}, set(self.archives))
+        self.sweep(len(directories) * len(names), (
+            (self.broken(archive, f'{directory}/{name}', b'assert False'), f'{archive}: {directory}/{name}: unknown file')
+            for archive, directory in directories for name in names))
+
+    def test_an_unknown_evaluation_suite_in_an_archive_is_noticed(self):
+        self.sweep(len(self.archives), ((self.broken(archive, 'evals/regression.json', b'{}'),
+                                         f'{archive}: evals/regression.json: unknown evaluation suite')
+                                        for archive in self.archives))
+
+    def test_a_missing_archive_is_noticed(self):
+        self.sweep(len(self.archives), (
+            (archive_problems({name: files for name, files in self.archives.items() if name != gone}, self.expected, FILES),
+             f'archives: missing: {gone}.') for gone in self.archives))
 
     def test_an_exemption_without_its_file_is_noticed(self):
-        self.sweep(12, ((self.broken(archive, path), f'{archive}: {path}: does not exist')
+        self.sweep(len(inventory.ARCHIVE_NOT_RUN), ((self.broken(archive, path), f'{archive}: {path}: does not exist')
                         for archive, path in inventory.ARCHIVE_NOT_RUN))
 
     def test_a_copy_counts_only_while_it_is_identical_and_the_original_runs(self):
@@ -432,8 +489,9 @@ class Archives(Sweep):
                 copy = f'codex/{folder}/{name}'
                 self.assertEqual(self.archives[archive][copy], self.archives[archive][f'{folder}/{name}'])
                 yield self.broken(archive, copy, b'assert False'), f'{archive}: {copy}: unknown file'
-                yield self.broken(gone=f'suite {archive}: {folder}/{name}'), f'{archive}: {copy}: unknown file'
-        self.sweep(7 * 2, cases())
+                suite = f'suite {archive}: {folder}/{name}'
+                yield self.broken(gone=suite), f'missing: {suite}.', f'{archive}: {copy}: unknown file'
+        self.sweep(len(copies) * 2, cases())
 
     def test_a_selftest_of_the_codex_adapter_alone_is_noticed(self):
         # F-4 through the real builder: the file has no canonical counterpart.
@@ -447,7 +505,7 @@ class Archives(Sweep):
         build(root, root / 'dist')
         problems = archive_problems(contents(root / 'dist'), selected(packages(), root / 'dist', *self.calls), FILES)
         self.assertEqual([p.split(': unknown')[0] for p in problems], [f'pepper-orchestrator.plugin.zip: {path}'])
-        self.assertIn('ARCHIVE_SUITES in scripts/ci_inventory.py', problems[0])
+        self.assertIn('add it to ARCHIVE_SUITES', problems[0])
 
     def test_an_omitted_suite_is_noticed(self):
         # Each list of test-packages.py, each entry: exactly the runs of that entry are missing.
@@ -472,6 +530,64 @@ class Archives(Sweep):
             with self.subTest(gone):
                 rest = sum((run for group, run in runs.items() if group != gone), Counter())
                 self.assertTrue(self.expected - rest)
+
+
+class Contributions(unittest.TestCase):
+    """Plays a contributor to other plugins on a copy of the repository and runs the classes above there."""
+
+    TEXT = 'plugins/pepper-creative-mode/skills/pepper-creative-mode/references'
+    MODULE = 'plugins/pepper-creative-mode/skills/pepper-creative-mode/scripts/helper.py'
+    TOOL = 'plugins/pepper-tool/skills/pepper-tool/scripts/tool.py'
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='check-contributions-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        for path, (kind, content) in FILES.items():
+            full = self.root / path
+            full.parent.mkdir(parents=True, exist_ok=True)
+            if kind == 'link':
+                full.symlink_to(content.decode())
+            else:
+                full.write_bytes(content)
+                full.chmod(0o755 if kind == 'executable' else 0o644)
+        subprocess.run(['git', 'init', '-q'], cwd=self.root, env=ENV, check=True)
+
+    def write(self, *paths, content='print(1)\n'):
+        for path in paths:
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / path).write_text(content, encoding='utf-8')
+
+    def plugin(self, name):
+        self.write(f'plugins/{name}/plugin.json', content=json.dumps({'name': name, 'version': '0.0.1'}))
+        self.write(f'plugins/{name}/skills/{name}/SKILL.md', f'plugins/{name}/LICENSE', content='# Text\n')
+
+    def check(self, *names):
+        """Run these tests of the copy at the same time and return what failed."""
+        runs = [subprocess.Popen([sys.executable, 'scripts/test-check-parts.py', name], cwd=self.root, env=ENV,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for name in names]
+        outputs = [run.communicate()[0] for run in runs]
+        return ''.join(output for run, output in zip(runs, outputs) if run.returncode)
+
+    def test_contributions(self):
+        # Text, pictures and data, also as a new plugin, need no entry; every script needs one line (F-7).
+        self.write(f'{self.TEXT}/new.md', f'{self.TEXT}/new.PNG', f'{self.TEXT}/new.svg', f'{self.TEXT}/new.csv',
+                   f'{self.TEXT}/new.json', content='text\n')
+        self.plugin('pepper-text')
+        self.assertEqual(self.check('Composition.test_every_test_file_is_in_the_complete_run',
+                                    'Archives.test_inventory_covers_every_file_of_the_archives'), '')
+        self.plugin('pepper-tool')
+        self.write(self.MODULE, content='print(1)\n')
+        self.write(self.TOOL, content='print(2)\n')
+        failed = self.check('Composition.test_every_test_file_is_in_the_complete_run')
+        lines = set(re.findall(r'add this line to PROGRAMS in \S+:\n(.*)\n', failed))
+        self.assertEqual(lines, {self.MODULE, self.TOOL}, failed)
+        lists = self.root / LISTS
+        text = lists.read_text(encoding='utf-8')
+        self.assertEqual(text.count('PROGRAMS = set("""\n'), 1)
+        added = 'PROGRAMS = set("""\n' + ''.join(f'{line}\n' for line in sorted(lines))
+        lists.write_text(text.replace('PROGRAMS = set("""\n', added), encoding='utf-8')
+        self.assertEqual(self.check('Composition', 'Archives'), '')
 
 
 class Runner(unittest.TestCase):
