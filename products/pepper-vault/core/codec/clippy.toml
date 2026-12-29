@@ -1,6 +1,10 @@
 # The codec works on bytes in memory. Files belong to the store. src/lib.rs
-# forbids both lints, so no `allow` in the library can lift them.
+# forbids both lints, so no `allow` in the library can lift them. This is a
+# list, not a sandbox: other APIs of std, build scripts and dependencies are
+# not seen.
 disallowed-methods = [
+    "std::env::current_dir",
+    "std::env::set_current_dir",
     "std::fs::canonicalize",
     "std::fs::copy",
     "std::fs::create_dir",
