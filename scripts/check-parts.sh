@@ -9,6 +9,13 @@ if [[ -n "$(git status --porcelain)" ]]; then
   echo 'check-parts.sh tests a clone of HEAD: commit the changes first' >&2
   exit 2
 fi
+refuse_foreign_dist() { # Archives of another run would pass for the ones tested here.
+  if [[ -n "$(ls -A dist 2>/dev/null)" ]]; then
+    echo 'check-parts.sh: dist already holds files that this run did not build; move them away first' >&2
+    exit 2
+  fi
+}
+refuse_foreign_dist
 # Short names: the tests bind Unix sockets below TMPDIR, and macOS limits their paths to 104 bytes.
 temporary="${TMPDIR:-/tmp}"
 work="$(mktemp -d "${temporary%/}/ck.XXXXXX")"
@@ -47,4 +54,8 @@ for index in "${!started[@]}"; do
     exit 1
   fi
 done
-if [[ -n "$built" ]]; then mkdir -p dist && cp -R "$built/." dist/; fi
+if [[ -n "$built" ]]; then
+  refuse_foreign_dist
+  mkdir -p dist
+  cp -R "$built/." dist/
+fi
