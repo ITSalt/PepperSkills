@@ -541,7 +541,10 @@ class Directory:
             self.files[name] = made
         except NotOurs as error:
             self.unfinished(draft, at, made)
-            raise NotOurs(f"In {self.path}: {error}") from None
+            # The same words on every system: Windows has no call that takes a name in an
+            # open directory, so the names are whole paths there.
+            told = str(error).replace(os.path.join(str(self.path), ""), "")
+            raise NotOurs(f"In {self.path}: {told}") from None
         except Exception:
             self.unfinished(draft, at, made)
             raise
