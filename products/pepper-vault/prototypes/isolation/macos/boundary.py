@@ -505,6 +505,16 @@ def check(records, hosted, sandbox):
     return wrong
 
 
+def save(made, name, text):
+    """Write a file of results into the directory that this run made, which is open as `made`.
+
+    Whatever the name of that directory leads to by now gets nothing, and nothing is replaced.
+    """
+    with open(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | stand.NOFOLLOW, 0o644,
+                      dir_fd=made), "w") as output:
+        output.write(text)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--build", type=Path, required=True, help="directory from macos/build")
@@ -514,6 +524,8 @@ def main():
     if sys.platform != "darwin" or common.elevated():
         parser.error("run this on macOS as the owner, not as root")
     options.output.mkdir()
+    # Made just now. What this run later writes or deletes there goes through this descriptor.
+    made = os.open(options.output, os.O_RDONLY | os.O_DIRECTORY | stand.NOFOLLOW)
     started = time.monotonic()
     before = options.output.absolute() / "before.json"
     measurement = Measurement(options)
@@ -524,12 +536,17 @@ def main():
         measurement.measure()
     finally:
         try:
-            measurement.compare(before)
+            try:
+                measurement.compare(before)
+            finally:
+                # It lists the accounts of this computer. It goes from the directory that
+                # this run made, and from no other that has taken its name.
+                os.unlink(before.name, dir_fd=made)
+            text = table(measurement.results)
+            save(made, "runs.json", json.dumps(measurement.records, indent=1))
+            save(made, "table.md", text + "\n")
         finally:
-            before.unlink()  # It lists the accounts of this computer.
-        text = table(measurement.results)
-        (options.output / "runs.json").write_text(json.dumps(measurement.records, indent=1))
-        (options.output / "table.md").write_text(text + "\n")
+            os.close(made)
         for item in measurement.records:
             print(f"{item['decision']:8} {item['test']}, expected {item['expected']}: "
                   f"{item['observed']}. {item['notes']}")

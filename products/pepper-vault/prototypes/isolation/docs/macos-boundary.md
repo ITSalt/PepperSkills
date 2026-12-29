@@ -80,7 +80,14 @@ and the window under the account of the owner and without caller checks.
   the stand, not only in removal: `install`, `exec` and `expect` open the directory, compare it
   with the journal and then work in the opened one, so a directory or a link that took its name
   gets no file and loses none. A command of the agent reads and deletes its output only as the
-  files that it made itself and still holds open. The
+  files that it made itself and still holds open. Its job names no file for launchd or a shell
+  to open: it starts `bin/job`, which opens `io` and the three files itself, compares each with
+  the volume and the file number that the stand gave it, and only then starts the command. If
+  one of them is another object by then, it writes nothing, starts nothing and ends with the
+  code 79. A deletion asks right before whether the name still leads to the very file that was
+  made or read, also in the clean-up after an error. If not, what is under the name stays. The
+  instant between such a look and the call of the system stays open. Nothing is built against
+  it. The
   number counts only on the volume of the stand, in a place that was searched completely before the
   installation, and for an object that is not older than the stand. One function does the search
   before the installation and the one that removal uses. If in doubt, the object stays and is

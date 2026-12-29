@@ -35,6 +35,7 @@ compile closed/window window.m -fno-objc-arc -framework AppKit ${window[@]+"${wi
 compile common/client client.c
 compile common/probe probe.c -framework ApplicationServices
 compile common/target target.c
+compile common/job job.c
 compile common/core core.c -Wl,-sectcreate,__TEXT,__info_plist,"$native/core-info.plist"
 
 # The open stand allows debugging, the protected one has the hardened runtime.
@@ -44,6 +45,7 @@ for name in service window; do
     sign "closed/$name" "$name" --options runtime
 done
 sign common/client client --options runtime
+sign common/job job --options runtime
 sign common/target target --entitlements "$rights/target.plist"
 
 # Programs that claim the identifier of a genuine one but are other code.
