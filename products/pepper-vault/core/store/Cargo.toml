@@ -1,0 +1,10 @@
+[package]
+name = "pepper-vault-store"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+# The contract only: no features here. tests/boundaries.rs checks it.
+pepper-vault-codec = { path = "../codec", default-features = false }

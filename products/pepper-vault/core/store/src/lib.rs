@@ -1,0 +1,73 @@
+//! Prepares a new version of a database through the codec contract.
+//!
+//! Nothing here reads or writes a file yet: replacing the file, accepted
+//! revisions and kept copies are the next step. See ../README.md.
+use pepper_vault_codec::{Codec, Edit, Key, Refusal};
+use std::fmt;
+
+/// Where a save stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Open,
+    Edit,
+    Encode,
+    Check,
+}
+
+/// The codec refused at one step. Nothing was prepared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub step: Step,
+    pub refusal: Refusal,
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let step = match self.step {
+            Step::Open => "open",
+            Step::Edit => "edit",
+            Step::Encode => "encode",
+            Step::Check => "check",
+        };
+        write!(f, "{step}: {}", self.refusal)
+    }
+}
+
+impl std::error::Error for Failure {}
+
+/// A new version that the codec has checked. Only [`prepare`] makes one.
+pub struct Prepared<S> {
+    snapshot: S,
+    file: Vec<u8>,
+}
+
+impl<S> Prepared<S> {
+    /// What the new file must hold when it is reread from disk.
+    pub fn snapshot(&self) -> &S {
+        &self.snapshot
+    }
+
+    /// The encrypted bytes to write.
+    pub fn file(&self) -> &[u8] {
+        &self.file
+    }
+}
+
+/// Open `base`, change it and return the checked bytes of the new version.
+/// `now` is the time of the change in Unix seconds.
+pub fn prepare<C: Codec>(
+    codec: &C,
+    key: &Key,
+    base: &[u8],
+    edits: &[Edit],
+    now: i64,
+) -> Result<Prepared<C::Snapshot>, Failure> {
+    let at = |step| move |refusal| Failure { step, refusal };
+    let opened = codec.open(base, key).map_err(at(Step::Open))?;
+    let snapshot = codec.edit(&opened, edits, now).map_err(at(Step::Edit))?;
+    let file = codec.encode(&snapshot, key).map_err(at(Step::Encode))?;
+    codec
+        .check(&file, key, &snapshot)
+        .map_err(at(Step::Check))?;
+    Ok(Prepared { snapshot, file })
+}
