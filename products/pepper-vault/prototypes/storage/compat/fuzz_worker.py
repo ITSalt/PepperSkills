@@ -24,6 +24,8 @@ from xml.etree import ElementTree as ET
 import adapter
 import container
 import corpus
+import dom_reader
+from policy import live_entries
 from primitives import cipher
 import worker
 
@@ -227,6 +229,19 @@ def lost(data):
     return before - after
 
 
+def misread(rng, data):
+    """Read one field through the adapter and check it with the other reader."""
+    fields = [(b64decode(entry["UUID"]["text"]), item["Key"].get("text", ""), item["Value"].get("text", ""))
+              for entry in live_entries(dom_reader.read(data, PASSWORD)["KeePassFile"])
+              for name, item in entry.items() if name.startswith("String[")]
+    if not fields:
+        return False
+    uuid, name, value = rng.choice(fields)
+    db = adapter.Adapter("openvireo")
+    db.open(data, PASSWORD)
+    return db.read_entry(uuid, name) != value
+
+
 def main(target, seed, seconds, output, *directories):
     rng = Random(f"{target}-{seed}")
     inputs = [path.read_bytes() for directory in directories for path in sorted(Path(directory).iterdir())]
@@ -253,11 +268,13 @@ def main(target, seed, seconds, output, *directories):
             missing = lost(data)
             if missing:
                 code = "LOSS"
+        if "read_only" in result and misread(rng, data):
+            code = "MISREAD"
         if sha256(data).digest() != digest:
             code = "SOURCE CHANGED"
         outcomes[code] += 1
         # Everything that is not a named refusal needs a human look.
-        if code in ("LOSS", "SOURCE CHANGED") or code.split(" ")[-1] in (
+        if code in ("LOSS", "MISREAD", "SOURCE CHANGED") or code.split(" ")[-1] in (
                 "invalid", "panic", "codec", "memory", "timeout", "protocol", "reader-disagreement"):
             name = code.replace(" ", "-") + "-" + sha256(data).hexdigest()[:12]
             (output / (name + ".kdbx")).write_bytes(data)
