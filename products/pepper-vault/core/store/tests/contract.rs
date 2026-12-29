@@ -1,399 +1,12 @@
-//! The whole contract with a stand-in codec. Its format is made up and does
-//! not encrypt anything: it is for invented data in this test only.
+//! The whole contract with the stand-in codec.
+mod standin;
+
 use pepper_vault_codec::{
-    Change, Codec, Difference, Edit, Key, Parent, Place, ReadOnly, Reason, Refusal, Secret, Uuid,
-    ZeroizeOnDrop,
+    Change, Codec, Difference, Edit, Key, Parent, Place, ReadOnly, Reason, Refusal, Uuid,
 };
 use pepper_vault_store::{Failure, Step, prepare};
+use standin::*;
 use std::error::Error;
-
-const MARKER: &str = "synthetic-marker-7319";
-const ENTRY: Uuid = Uuid([1; 16]);
-const NEW: Uuid = Uuid([3; 16]);
-const ROOT: Uuid = Uuid([9; 16]);
-const OTHER: Uuid = Uuid([8; 16]);
-const BIN: Uuid = Uuid([7; 16]);
-const ABSENT: Uuid = Uuid([2; 16]);
-
-/// The groups are fixed: `ROOT` holds `OTHER` and the recycle bin `BIN`. A
-/// file is a sequence of sized parts: the passphrase, the key file, a note
-/// that only a newer program understands, then for each entry its identity,
-/// its group and the number of its fields, then name, protection and value of
-/// each field. The order of the fields counts.
-#[derive(Default)]
-struct Toy {
-    /// Encode wrongly: leave out the last field.
-    forgetful: bool,
-}
-
-struct Field {
-    name: String,
-    protected: bool,
-    value: Secret,
-}
-
-struct Entry {
-    id: Uuid,
-    group: Uuid,
-    fields: Vec<Field>,
-}
-
-struct Database {
-    note: Secret,
-    entries: Vec<Entry>,
-}
-
-impl ZeroizeOnDrop for Database {}
-
-fn copy(secret: &Secret) -> Secret {
-    secret.expose().to_vec().into()
-}
-
-impl Field {
-    fn new(name: &str, protected: bool, value: &Secret) -> Self {
-        Self {
-            name: name.into(),
-            protected,
-            value: copy(value),
-        }
-    }
-}
-
-impl Entry {
-    fn field(&self, name: &str) -> Option<&Field> {
-        self.fields.iter().find(|field| field.name == name)
-    }
-
-    fn parent(&self) -> Option<Parent> {
-        parent(self.group)
-    }
-}
-
-fn parent(group: Uuid) -> Option<Parent> {
-    let recycled = group == BIN;
-    Some(Parent { group, recycled })
-}
-
-impl Database {
-    fn entry(&self, id: Uuid) -> Option<&Entry> {
-        self.entries.iter().find(|entry| entry.id == id)
-    }
-
-    fn knows(&self, id: Uuid) -> bool {
-        [Uuid([0; 16]), ROOT, OTHER, BIN].contains(&id) || self.entry(id).is_some()
-    }
-}
-
-fn part(file: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Refusal> {
-    let long = |_| Refusal::new(Reason::Limit, "longer than 255 bytes");
-    file.push(u8::try_from(bytes.len()).map_err(long)?);
-    file.extend(bytes);
-    Ok(())
-}
-
-fn take<'a>(file: &mut &'a [u8]) -> Result<&'a [u8], Refusal> {
-    let damaged = Refusal::new(Reason::Damaged, "truncated");
-    let (length, rest) = file.split_first().ok_or(damaged)?;
-    let (part, rest) = rest.split_at_checked(*length as usize).ok_or(damaged)?;
-    *file = rest;
-    Ok(part)
-}
-
-fn key_file(key: &Key) -> &[u8] {
-    key.key_file.as_ref().map_or(&[], Secret::expose)
-}
-
-fn file(key: &Key, database: &Database) -> Result<Vec<u8>, Refusal> {
-    let mut file = Vec::new();
-    for bytes in [
-        key.passphrase.expose(),
-        key_file(key),
-        database.note.expose(),
-    ] {
-        part(&mut file, bytes)?;
-    }
-    for entry in &database.entries {
-        part(&mut file, &entry.id.0)?;
-        part(&mut file, &entry.group.0)?;
-        part(&mut file, &vec![0; entry.fields.len()])?;
-        for field in &entry.fields {
-            part(&mut file, field.name.as_bytes())?;
-            part(&mut file, &[field.protected.into()])?;
-            part(&mut file, field.value.expose())?;
-        }
-    }
-    Ok(file)
-}
-
-fn uuid(bytes: &[u8]) -> Result<Uuid, Refusal> {
-    let bytes = bytes.try_into();
-    Ok(Uuid(
-        bytes.map_err(|_| Refusal::new(Reason::Damaged, "identity"))?,
-    ))
-}
-
-impl Codec for Toy {
-    type Snapshot = Database;
-
-    fn open(&self, mut file: &[u8], key: &Key) -> Result<Database, Refusal> {
-        let opens = take(&mut file)? == key.passphrase.expose();
-        if take(&mut file)? != key_file(key) || !opens {
-            return Err(Refusal::new(Reason::Authentication, "key"));
-        }
-        let mut database = Database {
-            note: take(&mut file)?.to_vec().into(),
-            entries: Vec::new(),
-        };
-        while !file.is_empty() {
-            let (id, group) = (uuid(take(&mut file)?)?, uuid(take(&mut file)?)?);
-            if ![ROOT, OTHER, BIN].contains(&group) || database.knows(id) {
-                return Err(Refusal::new(Reason::Damaged, "identity"));
-            }
-            let mut entry = Entry {
-                id,
-                group,
-                fields: Vec::new(),
-            };
-            for _ in take(&mut file)? {
-                let name = std::str::from_utf8(take(&mut file)?)
-                    .map_err(|_| Refusal::new(Reason::Damaged, "name"))?;
-                if entry.field(name).is_some() {
-                    return Err(Refusal::new(Reason::Unsupported, "duplicate field"));
-                }
-                let protected = take(&mut file)? == [1];
-                let value = take(&mut file)?.to_vec().into();
-                entry.fields.push(Field::new(name, protected, &value));
-            }
-            database.entries.push(entry);
-        }
-        Ok(database)
-    }
-
-    fn read_only(&self, snapshot: &Database) -> Option<ReadOnly> {
-        let unknown = !snapshot.note.expose().is_empty();
-        unknown.then_some(ReadOnly::UnknownContent)
-    }
-
-    fn read(&self, snapshot: &Database, entry: Uuid, field: &str) -> Result<Secret, Refusal> {
-        let entry = snapshot.entry(entry);
-        let entry = entry.ok_or(Refusal::new(Reason::NotFound, "entry"))?;
-        let field = entry.field(field);
-        let field = field.ok_or(Refusal::new(Reason::NotFound, "field"))?;
-        Ok(copy(&field.value))
-    }
-
-    fn edit(&self, snapshot: &Database, edits: &[Edit], _now: i64) -> Result<Database, Refusal> {
-        if let Some(cause) = self.read_only(snapshot) {
-            return Err(cause.into());
-        }
-        if edits.is_empty() {
-            return Err(Refusal::new(Reason::InvalidEdit, "nothing to change"));
-        }
-        let fields = |entry: &Entry| {
-            let fields = entry.fields.iter();
-            fields
-                .map(|field| Field::new(&field.name, field.protected, &field.value))
-                .collect()
-        };
-        let entries = snapshot.entries.iter().map(|entry| Entry {
-            id: entry.id,
-            group: entry.group,
-            fields: fields(entry),
-        });
-        let mut result = Database {
-            note: Vec::new().into(),
-            entries: entries.collect(),
-        };
-        for edit in edits {
-            match edit {
-                Edit::SetField {
-                    entry,
-                    name,
-                    value,
-                    protected,
-                } => {
-                    let entry = result.entries.iter_mut().find(|known| known.id == *entry);
-                    let entry = entry.ok_or(Refusal::new(Reason::NotFound, "entry"))?;
-                    let new = Field::new(name, *protected, value);
-                    match entry.fields.iter_mut().find(|field| field.name == *name) {
-                        Some(field) => *field = new,
-                        None => entry.fields.push(new),
-                    }
-                }
-                Edit::AddEntry {
-                    entry,
-                    group,
-                    title,
-                    username,
-                    password,
-                    url,
-                    notes,
-                } => {
-                    if ![ROOT, OTHER, BIN].contains(group) {
-                        return Err(Refusal::new(Reason::NotFound, "group"));
-                    }
-                    if result.knows(*entry) {
-                        return Err(Refusal::new(Reason::InvalidEdit, "identity in use"));
-                    }
-                    result.entries.push(Entry {
-                        id: *entry,
-                        group: *group,
-                        fields: vec![
-                            Field::new("Title", false, title),
-                            Field::new("UserName", false, username),
-                            Field::new("Password", true, password),
-                            Field::new("URL", false, url),
-                            Field::new("Notes", false, notes),
-                        ],
-                    });
-                }
-                _ => return Err(Refusal::new(Reason::InvalidEdit, "not in this format")),
-            }
-        }
-        Ok(result)
-    }
-
-    fn encode(&self, snapshot: &Database, key: &Key) -> Result<Vec<u8>, Refusal> {
-        if let Some(cause) = self.read_only(snapshot) {
-            return Err(cause.into());
-        }
-        let mut result = file(key, snapshot)?;
-        if self.forgetful {
-            let mut less = self.open(&result, key)?;
-            less.entries.last_mut().and_then(|last| last.fields.pop());
-            result = file(key, &less)?;
-        }
-        Ok(result)
-    }
-
-    fn check(&self, file: &[u8], key: &Key, expected: &Database) -> Result<(), Refusal> {
-        let found = self.open(file, key)?;
-        if self.compare(expected, &found)?.is_empty() {
-            Ok(())
-        } else {
-            Err(Refusal::new(Reason::Mismatch, "content"))
-        }
-    }
-
-    fn compare(&self, before: &Database, after: &Database) -> Result<Vec<Difference>, Refusal> {
-        let mut found = Vec::new();
-        let mut note = |change, place| found.push(Difference { change, place });
-        if before.note.expose() != after.note.expose() {
-            note(Change::Changed, Place::Database);
-        }
-        for new in &after.entries {
-            if before.entry(new.id).is_none() {
-                note(Change::Added, whole(new.id, None, new.parent()));
-            }
-        }
-        for old in &before.entries {
-            let entry = old.id;
-            let Some(new) = after.entry(entry) else {
-                note(Change::Removed, whole(entry, old.parent(), None));
-                continue;
-            };
-            if old.group != new.group {
-                note(Change::Changed, whole(entry, old.parent(), new.parent()));
-            }
-            for field in &new.fields {
-                if old.field(&field.name).is_none() {
-                    note(Change::Added, value(entry, &field.name));
-                }
-            }
-            for field in &old.fields {
-                let Some(other) = new.field(&field.name) else {
-                    note(Change::Removed, value(entry, &field.name));
-                    continue;
-                };
-                if field.value.expose() != other.value.expose() {
-                    note(Change::Changed, value(entry, &field.name));
-                }
-                if field.protected != other.protected {
-                    note(Change::Changed, protection(entry, &field.name));
-                }
-            }
-            // The order of the fields that both have.
-            let shared = |one: &Entry, two: &Entry| -> Vec<String> {
-                let names = one.fields.iter().map(|field| field.name.clone());
-                names.filter(|name| two.field(name).is_some()).collect()
-            };
-            if shared(old, new) != shared(new, old) {
-                note(Change::Changed, Place::Metadata(entry));
-            }
-        }
-        Ok(found)
-    }
-}
-
-fn whole(entry: Uuid, from: Option<Parent>, to: Option<Parent>) -> Place {
-    Place::Entry { entry, from, to }
-}
-
-fn value(entry: Uuid, name: &str) -> Place {
-    let name = name.into();
-    Place::Field { entry, name }
-}
-
-fn protection(entry: Uuid, name: &str) -> Place {
-    let name = name.into();
-    Place::Protection { entry, name }
-}
-
-fn key(passphrase: &str) -> Key {
-    Key {
-        passphrase: passphrase.to_owned().into(),
-        key_file: Some(MARKER.to_owned().into()),
-    }
-}
-
-/// A file with one entry in a group. Only its password is protected.
-fn within(group: Uuid, key: &Key, note: &str, fields: &[(&str, &str)]) -> Vec<u8> {
-    let field = |(name, value): &(&str, &str)| {
-        Field::new(name, *name == "Password", &(*value).to_owned().into())
-    };
-    let entry = Entry {
-        id: ENTRY,
-        group,
-        fields: fields.iter().map(field).collect(),
-    };
-    let database = Database {
-        note: note.to_owned().into(),
-        entries: vec![entry],
-    };
-    file(key, &database).unwrap()
-}
-
-fn base(key: &Key, note: &str, fields: &[(&str, &str)]) -> Vec<u8> {
-    within(ROOT, key, note, fields)
-}
-
-fn open(file: &[u8], key: &Key) -> Database {
-    Toy::default()
-        .open(file, key)
-        .unwrap_or_else(|e| panic!("{e}"))
-}
-
-fn set(entry: Uuid, value: String) -> Edit {
-    Edit::SetField {
-        entry,
-        name: "Password".into(),
-        value: value.into(),
-        protected: true,
-    }
-}
-
-fn add(entry: Uuid, group: Uuid) -> Edit {
-    let value = |name| format!("{name} {MARKER}").into();
-    Edit::AddEntry {
-        entry,
-        group,
-        title: value("Title"),
-        username: value("UserName"),
-        password: value("Password"),
-        url: value("URL"),
-        notes: value("Notes"),
-    }
-}
 
 /// Compare in both directions. The order of a list means nothing.
 fn assert_differences(before: &Database, after: &Database, expected: &[(Change, Place)]) {
@@ -564,14 +177,17 @@ fn differences_name_places_and_no_values() {
     let read = |note, fields: &[(&str, &str)]| open(&base(&key, note, fields), &key);
     let old = read("", &fields);
     let edited = |edits: &[Edit]| {
-        let result = codec.edit(&old, edits, 0);
+        let result = codec.edit(&old, edits, 1000);
         result.unwrap_or_else(|e| panic!("{e}"))
     };
+    let [history, times] = touched(ENTRY);
     assert_differences(
         &old,
         &edited(&[set(ENTRY, format!("new {MARKER}")), add(NEW, OTHER)]),
         &[
             (Change::Changed, value(ENTRY, "Password")),
+            history.clone(),
+            times.clone(),
             (Change::Added, whole(NEW, None, parent(OTHER))),
         ],
     );
@@ -586,12 +202,17 @@ fn differences_name_places_and_no_values() {
     assert_differences(
         &old,
         &edited(&[open_password(MARKER)]),
-        std::slice::from_ref(&unprotected),
+        &[unprotected.clone(), history.clone(), times.clone()],
     );
     assert_differences(
         &old,
         &edited(&[open_password("x")]),
-        &[unprotected, (Change::Changed, value(ENTRY, "Password"))],
+        &[
+            unprotected,
+            (Change::Changed, value(ENTRY, "Password")),
+            history,
+            times,
+        ],
     );
     // A missing field, and the order of the fields.
     assert_differences(
@@ -614,6 +235,46 @@ fn differences_name_places_and_no_values() {
     assert_differences(&old, &again, &[]);
 }
 
+/// The contract promises this for every change of an existing entry, also
+/// when the value ends as it began.
+#[test]
+fn a_change_keeps_the_former_state_and_sets_the_times() {
+    let (codec, key) = (Toy::default(), key(MARKER));
+    let base = base(&key, "", &[("Title", "demo"), ("Password", "old")]);
+    let edits = [set(ENTRY, "new".into()), set(ENTRY, "old".into())];
+    let prepared = prepare(&codec, &key, &base, &edits, 1000).unwrap_or_else(|e| panic!("{e}"));
+    assert_ne!(prepared.file(), base);
+    let reread = open(prepared.file(), &key);
+    let entry = reread.entry(ENTRY).unwrap();
+    assert_eq!(entry.times, [1000; 2]);
+    let passwords: Vec<_> = entry
+        .history
+        .iter()
+        .chain([&entry.fields])
+        .map(|fields| fields[1].value.expose())
+        .collect();
+    assert_eq!(passwords, [&b"old"[..], b"new", b"old"]);
+    // Both are differences, and the check of the store sees them.
+    let before = open(&base, &key);
+    assert_differences(&before, &reread, &touched(ENTRY));
+    let refusal = codec.check(&base, &key, &reread).unwrap_err();
+    assert_eq!(refusal.reason, Reason::Mismatch);
+}
+
+#[test]
+fn a_malformed_protection_is_damage() {
+    let key = key(MARKER);
+    let good = base(&key, "", &[("Title", "demo")]);
+    // The name, then the sized protection, then the value.
+    let at = good.windows(5).position(|part| part == b"Title").unwrap() + 5;
+    assert_eq!(good[at..at + 2], [1, 0]);
+    for flag in [&[1, 2][..], &[1, 255], &[0], &[2, 0, 0], &[2, 1, 1]] {
+        let file = [&good[..at], flag, &good[at + 2..]].concat();
+        let refusal = Toy::default().open(&file, &key).err().unwrap();
+        assert_eq!(refusal, Refusal::new(Reason::Damaged, "protection"));
+    }
+}
+
 #[test]
 fn a_moved_entry_names_both_groups_and_the_recycle_bin() {
     let key = key(MARKER);
@@ -629,6 +290,13 @@ fn a_moved_entry_names_both_groups_and_the_recycle_bin() {
         let moved = (Change::Changed, whole(ENTRY, from, to));
         let (from, to) = (from.unwrap().group, to.unwrap().group);
         assert_differences(&read(from), &read(to), &[moved]);
+        // What `compare` lists, `check` refuses, in both directions.
+        let file = |group| within(group, &key, "", &fields);
+        for (file, expected) in [(file(from), read(to)), (file(to), read(from))] {
+            let refusal = Toy::default().check(&file, &key, &expected);
+            assert_eq!(refusal.unwrap_err().reason, Reason::Mismatch);
+        }
+        assert_eq!(Toy::default().check(&file(to), &key, &read(to)), Ok(()));
     }
     // Moved here and edited there: the other places are listed next to it.
     let edited = open(&within(BIN, &key, "", &[("Title", "new")]), &key);
