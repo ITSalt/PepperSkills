@@ -229,7 +229,9 @@ with the library. It opens each file that we saved, on each system.
 What KeePassXC read is taken from its XML export, projected by reader.py. The
 export has protected values as plain text and holds no attachment. So a CR in
 a protected value and the attachments of old states are checked in the file
-that KeePassXC saves next, and a live attachment by exporting it.
+that KeePassXC saves next, and a live attachment by exporting it. On Windows
+the program prints the export in text mode, CR LF for every LF. The trial
+undoes that first. It concerns the output of export, not the database.
 
 For M1
 ------

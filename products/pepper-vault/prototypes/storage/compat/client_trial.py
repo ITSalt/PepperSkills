@@ -108,7 +108,11 @@ class Bench:
 
     def seen(self):
         """What KeePassXC itself reads from the file."""
-        return client.exported(self.does("export", "-f", "xml", self.file))
+        xml = self.does("export", "-f", "xml", self.file)
+        if os.name == "nt":
+            # Its standard output is in text mode there: every LF became CR LF.
+            xml = xml.replace(b"\r\n", b"\n")
+        return client.exported(xml)
 
     def chain(self, command, *arguments, password=None, rest=b"", key=True):
         options = ["--key-file", str(self.key)] if self.keyfile and key else []
