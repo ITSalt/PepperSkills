@@ -6,6 +6,7 @@ installs the stand, measures it and removes it again.
 """
 import argparse
 import contextlib
+import faulthandler
 import json
 import os
 from pathlib import Path
@@ -162,6 +163,8 @@ class Program:
         # The program first: it holds the other end that the reader waits for.
         self.process.end()
         self.reader.join(10)
+        if self.reader.is_alive():  # Closing would wait for the other program forever.
+            raise stands.Failure("Another program keeps the output of an ended one open")
         self.process.close()
 
     def __enter__(self):
@@ -651,6 +654,8 @@ def main():
         parser.error("run this as an administrator")
     options.output.mkdir(parents=True)
     hosted, started, host = common.disposable(), time.monotonic(), system.Host()
+    if hosted:  # Nobody watches it. Show where it hangs, the runner is thrown away then.
+        faulthandler.dump_traceback_later(1200, exit=True)
     host.prepare()
     stand = stands.Stand(host)
     measurement, stopped = Measurement(stand, hosted), None
