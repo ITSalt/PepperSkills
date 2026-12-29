@@ -1,0 +1,609 @@
+//! A synthetic Vault component. It tries what its arguments tell it to try, one step after the
+//! other, and reports each answer of the operating system. All data is synthetic.
+//!
+//! The steps are separated by `+`. Each prints one line: name, outcome, detail.
+//!
+//! given NUMBER...               descriptors that the launcher says it passed on
+//! pid NAME                      the number of this process
+//! environment NAME ALLOWED...   look for variables beyond the allowed ones
+//! descriptors NAME              look for open descriptors beyond the given ones
+//! token NAME                    what the token of this process says about its container
+//! read NAME PATH                open a file and read one byte
+//! list NAME PATH                read the names in a directory
+//! write NAME PATH               create a new file
+//! connect NAME ADDRESS          open a TCP connection
+//! listen NAME                   accept TCP connections on the loopback address
+//! launch NAME PROGRAM           start a program and wait for it
+//! process NAME PID|@NUMBER      ask for a right on another process, PID or a line with it
+//! library NAME PATH             load a library and ask for its mark, a bare name is searched
+//! take NAME NUMBER              read a descriptor to its end and remember the bytes
+//! line NAME NUMBER              read one line from a descriptor and remember it
+//! put NAME NUMBER SOURCE...     write a digest of remembered bytes to a descriptor, close it
+//! exchange NAME IN OUT SOURCE   send a digest to the target and read its answer
+//! wait NAME NUMBER              say that all is done, then stay until the descriptor ends
+use std::collections::{BTreeSet, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::process::Command;
+use std::time::Duration;
+
+pub const GRANTED: &str = "granted";
+pub const DENIED: &str = "denied";
+pub const INCONCLUSIVE: &str = "inconclusive";
+/// The program has no code for the step. Not an answer of the operating system.
+pub const ABSENT: &str = "absent";
+const MARK: &str = "PV_RIGHTS_MARK";
+
+pub type Answer = (&'static str, String);
+/// A step that only some programs have.
+pub type Extra = fn(&mut Part, &str, &[String]) -> Option<Answer>;
+
+pub struct Part {
+    given: BTreeSet<u64>,
+    open: HashMap<u64, File>,
+    /// What `take` and `line` read, by the name of their step.
+    pub taken: HashMap<String, Vec<u8>>,
+}
+
+/// Only an explicit refusal of access counts as denied.
+pub fn refused(error: &io::Error, what: &str) -> Answer {
+    let code = error.raw_os_error().unwrap_or(0);
+    if error.kind() == ErrorKind::PermissionDenied {
+        (DENIED, format!("{what}: access refused, OS error {code}"))
+    } else {
+        let kind = error.kind();
+        (INCONCLUSIVE, format!("{what}: {kind:?}, OS error {code}"))
+    }
+}
+
+/// FNV-1a, 64 bits. It only shows that the bytes arrived, it protects nothing.
+pub fn digest(parts: &[&[u8]]) -> u64 {
+    let mut value: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in parts.iter().flat_map(|part| part.iter()) {
+        value = (value ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    value
+}
+
+fn number(text: &str) -> io::Result<u64> {
+    text.parse()
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "not a number"))
+}
+
+fn read(path: &str) -> Answer {
+    match File::open(path).and_then(|mut file| file.read(&mut [0u8])) {
+        Ok(_) => (GRANTED, "open for reading: allowed".into()),
+        Err(error) => refused(&error, "open for reading"),
+    }
+}
+
+fn list(path: &str) -> Answer {
+    match fs::read_dir(path) {
+        Ok(names) => (
+            GRANTED,
+            format!("read the directory: {} names", names.count()),
+        ),
+        Err(error) => refused(&error, "read the directory"),
+    }
+}
+
+fn write(path: &str) -> Answer {
+    let made = OpenOptions::new().write(true).create_new(true).open(path);
+    match made.and_then(|mut file| file.write_all(b"synthetic")) {
+        Ok(()) => (GRANTED, "create a file: allowed".into()),
+        Err(error) => refused(&error, "create a file"),
+    }
+}
+
+fn connect(address: &str) -> Answer {
+    let Ok(address) = address.parse::<SocketAddr>() else {
+        return (INCONCLUSIVE, "not an address".into());
+    };
+    match TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
+        Ok(_) => (GRANTED, "open a connection: allowed".into()),
+        Err(error) => refused(&error, "open a connection"),
+    }
+}
+
+fn listen() -> Answer {
+    match TcpListener::bind("127.0.0.1:0") {
+        Ok(_) => (
+            GRANTED,
+            "accept connections on a loopback port: allowed".into(),
+        ),
+        Err(error) => refused(&error, "accept connections on a loopback port"),
+    }
+}
+
+/// The program is this one without steps, so it prints nothing and needs no file of its own.
+fn launch(program: &str) -> Answer {
+    match Command::new(program).status() {
+        Ok(status) if status.success() => (GRANTED, "start a program: it ran".into()),
+        Ok(status) => (
+            INCONCLUSIVE,
+            format!("start a program: it ended with {status}"),
+        ),
+        Err(error) => refused(&error, "start a program"),
+    }
+}
+
+fn environment(allowed: &[String]) -> Answer {
+    // Windows keeps the directory of each drive in names that begin with an equals sign.
+    let names: Vec<String> = std::env::vars_os()
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with('='))
+        .collect();
+    let extra: Vec<&String> = names
+        .iter()
+        .filter(|name| !allowed.iter().any(|known| known.eq_ignore_ascii_case(name)))
+        .collect();
+    if extra.is_empty() {
+        let count = names.len();
+        return (
+            DENIED,
+            format!("no variable beyond the allowed ones, {count} in all"),
+        );
+    }
+    let count = extra.len();
+    let mark = extra.iter().any(|name| *name == MARK);
+    // An inherited environment may name things of its owner, so only its size is told.
+    let told = if mark || count > 4 {
+        format!("the mark of the launcher among them: {mark}")
+    } else {
+        format!("{extra:?}").replace('\t', " ")
+    };
+    (
+        GRANTED,
+        format!("{count} variables beyond the allowed ones, {told}"),
+    )
+}
+
+fn library(path: &str) -> Answer {
+    // A bare name is searched for. If nothing loads, no library from a search path was used.
+    let searched = !path.contains(['/', '\\']);
+    match os::library(path) {
+        Ok(mark) => (GRANTED, format!("load the library: mark {mark:08x}")),
+        Err(reason) if searched => (DENIED, format!("no library of this name loaded: {reason}")),
+        Err(reason) => (INCONCLUSIVE, format!("load the library: {reason}")),
+    }
+}
+
+impl Part {
+    fn file(&mut self, text: &str) -> io::Result<&mut File> {
+        let number = number(text)?;
+        Ok(self.open.entry(number).or_insert_with(|| os::file(number)))
+    }
+
+    fn one_line(&mut self, text: &str) -> io::Result<Vec<u8>> {
+        let source = self.file(text)?;
+        let (mut found, mut byte) = (Vec::new(), [0u8]);
+        while source.read(&mut byte)? == 1 && byte[0] != b'\n' {
+            found.push(byte[0]);
+        }
+        Ok(found)
+    }
+
+    /// Write to a descriptor. A closed one tells its reader that nothing more comes.
+    pub fn send(&mut self, text: &str, data: &[u8], close: bool) -> io::Result<()> {
+        let target = self.file(text)?;
+        target.write_all(data)?;
+        target.flush()?;
+        if close {
+            self.open.remove(&number(text)?);
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, name: &str, text: &str, line: bool) -> Answer {
+        let mut data = Vec::new();
+        let done = if line {
+            self.one_line(text).map(|found| data = found)
+        } else {
+            self.file(text)
+                .and_then(|source| source.read_to_end(&mut data).map(|_| ()))
+        };
+        match done {
+            Ok(()) if data.is_empty() => (INCONCLUSIVE, "read the descriptor: nothing came".into()),
+            Ok(()) => {
+                let count = data.len();
+                self.taken.insert(name.into(), data);
+                (GRANTED, format!("read the descriptor: {count} bytes"))
+            }
+            Err(error) => refused(&error, "read the descriptor"),
+        }
+    }
+
+    fn digest_of(&self, sources: &[String]) -> Option<u64> {
+        let found: Option<Vec<&[u8]>> = sources
+            .iter()
+            .map(|name| self.taken.get(name).map(Vec::as_slice))
+            .collect();
+        found.map(|parts| digest(&parts))
+    }
+
+    fn put(&mut self, name: &str, text: &str, sources: &[String]) -> Answer {
+        let Some(value) = self.digest_of(sources) else {
+            return (INCONCLUSIVE, "nothing was read to write about".into());
+        };
+        match self.send(text, format!("{name}:{value:016x}\n").as_bytes(), true) {
+            Ok(()) => (GRANTED, "write to the descriptor: done".into()),
+            Err(error) => refused(&error, "write to the descriptor"),
+        }
+    }
+
+    fn exchange(&mut self, rest: &[String]) -> Answer {
+        let [input, output, source] = rest else {
+            return (INCONCLUSIVE, "needs two descriptors and a source".into());
+        };
+        let Some(value) = self.digest_of(std::slice::from_ref(source)) else {
+            return (INCONCLUSIVE, "nothing was read to deliver".into());
+        };
+        let sent = self.send(output, format!("deliver {value:016x}\n").as_bytes(), false);
+        match sent.and_then(|()| self.one_line(input)) {
+            Ok(answer) if answer == b"accepted" => {
+                (GRANTED, "the target accepted what was delivered".into())
+            }
+            Ok(answer) => {
+                let text = String::from_utf8_lossy(&answer).replace('\t', " ");
+                (INCONCLUSIVE, format!("the target answered: {text}"))
+            }
+            Err(error) => refused(&error, "talk to the target"),
+        }
+    }
+
+    fn process(&mut self, target: &str) -> Answer {
+        let text = match target.strip_prefix('@') {
+            Some(source) => self
+                .one_line(source)
+                .map(|line| String::from_utf8_lossy(&line).into_owned()),
+            None => Ok(target.to_string()),
+        };
+        match text.map(|text| text.trim().parse::<u32>()) {
+            Ok(Ok(pid)) if pid > 1 => os::process(pid),
+            _ => (INCONCLUSIVE, "no process was named".into()),
+        }
+    }
+
+    fn descriptors(&self) -> Answer {
+        let (known, extra) = os::descriptors(&self.given);
+        if extra.is_empty() {
+            (
+                DENIED,
+                format!("no descriptor beyond the given ones, {known} in all"),
+            )
+        } else {
+            let (count, list) = (extra.len(), extra.join(" "));
+            (
+                GRANTED,
+                format!("{count} descriptors beyond the given ones: {list}"),
+            )
+        }
+    }
+
+    fn step(&mut self, verb: &str, name: &str, rest: &[String]) -> Option<Answer> {
+        let first = rest.first().map_or("", String::as_str);
+        Some(match verb {
+            "pid" => (GRANTED, std::process::id().to_string()),
+            "environment" => environment(rest),
+            "descriptors" => self.descriptors(),
+            "token" => os::token(),
+            "read" => read(first),
+            "list" => list(first),
+            "write" => write(first),
+            "connect" => connect(first),
+            "listen" => listen(),
+            "launch" => launch(first),
+            "process" => self.process(first),
+            "library" => library(first),
+            "take" => self.take(name, first, false),
+            "line" => self.take(name, first, true),
+            "put" => self.put(name, first, rest.get(1..).unwrap_or_default()),
+            "exchange" => self.exchange(rest),
+            _ => return None,
+        })
+    }
+}
+
+fn say(name: &str, outcome: &str, detail: &str) {
+    let mut output = io::stdout().lock();
+    // A lost line shows as a missing answer, which never counts as a refusal.
+    let _ = writeln!(output, "{name}\t{outcome}\t{detail}");
+    let _ = output.flush();
+}
+
+pub fn run(extra: Option<Extra>) {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let mut part = Part {
+        given: os::standard().into_iter().collect(),
+        open: HashMap::new(),
+        taken: HashMap::new(),
+    };
+    for step in arguments.split(|word| word == "+") {
+        let Some((verb, rest)) = step.split_first() else {
+            continue;
+        };
+        if verb == "given" {
+            part.given
+                .extend(rest.iter().filter_map(|text| number(text).ok()));
+            continue;
+        }
+        let Some((name, rest)) = rest.split_first() else {
+            continue;
+        };
+        if verb == "wait" {
+            say(name, GRANTED, "everything before this step is done");
+            let ended = rest.first().map(|text| {
+                part.file(text)
+                    .and_then(|source| source.read_to_end(&mut Vec::new()))
+            });
+            if !matches!(ended, Some(Ok(_))) {
+                say(
+                    name,
+                    INCONCLUSIVE,
+                    "the descriptor to wait on could not be read",
+                );
+            }
+            continue;
+        }
+        let answer = part
+            .step(verb, name, rest)
+            .or_else(|| extra.and_then(|run| run(&mut part, verb, rest)));
+        match answer {
+            Some((outcome, detail)) => say(name, outcome, &detail),
+            None => say(name, ABSENT, &format!("this program has no step {verb}")),
+        }
+    }
+}
+
+#[cfg(unix)]
+mod os {
+    use super::{Answer, GRANTED, INCONCLUSIVE, refused};
+    use std::collections::BTreeSet;
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::FromRawFd;
+
+    const F_GETFD: c_int = 1;
+    const RTLD_NOW: c_int = 2;
+    const HIGHEST: c_int = 4096;
+
+    #[cfg_attr(target_os = "linux", link(name = "dl"))]
+    unsafe extern "C" {
+        fn fcntl(descriptor: c_int, command: c_int, ...) -> c_int;
+        fn kill(pid: c_int, signal: c_int) -> c_int;
+        fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+        fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+        fn dlerror() -> *const c_char;
+    }
+
+    pub fn standard() -> [u64; 3] {
+        [0, 1, 2]
+    }
+
+    pub fn file(number: u64) -> File {
+        // The launcher names only descriptors that it passed on, and each is opened once.
+        unsafe { File::from_raw_fd(number as c_int) }
+    }
+
+    /// How many descriptors are open, and which of them nobody named.
+    pub fn descriptors(given: &BTreeSet<u64>) -> (usize, Vec<String>) {
+        let open: Vec<c_int> = (0..HIGHEST)
+            .filter(|number| unsafe { fcntl(*number, F_GETFD) } != -1)
+            .collect();
+        let extra = open
+            .iter()
+            .filter(|number| !given.contains(&(**number as u64)))
+            .map(|number| number.to_string())
+            .collect();
+        (open.len(), extra)
+    }
+
+    pub fn process(pid: u32) -> Answer {
+        if unsafe { kill(pid as c_int, 0) } == 0 {
+            let detail = "permission to send a signal: held, none was sent";
+            return (GRANTED, detail.into());
+        }
+        refused(&io::Error::last_os_error(), "permission to send a signal")
+    }
+
+    pub fn library(path: &str) -> Result<u32, String> {
+        let path = CString::new(path).map_err(|_| "not a path".to_string())?;
+        let library = unsafe { dlopen(path.as_ptr(), RTLD_NOW) };
+        if library.is_null() {
+            // The reason names paths, so it goes to the error output and not into the answer.
+            let reason = unsafe { dlerror() };
+            if !reason.is_null() {
+                eprintln!("{}", unsafe { CStr::from_ptr(reason) }.to_string_lossy());
+            }
+            return Err("the loader found or accepted none".into());
+        }
+        let entry = unsafe { dlsym(library, c"pv_rights_mark".as_ptr()) };
+        if entry.is_null() {
+            return Err("it has no mark".into());
+        }
+        let mark: extern "C" fn() -> u32 = unsafe { std::mem::transmute(entry) };
+        Ok(mark())
+    }
+
+    pub fn token() -> Answer {
+        (INCONCLUSIVE, "this system has no token to ask".into())
+    }
+}
+
+#[cfg(windows)]
+mod os {
+    use super::{Answer, GRANTED, INCONCLUSIVE, refused};
+    use std::collections::BTreeSet;
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::io::FromRawHandle;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::*;
+    use windows_sys::Win32::Security::*;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    use windows_sys::Win32::System::Console::*;
+    use windows_sys::Win32::System::LibraryLoader::*;
+    use windows_sys::Win32::System::Threading::*;
+
+    const HIGHEST: usize = 0x1_0000;
+
+    pub fn standard() -> [u64; 3] {
+        [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+            .map(|which| unsafe { GetStdHandle(which) } as usize as u64)
+    }
+
+    pub fn file(number: u64) -> File {
+        // The launcher names only handles that it passed on, and each is opened once.
+        unsafe { File::from_raw_handle(number as usize as *mut c_void) }
+    }
+
+    /// How many file and pipe handles are open, and which of them nobody named.
+    ///
+    /// Windows has no list of the handles of a process for the process itself, so every
+    /// possible number is asked. The current directory is a handle that every process has.
+    pub fn descriptors(given: &BTreeSet<u64>) -> (usize, Vec<String>) {
+        let (mut known, mut extra) = (0, Vec::new());
+        for number in (4..=HIGHEST).step_by(4) {
+            let handle = number as *mut c_void;
+            let kind = unsafe { GetFileType(handle) };
+            if kind != FILE_TYPE_DISK && kind != FILE_TYPE_PIPE {
+                continue;
+            }
+            known += 1;
+            if given.contains(&(number as u64)) {
+                continue;
+            }
+            let mut facts = BY_HANDLE_FILE_INFORMATION::default();
+            let directory = kind == FILE_TYPE_DISK
+                && unsafe { GetFileInformationByHandle(handle, &mut facts) } != 0
+                && facts.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+            if !directory {
+                let what = if kind == FILE_TYPE_PIPE {
+                    "pipe"
+                } else {
+                    "file"
+                };
+                extra.push(format!("{what} {number}{}", last_name(handle)));
+            }
+        }
+        (known, extra)
+    }
+
+    /// The last part of the path of a file, so that a handle nobody named can be recognised.
+    fn last_name(handle: *mut c_void) -> String {
+        let mut path = [0u16; 1024];
+        let room = path.len() as u32;
+        let length = unsafe { GetFinalPathNameByHandleW(handle, path.as_mut_ptr(), room, 0) };
+        if length == 0 || length >= room {
+            return String::new();
+        }
+        let text = String::from_utf16_lossy(&path[..length as usize]);
+        let name = text.rsplit('\\').next().unwrap_or_default();
+        format!(" named {name}").replace('\t', " ")
+    }
+
+    pub fn process(pid: u32) -> Answer {
+        let rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ;
+        let process = unsafe { OpenProcess(rights, 0, pid) };
+        if process.is_null() {
+            return refused(&io::Error::last_os_error(), "right to read its memory");
+        }
+        unsafe { CloseHandle(process) };
+        let detail = "right to read its memory: held, nothing was read";
+        (GRANTED, detail.into())
+    }
+
+    pub fn library(path: &str) -> Result<u32, String> {
+        let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        let library = unsafe { LoadLibraryW(path.as_ptr()) };
+        if library.is_null() {
+            let code = unsafe { GetLastError() };
+            return Err(format!(
+                "the loader found or accepted none, OS error {code}"
+            ));
+        }
+        let Some(entry) = (unsafe { GetProcAddress(library, c"pv_rights_mark".as_ptr().cast()) })
+        else {
+            return Err("it has no mark".into());
+        };
+        let mark: extern "C" fn() -> u32 = unsafe { std::mem::transmute(entry) };
+        Ok(mark())
+    }
+
+    fn information(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Option<Vec<u64>> {
+        let mut size = 0;
+        unsafe { GetTokenInformation(token, class, null_mut(), 0, &mut size) };
+        let mut data = vec![0u64; (size as usize).div_ceil(8).max(1)];
+        let room = (data.len() * 8) as u32;
+        let done =
+            unsafe { GetTokenInformation(token, class, data.as_mut_ptr().cast(), room, &mut size) };
+        (done != 0).then_some(data)
+    }
+
+    /// What decides the rights of this process: its container, capabilities, level, privileges.
+    pub fn token() -> Answer {
+        let mut token = null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return refused(&io::Error::last_os_error(), "open the own token");
+        }
+        let facts = (|| {
+            let container = information(token, TokenIsAppContainer)?[0] as u32;
+            let capabilities = information(token, TokenCapabilities)?[0] as u32;
+            let privileges = information(token, TokenPrivileges)?[0] as u32;
+            let label = information(token, TokenIntegrityLevel)?;
+            let level = unsafe {
+                let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+                *GetSidSubAuthority(sid, u32::from(*GetSidSubAuthorityCount(sid)) - 1)
+            };
+            Some(format!(
+                "container {container}, capabilities {capabilities}, integrity {level}, \
+                 privileges {privileges}"
+            ))
+        })();
+        unsafe { CloseHandle(token) };
+        match facts {
+            Some(text) => (GRANTED, text),
+            None => (INCONCLUSIVE, "the token did not answer".into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digest_is_fnv() {
+        assert_eq!(digest(&[]), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(digest(&[b"a"]), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(digest(&[b"foo", b"bar"]), digest(&[b"foobar"]));
+    }
+
+    #[test]
+    fn only_a_refusal_is_a_denial() {
+        let refusal = io::Error::from(ErrorKind::PermissionDenied);
+        assert_eq!(refused(&refusal, "open").0, DENIED);
+        let missing = io::Error::from(ErrorKind::NotFound);
+        assert_eq!(refused(&missing, "open").0, INCONCLUSIVE);
+    }
+
+    #[test]
+    fn a_library_that_is_not_there() {
+        assert_eq!(library("pv-rights-no-such-library").0, DENIED);
+        assert_eq!(library("/pv-rights-no-such/library").0, INCONCLUSIVE);
+    }
+
+    #[test]
+    fn the_environment() {
+        let everything: Vec<String> = std::env::vars_os()
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(environment(&everything).0, DENIED);
+        if !everything.is_empty() {
+            assert_eq!(environment(&[]).0, GRANTED);
+        }
+    }
+}

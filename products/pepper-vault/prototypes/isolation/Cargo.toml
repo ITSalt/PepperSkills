@@ -1,5 +1,5 @@
 [workspace]
-members = ["windows/native"]
+members = ["rights/native", "windows/native"]
 resolver = "3"
 
 [package]

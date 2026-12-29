@@ -7,6 +7,13 @@ name = "pepper-vault-isolation"
 version = "0.0.0"
 
 [[package]]
+name = "pv-rights"
+version = "0.0.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
 name = "pvb-windows"
 version = "0.0.0"
 dependencies = [

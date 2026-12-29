@@ -11,6 +11,8 @@ if [[ $(rustc +stable --version 2>/dev/null || true) == "rustc $version "* ]]; t
     export RUSTUP_TOOLCHAIN=stable  # As in check.sh.
 fi
 cargo clippy --locked -p pvb-windows --all-targets --features robot -- -D warnings
+# The rights of the components. It needs no administrator and installs nothing.
+bash ci/rights
 # The measurement uses the window that decides by itself. The normal one must build as well and
 # must not contain the action. The same search has to find it in the test window.
 builds=$(mktemp -d)
