@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Run every target with fixed seeds. Usage: run.sh BINARIES SEEDS OUTPUT SECONDS
+# Run targets with fixed seeds. Usage:
+#   run.sh BINARIES SEEDS OUTPUT SECONDS TARGET:SEED...
 # Each process has its own corpus and starts only from the repository seeds, so
 # process N of a target repeats the same input sequence. After a crash it goes
 # on with the next seed until its time is used up. Exit code 1 reports crashes.
@@ -21,11 +22,9 @@ campaign() {
 }
 
 pids=()
-for target in outer inner xml; do
-    for seed in 801 802 803; do
-        campaign "$target" "$seed" &
-        pids+=($!)
-    done
+for run in "${@:5}"; do
+    campaign "${run%:*}" "${run#*:}" &
+    pids+=($!)
 done
 status=0
 for pid in "${pids[@]}"; do wait "$pid" || status=1; done

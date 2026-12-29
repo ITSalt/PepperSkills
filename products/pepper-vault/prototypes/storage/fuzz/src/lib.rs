@@ -1,9 +1,11 @@
 //! Shared harness. Each target repairs authentication, so
 //! mutated input reaches the parser behind it, then calls only the public API
 //! that the codec probe uses. Synthetic data only.
+mod mutate;
+
 use aes::cipher::{BlockEncryptMut, KeyIvInit, StreamCipher};
 use hmac::{Hmac, Mac};
-use ov_kdbx::model::{Argon2Type, Cipher, Database, Header, Kdf};
+use ov_kdbx::model::{Argon2Type, Cipher, Database, Entry, Group, Header, Kdf, XmlElement};
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -102,6 +104,31 @@ fn known_controls(db: &Database) -> bool {
                 let code = rest.split('}').next().unwrap_or_default();
                 u32::from_str_radix(code, 16).is_ok_and(|c| c < 0x20 || c == 0xfffe || c == 0xffff)
             }))
+}
+
+/// Names are read without the first prefix and written back as they are, so one
+/// with a second colon changes on every save or stops being readable.
+fn known_names(db: &Database) -> bool {
+    fn odd(list: &[XmlElement]) -> bool {
+        list.iter().any(|e| {
+            e.name.contains(':')
+                || e.attributes.iter().any(|(k, _)| k.contains(':'))
+                || odd(&e.children)
+        })
+    }
+    fn entry(e: &Entry) -> bool {
+        odd(&e.unknown)
+            || e.auto_type.as_ref().is_some_and(|a| odd(&a.unknown))
+            || e.history.iter().any(entry)
+    }
+    fn group(g: &Group) -> bool {
+        odd(&g.unknown) || g.entries.iter().any(entry) || g.groups.iter().any(group)
+    }
+    *SKIP
+        && (odd(&db.unknown_file)
+            || odd(&db.unknown_root)
+            || odd(&db.meta.unknown)
+            || group(&db.root))
 }
 
 // ---- Container: the same construction as compat/container.py.
@@ -444,6 +471,9 @@ fn check(file: &[u8]) {
         Err(e) => return count("rejected", &e.message),
     };
     count("accepted", "");
+    if known_names(&db) {
+        return count("known", "names");
+    }
     // After a known loss, hold the next generation to the full requirement.
     for generation in 0..2 {
         let saved = match ov_kdbx::write(&db, &key) {
@@ -525,6 +555,63 @@ pub fn xml(data: &[u8]) {
         check(&seal(&body, false));
     }
     finish_run();
+}
+
+type Fallback = fn(&mut [u8], usize, usize) -> usize;
+
+/// Applies structural edits to three inputs in four, bytes to the others.
+fn mutate(
+    data: &mut [u8],
+    size: usize,
+    limit: usize,
+    seed: u32,
+    fallback: Fallback,
+    edit: impl Fn(&[u8], &mut mutate::Random) -> Option<Vec<u8>>,
+) -> usize {
+    let mut random = mutate::Random(seed.into());
+    if random.below(4) > 0 {
+        let mut current = data[..size].to_vec();
+        for _ in 0..1 + random.below(3) {
+            match edit(&current, &mut random) {
+                Some(next) if next.len() <= limit => current = next,
+                _ => break,
+            }
+        }
+        if current != data[..size] {
+            data[..current.len()].copy_from_slice(&current);
+            return current.len();
+        }
+    }
+    fallback(data, size, limit)
+}
+
+pub fn mutate_xml(
+    data: &mut [u8],
+    size: usize,
+    limit: usize,
+    seed: u32,
+    fallback: Fallback,
+) -> usize {
+    mutate(data, size, limit, seed, fallback, mutate::document)
+}
+
+pub fn mutate_inner(
+    data: &mut [u8],
+    size: usize,
+    limit: usize,
+    seed: u32,
+    fallback: Fallback,
+) -> usize {
+    mutate(data, size, limit, seed, fallback, |data, random| {
+        let (mode, plain) = data.split_first()?;
+        let edited = if random.below(2) == 0 {
+            mutate::records(plain, random)?
+        } else {
+            let (head, xml) = plain.split_at(mutate::xml_start(plain)?);
+            [head, &mutate::document(xml, random)?].concat()
+        };
+        Some([&[*mode], &edited[..]].concat())
+    })
 }
 
 fn protect(xml: &[u8], stream_key: &[u8]) -> Vec<u8> {
