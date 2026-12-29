@@ -132,6 +132,16 @@ Remaining risk from S3:
 - After a conflict in the window our version is live. The other version is in
   the private directory, and the owner has to merge.
 
+## What the tests see of the flushes
+
+A flush cannot be observed from a test without cutting the power. So the test
+build records every flush request together with the steps of a save. One test
+compares the whole sequence with the expected one: the content of each new
+file before its rename, the directory entry after each rename, the file after
+the exchange and both directories after the cleanup. With any one of the
+seven requests removed from the store, that test fails. It does not show that
+the system honours a request.
+
 ## Space, rights and access
 
 - **No space.** Tested with a real volume of 32 to 48 MiB per system, once with

@@ -17,6 +17,22 @@ pub struct State {
 
 pub use system::*;
 
+/// Flush the content of a file that is still open.
+pub fn sync_file(file: &File, path: &Path) -> io::Result<()> {
+    note("file", path);
+    file.sync_all()
+}
+
+/// The test build records every flush request, so that a test fails when one
+/// is dropped. It cannot see whether the system honours the request.
+#[cfg(test)]
+fn note(kind: &'static str, path: &Path) {
+    crate::tests::flush_requested(kind, path);
+}
+
+#[cfg(not(test))]
+fn note(_: &'static str, _: &Path) {}
+
 #[cfg(unix)]
 mod system {
     use super::*;
@@ -66,10 +82,12 @@ mod system {
 
     /// Flush a new directory entry. On macOS std uses F_FULLFSYNC here.
     pub fn sync_entry(path: &Path) -> io::Result<()> {
-        sync_removal(path.parent().unwrap_or(path))
+        note("entry", path);
+        File::open(path.parent().unwrap_or(path))?.sync_all()
     }
 
     pub fn sync_removal(directory: &Path) -> io::Result<()> {
+        note("removal", directory);
         File::open(directory)?.sync_all()
     }
 
@@ -342,11 +360,13 @@ mod system {
 
     /// Windows documents no flush for a directory. Flush the renamed file.
     pub fn sync_entry(path: &Path) -> io::Result<()> {
+        note("entry", path);
         File::options().write(true).open(path)?.sync_all()
     }
 
     /// A removal that reappears after a crash only repeats the cleanup.
-    pub fn sync_removal(_: &Path) -> io::Result<()> {
+    pub fn sync_removal(directory: &Path) -> io::Result<()> {
+        note("removal", directory);
         Ok(())
     }
 

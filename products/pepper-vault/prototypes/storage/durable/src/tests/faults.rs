@@ -110,6 +110,62 @@ fn deny(directory: &Path, denied: bool) {
     assert!(output.status.success(), "{output:?}");
 }
 
+/// The flushes cannot be observed from outside, only requested. This fails
+/// when a request is dropped or moves behind the step that relies on it.
+#[test]
+fn every_flush_is_requested_in_its_place() {
+    let published = |label: &str, draft: &str, name: &str| {
+        [
+            format!("{label}-created"),
+            format!("{label}-partial"),
+            format!("{label}-written"),
+            format!("flush file {draft}"),
+            format!("{label}-synced"),
+            format!("{label}-renamed"),
+            format!("flush entry {name}"),
+            format!("{label}-durable"),
+        ]
+    };
+    let rest: Vec<String> = [
+        &published("marker", "save-*.tmp", "save-*")[..],
+        &published("stage", ".pv-*.tmp", ".pv-*.new")[..],
+        &[
+            "compared",
+            "exchanged",
+            "flush entry vault.kdbx",
+            "exchange-synced",
+            "confirmed",
+            "settle-draft-removed",
+            "settle-kept",
+            "settle-slots-removed",
+            "flush removal shared",
+            "settle-finished",
+            "flush removal private",
+        ]
+        .map(String::from)[..],
+    ]
+    .concat();
+    let scratch = Scratch::with_old();
+    let store = scratch.open();
+    let base = store.read().unwrap();
+    let first = traced(|| drop(store.save(&base, &new(), &whole).unwrap()));
+    assert_eq!(
+        first,
+        [&published("copy", "*.kdbx.tmp", "*.kdbx")[..], &rest[..]].concat()
+    );
+    // A copy that exists already is flushed again: an interrupted attempt
+    // may have left it unflushed.
+    fs::write(scratch.target(), old()).unwrap();
+    let again = traced(|| drop(store.save(&base, &new(), &whole).unwrap()));
+    let copy = ["flush file *.kdbx", "flush entry *.kdbx"].map(String::from);
+    assert_eq!(again, [&copy[..], &rest[..]].concat());
+    // The requests reach the file system: a missing name is an error.
+    let missing = scratch.shared().join("absent").join("file");
+    assert!(os::sync_entry(&missing).is_err());
+    #[cfg(unix)]
+    assert!(os::sync_removal(missing.parent().unwrap()).is_err());
+}
+
 #[test]
 fn a_refused_directory_leaves_the_original() {
     let scratch = Scratch::with_old();

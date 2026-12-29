@@ -1,7 +1,7 @@
 //! Interruptions kill a child process at a chosen step. Nothing here tests a
 //! power loss: the system survives and keeps its cached writes.
 use crate::{Digest, Error, Store, digest, os};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -19,6 +19,41 @@ type Hook = Box<dyn FnMut(&str)>;
 
 thread_local! {
     pub static HOOK: Cell<Option<Hook>> = const { Cell::new(None) };
+    /// Steps and flush requests in order, while a test records them.
+    static TRACE: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+/// Called by every flush in `os`. Kept apart from the hook, so that the step
+/// numbers of the interruption tests do not depend on it.
+pub fn flush_requested(kind: &str, path: &Path) {
+    TRACE.with_borrow_mut(|trace| {
+        if let Some(trace) = trace {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            trace.push(format!("flush {kind} {}", masked(&name)));
+        }
+    });
+}
+
+/// Replace fingerprints and random numbers in a file name.
+fn masked(name: &str) -> String {
+    let mut result = String::new();
+    for part in name.split_inclusive(|c: char| !c.is_ascii_hexdigit()) {
+        let digits = part.trim_end_matches(|c: char| !c.is_ascii_hexdigit());
+        match digits.len() {
+            16.. => result += &part.replace(digits, "*"),
+            _ => result += part,
+        }
+    }
+    result
+}
+
+/// Run `action` and return its steps and flush requests in order.
+fn traced(action: impl FnOnce()) -> Vec<String> {
+    TRACE.set(Some(Vec::new()));
+    hook(|step| TRACE.with_borrow_mut(|trace| trace.as_mut().unwrap().push(step.to_owned())));
+    action();
+    HOOK.take();
+    TRACE.take().unwrap()
 }
 
 fn hook(action: impl FnMut(&str) + 'static) {

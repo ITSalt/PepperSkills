@@ -172,7 +172,7 @@ fn publish(draft: &Path, path: &Path, bytes: &[u8], label: &str) -> io::Result<(
         at("partial");
         file.write_all(second)?;
         at("written");
-        file.sync_all()?;
+        os::sync_file(&file, draft)?;
         at("synced");
         drop(file);
         if fs::read(draft)? != bytes {
@@ -465,7 +465,7 @@ impl Store {
             .is_ok_and(|copy| copy == *snapshot)
         {
             // An interrupted earlier attempt may not have flushed it.
-            File::options().write(true).open(&path)?.sync_all()?;
+            os::sync_file(&File::options().write(true).open(&path)?, &path)?;
             return Ok(os::sync_entry(&path)?);
         }
         let name = hex(&snapshot.digest) + ".kdbx";
