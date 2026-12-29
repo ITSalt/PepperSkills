@@ -91,6 +91,12 @@ mod system {
         File::open(directory)?.sync_all()
     }
 
+    /// Nothing holds files for a moment here, so there is nothing to wait
+    /// for. See the Windows variant.
+    pub fn patient<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        action()
+    }
+
     #[cfg(not(target_os = "macos"))]
     pub fn inspect(path: &Path) -> io::Result<State> {
         let meta = fs::symlink_metadata(path)?;
@@ -368,6 +374,26 @@ mod system {
     pub fn sync_removal(directory: &Path) -> io::Result<()> {
         note("removal", directory);
         Ok(())
+    }
+
+    /// Scanners and synchronization clients hold new files for a moment
+    /// without sharing them. Repeat an action that they refuse for half a
+    /// second. Use it only where a repetition cannot change another name.
+    pub fn patient<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        for _ in 0..20 {
+            match action() {
+                Err(error)
+                    if matches!(
+                        error.raw_os_error().map(|code| code as u32),
+                        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                    ) =>
+                {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                result => return result,
+            }
+        }
+        action()
     }
 
     pub fn evicted_or(error: io::Error) -> Error {

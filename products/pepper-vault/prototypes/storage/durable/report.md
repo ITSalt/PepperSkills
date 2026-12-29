@@ -43,6 +43,33 @@ touches only names with the recorded number. A conflict record blocks saving
 until the caller acknowledges it, also after a restart. Copies are never
 deleted; retention is a task for M1.
 
+## Outcome of a save
+
+The exchange in step 6 is the point of no return, so the result says on which
+side of it a failure happened.
+
+| Result | File | What is left to do |
+|---|---|---|
+| success | new, confirmed by rereading | nothing |
+| `Unfinished`, with the fingerprint and the reason | new, confirmed by rereading | a flush or the removal of temporary files. The next save or opening repeats it. Do not write again |
+| `Unconfirmed`, with the reason | replaced, but it could not be reread, or it changed again | reopen and read |
+| `Conflict` | see the table of the window below | acknowledge after the owner has decided |
+| `Rejected`, `Evicted`, `TooLarge`, `Io` with the reason and others | unchanged | temporary files may remain until the next save or opening |
+
+A failure after the exchange used to be reported like one before it, without
+its reason, and every later save was refused until the store was opened again.
+Now the next save first finishes what the last one left. If that fails again,
+it returns the reason and writes nothing. A second save at the same time in
+the same process gets `Busy`.
+
+On Windows the save waits up to half a second where another program holds a
+file for a moment without sharing it: for the flush after the exchange, for
+the removal of the temporary files and for the restore of the name after
+error 1177. Scanners and synchronization clients do this with new files. If
+the holder stays longer, the result is `Unfinished` after the exchange and an
+unchanged file before it. The wait was tested with a file held by the test
+itself, not with a real scanner.
+
 ## Interruption at each step
 
 A child process stops at a step, and the parent kills it with SIGKILL or
@@ -102,7 +129,9 @@ repaired, and a missing name can. It is **not atomic**. The states are:
   deletion to other devices.
 - **Error 1177** leaves the same state without a crash. It appeared 2 times in
   103 calls while another program kept creating the file. The save restores
-  the name at once, or reports a conflict if somebody has taken it.
+  the name at once, or reports a conflict if somebody has taken it. If another
+  program holds the old file at that moment, the restore is repeated for half
+  a second. After that the name stays absent until the next save or opening.
 - **Error 1176** appeared 25 times in the same test. The new file kept its
   name and no backup existed, as documented for calls with a backup name.
 - **Errors 32, 5 and 1175** changed no name. The save repeats the call for half

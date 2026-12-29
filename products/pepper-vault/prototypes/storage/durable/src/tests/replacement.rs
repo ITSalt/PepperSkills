@@ -108,6 +108,24 @@ fn a_late_write_through_an_old_handle_is_lost() {
     report("write through an old handle after the check: lost, not detected");
 }
 
+/// A second save in the same process would take the temporary files of the
+/// first one for leftovers.
+#[test]
+fn one_save_at_a_time() {
+    let scratch = Scratch::with_old();
+    let store = std::sync::Arc::new(scratch.open());
+    let base = store.read().unwrap();
+    let (second, snapshot) = (store.clone(), base.clone());
+    hook_once("compared", move || {
+        let result = second.save(&snapshot, &foreign(), &whole);
+        assert!(matches!(result, Err(Error::Busy)));
+    });
+    store.save(&base, &new(), &whole).unwrap();
+    HOOK.take();
+    assert_eq!(scratch.live(), "new");
+    scratch.assert_clean();
+}
+
 #[test]
 fn a_refused_check_changes_nothing() {
     let scratch = Scratch::with_old();
