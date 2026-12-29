@@ -50,6 +50,7 @@ and the window under the account of the owner and without caller checks.
 | `peer-forged-client` | Agent account, other code with the identifier of the client | granted | denied | held |
 | `peer-client-as-owner`, `peer-client-as-stranger` | Genuine client, wrong account | granted | denied | held |
 | `peer-forged-service` | The window meets a service with other code | granted | denied | held |
+| `approval-refusal-repeated` | 100 requests to decide, 25 at once, each on its own connection | granted | denied | held |
 
 - **Command lines.** macOS shows them to every account. Vault must never put a secret, a file
   name or a request into arguments. The environment is withheld.

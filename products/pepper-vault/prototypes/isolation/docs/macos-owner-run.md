@@ -100,7 +100,7 @@ yours. Read them before you share them. The output in Terminal can contain paths
 ### How it ends
 
 A personal Mac leaves out the six App Sandbox records, because macOS would not let every program
-remove their container again. The other 48 have to be complete.
+remove their container again. The other 50 have to be complete.
 
 | Record `removal` | Exit code | Meaning |
 | --- | --- | --- |

@@ -1189,7 +1189,8 @@ class MacCase(StandCase):
                                  if item["test"] != "isolation/removal"]
         text, error = io.StringIO(), None
         with contextlib.ExitStack() as patches:
-            for name in ("probe_peers", "probe_forged_service", "flows", "search"):
+            for name in ("probe_refusals", "probe_peers", "probe_forged_service", "flows",
+                         "search"):
                 patches.enter_context(
                     patch.object(boundary.Measurement, name, lambda *_: None))
             for patched in (
@@ -1247,7 +1248,7 @@ class ProcedureTests(MacCase):
         self.assert_clean()
 
     def test_a_clean_run_succeeds(self):
-        """All 48 records of a personal Mac, and nothing left."""
+        """All 50 records of a personal Mac, and nothing left."""
         error, text, records = self.owner_run()
         self.assertIsNone(error, text)
         self.assertEqual(records["isolation/removal"]["decision"], "PASS")
@@ -1629,7 +1630,7 @@ class ResultTests(unittest.TestCase):
                 boundary.parse_probe(text)
 
     def test_the_result_list_is_complete_and_exact(self):
-        for hosted, sandbox, count in ((True, True, 54), (True, False, 48), (False, False, 48)):
+        for hosted, sandbox, count in ((True, True, 56), (True, False, 50), (False, False, 50)):
             records = complete(hosted, sandbox)
             with self.subTest(hosted=hosted, sandbox=sandbox):
                 self.assertEqual(len(records), count)
@@ -1642,6 +1643,37 @@ class ResultTests(unittest.TestCase):
                         boundary.check(before + after, hosted, sandbox)
                     other = {**item, "decision": "FAIL" if item["decision"] != "FAIL" else "PASS"}
                     self.assertTrue(boundary.check([*before, other, *after], hosted, sandbox))
+
+    def test_every_one_of_many_refusals_has_to_arrive(self):
+        """The cause of a result that was BLOCKED once in many runs: an answer that got lost."""
+        total = boundary.ROUNDS * boundary.AT_ONCE
+        lost = [boundary.USER] * (total - 1) + ["closed"]
+        for scene, answers, outcome, decision in (
+                ("closed", [boundary.USER] * total, DENIED, "PASS"),
+                ("closed", lost, INCONCLUSIVE, "BLOCKED"),
+                ("closed", [boundary.USER] * (total - 1), INCONCLUSIVE, "BLOCKED"),
+                ("closed", ["not pending"] * total, GRANTED, "FAIL"),
+                ("closed", [], INCONCLUSIVE, "BLOCKED"),
+                ("open", ["not pending"] * total, GRANTED, "PASS"),
+                ("open", [boundary.USER] * total, DENIED, "FAIL"),
+                ("open", ["succeeded"] * total, INCONCLUSIVE, "BLOCKED")):
+            measurement = boundary.Measurement.__new__(boundary.Measurement)
+            measurement.records, measurement.results = [], {"open": {}, "closed": {}}
+            rounds = iter(range(boundary.ROUNDS))
+
+            def as_agent(used, *command):
+                self.assertEqual(command[-1], boundary.BIN / "probe")
+                at = next(rounds) * boundary.AT_ONCE
+                return "".join(line + "\n" for line in answers[at:at + boundary.AT_ONCE])
+            with self.subTest(scene=scene, answers=answers[-1:]), \
+                    patch.object(measurement, "as_agent", as_agent), \
+                    patch.object(boundary.common, "runner", return_value=None), \
+                    patch.object(boundary.common, "elevated", return_value=False):
+                measurement.probe_refusals(scene)
+                item, = measurement.records
+                self.assertEqual((item["observed"], item["decision"]), (outcome, decision))
+                self.assertEqual(item["test"], "isolation/approval-refusal-repeated")
+                self.assertIn(f"{total} requests to decide", item["notes"])
 
     def test_the_lists_differ_by_the_sandbox_only(self):
         hosted, owner = (boundary.probes.REQUIRED[name]
