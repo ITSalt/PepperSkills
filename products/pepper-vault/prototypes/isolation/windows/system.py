@@ -16,7 +16,7 @@ import threading
 import time
 import winreg
 
-from windows.stand import PROBE, Info, Seen
+from windows.stand import PROBE, Info, Seen, registered
 
 P, D, B, S = ctypes.c_void_p, w.DWORD, w.BOOL, w.LPCWSTR
 INVALID = P(-1).value
@@ -760,12 +760,12 @@ class Host:
     PROFILES = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"
 
     def profile(self, sid):
-        """The directory that Windows has registered for this account, or None."""
-        try:
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, f"{self.PROFILES}\\{sid}") as key:
-                return os.path.expandvars(winreg.QueryValueEx(key, "ProfileImagePath")[0])
-        except FileNotFoundError:
-            return None
+        """The directory that Windows has registered for this account.
+
+        None without an entry. An entry without a path is no missing entry: the empty text.
+        """
+        path = registered(winreg, winreg.HKEY_LOCAL_MACHINE, f"{self.PROFILES}\\{sid}")
+        return os.path.expandvars(path) if path else path
 
     @staticmethod
     def registry_file(name):

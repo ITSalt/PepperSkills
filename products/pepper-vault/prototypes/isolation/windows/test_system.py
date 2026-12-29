@@ -271,6 +271,39 @@ class RealFiles(unittest.TestCase):
         self.assertLessEqual({name.casefold() for name in names},
                              {name.casefold() for name in os.listdir(place)})
 
+    def test_a_changed_head_names_no_log(self):
+        """RB-77, on a head that Windows wrote: the checksum covers the number of the logs."""
+        with self.host.take(os.path.join(self.host.default_profile, "NTUSER.DAT")) as file:
+            data = bytearray(file.read())
+        self.assertTrue(stand.sound_head(bytes(data)))
+        self.assertIsNone(stand.log_names("NTUSER.DAT", bytes(data[:stand.HEAD - 1])))
+        data[148:164] = bytes(16)
+        self.assertIsNone(stand.log_names("NTUSER.DAT", bytes(data)))
+
+    def test_an_entry_in_the_list_of_profiles(self):
+        """RB-78, on the registry of Windows: no key, a key without a path, a key with one."""
+        import winreg
+        name = f"Software\\{stand.PROBE}test-{os.getpid()}"
+        hive = winreg.HKEY_CURRENT_USER
+        self.assertIsNone(stand.registered(winreg, hive, name))
+        winreg.CreateKey(hive, name).Close()
+        self.addCleanup(winreg.DeleteKey, hive, name)
+        self.assertEqual(stand.registered(winreg, hive, name), "")
+        with winreg.OpenKey(hive, name, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, "ProfileImagePath", 0, winreg.REG_DWORD, 7)
+            self.assertEqual(stand.registered(winreg, hive, name), "")
+            winreg.SetValueEx(key, "ProfileImagePath", 0, winreg.REG_EXPAND_SZ, r"%TEMP%\x")
+        self.assertEqual(stand.registered(winreg, hive, name), r"%TEMP%\x")
+        self.assertIsNone(self.host.profile("S-1-5-21-1-2-3-4321"))
+        self.assertTrue(self.host.profile(self.system.token_user(self.own_token())))
+
+    def own_token(self):
+        raw = self.system.P()
+        self.system.advapi32.OpenProcessToken(self.system.kernel32.GetCurrentProcess(), 0x8,
+                                              self.system.ctypes.byref(raw))
+        self.addCleanup(self.system.kernel32.CloseHandle, raw)
+        return raw
+
     def test_a_directory_that_cannot_be_read_does_not_stay_open(self):
         place = self.base / "place"
         place.mkdir()

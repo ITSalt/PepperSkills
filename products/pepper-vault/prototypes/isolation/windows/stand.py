@@ -37,12 +37,13 @@ from pathlib import Path
 import re
 import secrets
 import signal
+import struct
 import sys
 import time
 from typing import NamedTuple
 import uuid
 
-JOURNAL = 4  # The format. Another number for every change, removal must never guess a key.
+JOURNAL = 5  # The format. Another number for every change, removal must never guess a key.
 NAME = "journal.txt"
 PROGRAMS = ("service", "raise", "window", "client", "probe", "search")
 ADMINISTRATORS = "S-1-5-32-544"
@@ -61,6 +62,9 @@ PROBE = "PepperVaultStand-"  # How the access probe names what it puts outside i
 # registry: an empty directory, and a file that always has this content.
 LOW, INI = r"appdata\locallow", "ntuser.ini"
 INI_CONTENT = b"\xff\xfe" + "\r\n     \r\n".encode("utf-16-le")
+HEAD = 4096  # The first block of a registry file.
+NO_PATH = ("has no path any more, so nothing shows where its profile is. Somebody changed it. It "
+           "stays")
 UNCONFIRMED = ("The journal announced it, but does not show that the stand made it. It may be from "
                "somebody else, so it stays")
 
@@ -122,12 +126,56 @@ def service_sid(name):
                                   for index in range(0, 20, 4))
 
 
+def sound_head(data):
+    """Whether these bytes start with the complete and unchanged head of a primary registry file.
+
+    The head is one block of 4096 bytes. Its first 508 bytes carry a checksum, which covers the
+    number that names the logs. Half a head, or one that was changed, names nothing.
+    """
+    if len(data) < HEAD or data[:4] != b"regf" or data[164:168] != b"rmtm":
+        return False
+    major, _, kind, form = struct.unpack_from("<4I", data, 20)
+    if (major, kind, form) != (1, 0, 1):
+        return False
+    found = 0
+    for (word,) in struct.iter_unpack("<I", data[:508]):
+        found ^= word
+    found = {0xFFFFFFFF: 0xFFFFFFFE, 0: 1}.get(found, found)
+    return found == struct.unpack_from("<I", data, 508)[0]
+
+
 def log_names(hive, data):
-    """The transaction logs that belong to this registry file, by the number in its head."""
-    if data[:4] != b"regf" or data[164:168] != b"rmtm" or not any(data[112:128]):
+    """The transaction logs that belong to this registry file, by the number in its head.
+
+    None if the head is not sound: then nothing shows which logs are its own. A sound head
+    without such a number has no logs.
+    """
+    if not sound_head(data):
+        return None
+    number = data[148:164]  # Of the transaction manager. The names have this one.
+    if not any(number):
         return []
-    start = f"{hive}{{{uuid.UUID(bytes_le=data[148:164])}}}.TM"
+    start = f"{hive}{{{uuid.UUID(bytes_le=number)}}}.TM"
     return [f"{start}.blf", *(f"{start}Container{part:020}.regtrans-ms" for part in (1, 2))]
+
+
+def registered(registry, hive, key):
+    """The path in this entry of the list of profiles. `registry` is the module `winreg`.
+
+    None if there is no such entry. An entry without a path is still an entry, and it stays in
+    the registry when nobody removes it: the empty text.
+    """
+    try:
+        found = registry.OpenKey(hive, key)
+    except FileNotFoundError:
+        return None
+    with found as key:
+        try:
+            value, kind = registry.QueryValueEx(key, "ProfileImagePath")
+        except FileNotFoundError:
+            return ""
+    usable = isinstance(value, str) and kind in (registry.REG_SZ, registry.REG_EXPAND_SZ)
+    return value if usable else ""
 
 
 class Journal:
@@ -465,6 +513,8 @@ class Stand:
         if registered is None:
             self.note("profiles", sid, objects={})
             return
+        if not registered:
+            raise Failure(f"The entry {sid} in the list of profiles has no path")
         if registered.casefold() != path.casefold():
             raise Failure(f"The profile is at {registered}, not at {path}")
         objects, waiting = {}, [""]
@@ -533,7 +583,7 @@ class Stand:
         The head of its file has the number that is part of these names. It can only be read once
         Windows has closed it. The journal keeps the names, because that file may go first.
         """
-        known, names = self.part("profiles")[sid], []
+        known, names, unsound = self.part("profiles")[sid], [], []
         if known.get("logs") is not None:
             return
         for hive in HIVES:
@@ -543,8 +593,11 @@ class Stand:
             with contextlib.suppress(FileNotFoundError), self.host.take(
                     ntpath.join(known["path"], hive)) as file:
                 if file.info.number == number:
-                    names += log_names(hive, file.read())
-        self.note("profiles", sid, logs=[name.casefold() for name in names])
+                    found = log_names(hive, file.read())
+                    if found is None:
+                        unsound.append(hive)
+                    names += found or []
+        self.note("profiles", sid, logs=[name.casefold() for name in names], unsound=unsound)
 
     def from_windows(self, sid, path, file):
         """Whether this open object of a profile is one that Windows made, and still the same."""
@@ -704,7 +757,8 @@ class Stand:
         for sid, known in self.part("profiles").items():
             look(known["path"], lambda: self.host.look(known["path"]))
             look(known["picture"], lambda: self.host.look(known["picture"]))
-            look(f"entry {sid} in the list of profiles", lambda: self.host.profile(sid))
+            look(f"entry {sid} in the list of profiles",
+                 lambda: self.host.profile(sid) is not None)
         for part in ("directories", "files"):
             for name in self.part(part):
                 if "/" not in name or name == f"bin/{SEARCH}":
@@ -897,6 +951,8 @@ class Stand:
         problems = self.unconfirmed_profile(sid)
         if problems:
             return problems
+        if registered == "":
+            return [f"The entry {sid} in the list of profiles {NO_PATH}, and so does {path}"]
         if registered is not None and registered.casefold() != path.casefold():
             return [f"it is registered at {registered}, not at {path}, both stay"]
         if self.host.hive(sid):
@@ -905,9 +961,16 @@ class Stand:
             self.registry_logs(sid)
         problems = self.clear(path, {sid} & set(self.accounts()),
                               lambda place, file: self.from_windows(sid, place, file))
+        if problems and known.get("unsound"):
+            problems.append(
+                f"The head of {' and '.join(known['unsound'])} in {path} is incomplete or was "
+                "changed, so nothing shows which transaction logs are its own. Files with such "
+                "names stay")
         problems += self.remove_picture(known)
         if not problems and registered is not None:
             self.host.forget_profile(sid)
+            if self.host.profile(sid) is not None:  # Only a look shows that it is gone.
+                problems.append(f"The entry {sid} in the list of profiles is still there")
         return problems
 
     def remove_picture(self, known):
