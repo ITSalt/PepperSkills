@@ -502,8 +502,10 @@ impl Store {
         self.private.join(hex(id) + ".kdbx")
     }
 
-    /// Store a verified copy named after its fingerprint.
-    fn keep(&self, snapshot: &Snapshot) -> Result<()> {
+    /// Store a verified copy named after its fingerprint. `save` keeps the
+    /// base itself. A caller keeps what it accepts, so that the copy of an
+    /// accepted version exists before another writer can change the file.
+    pub fn keep(&self, snapshot: &Snapshot) -> Result<()> {
         let path = self.copy_path(&snapshot.digest);
         if self
             .copy(&snapshot.digest)
