@@ -919,6 +919,7 @@ dependencies = [
  "keepass",
  "neotales-keepass",
  "openvireo-kdbx",
+ "pepper-vault-durable",
  "sha2 0.10.9",
 ]
 
