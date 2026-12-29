@@ -1129,7 +1129,13 @@ def protection(programs, tag, note):
 
 
 # Results that are findings of a system and not PASS. A run with another result fails.
-FINDINGS = {"macos": {}, "windows": {}, "linux": {}}[common.SYSTEM]
+# A lookup that fails under a profile gets the answer that a name without an address gets, so
+# nothing tells a refusal from it. These rows show nothing, and the profiles stay off.
+LOOKUPS = {f"{component}-name-lookup": "BLOCKED"
+           for component in [*(f"core-{store}" for store in STORES),
+                             *(f"executor-{kind}" for kind in EXECUTORS)]}
+FOUND = {"macos": LOOKUPS, "windows": {}, "linux": {}}
+FINDINGS = FOUND[common.SYSTEM]
 
 
 def check(records):
