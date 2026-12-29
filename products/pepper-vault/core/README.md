@@ -28,12 +28,13 @@ the check on what it rereads from disk. Three calls are not steps of their own:
 | Call | Result |
 | --- | --- |
 | `Codec::read_only(snapshot)` | why this database can be read but must not be saved: public data in the header, unknown content, another profile, or a loss. `None` if it can. `prepare` asks right after opening and stops there, and `edit` and `encode` refuse with the same cause |
-| `Codec::compare(before, after)` | which group, entry, field, attachment, history or metadata was added, removed or changed. Identities and names, never a value. An empty list means no difference |
+| `Codec::compare(before, after)` | which group, entry, field, attachment, history or metadata was added, removed or changed. A moved group or entry comes with the group it left and the group it is in now, and each says whether it belongs to the recycle bin. The protection of a field is told apart from its value. Identities and names, never a value. An empty list means no difference |
 | `Codec::read(snapshot, entry, field)` | the value of one field |
 
 The caller chooses the identity of a new entry at random and passes it in
 `Edit::AddEntry`. Later edits in the same list and later saves use it. The codec
-refuses an identity that the database knows already.
+refuses an identity that the database knows already. The comments of the trait
+say what each call refuses and what counts as a difference.
 
 A refusal has a `Reason` that a caller can act on and a short detail. The
 detail is a `&'static str`, so it cannot carry anything read from a database.

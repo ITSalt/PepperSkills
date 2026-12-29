@@ -9,7 +9,7 @@ mod difference;
 mod refusal;
 mod secret;
 
-pub use difference::{Change, Difference, Place};
+pub use difference::{Change, Difference, Parent, Place};
 pub use refusal::{ReadOnly, Reason, Refusal};
 pub use secret::{Key, Secret};
 pub use zeroize::ZeroizeOnDrop;
@@ -20,9 +20,15 @@ pub struct Uuid(pub [u8; 16]);
 
 /// One change of a database. Everything the owner enters as a value is a
 /// [`Secret`]. Names and identities are not: `Debug` prints them.
+///
+/// An entry, group, field or attachment that is not there is refused as
+/// `NotFound`. Setting or removing a field or an attachment also keeps the
+/// former state of the entry in its history and sets its times. Moving it into
+/// the recycle bin sets its times. A comparison lists these places as well.
 #[derive(Debug)]
 pub enum Edit {
-    /// Add a field or replace its value and protection.
+    /// Replace the value and the protection of a field in its place, or add
+    /// the field after the others.
     SetField {
         entry: Uuid,
         name: String,
@@ -33,10 +39,12 @@ pub enum Edit {
         entry: Uuid,
         name: String,
     },
-    /// Add an entry with the five standard fields. The caller chooses its
-    /// identity at random, so that later edits, in the same list too, can
-    /// name it. The codec refuses one that is all zeros or that the database
-    /// knows already, in its history and deletion marks included.
+    /// Add an entry with the five standard fields `Title`, `UserName`,
+    /// `Password`, `URL` and `Notes`, of which only `Password` is protected.
+    /// The caller chooses its identity at random, so that later edits, in the
+    /// same list too, can name it. The codec refuses as `InvalidEdit` one that
+    /// is all zeros or that the database knows already: of an entry, of a
+    /// group, the root group included, or in a deletion mark.
     AddEntry {
         entry: Uuid,
         group: Uuid,
@@ -46,6 +54,9 @@ pub enum Edit {
         url: Secret,
         notes: Secret,
     },
+    /// Move an entry into the recycle bin. An entry that is there already, or
+    /// in a database that keeps none, is removed for good and leaves a
+    /// deletion mark. `InvalidEdit` if the bin is enabled but missing.
     RemoveEntry {
         entry: Uuid,
     },
@@ -72,7 +83,9 @@ pub trait Codec {
     /// below it leaves in memory is for the codec to find out and to report.
     type Snapshot: ZeroizeOnDrop;
 
-    /// Authenticate and read a complete file.
+    /// Authenticate and read a complete file. A database that must not be
+    /// saved opens all the same: ask `read_only`. A file whose content is
+    /// ambiguous, such as two fields of one name in an entry, is refused.
     fn open(&self, file: &[u8], key: &Key) -> Result<Self::Snapshot, Refusal>;
 
     /// Why this database can be read but must not be saved, or `None`. The
@@ -80,7 +93,8 @@ pub trait Codec {
     /// `edit` and `encode` refuse such a snapshot with the same cause.
     fn read_only(&self, snapshot: &Self::Snapshot) -> Option<ReadOnly>;
 
-    /// The current value of one field.
+    /// The current value of one field. `NotFound` if there is no such entry
+    /// or field. Entries in the recycle bin can be read too.
     fn read(&self, snapshot: &Self::Snapshot, entry: Uuid, field: &str) -> Result<Secret, Refusal>;
 
     /// Apply the edits in order, all or none. `now` is the time of the change
@@ -92,21 +106,27 @@ pub trait Codec {
         now: i64,
     ) -> Result<Self::Snapshot, Refusal>;
 
-    /// Encrypt a snapshot with fresh randomness into a complete file. Refuses
-    /// if the file would not keep everything that the database holds.
+    /// Encrypt a snapshot with fresh randomness into a complete file that
+    /// `key` opens. Refuses if the file would not keep everything that the
+    /// database holds.
     fn encode(&self, snapshot: &Self::Snapshot, key: &Key) -> Result<Vec<u8>, Refusal>;
 
-    /// Read `file` anew and refuse unless it holds exactly what `expected`
-    /// holds. The store asks this about new bytes and about every file that
-    /// it has reread from disk. Defaults that a save only spells out are not
-    /// a difference.
+    /// Read `file` anew and refuse unless it holds what `expected` holds,
+    /// that is, unless `compare` finds no difference between them. The store
+    /// asks this about new bytes and about every file that it has reread from
+    /// disk. A file that does not open is refused as `open` refuses it, one
+    /// with other content as `Mismatch`. Read-only databases can be checked.
     fn check(&self, file: &[u8], key: &Key, expected: &Self::Snapshot) -> Result<(), Refusal>;
 
-    /// What changed from `before` to `after`, in no particular order. An empty
-    /// list means that there is no difference: `check` would accept a file
-    /// that holds the one where the other is expected. Works for read-only
-    /// snapshots too. A comparison that cannot be completed is a refusal and
-    /// never a shorter list.
+    /// What changed from `before` to `after`, each difference once and in no
+    /// particular order. An empty list means that there is no difference.
+    /// Works for read-only snapshots and for files with different keys too. A
+    /// comparison that cannot be completed is a refusal and never a shorter
+    /// list.
+    ///
+    /// Not a difference: defaults that a save only spells out, the order of
+    /// groups and of entries inside their group, and how the file is
+    /// encrypted and compressed.
     fn compare(
         &self,
         before: &Self::Snapshot,
