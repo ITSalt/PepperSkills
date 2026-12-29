@@ -104,6 +104,20 @@ class Findings(TestCase):
         self.assertIn(b'Ref="7"', self.library(data))
         self.refused(data, "invalid")
 
+    def test_element_names(self):
+        # One prefix is dropped per save. The second name becomes unreadable.
+        for name, saved, reopens in ((b"a:b:c", b"<b:c/>", True), (b"::", b"<:/>", False)):
+            with self.subTest(name=name):
+                data = sealed(document(group=b"<%s/>" % name))
+                output = adapter._codec("openvireo", "save", data, PASSWORD, None)
+                self.assertIn(saved, container.unseal(output, PASSWORD))
+                if reopens:
+                    adapter._codec("openvireo", "open", output, PASSWORD, None)
+                else:
+                    with self.assertRaisesRegex(ValueError, "open"):
+                        adapter._codec("openvireo", "open", output, PASSWORD, None)
+                self.assertEqual(self.refused(data, "invalid")["codec_kib"], 0)
+
     def test_nesting(self):
         for depth, library in ((500, None), (5000, "open")):
             with self.subTest(depth=depth):
