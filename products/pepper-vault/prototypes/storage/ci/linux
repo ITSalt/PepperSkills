@@ -1,3 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+    # A small volume for the disk-full tests of durable/.
+    export DURABLE_SMALL_DIR="$RUNNER_TEMP/durable-small"
+    mkdir "$DURABLE_SMALL_DIR"
+    truncate -s 32M "$DURABLE_SMALL_DIR.img"
+    mkfs.ext4 -q "$DURABLE_SMALL_DIR.img"
+    sudo mount -o loop "$DURABLE_SMALL_DIR.img" "$DURABLE_SMALL_DIR"
+    sudo chown "$(id -u)" "$DURABLE_SMALL_DIR"
+fi
 bash ../../scripts/check.sh "storage"

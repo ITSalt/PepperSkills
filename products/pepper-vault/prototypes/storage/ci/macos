@@ -1,3 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+    # A small volume for the disk-full tests of durable/.
+    export DURABLE_SMALL_DIR="$RUNNER_TEMP/durable-small"
+    mkdir "$DURABLE_SMALL_DIR"
+    hdiutil create -quiet -size 32m -fs APFS -volname durable "$DURABLE_SMALL_DIR.dmg"
+    hdiutil attach -quiet -nobrowse -mountpoint "$DURABLE_SMALL_DIR" "$DURABLE_SMALL_DIR.dmg"
+fi
 bash ../../scripts/check.sh "storage"
