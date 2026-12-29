@@ -232,16 +232,16 @@ class Workflow(unittest.TestCase):
         for name in (*REQUIRED, 'compare-packages'):
             self.assertEqual(JOBS[name]['if'], 'always()', name)
         for name, parts in zip(REQUIRED, PARTS):
-            self.assertEqual(JOBS[name]['needs'], ['scope', parts])
+            self.assertEqual(JOBS[name]['needs'], ['scope', 'composition', parts])
         self.assertNotIn('continue-on-error', WORKFLOW)
 
     def test_machines(self):
-        for name in ('scope', *REQUIRED, 'compare-packages', 'ubuntu-py310-parts', 'ubuntu-py312-parts'):
+        for name in ('scope', 'composition', *REQUIRED, 'compare-packages', 'ubuntu-py310-parts', 'ubuntu-py312-parts'):
             self.assertEqual(JOBS[name]['runs-on'], 'ubuntu-latest')
         self.assertEqual(JOBS['macos-py312-parts']['runs-on'], 'macos-latest')
         for scope, mode in SCOPE_STATES:
             with self.subTest(scope):
-                for name in ('orchestrator-runtime', *PARTS):
+                for name in ('orchestrator-runtime', 'composition', *PARTS):
                     self.assertEqual(expression(JOBS[name]['if'], **scope), mode == 'full', name)
 
     def test_at_most_three_macos_machines(self):
@@ -267,18 +267,54 @@ class Workflow(unittest.TestCase):
                                      * (mode == 'short' and name != 'macos-py312'))
 
     def test_steps_of_parts(self):
+        self.assertEqual([JOBS[name]['env'] for name in PARTS],
+                         [{'PYTHON_VERSION': version} for version in ('3.10', '3.12', '3.12')])
         for name in PARTS:
             steps = JOBS[name]['steps']
             self.assertEqual([s['name'] for s in steps if 'if' in s], ['Install zsh'], name)
             self.assertIn('bash scripts/check-parts.sh ${{ matrix.parts }}', [s.get('run') for s in steps])
 
-    def test_required_job_needs_every_part(self):
-        good = dict(PARTS='success', HASHES_1='a=1\nb=2', HASHES_2='a=1\nb=2')
+    def test_composition_job(self):
+        # Tests of the composition must not depend on the parts, and only they may write the verdict.
+        job = JOBS['composition']
+        self.assertEqual(job['needs'], 'scope')
+        self.assertEqual(job['outputs'], {'verdict': '${{ steps.composition.outputs.verdict }}'})
+        self.assertFalse([step for step in job['steps'] if 'if' in step])
+        self.assertEqual([s['run'].splitlines() for s in job['steps'] if s.get('id') == 'composition'],
+                         [['python scripts/test-check-parts.py', 'python scripts/test-ci-scope.py',
+                           "echo 'verdict=passed' >> \"$GITHUB_OUTPUT\""]])
+        self.assertEqual(WORKFLOW.count('verdict=passed'), 1)
+        step = job['steps'][-1]
+        for bad in (None, 'test-check-parts.py', 'test-ci-scope.py'):
+            with self.subTest(bad), tempfile.TemporaryDirectory(prefix='composition-') as raw:
+                python = Path(raw) / 'python'
+                python.write_text(f'#!/bin/sh\n[ "$1" != "scripts/{bad}" ]\n', encoding='utf-8')
+                python.chmod(0o755)
+                output = Path(raw) / 'output'
+                output.write_text('', encoding='utf-8')
+                shell(step, ROOT, GITHUB_OUTPUT=str(output), PATH=f'{raw}:{os.environ["PATH"]}')
+                self.assertEqual(output.read_text(encoding='utf-8'), '' if bad else 'verdict=passed\n')
+
+    def test_compare_packages_reads_every_required_job(self):
+        job = JOBS['compare-packages']
+        self.assertEqual(job['needs'], ['scope', *REQUIRED])
+        env = job['steps'][0]['env']
+        self.assertEqual(env['RESULTS'], ' '.join('${{ needs.%s.result }}' % name for name in REQUIRED))
+        self.assertEqual([env[key] for key in ('UBUNTU_310', 'UBUNTU_312', 'MACOS_312')],
+                         ['${{ needs.%s.outputs.hashes }}' % name for name in REQUIRED])
+
+    def test_required_job_needs_composition_and_every_part(self):
+        good = dict(COMPOSITION='success passed', PARTS='success', HASHES_1='a=1\nb=2', HASHES_2='a=1\nb=2')
         cases = [(True, {})] + [(False, change) for change in (
+            # The last two: the job passed without its tests, or it is gone.
+            {'COMPOSITION': 'failure '}, {'COMPOSITION': 'cancelled '}, {'COMPOSITION': 'skipped '},
+            {'COMPOSITION': 'failure passed'}, {'COMPOSITION': 'success '}, {'COMPOSITION': ' '},
             {'PARTS': 'failure'}, {'PARTS': 'cancelled'}, {'PARTS': 'skipped'}, {'PARTS': ''},
             {'HASHES_1': ''}, {'HASHES_2': ''}, {'HASHES_1': '', 'HASHES_2': ''}, {'HASHES_2': 'a=1\nb=3'})]
         for name, parts in zip(REQUIRED, PARTS):
             env, step = JOBS[name]['env'], next(s for s in JOBS[name]['steps'] if s.get('id') == 'hashes')
+            self.assertEqual(env['COMPOSITION'],
+                             '${{ needs.composition.result }} ${{ needs.composition.outputs.verdict }}')
             self.assertEqual(env['PARTS'], '${{ needs.%s.result }}' % parts)
             for number in ('1', '2'):
                 self.assertEqual(env[f'HASHES_{number}'], '${{ needs.%s.outputs.hashes-%s }}' % (parts, number))
