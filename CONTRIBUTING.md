@@ -249,9 +249,11 @@ into parts that run at the same time: `bash scripts/check.sh --part NAME` runs o
 in `check.sh` names its part; a new part also needs a machine in `.github/workflows/check.yml`.
 Everything the full run consists of is also named in `scripts/ci_inventory.py`: commands, steps,
 machines, suites of the archives, and every script outside Pepper Vault. Text, pictures and data need
-no entry. A new script or module needs one line in `PROGRAMS`; the failed check shows it. A new test
-needs its command there, or the reason why it cannot run. Evaluation suites, all files below a
-directory `evals`, are named in `EVALS` with the command that runs them. The check does not look for
+no entry. A new script or module needs one line in `PROGRAMS`, its path as it is, spaces included;
+the failed check shows it. A new test needs its command there, or the reason why it cannot run.
+Evaluation suites, all files below a directory `evals`, are named in `EVALS` with the command that runs
+them. That command has to open the file, by default or through a parameter such as `--file`: the check
+runs it and looks, so it has to be a `python` command that passes. The check does not look for
 runnable examples inside ordinary data files, such as a doctest in a `.txt` file: run those from a
 test that is listed. The `composition` job runs that test apart
 from the parts, and the full run fails if a command or a suite of an archive is left out.

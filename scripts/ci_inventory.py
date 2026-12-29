@@ -126,7 +126,8 @@ NOT_RUN = {
     'services/ru-audit-gateway/relay_test.go': _GATEWAY,
     'services/ru-audit-gateway/test-firewall.sh': _GATEWAY,
 }
-# Evaluation suites, that is every file below a directory `evals`, with the command that runs them.
+# Evaluation suites, that is every file below a directory `evals`, with the command that runs them. The
+# command has to open that very file, by default or through a parameter: the check runs it and looks.
 EVALS = {
     'plugins/pepper-prompt-engineer/skills/pepper-prompt-engineer/evals/evals.json':
         'python plugins/pepper-prompt-engineer/skills/pepper-prompt-engineer/scripts/run_evals.py --check-only',
@@ -205,7 +206,7 @@ services/ru-audit-gateway/main.go
 services/ru-audit-gateway/network.go
 services/ru-audit-gateway/relay.go
 services/ru-audit-gateway/state.go
-""".split())
+""".strip().splitlines())
 # Every other file must be data: one of these, not executable and without an interpreter line.
 DATA_SUFFIXES = set('.conf .css .csv .example .gif .html .ico .jpeg .jpg .json .jsonl .log .md .mod .nft .pdf .pem '
                     '.png .skill .sum .svg .toml .tsv .txt .webp .xml .yaml .yml'.split())
