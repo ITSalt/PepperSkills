@@ -148,7 +148,9 @@ impl Registry {
             return Err(Error::Damaged);
         }
         let registry = Self(connection);
-        registry.rows()?;
+        if !complete(&registry.rows()?) {
+            return Err(Error::Damaged);
+        }
         Ok(registry)
     }
 
@@ -174,7 +176,6 @@ impl Registry {
 
     /// The latest earlier revision that was this version.
     pub fn earlier(&self, current: &Accepted, id: &Digest) -> Result<Option<i64>> {
-        let numbered = |name: &str| name.strip_prefix(NAME)?.strip_prefix('@')?.parse().ok();
         Ok(self
             .rows()?
             .iter()
@@ -186,16 +187,23 @@ impl Registry {
 
     /// Record the next revision after `current`. The row of the replaced
     /// one is written first, so that it is known later. When this returns,
-    /// SQLite has committed and flushed both.
+    /// SQLite has committed and flushed both. After an error only a new look
+    /// tells whether the last commit went through.
     pub fn accept(&mut self, current: Option<&Accepted>, id: Digest) -> Result<Accepted> {
         if let Some(current) = current {
-            let name = format!("{NAME}@{}", current.revision);
-            let seen = load(&self.0, &name)?;
-            if seen.map(|row| row.id) != Some(current.id) {
-                self.write(&name, seen.map_or(0, |row| row.revision), current.id)?;
-            }
+            self.remember(current)?;
         }
         self.write(NAME, current.map_or(0, |row| row.revision), id)
+    }
+
+    /// Record `current` among the earlier revisions.
+    pub(crate) fn remember(&mut self, current: &Accepted) -> Result<()> {
+        let name = format!("{NAME}@{}", current.revision);
+        let seen = load(&self.0, &name)?;
+        if seen.map(|row| row.id) != Some(current.id) {
+            self.write(&name, seen.map_or(0, |row| row.revision), current.id)?;
+        }
+        Ok(())
     }
 
     fn write(&mut self, name: &str, expected: i64, id: Digest) -> Result<Accepted> {
@@ -216,6 +224,40 @@ impl Registry {
         transaction.commit()?;
         Ok(next)
     }
+}
+
+/// The number in the name of an earlier revision.
+fn numbered(name: &str) -> Option<i64> {
+    let digits = name.strip_prefix(NAME)?.strip_prefix('@')?;
+    // Only the spelling that `accept` writes.
+    digits
+        .parse()
+        .ok()
+        .filter(|n: &i64| n.to_string() == digits)
+}
+
+/// Every revision up to the current one has its row, and there is no other.
+/// Without this check a lost row would turn an old version into a foreign
+/// one. An interrupted `accept` may have recorded the current revision among
+/// the earlier ones already.
+fn complete(rows: &[(String, Accepted)]) -> bool {
+    let Some((_, current)) = rows.iter().find(|(name, _)| name == NAME) else {
+        // The setup writes the current row first.
+        return rows.is_empty();
+    };
+    let mut earlier: Vec<_> = rows
+        .iter()
+        .filter(|(name, _)| name != NAME)
+        .map(|(name, row)| (numbered(name), row.id))
+        .collect();
+    earlier.sort_unstable();
+    if earlier.last() == Some(&(Some(current.revision), current.id)) {
+        earlier.pop();
+    }
+    earlier.len() as i64 == current.revision - 1
+        && (1..)
+            .zip(&earlier)
+            .all(|(n, (number, _))| *number == Some(n))
 }
 
 fn load(connection: &Connection, name: &str) -> Result<Option<Accepted>> {

@@ -104,6 +104,29 @@ fn damage_blocks_or_changes_nothing() {
     ));
 }
 
+/// Every row that is gone leaves a history that did not happen.
+#[test]
+fn a_missing_row_is_damage() {
+    for row in ["vault", "vault@1", "vault@2"] {
+        let scratch = filled();
+        let connection = Connection::open(scratch.registry()).unwrap();
+        let gone = connection.execute("DELETE FROM accepted WHERE store = ?1", [row]);
+        assert_eq!(gone.unwrap(), 1);
+        connection.close().unwrap();
+        // The version of that row, which must not look like a foreign one.
+        scratch.deliver(&first());
+        assert_eq!(scratch.blocks(), [Block::Registry(Error::Damaged)], "{row}");
+    }
+    // An interrupted acceptance has recorded the replaced revision already.
+    let scratch = filled();
+    let mut registry = Registry::open(&scratch.registry()).unwrap();
+    let current = registry.accepted().unwrap().unwrap();
+    registry.remember(&current).unwrap();
+    assert_eq!(registry.rows().unwrap().len(), 4);
+    drop(registry);
+    scratch.assert_ready("half accepted");
+}
+
 /// A killed process leaves a journal. If the registry is then removed, the
 /// journal must not bring the old rows back into the new one.
 #[test]
