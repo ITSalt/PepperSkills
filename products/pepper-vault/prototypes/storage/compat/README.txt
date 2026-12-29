@@ -13,6 +13,9 @@ is copied verbatim from this directory. All semantic values and key
 components are synthetic. Never use the fixture readers on untrusted files.
 They intentionally process even the over-limit cases to verify the corpus.
 
+adapter-report.txt, input-report.txt and fuzz-report.txt describe the trials
+that use this corpus.
+
 Read manifest.json after a successful exit. Each stem selects <stem>.kdbx,
 its UTF-8 password and optional XML key file. The wrong-key case intentionally
 lists an incorrect password. Reader disagreement fails the command and leaves

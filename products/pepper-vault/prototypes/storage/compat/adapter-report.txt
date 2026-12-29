@@ -4,10 +4,23 @@ KDBX codec trials on synthetic snapshots
 Decision
 --------
 
-Withdraw the provisional recommendation for openvireo-kdbx 1.2.2 pending
-further evidence. Keep production writes disabled. The guarded codec still
-expands the largest reference beyond the write budget. The deterministic
-input trials below provide no fuzzing evidence or proof of memory erasure.
+Recommend openvireo-kdbx 1.2.2 for further development only together with the
+guard in policy.py, adapter.py and worker.py. Do not call the library without
+it. Keep production writes disabled. Fuzzing found defects in the library that
+change or lose data in damaged files, and upstream has no newer release. The
+guard refuses every one of them before releasing data, and test_fuzz.py checks
+that. See fuzz-report.txt for the runs, the defects and what they leave open.
+
+Withdraw the recommendation if any of these stops being true:
+
+* The guard, or a port of it that passes the same tests, wraps every call.
+  Its comparison of the saved file with an independent reading is essential.
+* No input is known that passes the guard with corrupted data.
+* The dependency gate passes and the pin still builds.
+
+The guarded codec still expands the largest reference beyond the write budget.
+Nothing here proves memory erasure.
+
 OpenVireo preserved all existing semantic values on the writable
 references, including empty values, both kinds of line breaks, protection,
 ordered history, binary flags and repeated metadata. Seven inputs produced
@@ -15,14 +28,16 @@ verified ciphertext. The other seven stayed read-only. The two alternatives
 did not cover the writable set. This is a Linux experiment. It establishes
 neither desktop nor mobile interoperability.
 
-Maintenance risk is high. On 2026-12-28 the upstream repository was 43 days
-old (created 2026-11-15), with one listed contributor and one crate release,
-1.2.2 on 2026-11-29. Sources checked for this snapshot were
+Maintenance risk is high. On 2026-12-29 the upstream repository was 44 days
+old (created 2026-11-15), with one listed contributor, one crate release,
+1.2.2 on 2026-11-29, and no push since 2026-11-28. Sources checked for this
+snapshot were
 https://api.github.com/repos/openvireo/openvireo-core ,
 https://api.github.com/repos/openvireo/openvireo-core/contributors and
 https://index.crates.io/op/en/openvireo-kdbx .
-If maintenance stops, freeze the pin, keep writes disabled and evaluate
-the KeePassXC bridge below against the same corpus and limits. Require
+If maintenance stops or the recommendation is withdrawn, freeze the pin,
+keep writes disabled and evaluate the next candidate, the KeePassXC bridge
+below, against the same corpus, limits and fuzz-report.txt inputs. Require
 an owner for security updates before considering a maintained fork.
 
 Reproduction

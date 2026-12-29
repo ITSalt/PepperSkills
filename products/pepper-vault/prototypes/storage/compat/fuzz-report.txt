@@ -1,0 +1,214 @@
+Fuzzing openvireo-kdbx 1.2.2
+============================
+
+Result
+------
+
+The library alone corrupts data in some damaged files and must not be called
+directly. Behind the guard (policy.py, adapter.py, worker.py) no input was
+found that crashed the caller, changed the source or lost data silently.
+adapter-report.txt draws the conclusion. This is evidence from random testing
+of one version on Linux, with the limits listed at the end.
+
+No memory corruption was found. The library forbids unsafe code. Its
+dependencies contain some, and AddressSanitizer reported nothing.
+
+Defects in the library
+----------------------
+
+Every item has a minimal input in test_fuzz.py. The stream check runs it
+against the bare library and through worker.trial. Item 7 is the exception:
+the check runs it only through worker.trial, because the library alone needs
+about a minute per file. Upstream has published no later version. None of
+this has been reported to the authors.
+
+1. A saved file that cannot be opened again. Element and attribute names keep
+   everything after their first colon, and the rest is written back. Unknown
+   <a:b:c> becomes <b:c>, then <c>. Unknown <::> becomes <:>, which the
+   library refuses, so the whole saved database is lost to it. A single
+   prefix disappears together with its namespace. Data corruption. Guard:
+   invalid, before the codec runs, or read-only with reason xml-extension
+   for a well-formed prefix.
+2. Control characters vanish. The reader accepts characters that XML 1.0
+   forbids, raw or as references, and the writer drops them without an error.
+   Data corruption. Guard: invalid, before the codec runs.
+3. Protected values that are not UTF-8 are replaced. Each bad byte becomes
+   U+FFFD on read and is saved that way, passwords included. The round-trip
+   oracle cannot see this, because the first model is already changed. It
+   came from the worker runs and from reading src/xml/tree.rs. Data
+   corruption. Guard: invalid, before the codec runs.
+4. A time close to the smallest 64-bit value overflows in parse_time. With
+   overflow checks it panics. Without them the earliest time is saved as the
+   latest. Data corruption or panic. Guard: panic from a build with overflow
+   checks, otherwise read-only with reason loss.
+5. An Argon2 lane count of 2^29 or more overflows in argon2 0.5.3,
+   Params::new. With overflow checks it panics, before the password is
+   checked and without knowing it. Otherwise the next range check refuses
+   the file. Panic. Guard: kdf-limit, before the codec runs.
+6. No limit on expansion. The payload and every attachment value marked
+   Compressed="True" are inflated completely. A file of 5,669 bytes made the
+   library produce 1 GiB. Memory use. Guard: inflated-limit for the payload.
+   For single values the guard had a gap: the codec ran first and only the
+   address-space limit stopped it. policy.py now refuses them with
+   compression, before the codec runs.
+7. Expensive derivation within the library's own limits, before the password
+   is checked. A 303-byte file with 10^9 AES-KDF rounds took 54 s and a
+   349-byte file with Argon2 at 1 GiB and 16 passes took 67 s and 1 GiB, on
+   a busy host. It ends, so this is a long delay and not a hang. Guard:
+   profile and kdf-limit, before the codec runs.
+
+Not defects, but different from the guard: the library opens and saves
+attachments that point to missing content, and groups nested up to its limit
+of 512 levels. The guard answers invalid to both.
+
+Targets
+-------
+
+fuzz/ holds a separate crate for cargo-fuzz. It is not a member of the
+storage workspace, and neither the check nor any build compiles it. Its lock
+file pins every shared dependency to the workspace version. libfuzzer-sys
+adds the NCSA license, which the dependency gate does not list. It is never
+linked into a Vault build.
+
+A mutated file almost always fails authentication, so each target rebuilds a
+valid container around the mutated part. It then calls the public functions
+that the codec probe calls: read, write, read again, and compares the models.
+
+outer   whole files, KDBX 3.1 and 4.x. Digests, MACs and encryption are
+        repaired after mutation, so headers, key derivation settings and
+        blocks reach the parser
+inner   the decrypted payload: a raw gzip stream, or an inner header with XML
+        that the target compresses or leaves plain
+xml     the document, with protected values given in the clear
+
+Derivations above 256 KiB of memory, 4 passes or 64 AES rounds are skipped
+and counted. inner and xml use structural edits for three inputs in four.
+Known defects 1, 2, 4 and 5 are recognised and counted, so that a run can get
+past them. FUZZ_ALL=1 turns that off and reproduces them.
+
+Library runs
+------------
+
+Ubuntu 24.04.5 x86_64, 16 cores shared with other work. rustc 1.102.0-nightly
+(995a63205 2026-12-14) from nightly-2026-12-15, cargo-fuzz 0.13.2,
+libfuzzer-sys 0.4.13, AddressSanitizer, debug assertions and overflow checks
+on. The toolchain lived in temporary RUSTUP_HOME and CARGO_HOME directories.
+
+    python3 compat/fuzz_seeds.py SEEDS
+    cd fuzz
+    cargo fuzz build --target-dir CHECKED
+    cargo fuzz build --no-cfg-fuzzing --target-dir PLAIN
+    bash run.sh BINARIES SEEDS OUTPUT 2100 TARGET:SEED...
+
+BINARIES is x86_64-unknown-linux-gnu/release below either target directory.
+CHECKED turns on the library's own cfg(fuzzing) assertions, which compare its
+fast XML parser and writer with quick-xml. PLAIN is the library as Vault
+would build it. The outer runs came before the structural edits, which outer
+does not use, and before defect 1 was recognised. They would have stopped on
+that defect and did not meet it.
+
+Every run lasted 2,101 s of fuzzing time and ended without a crash, a sanitizer
+report or an unexplained difference after saving.
+
+target   seed 801 PLAIN   seed 802 PLAIN   seed 803 CHECKED        total
+outer         3,362,874        3,283,575          3,197,997    9,844,446
+inner           179,177          191,582            158,480      529,239
+xml             209,627          205,675            154,098      569,400
+
+Outcomes by reason, summed over the three seeds of each target:
+
+                                    outer     inner       xml
+accepted, saved and compared       62,856    59,478   102,277
+header                          5,669,952         0         0
+key derivation settings           219,755         0         0
+wrong MAC, password or block    2,066,865         0         0
+truncated or bad padding          665,238   130,479         0
+gzip                              301,588    41,912     1,246
+inner header                        7,486    65,675         0
+XML and attachments               827,626   229,586   463,478
+skipped, costly derivation         20,133         0         0
+defect 4 or 5, not saved            2,213       227       295
+
+The harness writes its counters at intervals, so up to 0.4% of the runs are
+missing here. Defect 2 occurred 13,055, 10,309 and 18,327 times. Those files
+were saved again and had to survive the second round unchanged. Defect 1 came
+from an earlier trial run. None of these nine runs produced such a name.
+
+Line coverage of the library after replaying the final corpora, in percent:
+
+                 outer   inner     xml
+header.rs         96.5    68.9    67.5
+crypto.rs         67.7    43.8    40.2
+lib.rs            94.2    53.3    51.8
+xml/fast.rs      100.0    98.1    99.4
+xml/read.rs       75.2    93.4    99.1
+xml/tree.rs       92.0    96.3    96.0
+xml/write.rs      79.5    99.6    99.6
+model.rs          84.6    84.6    84.6
+
+entries.rs and vault.rs, which edit entries, were not reached at all.
+
+Can the runs see a defect?
+--------------------------
+
+fuzz/planted.patch adds three defects to a copy of the library. The unchanged
+targets found them from the same seeds with -seed=801:
+
+outer   assertion on a negative dictionary value       65 s, 138,514 runs
+inner   index past the end of a short attachment       45 s, 2,582 runs
+xml     usage count silently truncated by the writer   85 s, 7,515 runs
+
+inner was run without the writer defect, which it otherwise found first, after
+16 s. An earlier version of xml without structural edits had missed the
+truncation in 16 minutes. The final version replaced it. A codec built with
+the same patch gave loss for the truncation, panic for the index and profile
+for the dictionary value through worker.trial. The control stayed writable.
+
+Worker runs
+-----------
+
+    python3 -B fuzz_worker.py TARGET SEED SECONDS OUTPUT INPUTS
+
+This calls the unmodified worker.trial on files with the standard profile.
+Inputs were corpora grown by the library targets: the final ones for seeds
+821 to 826 and for outer, earlier ones otherwise. They are not kept, so the
+same seeds will choose other files. Half of the inner and xml bases are
+references that the adapter had saved before, so that edits stay writable.
+For each writable file the script also saves through the adapter and compares
+every value with the source, without using snapshot.py.
+
+         files   saved   minutes   seeds
+outer      651     157        62   811, 812
+inner    1,837     407       119   811, 812, 821 to 826
+xml      1,132     273       101   811, 812, 821, 822
+
+Odd seeds used a release codec, even seeds one with overflow checks. Minutes
+are summed over seeds. No file lost a value, changed its source, timed out or
+gave panic, codec, memory, protocol or reader-disagreement. Seeds 821 and 822
+of inner stopped early, after 770 s and 193 s, on an error in fuzz_worker.py
+itself. It is fixed, and seeds 823 to 826 repeated that part. Answers:
+
+writable and saved 837, invalid 1,330, inner-header 278, truncated 262,
+header 223, xml-extension 206, loss 186, version 122, open 74,
+duplicate-field 36, compression 19, profile 17, inner-extension 12,
+authentication 6, kdf-limit 4, signature 4, recycle-bin 4
+
+invalid means that one of the Python readers stopped, usually on malformed
+XML.
+
+What this does not prove
+------------------------
+
+* Absence of defects. Random inputs rarely reach a state that needs several
+  matching values, and coverage says that a line ran, not that it is right.
+  The final runs missed defect 1, which was already known, for this reason.
+* Anything about other versions, operating systems, architectures or the two
+  other codecs.
+* Edits. Only open and save of an unchanged database were exercised. Adding,
+  changing or deleting entries through the library was not.
+* Real client files beyond the synthetic fixtures, or files above 16 KiB
+  before sealing. Size and cost limits are tested in test_limits.py.
+* Key files and wrong passwords, which test_adapter.py covers.
+* Timing, side channels and remnants in memory. See input-report.txt.
+* The guard after a port. It is a Python prototype, and its refusals protect
+  the data only as long as every call goes through it.
