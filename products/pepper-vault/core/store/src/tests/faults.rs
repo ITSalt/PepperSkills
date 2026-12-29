@@ -14,15 +14,22 @@ enum Style {
     Same,
 }
 
-const KINDS: [ErrorKind; 4] = [
-    // Looks like an answer where a file may be missing.
-    ErrorKind::NotFound,
+const KINDS: [ErrorKind; 3] = [
     ErrorKind::StorageFull,
     ErrorKind::PermissionDenied,
     ErrorKind::Other,
 ];
 
-const STYLES: [Style; 4] = [Style::Once, Style::FromHere, Style::Late, Style::Same];
+/// Each with one of the kinds above, and then "not found": where a file may be
+/// missing it looks like an answer, for a moment or for good.
+const ROUNDS: [(Style, bool); 6] = [
+    (Style::Once, false),
+    (Style::FromHere, false),
+    (Style::Late, false),
+    (Style::Same, false),
+    (Style::Once, true),
+    (Style::Same, true),
+];
 
 test_each! { refused_anywhere:
     set_up "set up",
@@ -43,19 +50,18 @@ test_each! { refused_anywhere:
 fn refused_anywhere(mode: &str) {
     let requests = requests(mode);
     let passed = Mutex::new(BTreeSet::new());
-    in_lanes(requests.len() * STYLES.len() * 2, |round| {
-        let (index, round) = (round / (STYLES.len() * 2), round % (STYLES.len() * 2));
-        let (style, missing) = (STYLES[round / 2], round % 2 == 0);
+    in_lanes(requests.len() * ROUNDS.len(), |round| {
+        let index = round / ROUNDS.len();
+        let (style, missing) = ROUNDS[round % ROUNDS.len()];
         let text = requests[index].to_string();
         let again = |later: &Request| later.to_string() == text;
         if matches!(style, Style::Same) && !requests[index + 1..].iter().any(again) {
             // The same as once.
             return;
         }
-        // Every request is missing something once, and refused otherwise once.
         let kind = match missing {
-            true => KINDS[0],
-            false => KINDS[1 + (index + round) % (KINDS.len() - 1)],
+            true => ErrorKind::NotFound,
+            false => KINDS[round % (ROUNDS.len() + 1) % KINDS.len()],
         };
         let scratch = prepared(mode);
         let before = Before::of(mode, &scratch);
@@ -96,7 +102,8 @@ fn refused_anywhere(mode: &str) {
     });
     let passed = passed.into_inner().unwrap();
     report(&format!(
-        "{mode}: each of {} requests refused once, from there on, always and late. \
+        "{mode}: each of {} requests refused once, from there on, always and late, and \
+         missing once and always. \
          Went through all the same: {}",
         requests.len(),
         Vec::from_iter(passed).join(", ")

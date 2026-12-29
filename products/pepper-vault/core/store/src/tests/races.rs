@@ -247,44 +247,46 @@ fn telling(tells: bool) -> fn(&Request) -> Reply {
 /// stays, however late that program writes and whatever the operation was.
 #[test]
 fn a_late_write_through_an_old_handle_is_kept() {
-    for (mode, looks) in ["save", "undo theirs", "take theirs of a conflict"]
-        .iter()
-        .flat_map(|mode| [(*mode, 0), (*mode, 1), (*mode, 4)])
-    {
-        for tells in [true, false] {
-            let at = format!("{mode}, the system tells: {tells}, after {looks} looks");
-            let scratch = prepared(mode);
-            let mut old = Old::new(&scratch);
-            let displaced = scratch.live().unwrap();
-            let (vault, result) = hooked(telling(tells), || attempt(mode, &scratch));
-            // The file itself is accepted: nothing is displaced.
-            let replaced = mode != "take theirs of a conflict";
-            assert_eq!(result.unwrap(), replaced, "{at}");
-            let mut vault = vault.unwrap();
-            for _ in 0..looks {
-                // It counts, and nothing blocks.
-                let status = hooked(telling(tells), || vault.status());
-                assert_eq!(status.blocks, [], "{at}");
-                assert_eq!(status.resting.len(), usize::from(replaced), "{at}");
-                for file in status.resting {
-                    assert_eq!((file.id, file.open), (id(&displaced), tells), "{at}");
+    system::asking_everybody(|| {
+        for (mode, looks) in ["save", "undo theirs", "take theirs of a conflict"]
+            .iter()
+            .flat_map(|mode| [(*mode, 0), (*mode, 1), (*mode, 4)])
+        {
+            for tells in [true, false] {
+                let at = format!("{mode}, the system tells: {tells}, after {looks} looks");
+                let scratch = prepared(mode);
+                let mut old = Old::new(&scratch);
+                let displaced = scratch.live().unwrap();
+                let (vault, result) = hooked(telling(tells), || attempt(mode, &scratch));
+                // The file itself is accepted: nothing is displaced.
+                let replaced = mode != "take theirs of a conflict";
+                assert_eq!(result.unwrap(), replaced, "{at}");
+                let mut vault = vault.unwrap();
+                for _ in 0..looks {
+                    // It counts, and nothing blocks.
+                    let status = hooked(telling(tells), || vault.status());
+                    assert_eq!(status.blocks, [], "{at}");
+                    assert_eq!(status.resting.len(), usize::from(replaced), "{at}");
+                    for file in status.resting {
+                        assert_eq!((file.id, file.open), (id(&displaced), tells), "{at}");
+                    }
                 }
-            }
-            old.write();
-            let status = hooked(telling(tells), || vault.status());
-            if replaced {
-                assert!(
-                    matches!(&status.blocks[..], [Block::Conflict(found)]
+                old.write();
+                let status = hooked(telling(tells), || vault.status());
+                if replaced {
+                    assert!(
+                        matches!(&status.blocks[..], [Block::Conflict(found)]
                         if found.theirs.contains(&id(&later()))),
-                    "{at}: {status:?}"
-                );
+                        "{at}: {status:?}"
+                    );
+                    assert!(scratch.has(&later()), "{at}");
+                }
+                drop((vault, old));
+                scratch.settle(&at);
                 assert!(scratch.has(&later()), "{at}");
             }
-            drop((vault, old));
-            scratch.settle(&at);
-            assert!(scratch.has(&later()), "{at}");
         }
-    }
+    });
 }
 
 /// Time is no proof. Only the owner can drop such a file, by its fingerprint.
@@ -389,7 +391,10 @@ fn a_version_in_the_place_of_a_temporary_file_is_kept() {
         let (sender, receiver) = std::sync::mpsc::channel();
         let file = scratch.file();
         let note = move |request: &Request| {
-            let last = request.name == "remove" && temporary(&file).contains(&request.path);
+            // By the name: the store sees another spelling of the directory.
+            let name = request.path.file_name().unwrap_or_default();
+            let ours = name.to_string_lossy().starts_with(".pv-");
+            let last = request.name == "remove" && ours;
             let there = !temporary(&file).is_empty();
             sender.send((request.to_string(), there && !last)).unwrap();
             Reply::Go
@@ -475,29 +480,31 @@ fn a_writer_that_waits_for_the_claim_keeps_the_file() {
 /// A program maps the file, closes it and writes through the memory.
 #[test]
 fn a_late_write_through_a_mapping_is_kept() {
-    for looks in 0..3 {
-        let scratch = Scratch::adopted();
-        let mut mapping = Mapping::new(&scratch.file());
-        let mut vault = scratch.open();
-        let edits = [set(ENTRY, "two".into())];
-        let saved = vault.save(&key(), &accepted(1, &first()), &edits, NOW);
-        saved.unwrap_or_else(|e| panic!("{e}"));
-        for _ in 0..looks {
-            assert_eq!(vault.status().blocks, []);
+    system::asking_everybody(|| {
+        for looks in 0..3 {
+            let scratch = Scratch::adopted();
+            let mut mapping = Mapping::new(&scratch.file());
+            let mut vault = scratch.open();
+            let edits = [set(ENTRY, "two".into())];
+            let saved = vault.save(&key(), &accepted(1, &first()), &edits, NOW);
+            saved.unwrap_or_else(|e| panic!("{e}"));
+            for _ in 0..looks {
+                assert_eq!(vault.status().blocks, []);
+            }
+            drop(vault);
+            let mut changed = first();
+            changed[0] ^= 0xff;
+            mapping.write(changed[0]);
+            drop(mapping);
+            let blocks = scratch.blocks();
+            assert!(
+                matches!(&blocks[..], [Block::Conflict(_)]),
+                "after {looks} looks: {blocks:?}"
+            );
+            assert!(scratch.has(&changed), "after {looks} looks");
+            scratch.settle("mapped");
         }
-        drop(vault);
-        let mut changed = first();
-        changed[0] ^= 0xff;
-        mapping.write(changed[0]);
-        drop(mapping);
-        let blocks = scratch.blocks();
-        assert!(
-            matches!(&blocks[..], [Block::Conflict(_)]),
-            "after {looks} looks: {blocks:?}"
-        );
-        assert!(scratch.has(&changed), "after {looks} looks");
-        scratch.settle("mapped");
-    }
+    });
 }
 
 /// The first byte of a file in shared memory. No handle stays open.

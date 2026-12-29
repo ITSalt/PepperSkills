@@ -16,29 +16,31 @@ yet**: the tests use a [stand-in](./tests/standin/mod.rs) and invented data.
 ## Operations
 
 `Vault` holds the locks while it lives. It resolves both paths once, when it is
-opened. Every operation first finishes or undoes what an interrupted one left and
+opened, against one look at the working directory. A path such as `C:name` on
+Windows is refused. Every operation first finishes or undoes what an interrupted one left and
 then looks at the disk anew.
 
 | Operation | Result |
 | --- | --- |
 | `Vault::set_up` | The first accepted revision of an existing database |
 | `Vault::open` | The lock. Nothing is decrypted |
-| `status` | The blocks, the accepted revision, the file, the copies. Needs no key |
+| `status` | The blocks, the accepted revision, the file, the copies, the displaced files that are left. Needs no key |
 | `read` | The accepted database, decrypted |
 | `save` | Edits of the accepted revision, accepted as the next one |
 | `compare` | The differences between two versions. Works while blocked |
 | `decide` | The owner's decision. It also restores the accepted revision |
 | `forget` | Drops a foreign version that waits |
+| `discard` | Drops a displaced file that is left, by its whole fingerprint |
 | `verify` | Reads every copy and names the damaged and the missing ones |
 
 **`Ok` of a save or a decision means:** the new version is flushed, what it
 displaced was read and is kept, the registry holds the revision, and the last look
-found our version in the file. What is left can only be temporary files, and
-`unfinished` names the reason. Any other answer says what is known: nothing
-happened, written but not accepted (`Unaccepted`), perhaps accepted (`Uncertain`),
-accepted with a failed step after it (`AfterAcceptance`, `ChangedAfter`). A flush
-that failed is not repeated into a success, since a system may report a lost write
-only once.
+found our version in the file. A displaced file that is missing is a failure, not
+a success. What is left can only be temporary files, and `unfinished` names them.
+Any other answer says what is known: nothing happened, written but not accepted
+(`Unaccepted`), perhaps accepted (`Uncertain`), accepted with a failed step after
+it (`AfterAcceptance`, `ChangedAfter`). A flush that failed is not repeated into a
+success, since a system may report a lost write only once.
 
 ## One writer
 
@@ -57,8 +59,21 @@ mount point is the same database. Case does not count in it: two files in one
 directory whose names differ only in case exclude each other. A second lock in the
 state directory protects that directory.
 
-Two writers do not see each other on two computers, on Linux in containers with
-separate networks, and on macOS as two users.
+On macOS this is the lock of one account. So a database that another account can
+change is refused there, with the reason (`OthersCanChange`):
+
+- the file or its directory belongs to somebody else;
+- the mode of one of them lets the group or others write;
+- an entry of an access list allows others to write, append, delete or change the
+  rights. Entries that only deny do not count, nor do entries for the account
+  itself;
+- the volume ignores who owns a file, as external ones often do.
+
+This is asked before the lock and at every operation. The system account can
+change every file and is left out.
+
+Two writers do not see each other on two computers and on Linux in containers with
+separate networks.
 
 ## State directory
 
@@ -70,7 +85,7 @@ accepted with it.
 | Name | Content |
 | --- | --- |
 | `registry.sqlite` | The accepted revision, the earlier ones, their fingerprints |
-| `store/` | A lock, the name of the file, markers of unfinished replacements, records of resting files and of conflicts |
+| `store/` | A lock, the name of the file, markers of unfinished replacements, records of cleanups and of conflicts |
 | `copies/` | Accepted and displaced versions. Nothing removes one yet |
 | `waiting/` | Up to four foreign versions that wait for a decision |
 
@@ -89,12 +104,12 @@ closed on Windows.
 6. Write the new file next to the old one, flush, reread, give it its staged
    name, flush, reread, compare the fingerprint, `Codec::check`.
 7. Compare the file with the version that was read.
-8. Exchange the two in one step, flush, reread.
-9. Ask who can still write to the displaced file, read it, then reread the
-   file. If either is another writer's, or the file went back to the old version,
-   keep every version and record a conflict.
-10. Remove the displaced file if nobody can write to it, otherwise let it rest.
-    Remove the marker.
+8. Exchange the two in one step and flush.
+9. Read the displaced file, then reread the file. If either is another writer's, or
+   the file went back to the old version, keep every version and record a conflict.
+   If the displaced file is missing, the marker stays and nothing is accepted.
+10. Turn the marker into the record of a cleanup. Remove the displaced file with the
+    proof described below, or leave it. Remove the record with the last file.
 11. Keep a copy of the new version. Reread the file and `Codec::check` it.
 12. Record the replaced revision under its number, then the new one.
 13. Look at the file once more.
@@ -107,27 +122,53 @@ file.
 ## Displaced files
 
 A program that opened the file before the exchange can still write to it
-afterwards, when it has lost its name. That version must not disappear.
+afterwards, when it has lost its name. That version must not disappear. So a
+displaced file is removed only with the proof that it is that file and that nobody
+can write to it, **never because time has passed**.
+
+Saves, decisions, recovery and every later look use one way for all files whose name
+begins with `.pv-<number>`, drafts included:
+
+1. Claim the file, as in the table below.
+2. Give it a new random name. Nobody reaches it by the old one any more, and what
+   somebody has put in its place is moved, not removed.
+3. Ask again who can write to it. This finds a program that asked for the old name
+   just before.
+4. Read it. A version that is not known yet is kept and is a conflict.
+5. Look once more: the name still means the claimed file, and the claim holds.
+6. Remove it.
 
 | System | How the store knows that nobody can write |
 | --- | --- |
-| Linux | A read lease. The system grants it only if nobody has the file open or mapped for writing |
+| Linux | A read lease. The system grants it only if nobody has the file open or mapped for writing. A program that waits in `open` breaks it |
 | Windows | A handle that shares no writing, and a probe for memory that is still mapped |
-| macOS, and Linux volumes without leases, such as network ones, or a file of another user | It cannot know |
+| macOS | Every process of this account is asked for its open files and its mapped memory. One that does not answer counts as a writer |
 
-If somebody has the file open, it stays under its temporary name
-`.pv-<number>.new` or `.old`, and `unfinished` says so. Every operation reads it
-again: a new version in it is kept and is a conflict. It goes when the program has
-closed it.
+**Without a full answer the file stays, for as long as that takes.** This happens:
 
-Where the system cannot tell, the file rests: every operation reads it again, and
-the first one after 30 seconds removes it.
+- on Linux on volumes that others can write to unseen, such as network ones and
+  those of a program or of the host of a virtual machine, and for a file of another
+  user. Only the local file systems listed in `os` count;
+- on macOS on every volume other than a local APFS or HFS+ one, for a file that other
+  accounts can write to, and if a process of the account cannot be asked;
+- everywhere while a program has the file open.
 
-**The window that remains there:** a program that opened the file before the
-exchange and writes to it after the resting file was removed. That edit is lost and
-not detected. A test shows it. On all systems, a request to open the file that began
-before the exchange and is still not answered when the displaced file is removed
-belongs to the same window; there it lasts milliseconds and is not tested.
+Such a file lies **in the synchronized directory** under its temporary name.
+`unfinished` and `status` name it with its fingerprint, and it blocks nothing. Every
+operation reads it again: a new version in it is kept and is a conflict. It goes
+as soon as there is a proof. On a volume that never gives one, **each save leaves one
+more file**, and every operation reads all of them. The owner can `discard` one by its
+whole fingerprint. This takes the place of the proof: what a program writes to it
+later is lost. A file that a program is known to have open is not dropped.
+
+A process that died while it wrote a draft leaves a part of the new version. Nothing
+tells it from another version, so recovery keeps it in `copies/` before the draft
+goes, without a conflict.
+
+**What remains:** between the last look (5) and the removal (6) another program can
+open or replace the file, but only under the random name that it got a moment ago.
+Two more cases are not seen on macOS: a file that the system account has open, and one
+that is on its way from one process to another.
 
 ## Decisions
 
@@ -137,6 +178,11 @@ file is compared with it when the decision arrives, right before the exchange
 and at a last look before the registry is written. Until then nothing is
 accepted. If the file changes after that look, the decision stands for the
 version that it names and the result is `ChangedAfter`.
+
+It also names the conflicts that the owner has seen, each with all its versions, and
+closes those alone. If another conflict is there when it arrives or right before the
+exchange, or a known one has a version more, the decision is refused before anything
+changes, and the block stays. The owner then compares again.
 
 Conflict records are closed last, when the registry holds the decision. An
 interrupted decision therefore leaves a block.
@@ -153,6 +199,7 @@ While there is one, `read`, `save` and `verify` are refused.
 | `NotSetUp` | `set_up` |
 | `Busy` | Another process holds the lock, also after a wait of two seconds |
 | `OtherFile`, `StateNotApart`, `DirectoryMissing` | The place is wrong or gone |
+| `OthersCanChange` | macOS: the owner takes the rights of others away, or moves the file |
 | `State` | The state directory cannot be used, with the reason |
 | `RegistryMissing` | `decide` with `new_registry`. The numbering starts again |
 | `Registry` | Damaged, incomplete or not available. The owner moves it away first |
@@ -175,14 +222,18 @@ themselves and then do one thing at each of them:
 | Tests | At each request |
 | --- | --- |
 | [interruptions](./src/tests/interruptions.rs) | Kill the process, before every change of the disk and after the last |
-| [races](./src/tests/races.rs) | Another writer replaces the file, by a rename and in place, or writes through a handle from before |
-| [faults](./src/tests/faults.rs) | The system refuses: once, from there on, always for this file, or after it was carried out |
+| [races](./src/tests/races.rs) | Another writer replaces the file, by a rename and in place, writes through a handle from before, or puts a version in the place of a temporary file |
+| [faults](./src/tests/faults.rs) | The system refuses: once, from there on, always for this file, or after it was carried out. Or it says "not found", once or always |
 
 Each time every kept version must still be there, the state must be consistent
 or blocked, and one decision must make it usable. After a refusal the next look
 must also confirm what the operation answered. These tests report flushes but do
-not wait for the disk. One test runs with real flushes. Displaced files rest for no
-time in the tests, except in the one about the rest.
+not wait for the disk. One test runs with real flushes.
+
+[claims](./src/tests/claims.rs) asks the real system who can write to a file: open and
+mapped, here and in another process, before and after a rename.
+On macOS the tests at each request ask only their own process, since a question to
+all of them takes about 35 ms. `claims` and the single tests of a late writer ask all.
 
 The tests do not refuse these calls of SQLite: closing, resolving a path, hints and
 the properties of a volume, and what it does inside one call, such as the flush of
@@ -193,11 +244,15 @@ a directory after a removal.
 - **Power loss**, a system crash and failing disks. A killed process leaves the
   cached writes of the system alone, so these tests do not show that flushed
   data reaches the medium.
-- The window described under "Displaced files".
+- What remains under "Displaced files". Volumes without an answer are tested with an
+  invented one.
+- A second account on macOS. The tests change the rights, not the account.
 - A really full volume. Its error is invented, and a file size limit stops a
   real write on Linux and macOS.
 - A state directory with a path of more than 260 characters on Windows, where
   SQLite opens the registry by itself.
 - Real synchronization clients, evicted files, network and FAT volumes.
 - An older valid copy of the whole state directory looks valid.
+- A displaced file that somebody removes or renames: the store says that nobody has
+  seen it, and looks for it until the conflict is decided.
 - Removing old copies, moving a database to another place, changing its key.

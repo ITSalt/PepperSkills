@@ -212,13 +212,11 @@ const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 5 });
 /// it is gone. A program that is just closing it gets a moment.
 pub fn claim(path: &Path) -> Claim {
     let claim = call("claim", path, || {
-        let mut claim = hold(path)?;
-        for _ in 1..TRIES {
-            if claim.writers != Writers::Somebody {
-                break;
-            }
+        let (mut claim, mut tries) = (hold(path)?, 1);
+        while claim.writers == Writers::Somebody && tries < TRIES {
             std::thread::sleep(PAUSE);
             claim = hold(path)?;
+            tries += 1;
         }
         Ok(claim)
     });
@@ -598,8 +596,8 @@ mod system {
 
         /// The lock below belongs to one account.
         pub const ONE_ACCOUNT: bool = true;
-        /// Each asks every process.
-        pub const TRIES: usize = 3;
+        /// `Hold` itself repeats what is worth it.
+        pub const TRIES: usize = 1;
 
         // sys/mount.h.
         const MNT_LOCAL: u32 = 0x1000;
@@ -765,6 +763,15 @@ mod system {
             error.raw_os_error() == Some(code)
         }
 
+        #[cfg(not(test))]
+        fn is_asked(_: u32) -> bool {
+            true
+        }
+
+        /// A test asks everybody only if it is about others.
+        #[cfg(test)]
+        use crate::tests::system::is_asked;
+
         /// macOS has no lease and no way to share a file without writing. It
         /// tells which files a process has open or mapped.
         pub struct Hold(File);
@@ -784,23 +791,22 @@ mod system {
                 let me = unsafe { geteuid() };
                 let mut asked = std::collections::BTreeSet::new();
                 let mut answer = Writers::Nobody;
+                let mut patience = 20;
                 loop {
                     // A process can pass the file on to a new one and end.
                     let mut new = listing(|to, size| {
                         // SAFETY: the buffer has the size that is passed.
                         unsafe { proc_listpids(PROC_UID_ONLY, me, to, size) }
                     })?;
-                    new.retain(|pid| *pid != 0 && asked.insert(*pid));
+                    new.retain(|pid| *pid != 0 && is_asked(*pid) && asked.insert(*pid));
                     if new.is_empty() {
                         return Ok(answer);
                     }
                     for pid in new {
-                        match writes(pid as c_int, file) {
-                            Ok(true) => return Ok(Writers::Somebody),
-                            Ok(false) => (),
-                            // It has ended.
-                            Err(error) if is(&error, ESRCH) => (),
-                            Err(_) => answer = Writers::Unknown,
+                        match patiently(pid as c_int, file, &mut patience) {
+                            Writers::Nobody => (),
+                            Writers::Somebody => return Ok(Writers::Somebody),
+                            Writers::Unknown => answer = Writers::Unknown,
                         }
                     }
                 }
@@ -811,6 +817,26 @@ mod system {
                     true => Writers::Nobody,
                     false => Writers::Unknown,
                 })
+            }
+        }
+
+        /// Ask one process, and again while it is just closing the file, or
+        /// starts or ends and shows no memory. All processes of one question
+        /// share the `patience`.
+        fn patiently(pid: c_int, file: (u32, u64), patience: &mut usize) -> Writers {
+            loop {
+                let (answer, pause) = match writes(pid, file) {
+                    Ok(false) => return Writers::Nobody,
+                    // It has ended.
+                    Err(error) if is(&error, ESRCH) => return Writers::Nobody,
+                    Ok(true) => (Writers::Somebody, PAUSE),
+                    Err(_) => (Writers::Unknown, Duration::from_millis(5)),
+                };
+                if *patience == 0 {
+                    return answer;
+                }
+                *patience -= 1;
+                std::thread::sleep(pause);
             }
         }
 

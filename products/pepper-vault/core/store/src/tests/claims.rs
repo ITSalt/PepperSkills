@@ -19,6 +19,10 @@ pub fn holder(mode: &str, scratch: &Scratch) {
 /// another one, before the file gets its new name and after it.
 #[test]
 fn the_system_tells_who_can_write() {
+    system::asking_everybody(who_can_write);
+}
+
+fn who_can_write() {
     let scratch = Scratch::new();
     let file = scratch.file();
     let renamed = file.with_file_name("renamed");
@@ -85,6 +89,51 @@ fn the_system_tells_who_can_write() {
     report(&format!(
         "one question about the writers of a file takes {:?}",
         begin.elapsed() / 10
+    ));
+}
+
+/// Other processes start and end all the time. They do not count as writers,
+/// and a save next to them leaves nothing.
+#[test]
+fn passing_processes_are_no_writers() {
+    let scratch = Scratch::adopted();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let passed = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                let mut other = match cfg!(windows) {
+                    true => Command::new("cmd"),
+                    false => Command::new("sh"),
+                };
+                other.args(if cfg!(windows) {
+                    ["/c", "exit"]
+                } else {
+                    ["-c", ":"]
+                });
+                other.status().unwrap();
+                passed.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let answers = system::asking_everybody(|| {
+            let mut answers: Vec<_> = (0..40).map(|_| claim(&scratch.file()).writers).collect();
+            for number in 0..5 {
+                scratch.save(&format!("number {number}")).unwrap();
+                let left = scratch.open().status().resting;
+                answers.push(match left.is_empty() {
+                    true => Writers::Nobody,
+                    false => Writers::Unknown,
+                });
+            }
+            answers
+        });
+        done.store(true, Ordering::Relaxed);
+        let wrong = answers.iter().filter(|answer| **answer != Writers::Nobody);
+        assert_eq!(wrong.count(), 0, "{answers:?}");
+    });
+    report(&format!(
+        "{} processes came and went, and none counted as a writer",
+        passed.into_inner()
     ));
 }
 

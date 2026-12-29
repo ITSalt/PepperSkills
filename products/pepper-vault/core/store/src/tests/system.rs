@@ -141,6 +141,24 @@ fn flushes() -> bool {
     FLUSH.load(Ordering::SeqCst) > 0
 }
 
+/// Whether macOS is asked about the files of every process. It takes about
+/// 35 ms each time, and the thousands of cases whose writer is in this process
+/// need no more than this process.
+static EVERYBODY: AtomicUsize = AtomicUsize::new(0);
+
+/// Run `action` with questions about every process.
+pub fn asking_everybody<T>(action: impl FnOnce() -> T) -> T {
+    EVERYBODY.fetch_add(1, Ordering::SeqCst);
+    let result = action();
+    EVERYBODY.fetch_sub(1, Ordering::SeqCst);
+    result
+}
+
+#[cfg(target_os = "macos")]
+pub fn is_asked(pid: u32) -> bool {
+    pid == std::process::id() || EVERYBODY.load(Ordering::SeqCst) > 0
+}
+
 pub fn sync(file: &std::fs::File) -> io::Result<()> {
     match flushes() {
         true => file.sync_all(),
