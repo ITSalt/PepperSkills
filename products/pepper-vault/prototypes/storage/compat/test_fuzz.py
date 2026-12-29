@@ -163,3 +163,30 @@ class Findings(TestCase):
                 else:
                     adapter._codec("openvireo", "open", data, PASSWORD, None)
                 self.assertEqual(self.refused(data, "invalid")["codec_kib"], 0)
+
+
+class Evidence(TestCase):
+    """The checks that fuzz_worker.py reports must be able to fail."""
+
+    def exchanged(self, plain, path):
+        """Swap the values of the first two children of one container."""
+        records, xml = container.split(plain)
+        tree = ET.fromstring(xml)
+        first, second = tree.find(path)[:2] if path.endswith("CustomData") else tree.find(path).findall("Binary")[:2]
+        one, two = first.find("Value"), second.find("Value")
+        self.assertNotEqual(first.findtext("Key"), second.findtext("Key"))
+        one.text, two.text = two.text, one.text
+        one.attrib, two.attrib = two.attrib, one.attrib
+        return container.body(records, ET.tostring(tree, encoding="utf-8").replace(b"\r", b"&#13;"))
+
+    def test_exchanged_values_are_seen(self):
+        data, password, _ = corpus.fixture("empty-values")
+        plain = container.unseal(data, password)
+        before = fuzz_worker.leaves(plain)
+        self.assertEqual(fuzz_worker.leaves(plain), before)
+        for path in ("Root/Group/Entry", "Meta/CustomData", "Root/Group/CustomData", "Root/Group/Entry/CustomData"):
+            with self.subTest(path=path):
+                after = fuzz_worker.leaves(self.exchanged(plain, path))
+                # Each of the two owners lost its value and got the other one.
+                self.assertEqual(sum((before - after).values()), 2)
+                self.assertEqual(sum((after - before).values()), 2)

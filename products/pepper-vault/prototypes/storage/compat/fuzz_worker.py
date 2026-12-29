@@ -204,7 +204,11 @@ def leaves(plain):
             # Order matters for revisions, fields and associations.
             index = counts[child.tag] if child.tag in ("String", "Association") or node.tag == "History" else 0
             counts[child.tag] += 1
-            visit(child, (*path, (node.tag, node.findtext("UUID") if index == 0 else None, index)))
+            # Attachments and custom data have no order. Their name is what
+            # ties a value to its owner, so it belongs to the path of both.
+            owner = node.findtext("Key") if node.tag in ("Binary", "Item") else (
+                node.findtext("UUID") if index == 0 else None)
+            visit(child, (*path, (node.tag, owner, index)))
 
     visit(root, (("", None, 0),))
     return result
