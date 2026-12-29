@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Validate built ZIP contents, extracted offline checks, and archive determinism."""
+"""Validate built ZIP contents, extracted offline checks, and archive determinism.
+
+Without arguments runs everything. Arguments choose groups of GROUPS, so that long suites can run
+apart from each other; the contents of every archive are checked in each case. With --list first,
+prints the suites it would run instead of running them."""
 import hashlib
 import json
 from pathlib import Path
@@ -13,6 +17,15 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
+# Suites extracted from the skill and plugin ZIPs (the long selftest.py apart), those of the Codex
+# copy inside the plugin ZIP, and the checks of the archives themselves.
+GROUPS = ('skill', 'skill-selftest', 'plugin', 'plugin-selftest', 'codex', 'archives')
+SUITES = ('selftest.py', 'runtime_selftest.py', 'reliability_selftest.py', 'autonomy_selftest.py',
+          'regression_selftest.py', 'review_selftest.py', 'continuation_selftest.py',
+          'research_selftest.py', 'owner_selftest.py', 'test_modernization.py',
+          'test_report_quality.py', 'test_network_evidence.py', 'run_evals.py')
+CODEX_SUITES = ('autonomy_selftest.py', 'owner_selftest.py')
+SUBMISSION_SUITES = ('run_tests.py',)
 
 
 def sha(path):
@@ -34,12 +47,31 @@ def check_document_paths(document, package_root):
         assert resolved.exists(), (document, target, 'missing local resource')
 
 
-def main():
+def suites(root, name, is_plugin, results):
+    """Every suite of an extracted archive: its group, script, working directory and arguments."""
+    skill_root = root / 'skills' / name if is_plugin else root
+    kind = 'plugin' if is_plugin else 'skill'
+    for script in SUITES:
+        group = f'{kind}-selftest' if script == 'selftest.py' else kind
+        yield group, skill_root / 'scripts' / script, skill_root, ['--check-only'] * (script == 'run_evals.py')
+    if is_plugin:
+        for script in SUBMISSION_SUITES:
+            yield 'archives', root / 'submission' / script, root, ['--out', str(results)]
+        codex_scripts = root / 'codex/skills' / name / 'scripts'
+        for script in CODEX_SUITES:
+            yield 'codex', codex_scripts / script, codex_scripts, []
+
+
+def main(args, dist=ROOT / 'dist'):
+    listing = args[:1] == ['--list']
+    groups = set(args[listing:] or GROUPS)
+    if not groups <= set(GROUPS):
+        raise SystemExit(f'usage: test-packages.py [--list] [GROUP...]; groups: {" ".join(GROUPS)}')
     plugins = sorted(p for p in (ROOT / 'plugins').glob('pepper-*') if (p / 'plugin.json').is_file())
     archives = []
     for plugin in plugins:
         version = json.loads((plugin / 'plugin.json').read_text(encoding='utf-8'))['version']
-        directory = ROOT / 'dist' / plugin.name / version
+        directory = dist / plugin.name / version
         assert stat.S_IMODE(directory.stat().st_mode) == 0o755, directory
         product_archives = sorted(directory.glob('*.zip'))
         expected = ''.join(f'{sha(p)}  {p.name}\n' for p in product_archives)
@@ -74,10 +106,6 @@ def main():
                 assert manifest['name'] == name
                 assert (root / 'skills' / name / 'SKILL.md').is_file()
                 skill_root = root / 'skills' / name
-                submission = root / 'submission/run_tests.py'
-                if submission.is_file():
-                    subprocess.run([sys.executable, str(submission), '--out', str(destination / 'results')],
-                                   cwd=root, check=True, stdout=subprocess.DEVNULL)
                 for asset in ('logo', 'composerIcon'):
                     rel = manifest.get('extensions', {}).get('com.openai', {}).get('interface', {}).get(asset)
                     if rel:
@@ -89,23 +117,21 @@ def main():
             for document in [root / 'LICENSE', root / 'NOTICE.md', skill_root / 'SKILL.md']:
                 if document.is_file():
                     check_document_paths(document, root)
-            for script_name in ('selftest.py', 'runtime_selftest.py', 'reliability_selftest.py', 'autonomy_selftest.py', 'regression_selftest.py', 'review_selftest.py', 'continuation_selftest.py', 'research_selftest.py', 'owner_selftest.py',
-                                'test_modernization.py', 'test_report_quality.py', 'test_network_evidence.py', 'run_evals.py'):
-                script = skill_root / 'scripts' / script_name
-                if script.is_file():
-                    command = [sys.executable, str(script)]
-                    if script.name == 'run_evals.py':
-                        command.append('--check-only')
-                    subprocess.run(command, cwd=skill_root, check=True, stdout=subprocess.DEVNULL)
-            codex_script = root / 'codex/skills/pepper-orchestrator/scripts/autonomy_selftest.py'
-            if is_plugin and codex_script.is_file():
-                subprocess.run([sys.executable, str(codex_script)], cwd=codex_script.parent,
-                               check=True, stdout=subprocess.DEVNULL)
-                owner_test = codex_script.with_name('owner_selftest.py')
-                subprocess.run([sys.executable, str(owner_test)], cwd=owner_test.parent,
-                               check=True, stdout=subprocess.DEVNULL)
-            print(f'PASS package {archive.relative_to(ROOT)}')
+            for group, script, cwd, arguments in suites(root, name, is_plugin, destination / 'results'):
+                if group not in groups or not script.is_file():
+                    continue
+                label = f'suite {archive.name}: {script.relative_to(root).as_posix()}'
+                if listing:
+                    print(label)
+                    continue
+                subprocess.run([sys.executable, str(script), *arguments], cwd=cwd, check=True,
+                               stdout=subprocess.DEVNULL)
+                print('PASS', label, flush=True)
+            if not listing:
+                print(f'PASS package {archive.relative_to(dist.parent)}')
 
+    if listing or 'archives' not in groups:
+        return
     # Recreate identical source files in different orders, modes, timestamps, umasks, and TZ.
     with tempfile.TemporaryDirectory(prefix='pepperskills-repro-') as raw:
         tmp = Path(raw)
@@ -147,4 +173,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    main(sys.argv[1:])
