@@ -1,7 +1,8 @@
 //! Interruptions kill a child process at a chosen step. Nothing here tests a
 //! power loss: the system survives and keeps its cached writes.
+use crate::steps::HOOK;
 use crate::{Digest, Error, Store, digest, os};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -15,10 +16,7 @@ mod interruptions;
 mod registry;
 mod replacement;
 
-type Hook = Box<dyn FnMut(&str)>;
-
 thread_local! {
-    pub static HOOK: Cell<Option<Hook>> = const { Cell::new(None) };
     /// Steps and flush requests in order, while a test records them.
     static TRACE: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
 }

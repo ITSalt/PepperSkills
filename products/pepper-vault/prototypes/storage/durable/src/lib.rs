@@ -16,15 +16,32 @@ pub fn digest(bytes: &[u8]) -> Digest {
     sha2::Sha256::digest(bytes).into()
 }
 
-/// Interruption points. The hook exists only in the unit test build.
-#[cfg(not(test))]
+/// Interruption points. Without the hook they cost nothing.
+#[cfg(not(any(test, feature = "steps")))]
 fn step(_: &str) {}
 
-#[cfg(test)]
-fn step(name: &str) {
-    let hook = tests::HOOK.take();
-    if let Some(mut hook) = hook {
-        hook(name);
-        tests::HOOK.set(Some(hook));
+#[cfg(any(test, feature = "steps"))]
+use steps::step;
+
+/// The hook behind the interruption points: for the unit tests here and,
+/// with the `steps` feature, for the tests of a caller. Never in a release.
+#[cfg(any(test, feature = "steps"))]
+pub mod steps {
+    use std::cell::Cell;
+
+    pub type Hook = Box<dyn FnMut(&str)>;
+
+    thread_local! {
+        pub static HOOK: Cell<Option<Hook>> = const { Cell::new(None) };
+    }
+
+    /// Tell the hook of this thread that `name` was reached. A caller may
+    /// report its own steps in the same sequence.
+    pub fn step(name: &str) {
+        let hook = HOOK.take();
+        if let Some(mut hook) = hook {
+            hook(name);
+            HOOK.set(Some(hook));
+        }
     }
 }
