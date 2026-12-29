@@ -164,6 +164,8 @@ esac
         self.assertEqual(result.returncode, 0, result.stdout)
         states = [line.split()[2:] for line in result.stdout.splitlines() if '] state ' in line]
         self.assertEqual(len({path for state in states for path in state}), 6, result.stdout)
+        for _, _, temporary in states:  # macOS limits the path of a Unix socket to 104 bytes.
+            self.assertLessEqual(len(temporary) - len(str(self.temp / 'tmp')), 16, temporary)
 
     def test_one_bad_part_fails_the_machine(self):
         for bad in ('fail', 'killed'):

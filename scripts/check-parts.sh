@@ -9,21 +9,24 @@ if [[ -n "$(git status --porcelain)" ]]; then
   echo 'check-parts.sh tests a clone of HEAD: commit the changes first' >&2
   exit 2
 fi
-work="$(mktemp -d -t pepperskills-parts.XXXXXX)"
+# Short names: the tests bind Unix sockets below TMPDIR, and macOS limits their paths to 104 bytes.
+temporary="${TMPDIR:-/tmp}"
+work="$(mktemp -d "${temporary%/}/ck.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
-run_part() {
+started=("$@")
+run_part() { # run_part INDEX NAME
   local dir="$work/$1"
   mkdir -p "$dir/home" "$dir/tmp" || return
   git clone --quiet . "$dir/repo" || return
-  HOME="$dir/home" TMPDIR="$dir/tmp" bash "$dir/repo/scripts/check.sh" --part "$1"
+  HOME="$dir/home" TMPDIR="$dir/tmp" bash "$dir/repo/scripts/check.sh" --part "$2"
 }
 pids=()
-for part in "$@"; do
-  { run_part "$part" 2>&1 | while IFS= read -r line || [[ -n "$line" ]]; do printf '[%s] %s\n' "$part" "$line"; done; } &
+for index in "${!started[@]}"; do
+  part="${started[$index]}"
+  { run_part "$index" "$part" 2>&1 | while IFS= read -r line || [[ -n "$line" ]]; do printf '[%s] %s\n' "$part" "$line"; done; } &
   pids+=("$!")
 done
 failed=
-started=("$@")
 for index in "${!pids[@]}"; do
   if wait "${pids[$index]}"; then
     echo "part ${started[$index]}: passed"
@@ -34,12 +37,13 @@ for index in "${!pids[@]}"; do
 done
 [[ -z "$failed" ]] || exit 1
 built=
-for part in "$@"; do
-  [[ -d "$work/$part/repo/dist" ]] || continue
+for index in "${!started[@]}"; do
+  dist="$work/$index/repo/dist"
+  [[ -d "$dist" ]] || continue
   if [[ -z "$built" ]]; then
-    built="$work/$part/repo/dist"
-  elif ! diff -r "$built" "$work/$part/repo/dist"; then
-    echo "part $part built different archives" >&2
+    built="$dist"
+  elif ! diff -r "$built" "$dist"; then
+    echo "part ${started[$index]} built different archives" >&2
     exit 1
   fi
 done
