@@ -135,6 +135,13 @@ impl Sessions {
     }
 }
 
+/// The files in the root of a volume that Windows opens for itself, and nobody else can.
+pub fn is_paging_file(name: &str) -> bool {
+    ["pagefile.sys", "swapfile.sys", "hiberfil.sys"]
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+}
+
 /// The directory of the stand. The programs are in `bin` below it.
 pub fn root() -> PathBuf {
     let own = std::env::current_exe().unwrap_or_default();
@@ -235,6 +242,12 @@ mod tests {
             ),
             Some("refused: integrity")
         );
+    }
+
+    #[test]
+    fn only_exact_names_are_paging_files() {
+        assert!(is_paging_file("pagefile.sys") && is_paging_file("SWAPFILE.SYS"));
+        assert!(!is_paging_file("pagefile.sys.bak") && !is_paging_file("my-pagefile.sys"));
     }
 
     #[test]

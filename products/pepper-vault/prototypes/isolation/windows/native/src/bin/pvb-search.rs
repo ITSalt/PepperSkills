@@ -5,6 +5,7 @@
 //! objects. Links and junctions are looked at but never entered. Needs an administrator.
 #[cfg(windows)]
 mod search {
+    use pvb_windows::settings::is_paging_file;
     use pvb_windows::sys::{self, last, wide};
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -72,12 +73,15 @@ mod search {
             }
         }
 
-        fn look(&self, path: &str, name: &str) {
+        /// `top` tells that the object is directly in the root of a volume.
+        fn look(&self, path: &str, name: &str, top: bool) {
             self.count.fetch_add(1, Ordering::Relaxed);
             let named = name.to_lowercase().contains(&self.name);
             match owner(path) {
                 Ok(sid) if named || self.owners.contains(&sid) => println!("found\t{sid}\t{path}"),
                 Ok(_) => {}
+                // Windows keeps these open for itself and shows nobody more than their names.
+                Err(ERROR_SHARING_VIOLATION) if top && !named && is_paging_file(name) => {}
                 Err(code) => {
                     self.gap(path, code);
                     if named {
@@ -89,6 +93,7 @@ mod search {
 
         fn list(&self, directory: &str) -> Vec<String> {
             let (mut below, mut data) = (Vec::new(), WIN32_FIND_DATAW::default());
+            let top = directory.ends_with('\\'); // Only a root is given with it.
             let base = directory.trim_end_matches('\\');
             let handle = unsafe { FindFirstFileW(wide(&format!(r"{base}\*")).as_ptr(), &mut data) };
             if handle == INVALID_HANDLE_VALUE {
@@ -104,7 +109,7 @@ mod search {
                 let name = String::from_utf16_lossy(&data.cFileName[..end]);
                 if name != "." && name != ".." {
                     let path = format!(r"{base}\{name}");
-                    self.look(&path, &name);
+                    self.look(&path, &name, top);
                     let link = data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
                         && data.dwReserved0 & SURROGATE != 0;
                     if data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 && !link {
