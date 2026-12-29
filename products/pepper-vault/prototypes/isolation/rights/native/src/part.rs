@@ -396,9 +396,32 @@ mod os {
         let extra = open
             .iter()
             .filter(|number| !given.contains(&(**number as u64)))
-            .map(|number| number.to_string())
+            .map(|number| format!("{number}{}", named(*number)))
             .collect();
         (open.len(), extra)
+    }
+
+    /// The last part of the path of a descriptor, so that one nobody named can be recognised.
+    #[cfg(target_os = "macos")]
+    fn named(number: c_int) -> String {
+        const F_GETPATH: c_int = 50;
+        let mut path: [c_char; 1024] = [0; 1024];
+        if unsafe { fcntl(number, F_GETPATH, path.as_mut_ptr()) } == -1 {
+            return String::new();
+        }
+        let text = unsafe { CStr::from_ptr(path.as_ptr()) }.to_string_lossy();
+        let name = text.rsplit('/').next().unwrap_or_default();
+        format!(" named {name}").replace('\t', " ")
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn named(number: c_int) -> String {
+        let Ok(path) = std::fs::read_link(format!("/proc/self/fd/{number}")) else {
+            return String::new();
+        };
+        let text = path.to_string_lossy();
+        let name = text.rsplit('/').next().unwrap_or_default();
+        format!(" named {name}").replace('\t', " ")
     }
 
     pub fn process(pid: u32) -> Answer {
@@ -442,6 +465,11 @@ mod os {
     use std::io;
     use std::os::windows::io::FromRawHandle;
     use std::ptr::null_mut;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::thread;
+    use std::time::Duration;
     use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::Security::*;
     use windows_sys::Win32::Storage::FileSystem::*;
@@ -450,6 +478,8 @@ mod os {
     use windows_sys::Win32::System::Threading::*;
 
     const HIGHEST: usize = 0x1_0000;
+    /// How long one handle may take to say what it is.
+    const BUSY: Duration = Duration::from_secs(2);
 
     pub fn standard() -> [u64; 3] {
         [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
@@ -465,32 +495,75 @@ mod os {
     ///
     /// Windows has no list of the handles of a process for the process itself, so every
     /// possible number is asked. The current directory is a handle that every process has.
+    ///
+    /// A question about a pipe waits for as long as another program reads from the same end,
+    /// and a careless launcher hands such pipes on. So another thread asks. When it gets no
+    /// answer for a number, that handle is counted as open, and a new thread asks from the
+    /// next number on. The one that waits ends with the process.
     pub fn descriptors(given: &BTreeSet<u64>) -> (usize, Vec<String>) {
         let (mut known, mut extra) = (0, Vec::new());
-        for number in (4..=HIGHEST).step_by(4) {
-            let handle = number as *mut c_void;
-            let kind = unsafe { GetFileType(handle) };
-            if kind != FILE_TYPE_DISK && kind != FILE_TYPE_PIPE {
-                continue;
-            }
-            known += 1;
-            if given.contains(&(number as u64)) {
-                continue;
-            }
-            let mut facts = BY_HANDLE_FILE_INFORMATION::default();
-            let directory = kind == FILE_TYPE_DISK
-                && unsafe { GetFileInformationByHandle(handle, &mut facts) } != 0
-                && facts.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-            if !directory {
-                let what = if kind == FILE_TYPE_PIPE {
-                    "pipe"
-                } else {
-                    "file"
-                };
-                extra.push(format!("{what} {number}{}", last_name(handle)));
-            }
+        let mut first = 4;
+        while first <= HIGHEST {
+            let (found, answers) = mpsc::channel();
+            let place = Arc::new(AtomicUsize::new(first));
+            let (at, named) = (Arc::clone(&place), given.clone());
+            thread::spawn(move || {
+                for number in (first..=HIGHEST).step_by(4) {
+                    at.store(number, Ordering::SeqCst);
+                    if let Some(answer) = look(number, &named)
+                        && found.send(answer).is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+            first = loop {
+                match answers.recv_timeout(BUSY) {
+                    Ok(answer) => {
+                        known += 1;
+                        extra.extend(answer);
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break HIGHEST + 4,
+                    Err(RecvTimeoutError::Timeout) => {
+                        let number = place.load(Ordering::SeqCst);
+                        known += 1;
+                        if !given.contains(&(number as u64)) {
+                            extra.push(format!(
+                                "handle {number} that another program is using and that does \
+                                 not say what it is"
+                            ));
+                        }
+                        break number + 4;
+                    }
+                }
+            };
         }
         (known, extra)
+    }
+
+    /// One number. Nothing: no file and no pipe. A text: a file or a pipe that nobody named.
+    fn look(number: usize, given: &BTreeSet<u64>) -> Option<Option<String>> {
+        let handle = number as *mut c_void;
+        let kind = unsafe { GetFileType(handle) };
+        if kind != FILE_TYPE_DISK && kind != FILE_TYPE_PIPE {
+            return None;
+        }
+        if given.contains(&(number as u64)) {
+            return Some(None);
+        }
+        let mut facts = BY_HANDLE_FILE_INFORMATION::default();
+        let directory = kind == FILE_TYPE_DISK
+            && unsafe { GetFileInformationByHandle(handle, &mut facts) } != 0
+            && facts.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        if directory {
+            return Some(None);
+        }
+        let what = if kind == FILE_TYPE_PIPE {
+            "pipe"
+        } else {
+            "file"
+        };
+        Some(Some(format!("{what} {number}{}", last_name(handle))))
     }
 
     /// The last part of the path of a file, so that a handle nobody named can be recognised.
