@@ -90,9 +90,12 @@ created, half written, written, flushed, renamed.
 
 After reopening, no temporary name was left and the next save succeeded in
 every case. The test log prints the full table. A second run adds an edit by
-another program after the comparison and kills at each of its 50 steps: all
-three versions and the conflict record were there every time. A third run
-kills the recovery itself at each step and recovers again.
+another program after the comparison and kills at each of its 50 steps. The
+edit happens at step 25. At the 24 steps before it nobody else has written:
+the file was old after reopening, and there is no third version and no
+conflict record to look for. At steps 25 to 50 all three versions and the
+conflict record were there every time. A third run kills the recovery itself
+at each step and recovers again.
 
 Kills at arbitrary moments, 40 per system during continuous saving:
 
