@@ -1,3 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+    # A small volume for the disk-full tests of durable/.
+    small="$(cygpath -u "$RUNNER_TEMP")/durable-small"
+    mkdir "$small"
+    DURABLE_SMALL_DIR=$(cygpath -w "$small")
+    export DURABLE_SMALL_DIR
+    cat > "$small.txt" <<EOF
+create vdisk file="$DURABLE_SMALL_DIR.vhdx" maximum=48
+select vdisk file="$DURABLE_SMALL_DIR.vhdx"
+attach vdisk
+convert mbr
+create partition primary
+format fs=ntfs quick
+assign mount="$DURABLE_SMALL_DIR"
+EOF
+    MSYS_NO_PATHCONV=1 diskpart /s "$(cygpath -w "$small.txt")"
+fi
 bash ../../scripts/check.sh "storage"
