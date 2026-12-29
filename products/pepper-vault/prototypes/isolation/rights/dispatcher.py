@@ -171,6 +171,9 @@ class Open:
         """Remove what the protection left in the system. Return the names that stayed."""
         return []
 
+    def release(self):
+        """Let go of what the protection holds open. Nothing is written after this."""
+
     def command(self, component, words, output, errors, passed):
         # Started from the project, with a search path into it, as a careless launcher would.
         return words, {**careless(self.project), "close_fds": False}
@@ -321,6 +324,13 @@ class Container(Bare):
                 left[name] = reason
         self.registered = {name: self.registered[name] for name in left}
         return [f"{name}: {reason}" for name, reason in left.items()]
+
+    def release(self):
+        """Let go of the note and of its directory. Windows deletes neither while it is held."""
+        journal, self.journal = self.journal, None
+        if journal is not None:
+            os.close(journal)
+        self.held.close()
 
     def command(self, component, words, output, errors, passed):
         handles = [number(descriptor) for descriptor in (output, errors, *passed)]

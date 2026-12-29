@@ -1069,6 +1069,7 @@ class Registrations(unittest.TestCase):
             self.addCleanup(patched.stop)
         self.guard = dispatcher.Container(Path("start.exe"), "0a1b2c3d", self.note,
                                           self.windows.look)
+        self.addCleanup(self.guard.release)
 
     def lines(self):
         return self.note.read_text(encoding="utf-8").splitlines()

@@ -1340,6 +1340,7 @@ def main():
         for item in stand.records:
             probes.validate(item, stand.places[str(stand.root)])
     finally:
+        guard.release()
         stand.close()
         kept = discard(root, stand.made)
         print("\n".join(kept))
