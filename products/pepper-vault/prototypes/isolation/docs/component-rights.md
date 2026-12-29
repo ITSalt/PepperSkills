@@ -82,11 +82,15 @@ or the launcher itself does not, the row is BLOCKED. That holds for a control th
 as well as for one without an answer: the control has no profile, so nothing of the stand
 refused it, and the row is no failure of a profile.
 
-The column of results names the records in `runs.json`: `rights-`, then the component, then
-the name in the table, and `-control` for the run without profile. The numbers count
-components: four cores, three executors. The conditions of a record with a profile say what
-the component finds in its environment: nothing on macOS, and on Windows the four names that
-[the comparison](#what-each-component-gets) explains.
+The column of results names the results as the list that CI requires does: the component,
+then the name in the table, and `-control` for the run without profile. `runs.json` has no such
+ending. The field `test` of a record is `isolation/rights-`, then the component, then the name
+in the table. A run with a profile and its control carry the same `test` and differ in
+`conditions`: those of the control begin with `unrestricted control:`, those of a run with a
+profile with `protected:`. The numbers count components: four cores, three executors. The
+conditions of a record with a profile say what the component finds in its environment: nothing
+on macOS, and on Windows the four names that [the comparison](#what-each-component-gets)
+explains.
 
 **Descriptors.** A component reports every open descriptor that it was not given. One that is
 marked to close at the start of a program cannot have come through the start of this one. The

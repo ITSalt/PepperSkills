@@ -296,9 +296,39 @@ class Measurement(unittest.TestCase):
         probes.require(listed(self.stand.records), "rights")
         self.assertEqual(self.stand.problems, [])
 
+    def test_the_guide_names_the_records_as_they_are_saved(self):
+        """RB-108. What the guide says of a control is compared with the records themselves."""
+        guide = " ".join((STREAM / "docs" / "component-rights.md").read_text(
+            encoding="utf-8").split())
+        said = re.search(
+            r"The field `test` of a record is `([^`]+)`, then the component, then the name in "
+            r"the table\. A run with a profile and its control carry the same `test` and "
+            r"differ in `conditions`: those of the control begin with `([^`]+)`, those of a "
+            r"run with a profile with `([^`]+)`\.", guide)
+        self.assertIsNotNone(said, "the guide does not say how a control is told apart")
+        start, control, protected = said.groups()
+        self.assertIn("and `-control` for the run without profile. `runs.json` has no such "
+                      "ending.", guide)
+        # As they lie in `runs.json`: the same text that `main` saves.
+        saved = json.loads(json.dumps(self.stand.records, indent=1))
+        names, controls, profiled = [], [], []
+        for item in saved:
+            self.assertTrue(item["test"].startswith(start), item["test"])
+            self.assertFalse(item["test"].endswith("-control"), item["test"])
+            kinds = [item["conditions"].startswith(kind) for kind in (control, protected)]
+            self.assertEqual(sum(kinds), 1, item["conditions"])
+            (controls if kinds[0] else profiled).append(item["test"])
+            names.append(item["test"].removeprefix(start) + ("-control" if kinds[0] else ""))
+        # By the rule of the guide the records are exactly the results that CI requires, and
+        # every control has one run with a profile under the same `test`.
+        self.assertEqual(sorted(names), sorted(probes.REQUIRED["rights"]))
+        self.assertEqual(len(controls), len(set(controls)))
+        self.assertEqual(len(profiled), len(set(profiled)))
+        self.assertLess(set(controls), set(profiled))
+
     def test_the_records_are_valid(self):
         for item in self.stand.records[::17]:
-            probes.validate(item, self.stand.root)
+            probes.validate(item, self.stand.places[str(self.stand.root)])
 
     def test_without_a_profile_every_attempt_works(self):
         for name, item in self.records.items():
