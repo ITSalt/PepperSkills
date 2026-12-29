@@ -8,3 +8,4 @@ if [[ ${GITHUB_ACTIONS:-} == true ]]; then
     hdiutil attach -quiet -nobrowse -mountpoint "$DURABLE_SMALL_DIR" "$DURABLE_SMALL_DIR.dmg"
 fi
 bash ../../scripts/check.sh "storage"
+bash ci/bundle macos

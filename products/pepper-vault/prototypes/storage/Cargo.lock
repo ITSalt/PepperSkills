@@ -911,10 +911,15 @@ dependencies = [
 name = "pepper-vault-storage"
 version = "0.0.0"
 dependencies = [
+ "aes 0.8.4",
+ "argon2 0.5.3",
+ "cbc 0.1.2",
+ "chacha20 0.9.1",
  "getrandom 0.4.4",
  "keepass",
  "neotales-keepass",
  "openvireo-kdbx",
+ "pepper-vault-durable",
  "sha2 0.10.9",
 ]
 

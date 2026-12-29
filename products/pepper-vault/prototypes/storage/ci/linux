@@ -10,3 +10,4 @@ if [[ ${GITHUB_ACTIONS:-} == true ]]; then
     sudo chown "$(id -u)" "$DURABLE_SMALL_DIR"
 fi
 bash ../../scripts/check.sh "storage"
+bash ci/bundle linux

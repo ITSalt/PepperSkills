@@ -1,0 +1,3 @@
+# Encrypted references and their key file must arrive byte for byte.
+*.kdbx binary
+*.keyx -text

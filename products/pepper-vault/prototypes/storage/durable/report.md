@@ -43,6 +43,33 @@ touches only names with the recorded number. A conflict record blocks saving
 until the caller acknowledges it, also after a restart. Copies are never
 deleted; retention is a task for M1.
 
+## Outcome of a save
+
+The exchange in step 6 is the point of no return, so the result says on which
+side of it a failure happened.
+
+| Result | File | What is left to do |
+|---|---|---|
+| success | new, confirmed by rereading | nothing |
+| `Unfinished`, with the fingerprint and the reason | new, confirmed by rereading | a flush or the removal of temporary files. The next save or opening repeats it. Do not write again |
+| `Unconfirmed`, with the reason | replaced, but it could not be reread, or it changed again | reopen and read |
+| `Conflict` | see the table of the window below | acknowledge after the owner has decided |
+| `Rejected`, `Evicted`, `TooLarge`, `Io` with the reason and others | unchanged | temporary files may remain until the next save or opening |
+
+A failure after the exchange used to be reported like one before it, without
+its reason, and every later save was refused until the store was opened again.
+Now the next save first finishes what the last one left. If that fails again,
+it returns the reason and writes nothing. A second save at the same time in
+the same process gets `Busy`.
+
+On Windows the save waits up to half a second where another program holds a
+file for a moment without sharing it: for the flush after the exchange, for
+the removal of the temporary files and for the restore of the name after
+error 1177. Scanners and synchronization clients do this with new files. If
+the holder stays longer, the result is `Unfinished` after the exchange and an
+unchanged file before it. The wait was tested with a file held by the test
+itself, not with a real scanner.
+
 ## Interruption at each step
 
 A child process stops at a step, and the parent kills it with SIGKILL or
@@ -63,9 +90,12 @@ created, half written, written, flushed, renamed.
 
 After reopening, no temporary name was left and the next save succeeded in
 every case. The test log prints the full table. A second run adds an edit by
-another program after the comparison and kills at each of its 50 steps: all
-three versions and the conflict record were there every time. A third run
-kills the recovery itself at each step and recovers again.
+another program after the comparison and kills at each of its 50 steps. The
+edit happens at step 25. At the 24 steps before it nobody else has written:
+the file was old after reopening, and there is no third version and no
+conflict record to look for. At steps 25 to 50 all three versions and the
+conflict record were there every time. A third run kills the recovery itself
+at each step and recovers again.
 
 Kills at arbitrary moments, 40 per system during continuous saving:
 
@@ -102,7 +132,9 @@ repaired, and a missing name can. It is **not atomic**. The states are:
   deletion to other devices.
 - **Error 1177** leaves the same state without a crash. It appeared 2 times in
   103 calls while another program kept creating the file. The save restores
-  the name at once, or reports a conflict if somebody has taken it.
+  the name at once, or reports a conflict if somebody has taken it. If another
+  program holds the old file at that moment, the restore is repeated for half
+  a second. After that the name stays absent until the next save or opening.
 - **Error 1176** appeared 25 times in the same test. The new file kept its
   name and no backup existed, as documented for calls with a backup name.
 - **Errors 32, 5 and 1175** changed no name. The save repeats the call for half
@@ -131,6 +163,16 @@ Remaining risk from S3:
   replaced a version before it reached this device, nothing here can see it.
 - After a conflict in the window our version is live. The other version is in
   the private directory, and the owner has to merge.
+
+## What the tests see of the flushes
+
+A flush cannot be observed from a test without cutting the power. So the test
+build records every flush request together with the steps of a save. One test
+compares the whole sequence with the expected one: the content of each new
+file before its rename, the directory entry after each rename, the file after
+the exchange and both directories after the cleanup. With any one of the
+seven requests removed from the store, that test fails. It does not show that
+the system honours a request.
 
 ## Space, rights and access
 
@@ -196,6 +238,14 @@ Access control for the registry belongs to the isolation work.
 CI has no synchronization client. The tests set `OFFLINE` on Windows, use a
 stub on macOS and check the thread modes. **No real eviction was tested.** The
 owner runs [device-check.md](device-check.md).
+
+## For a caller
+
+`Store::keep` is public: a caller that accepts a version keeps its copy
+before it records the revision. The `steps` feature exposes the interruption
+points of this crate to the tests of a caller, so that the save chain can
+kill a process at every step of a save together with its own. No other build
+has the hook. See `compat/chain-report.txt` for the chain.
 
 ## Not covered
 

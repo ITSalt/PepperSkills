@@ -17,6 +17,22 @@ pub struct State {
 
 pub use system::*;
 
+/// Flush the content of a file that is still open.
+pub fn sync_file(file: &File, path: &Path) -> io::Result<()> {
+    note("file", path);
+    file.sync_all()
+}
+
+/// The test build records every flush request, so that a test fails when one
+/// is dropped. It cannot see whether the system honours the request.
+#[cfg(test)]
+fn note(kind: &'static str, path: &Path) {
+    crate::tests::flush_requested(kind, path);
+}
+
+#[cfg(not(test))]
+fn note(_: &'static str, _: &Path) {}
+
 #[cfg(unix)]
 mod system {
     use super::*;
@@ -66,11 +82,19 @@ mod system {
 
     /// Flush a new directory entry. On macOS std uses F_FULLFSYNC here.
     pub fn sync_entry(path: &Path) -> io::Result<()> {
-        sync_removal(path.parent().unwrap_or(path))
+        note("entry", path);
+        File::open(path.parent().unwrap_or(path))?.sync_all()
     }
 
     pub fn sync_removal(directory: &Path) -> io::Result<()> {
+        note("removal", directory);
         File::open(directory)?.sync_all()
+    }
+
+    /// Nothing holds files for a moment here, so there is nothing to wait
+    /// for. See the Windows variant.
+    pub fn patient<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        action()
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -342,12 +366,34 @@ mod system {
 
     /// Windows documents no flush for a directory. Flush the renamed file.
     pub fn sync_entry(path: &Path) -> io::Result<()> {
+        note("entry", path);
         File::options().write(true).open(path)?.sync_all()
     }
 
     /// A removal that reappears after a crash only repeats the cleanup.
-    pub fn sync_removal(_: &Path) -> io::Result<()> {
+    pub fn sync_removal(directory: &Path) -> io::Result<()> {
+        note("removal", directory);
         Ok(())
+    }
+
+    /// Scanners and synchronization clients hold new files for a moment
+    /// without sharing them. Repeat an action that they refuse for half a
+    /// second. Use it only where a repetition cannot change another name.
+    pub fn patient<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        for _ in 0..20 {
+            match action() {
+                Err(error)
+                    if matches!(
+                        error.raw_os_error().map(|code| code as u32),
+                        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                    ) =>
+                {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                result => return result,
+            }
+        }
+        action()
     }
 
     pub fn evicted_or(error: io::Error) -> Error {

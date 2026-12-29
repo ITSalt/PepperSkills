@@ -6,7 +6,8 @@ from struct import pack
 import subprocess
 
 import dom_reader
-from policy import FILE_LIMIT, comparison_snapshot, expected_save, inspect_snapshot, released
+from policy import (FILE_LIMIT, comparison_snapshot, edit_script, expected_edit, expected_save,
+                    inspect_snapshot, released)
 from snapshot import compare
 
 CANDIDATES = ("keepass", "neotales", "openvireo")
@@ -20,7 +21,7 @@ def _codec(candidate, operation, data, password, keyfile, *args):
     if result.returncode:
         reason = result.stderr.strip()
         if reason not in (b"entry", b"field", b"open", b"save", b"lossless-refusal",
-                          b"unsupported", b"limit", b"panic"):
+                          b"unsupported", b"limit", b"panic", b"edit", b"group", b"attachment"):
             reason = b"codec"
         raise ValueError(reason.decode())
     return result.stdout
@@ -49,11 +50,13 @@ class Adapter:
         self._reason = reason
         self._randoms = randoms
         self._revision = sha256(source[0]).digest()
+        self._baseline = None
         if not reason:
             # Trial serialization catches codec-specific normalization and
             # omissions before the caller starts editing. Discard the output.
             try:
                 self.save(self._revision)
+                self._baseline = self._saved
             except ValueError as error:
                 self._reason = str(error)
             except Exception:
@@ -84,22 +87,50 @@ class Adapter:
         self._check(expected)
         return self._source[0]
 
-    def save(self, expected):
-        self._check(expected)
-        self.differences = []
-        data = _codec(self._candidate, "save", *self._source)
+    def _reread(self, data):
+        """Read codec output with both parsers. It must be a new, whole file."""
         _, password, keyfile = self._source
         actual, _, randoms = inspect_snapshot(data, password, keyfile, output=True)
         if actual != dom_reader.read(data, password, keyfile):
             raise ValueError("reader-disagreement")
         if any(a == b for a, b in zip(self._randoms, randoms, strict=True)):
             raise ValueError("reused-randomness")
+        return actual
+
+    def save(self, expected):
+        self._check(expected)
+        self.differences = []
+        data = _codec(self._candidate, "save", *self._source)
+        actual = self._reread(data)
         self.differences = compare(self._snapshot, actual, allowed=[])
         predicted = expected_save(self._snapshot)
-        if self.differences and comparison_snapshot(actual) != predicted:
+        self._saved = comparison_snapshot(actual)
+        if self.differences and self._saved != predicted:
             raise ValueError("loss")
+        return data
+
+    def edit(self, expected, operations, now):
+        """Apply the operations and return the new file.
+
+        Each operation is a tuple of a name from policy.OPERATIONS and its
+        arguments, now is in Unix seconds. The result is released only if it
+        is the predicted snapshot and nothing else. Open it to go on.
+        """
+        self._check(expected)
+        self.differences = []
+        script = edit_script(operations, now)
+        data = _codec(self._candidate, "edit", *self._source, script)
+        actual = self._reread(data)
+        found = comparison_snapshot(actual)
+        predicted = expected_edit(self._baseline, operations, now, actual)
+        if found != predicted:
+            # Paths only, for the report of a refused edit.
+            self.differences = compare(predicted, found, allowed=[])
+            raise ValueError("edit-mismatch")
+        self.differences = compare(self._baseline, found, allowed=[])
         return data
 
     def close(self):
         self._source = self._snapshot = self._revision = self._reason = self._randoms = None
+        self._baseline = self._saved = None
         self.differences = []

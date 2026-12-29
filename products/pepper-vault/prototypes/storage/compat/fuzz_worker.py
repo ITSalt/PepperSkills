@@ -204,7 +204,11 @@ def leaves(plain):
             # Order matters for revisions, fields and associations.
             index = counts[child.tag] if child.tag in ("String", "Association") or node.tag == "History" else 0
             counts[child.tag] += 1
-            visit(child, (*path, (node.tag, node.findtext("UUID") if index == 0 else None, index)))
+            # Attachments and custom data have no order. Their name is what
+            # ties a value to its owner, so it belongs to the path of both.
+            owner = node.findtext("Key") if node.tag in ("Binary", "Item") else (
+                node.findtext("UUID") if index == 0 else None)
+            visit(child, (*path, (node.tag, owner, index)))
 
     visit(root, (("", None, 0),))
     return result
@@ -230,12 +234,15 @@ def lost(data):
 
 
 def misread(rng, data):
-    """Read one field through the adapter and check it with the other reader."""
+    """Read one field through the adapter and check it with the other reader.
+
+    None means that the file has no field, so nothing was compared.
+    """
     fields = [(b64decode(entry["UUID"]["text"]), item["Key"].get("text", ""), item["Value"].get("text", ""))
               for entry in live_entries(dom_reader.read(data, PASSWORD)["KeePassFile"])
               for name, item in entry.items() if name.startswith("String[")]
     if not fields:
-        return False
+        return None
     uuid, name, value = rng.choice(fields)
     db = adapter.Adapter("openvireo")
     db.open(data, PASSWORD)
@@ -254,7 +261,7 @@ def main(target, seed, seconds, output, *directories):
         bases = [container.reveal(xml, dict(records)[2]) for records, xml in split]
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
-    outcomes, saves = Counter(), 0
+    outcomes, saves, reads = Counter(), 0, Counter()
     start = monotonic()
     while monotonic() - start < float(seconds):
         data = convert(target, rng, rng.choice(bases if target != "outer" and rng.random() < 0.5 else inputs),
@@ -268,8 +275,12 @@ def main(target, seed, seconds, output, *directories):
             missing = lost(data)
             if missing:
                 code = "LOSS"
-        if "read_only" in result and misread(rng, data):
-            code = "MISREAD"
+        if "read_only" in result:
+            wrong = misread(rng, data)
+            # An opened file without a field proves nothing about reading.
+            reads["skipped" if wrong is None else "compared"] += 1
+            if wrong:
+                code = "MISREAD"
         if sha256(data).digest() != digest:
             code = "SOURCE CHANGED"
         outcomes[code] += 1
@@ -281,7 +292,8 @@ def main(target, seed, seconds, output, *directories):
         total = sum(outcomes.values())
         if total % 20 == 0 or monotonic() - start >= float(seconds):
             (output / "outcomes.json").write_text(json.dumps(
-                dict(runs=total, saves=saves, seconds=round(monotonic() - start), outcomes=dict(outcomes.most_common())),
+                dict(runs=total, saves=saves, reads_compared=reads["compared"], reads_skipped=reads["skipped"],
+                     seconds=round(monotonic() - start), outcomes=dict(outcomes.most_common())),
                 indent=1) + "\n")
 
 

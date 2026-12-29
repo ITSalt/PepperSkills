@@ -2,6 +2,7 @@ use crate::{Digest, digest, os, step};
 use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// First profile limit from S2. Applies to every file read by this layer.
 pub const LIMIT: u64 = 64 << 20;
@@ -22,12 +23,21 @@ pub enum Error {
     /// Another writer changed or removed the file. Every observed version is
     /// kept, and saving stays blocked until the conflict is acknowledged.
     Conflict(Conflict),
-    /// A save could not be cleaned up, or an earlier one left a conflict.
-    /// Open the store again and check `conflicts` before saving.
+    /// An earlier save left a conflict. Check `conflicts` before saving.
     Unsettled,
-    /// The file was replaced, but flushing or rereading it failed.
+    /// The file was replaced, but rereading it failed, or it changed again
+    /// before the cleanup failed. What it holds is not known.
     Unconfirmed(io::Error),
-    /// Failed before the replacement. The file was not changed.
+    /// The file holds the new content with this fingerprint, confirmed by
+    /// rereading it. A flush or the removal of temporary files failed
+    /// afterwards for the given reason. The next save or opening repeats
+    /// that work. Do not write the content again.
+    Unfinished {
+        written: Digest,
+        cause: Box<Error>,
+    },
+    /// Failed before the replacement. The file was not changed. Temporary
+    /// files may remain until the next save or opening.
     Io(io::Error),
 }
 
@@ -92,6 +102,9 @@ pub struct Store {
     // Released by the OS when the process dies. Never delete the lock file:
     // a second writer could then lock a new file next to the held one.
     _lock: File,
+    /// One save at a time in this process. A second one would take the
+    /// temporary files of the first for leftovers.
+    saving: Mutex<()>,
 }
 
 struct Save {
@@ -101,6 +114,8 @@ struct Save {
     /// Versions observed by this process, including our own.
     seen: Vec<Snapshot>,
     conflict: bool,
+    /// The file was flushed after the exchange. Recovery cannot know.
+    flushed: bool,
 }
 
 struct Slots {
@@ -172,7 +187,7 @@ fn publish(draft: &Path, path: &Path, bytes: &[u8], label: &str) -> io::Result<(
         at("partial");
         file.write_all(second)?;
         at("written");
-        file.sync_all()?;
+        os::sync_file(&file, draft)?;
         at("synced");
         drop(file);
         if fs::read(draft)? != bytes {
@@ -216,6 +231,7 @@ impl Store {
             target,
             private,
             _lock: lock,
+            saving: Mutex::new(()),
         };
         store.bind()?;
         store.recover()?;
@@ -284,7 +300,11 @@ impl Store {
         new: &[u8],
         check: &dyn Fn(&[u8]) -> bool,
     ) -> Result<Snapshot> {
-        if !self.names("save-", "")?.is_empty() || !self.names("conflict-", "")?.is_empty() {
+        let _saving = self.saving.try_lock().map_err(|_| Error::Busy)?;
+        // Finish what an earlier save could not clean up, for example while
+        // a scanner held a temporary file. The reason of a failure is kept.
+        self.recover()?;
+        if !self.names("conflict-", "")?.is_empty() {
             return Err(Error::Unsettled);
         }
         if new.len() as u64 > LIMIT {
@@ -303,14 +323,25 @@ impl Store {
             ours: ours.digest,
             seen: vec![ours.clone()],
             conflict: false,
+            flushed: false,
         };
         let replaced = self.replace(&mut save, new, check);
-        match (self.settle(&save), replaced) {
-            (Ok(Some(conflict)), _) => Err(Error::Conflict(conflict)),
-            (Ok(None), Ok(())) => Ok(ours),
-            (Ok(None), Err(error)) => Err(error),
-            // Even the original name may be missing until the next open.
-            (Err(_), _) => Err(Error::Unsettled),
+        match (replaced, self.settle(&save)) {
+            (_, Ok(Some(conflict))) => Err(Error::Conflict(conflict)),
+            (Ok(()), Ok(None)) => Ok(ours),
+            (Err(error), Ok(None)) => Err(error),
+            // Written and confirmed. Only the cleanup is left for later.
+            (Ok(()), Err(cause)) if !save.conflict => Err(Error::Unfinished {
+                written: ours.digest,
+                cause: Box::new(cause),
+            }),
+            // Another writer was seen after the exchange and the record of
+            // it could not be written. The next opening writes it.
+            (Ok(()), Err(cause)) => Err(Error::Unconfirmed(io::Error::other(cause))),
+            // A conflict before the exchange that could not be recorded yet.
+            (Err(Error::Unsettled), Err(cause)) => Err(cause),
+            // Not written. Report the first failure.
+            (Err(error), Err(_)) => Err(error),
         }
     }
 
@@ -338,7 +369,9 @@ impl Store {
         // displaced file, and settle() compares it with the base.
         os::exchange(&self.target, &slots.stage, &slots.displaced)?;
         step("exchanged");
-        os::sync_entry(&self.target).map_err(Error::Unconfirmed)?;
+        // The names have changed, so a failed flush no longer means that
+        // nothing was written. Reread first, then report the flush.
+        let flushed = os::patient(|| os::sync_entry(&self.target));
         step("exchange-synced");
         match existing(read(&self.target)) {
             Ok(Some(live)) if live.digest == save.ours => (),
@@ -350,6 +383,8 @@ impl Store {
             Err(error) => return Err(Error::Unconfirmed(io::Error::other(error))),
         }
         step("confirmed");
+        // After a failure settle() repeats the flush and reports it.
+        save.flushed = flushed.is_ok();
         Ok(())
     }
 
@@ -366,6 +401,7 @@ impl Store {
                 ours: *ours,
                 seen: Vec::new(),
                 conflict: false,
+                flushed: false,
             })?;
         }
         Ok(())
@@ -386,19 +422,28 @@ impl Store {
         // Without the stage, the replacement had completed and somebody
         // removed the file later: do not bring it back.
         if present(&slots.displaced)? && present(&slots.stage)? && !present(&self.target)? {
-            match os::rename_new(&slots.displaced, &self.target) {
+            // Until this succeeds the file has no name, so wait for a
+            // program that holds it for a moment.
+            match os::patient(|| os::rename_new(&slots.displaced, &self.target)) {
                 Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error.into()),
                 _ => (),
             }
             step("settle-restored");
-            os::sync_entry(&self.target)?;
+            os::patient(|| os::sync_entry(&self.target))?;
         }
         let foreign = |digest: Digest| digest != save.base && digest != save.ours;
         let record = self.private.join(format!("conflict-{}", save.id));
         let mut conflict = save.conflict || present(&record)?;
         let mut found = save.seen.clone();
         match existing(read(&self.target)) {
-            Ok(Some(live)) => found.push(live),
+            Ok(Some(live)) => {
+                // Our content is in place, but its flush failed or the
+                // process died before it.
+                if live.digest == save.ours && !save.flushed {
+                    os::patient(|| os::sync_entry(&self.target))?;
+                }
+                found.push(live);
+            }
             Ok(None) => conflict = true,
             // Evicted or replaced by something else. The next read reports
             // it. The slots alone decide what may be removed.
@@ -434,8 +479,8 @@ impl Store {
             });
         }
         step("settle-kept");
-        remove(&slots.stage)?;
-        remove(&slots.displaced)?;
+        os::patient(|| remove(&slots.stage))?;
+        os::patient(|| remove(&slots.displaced))?;
         step("settle-slots-removed");
         os::sync_removal(self.target.parent().unwrap_or(&self.target))?;
         remove(&self.private.join(format!("save-{}", save.id)))?;
@@ -457,15 +502,17 @@ impl Store {
         self.private.join(hex(id) + ".kdbx")
     }
 
-    /// Store a verified copy named after its fingerprint.
-    fn keep(&self, snapshot: &Snapshot) -> Result<()> {
+    /// Store a verified copy named after its fingerprint. `save` keeps the
+    /// base itself. A caller keeps what it accepts, so that the copy of an
+    /// accepted version exists before another writer can change the file.
+    pub fn keep(&self, snapshot: &Snapshot) -> Result<()> {
         let path = self.copy_path(&snapshot.digest);
         if self
             .copy(&snapshot.digest)
             .is_ok_and(|copy| copy == *snapshot)
         {
             // An interrupted earlier attempt may not have flushed it.
-            File::options().write(true).open(&path)?.sync_all()?;
+            os::sync_file(&File::options().write(true).open(&path)?, &path)?;
             return Ok(os::sync_entry(&path)?);
         }
         let name = hex(&snapshot.digest) + ".kdbx";

@@ -110,6 +110,194 @@ fn deny(directory: &Path, denied: bool) {
     assert!(output.status.success(), "{output:?}");
 }
 
+/// The flushes cannot be observed from outside, only requested. This fails
+/// when a request is dropped or moves behind the step that relies on it.
+#[test]
+fn every_flush_is_requested_in_its_place() {
+    let published = |label: &str, draft: &str, name: &str| {
+        [
+            format!("{label}-created"),
+            format!("{label}-partial"),
+            format!("{label}-written"),
+            format!("flush file {draft}"),
+            format!("{label}-synced"),
+            format!("{label}-renamed"),
+            format!("flush entry {name}"),
+            format!("{label}-durable"),
+        ]
+    };
+    let rest: Vec<String> = [
+        &published("marker", "save-*.tmp", "save-*")[..],
+        &published("stage", ".pv-*.tmp", ".pv-*.new")[..],
+        &[
+            "compared",
+            "exchanged",
+            "flush entry vault.kdbx",
+            "exchange-synced",
+            "confirmed",
+            "settle-draft-removed",
+            "settle-kept",
+            "settle-slots-removed",
+            "flush removal shared",
+            "settle-finished",
+            "flush removal private",
+        ]
+        .map(String::from)[..],
+    ]
+    .concat();
+    let scratch = Scratch::with_old();
+    let store = scratch.open();
+    let base = store.read().unwrap();
+    let first = traced(|| drop(store.save(&base, &new(), &whole).unwrap()));
+    assert_eq!(
+        first,
+        [&published("copy", "*.kdbx.tmp", "*.kdbx")[..], &rest[..]].concat()
+    );
+    // A copy that exists already is flushed again: an interrupted attempt
+    // may have left it unflushed.
+    fs::write(scratch.target(), old()).unwrap();
+    let again = traced(|| drop(store.save(&base, &new(), &whole).unwrap()));
+    let copy = ["flush file *.kdbx", "flush entry *.kdbx"].map(String::from);
+    assert_eq!(again, [&copy[..], &rest[..]].concat());
+    // The requests reach the file system: a missing name is an error.
+    let missing = scratch.shared().join("absent").join("file");
+    assert!(os::sync_entry(&missing).is_err());
+    #[cfg(unix)]
+    assert!(os::sync_removal(missing.parent().unwrap()).is_err());
+}
+
+/// After the exchange the new content is in place whatever happens to the
+/// cleanup. The caller must learn that, and why the cleanup failed.
+#[test]
+#[cfg(unix)]
+fn a_failed_cleanup_after_the_replacement_is_reported_as_written() {
+    let scratch = Scratch::with_old();
+    let store = scratch.open();
+    let base = store.read().unwrap();
+    let shared = scratch.shared();
+    hook_once("confirmed", move || deny(&shared, true));
+    let result = store.save(&base, &new(), &whole);
+    HOOK.take();
+    let Err(Error::Unfinished { written, cause }) = result else {
+        panic!("{:?}", result.map(|saved| saved.digest()));
+    };
+    assert_eq!(written, digest(&new()));
+    assert!(matches!(*cause, Error::Io(ref error) if error.kind() == ErrorKind::PermissionDenied));
+    assert_eq!(scratch.live(), "new");
+    assert!(!scratch.leftovers().is_empty());
+    // While the obstacle lasts, the next save names it and writes nothing.
+    let live = store.read().unwrap();
+    let next = content("next", 50_000);
+    let blocked = store.save(&live, &next, &whole);
+    assert!(
+        matches!(&blocked, Err(Error::Io(error)) if error.kind() == ErrorKind::PermissionDenied),
+        "{:?}",
+        blocked.map(|saved| saved.digest())
+    );
+    assert_eq!(scratch.live(), "new");
+    // Afterwards it finishes the cleanup itself, without reopening.
+    deny(&scratch.shared(), false);
+    store.save(&live, &next, &whole).unwrap();
+    assert_eq!(fs::read(scratch.target()).unwrap(), next);
+    assert_eq!(store.conflicts().unwrap(), []);
+    scratch.assert_clean();
+}
+
+/// A failure before the exchange keeps its own reason, also when the
+/// cleanup fails for the same or another one.
+#[test]
+#[cfg(unix)]
+fn a_failed_cleanup_before_the_replacement_is_reported_as_not_written() {
+    let scratch = Scratch::with_old();
+    let store = scratch.open();
+    let base = store.read().unwrap();
+    let shared = scratch.shared();
+    hook_once("compared", move || deny(&shared, true));
+    let result = store.save(&base, &new(), &whole);
+    HOOK.take();
+    deny(&scratch.shared(), false);
+    assert!(
+        matches!(&result, Err(Error::Io(error)) if error.kind() == ErrorKind::PermissionDenied),
+        "{:?}",
+        result.map(|saved| saved.digest())
+    );
+    assert_eq!(scratch.live(), "old");
+    assert!(!scratch.leftovers().is_empty());
+    store.save(&base, &new(), &whole).unwrap();
+    assert_eq!(scratch.live(), "new");
+    scratch.assert_clean();
+}
+
+/// A scanner or a synchronization client holds a file for a moment without
+/// sharing it. The save waits. If the holder stays, the save says that the
+/// content is written and what is left to do.
+#[test]
+#[cfg(windows)]
+fn a_held_file_after_the_replacement_delays_only_the_cleanup() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::Arc;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    // The displaced file without delete sharing, then the new file without
+    // write sharing, which refuses the flush.
+    for (at, end, sharing) in [
+        ("confirmed", "old", FILE_SHARE_READ | FILE_SHARE_WRITE),
+        ("exchanged", "kdbx", FILE_SHARE_READ | FILE_SHARE_DELETE),
+    ] {
+        for stays in [false, true] {
+            let scratch = Scratch::with_old();
+            let store = scratch.open();
+            let base = store.read().unwrap();
+            let shared = scratch.shared();
+            let holder = Arc::new(Mutex::new(None));
+            let slot = holder.clone();
+            hook_once(at, move || {
+                let path = fs::read_dir(&shared)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|path| path.extension().is_some_and(|found| found == end))
+                    .unwrap();
+                let file = File::options()
+                    .read(true)
+                    .share_mode(sharing)
+                    .open(path)
+                    .unwrap();
+                if stays {
+                    *slot.lock().unwrap() = Some(file);
+                } else {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(100));
+                        drop(file);
+                    });
+                }
+            });
+            let result = store.save(&base, &new(), &whole);
+            HOOK.take();
+            assert_eq!(scratch.live(), "new", "{at}");
+            if stays {
+                let Err(Error::Unfinished { written, cause }) = result else {
+                    panic!("{at}: {:?}", result.map(|saved| saved.digest()));
+                };
+                assert_eq!(written, digest(&new()), "{at}");
+                assert!(matches!(*cause, Error::Io(_)), "{at}: {cause:?}");
+                report(&format!(
+                    "file held at {at}: written, cleanup left: {cause:?}"
+                ));
+                holder.lock().unwrap().take();
+            } else {
+                result.unwrap();
+                scratch.assert_clean();
+            }
+            let next = content("next", 50_000);
+            store.save(&store.read().unwrap(), &next, &whole).unwrap();
+            assert_eq!(fs::read(scratch.target()).unwrap(), next, "{at}");
+            assert_eq!(store.conflicts().unwrap(), [], "{at}");
+            scratch.assert_clean();
+        }
+    }
+}
+
 #[test]
 fn a_refused_directory_leaves_the_original() {
     let scratch = Scratch::with_old();

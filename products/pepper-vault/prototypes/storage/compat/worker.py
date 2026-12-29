@@ -64,9 +64,18 @@ def _exchange(child, frame, deadline):
                 return bytes(reply)
 
 
+def _single(pairs):
+    """json.loads keeps the last of several equal keys, so an earlier refusal
+    would vanish behind a later permission."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("reply")
+    return result
+
+
 def _verdict(reply):
     """Accept only the object that main prints."""
-    result = json.loads(reply)
+    result = json.loads(reply, object_pairs_hook=_single)
     if not isinstance(result, dict) or len(result) != 3:
         raise ValueError("reply")
     sizes = result.get("worker_kib"), result.get("codec_kib")

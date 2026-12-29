@@ -7,12 +7,20 @@ from base64 import b64encode
 import gzip
 from hashlib import sha256, sha512
 from io import BytesIO
+from random import Random
+import re
 from struct import pack
 from unittest import TestCase
+from unittest.mock import patch
+from xml.etree import ElementTree as ET
 
 import adapter
 import container
+import corpus
+import entry_trial
 from fuzz_seeds import AES_KDF
+import fuzz_worker
+import generate
 from generate import ARGON, b64, field, variants
 from primitives import cipher
 import worker
@@ -84,12 +92,24 @@ class Findings(TestCase):
                 self.assertEqual(self.refused(data, code)["codec_kib"], 0)
 
     def test_earliest_time(self):
-        data = sealed(document(b"<DatabaseNameChanged>%s</DatabaseNameChanged>" % EARLIEST))
+        # A sparse document is refused for its missing defaults whatever the
+        # date. Change one date in a reference that is writable without it.
+        records, xml = container.split(container.unseal(generate.create("v41", PASSWORD), PASSWORD))
+        tag = b"<DatabaseNameChanged>%s</DatabaseNameChanged>"
+        ordinary, = re.findall(tag % b"([^<]+)", xml)
+
+        def dated(value):
+            payload = container.body(records, xml.replace(tag % ordinary, tag % value))
+            return container.seal(container.standard_header(), gzip.compress(payload, 1), PASSWORD)
+
+        self.assertNotIn(ordinary, (EARLIEST, LATEST))
+        self.refused(dated(ordinary), None)
+        data = dated(EARLIEST)
         result = self.library(data)
         if result == "panic":  # overflow checks on, as in the stream check
             self.refused(data, "panic")
         else:  # wrapped: the earliest time became the latest
-            self.assertIn(b"<DatabaseNameChanged>%s<" % LATEST, result)
+            self.assertIn(tag % LATEST, result)
             self.refused(data, "loss")
 
     def test_control_characters(self):
@@ -143,3 +163,43 @@ class Findings(TestCase):
                 else:
                     adapter._codec("openvireo", "open", data, PASSWORD, None)
                 self.assertEqual(self.refused(data, "invalid")["codec_kib"], 0)
+
+
+class Evidence(TestCase):
+    """The checks that fuzz_worker.py reports must be able to fail."""
+
+    def exchanged(self, plain, path):
+        """Swap the values of the first two children of one container."""
+        records, xml = container.split(plain)
+        tree = ET.fromstring(xml)
+        first, second = tree.find(path)[:2] if path.endswith("CustomData") else tree.find(path).findall("Binary")[:2]
+        one, two = first.find("Value"), second.find("Value")
+        self.assertNotEqual(first.findtext("Key"), second.findtext("Key"))
+        one.text, two.text = two.text, one.text
+        one.attrib, two.attrib = two.attrib, one.attrib
+        return container.body(records, ET.tostring(tree, encoding="utf-8").replace(b"\r", b"&#13;"))
+
+    def test_exchanged_values_are_seen(self):
+        data, password, _ = corpus.fixture("empty-values")
+        plain = container.unseal(data, password)
+        before = fuzz_worker.leaves(plain)
+        self.assertEqual(fuzz_worker.leaves(plain), before)
+        for path in ("Root/Group/Entry", "Meta/CustomData", "Root/Group/CustomData", "Root/Group/Entry/CustomData"):
+            with self.subTest(path=path):
+                after = fuzz_worker.leaves(self.exchanged(plain, path))
+                # Each of the two owners lost its value and got the other one.
+                self.assertEqual(sum((before - after).values()), 2)
+                self.assertEqual(sum((after - before).values()), 2)
+
+    def test_a_skipped_read_is_not_a_comparison(self):
+        with patch.object(fuzz_worker, "PASSWORD", entry_trial.PASSWORD):
+            for count, expected in ((0, None), (1, False)):
+                with self.subTest(count=count):
+                    data = entry_trial.database(count, 1)
+                    with patch.object(adapter.Adapter, "read_entry", autospec=True,
+                                      side_effect=adapter.Adapter.read_entry) as read:
+                        self.assertIs(fuzz_worker.misread(Random(0), data), expected)
+                    self.assertEqual(read.call_count, count)
+            # A wrong value is still reported.
+            with patch.object(adapter.Adapter, "read_entry", return_value="marker-other"):
+                self.assertIs(fuzz_worker.misread(Random(0), entry_trial.database(1, 1)), True)

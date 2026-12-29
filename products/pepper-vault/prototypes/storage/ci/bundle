@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Build the save chain command as it is handed out for trials: unsigned and
+# for invented data only. The workflow uploads target/bundle from the macOS
+# and Windows jobs. Linux builds it too, so that this script is checked there.
+set -euo pipefail
+platform=$1
+if ! command -v cargo >/dev/null; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+fi
+version=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+# As check.sh does: reuse an identical stable installation.
+if [[ $(rustc +stable --version 2>/dev/null || true) == "rustc $version "* ]]; then
+    export RUSTUP_TOOLCHAIN=stable
+fi
+
+# The form in which the compiler and the programs see a path.
+native() {
+    if command -v cygpath >/dev/null; then cygpath -w "$1"; else printf '%s' "$1"; fi
+}
+home=$(native "$HOME")
+here=$(native "$PWD")
+# Keep the paths of this machine out of the programs. The longer one first:
+# the compiler applies the last matching prefix.
+export RUSTFLAGS="--remap-path-prefix=$home=home --remap-path-prefix=$here=storage"
+# No symbol tables either: they name object files by their full paths.
+export CARGO_PROFILE_RELEASE_STRIP=symbols
+cargo build --locked --release --bin pepper-vault-chain --bin pepper-vault-storage
+
+suffix=
+if [[ $platform == windows ]]; then
+    suffix=.exe
+fi
+bundle=target/bundle/pepper-vault-chain-$platform
+rm -rf target/bundle
+mkdir -p "$bundle/compat" "$bundle/references"
+cp "target/release/pepper-vault-chain$suffix" "target/release/pepper-vault-storage$suffix" "$bundle/"
+# The guard and what it imports. Nothing else of compat/ is needed to run it.
+for name in guard adapter policy reader dom_reader snapshot primitives; do
+    cp "compat/$name.py" "$bundle/compat/"
+done
+cp compat/allowed.json "$bundle/compat/"
+cp compat/references/* compat/keepassxc.kdbx compat/empty-values.kdbx "$bundle/references/"
+cp ci/bundle-readme.txt "$bundle/README.txt"
+
+# Nothing of this machine may travel with the files.
+for needle in "$HOME" "$home" "$PWD" "$here" "${home//\\//}" "${here//\\//}"; do
+    if grep -r -a -F -q -- "$needle" "$bundle"; then
+        echo 'A path of this machine is in the bundle' >&2
+        exit 1
+    fi
+done
+
+# The bundle must work by itself: one cycle on a reference, with nothing but
+# its own files and Python.
+trial=$(mktemp -d)
+cp "$bundle/references/v41.kdbx" "$trial/"
+state=$(native "$trial/state")
+file=$(native "$trial/v41.kdbx")
+run() {
+    MSYS_NO_PATHCONV=1 env -u PEPPER_VAULT_GUARD -u KDBX_PROBE \
+        "$bundle/pepper-vault-chain$suffix" "$@" --state "$state" --file "$file"
+}
+password=synthetic-marker-passphrase-v41
+echo "$password" | run init
+entry=$(echo "$password" | run show | sed -n 's/^entry \([^ ]*\) .*/\1/p' | head -n 1)
+printf '%s\nmarker-bundle' "$password" | run set --entry "$entry" --field Title
+test "$(echo "$password" | run read --entry "$entry" --field Title)" = marker-bundle
+echo "$password" | run verify
+run status
+rm -rf "$trial"
+echo "bundle for $platform: $(ls "$bundle" | tr '\n' ' ')"

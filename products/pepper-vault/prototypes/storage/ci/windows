@@ -18,3 +18,4 @@ EOF
     MSYS_NO_PATHCONV=1 diskpart /s "$(cygpath -w "$small.txt")"
 fi
 bash ../../scripts/check.sh "storage"
+bash ci/bundle windows

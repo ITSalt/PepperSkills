@@ -47,6 +47,10 @@ fn trial(file: &Path, private: &Path) -> Result<(), Box<dyn Failure>> {
         let base = store.read()?;
         match store.save(&base, content(round).as_bytes(), &|_| true) {
             Ok(_) => (),
+            // Written. Another program held a temporary file for too long.
+            Err(Error::Unfinished { cause, .. }) => {
+                println!("round {round}: written, cleanup left for the next round: {cause}");
+            }
             Err(Error::Conflict(conflict)) => {
                 return Err(format!("round {round}: other writer {conflict:?}").into());
             }
