@@ -135,16 +135,14 @@ impl Sessions {
     }
 }
 
-/// The files in the root of a volume that Windows opens for itself, and nobody else can.
-pub fn is_kept_open(name: &str) -> bool {
-    [
-        "pagefile.sys",
-        "swapfile.sys",
-        "hiberfil.sys",
-        "DumpStack.log.tmp",
-    ]
-    .iter()
-    .any(|known| name.eq_ignore_ascii_case(known))
+/// The files that Windows opens for itself, and nobody else can. `volume` is the root of a volume
+/// without the last backslash. Only paging files can be on another one than Windows itself.
+pub fn is_kept_open(volume: &str, name: &str, system_drive: &str) -> bool {
+    let is = |known: &str| name.eq_ignore_ascii_case(known);
+    is("pagefile.sys")
+        || is("swapfile.sys")
+        || volume.eq_ignore_ascii_case(system_drive)
+            && (is("hiberfil.sys") || is("DumpStack.log.tmp"))
 }
 
 /// The directory of the stand. The programs are in `bin` below it.
@@ -251,8 +249,11 @@ mod tests {
 
     #[test]
     fn only_exact_names_are_files_of_windows() {
-        assert!(is_kept_open("pagefile.sys") && is_kept_open("SWAPFILE.SYS"));
-        assert!(!is_kept_open("pagefile.sys.bak") && !is_kept_open("my-pagefile.sys"));
+        let known = |volume, name| is_kept_open(volume, name, "C:");
+        assert!(known("C:", "pagefile.sys") && known("D:", "SWAPFILE.SYS"));
+        assert!(known("c:", "hiberfil.sys") && known("C:", "DumpStack.log.tmp"));
+        assert!(!known("D:", "hiberfil.sys") && !known("D:", "DumpStack.log.tmp"));
+        assert!(!known("C:", "pagefile.sys.bak") && !known("C:", "my-pagefile.sys"));
     }
 
     #[test]

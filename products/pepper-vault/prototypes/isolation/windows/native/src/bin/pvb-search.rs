@@ -1,11 +1,12 @@
 //! Find everything on some volumes that belongs to an account or has a name of the stand.
 //!
-//! `pvb-search NAME SIDS ROOT...` with the SIDs separated by commas. Prints `found`, the owner
-//! and the path, `gap`, the error and the path, and at the end `searched` with the number of
-//! objects. Links and junctions are looked at but never entered. Needs an administrator.
+//! `pvb-search STAND NAME SIDS ROOT...` with the directory of the stand and the SIDs separated by
+//! commas. Prints `found`, the owner and the path, `gap`, the error and the path, and at the end
+//! `searched` with the number of objects. Links and junctions are looked at but never entered. Needs an administrator.
 //!
 //! Names are compared everywhere. The owner is read only from objects that changed since the day
-//! before the stand was made: an account cannot have made anything before it existed.
+//! before the stand was made: an account cannot have made anything before it existed. A program
+//! that sets this time back on purpose escapes, so the search of owners is not complete.
 #[cfg(windows)]
 mod search {
     use pvb_windows::settings;
@@ -79,6 +80,7 @@ mod search {
         name: String,
         owners: Vec<String>,
         since: i64,
+        system_drive: String,
         work: Mutex<Work>,
         news: Condvar,
         count: AtomicU64,
@@ -112,8 +114,8 @@ mod search {
             }
         }
 
-        /// `top` tells that the object is directly in the root of a volume.
-        fn look(&self, path: &str, entry: &Entry, top: bool) {
+        /// `volume` is there if the object is directly in the root of a volume.
+        fn look(&self, path: &str, entry: &Entry, volume: Option<&str>) {
             self.count.fetch_add(1, Ordering::Relaxed);
             let named = entry.name.to_lowercase().contains(&self.name);
             // A file system without this time gives 0.
@@ -125,7 +127,10 @@ mod search {
                 Ok(_) => {}
                 // Windows keeps these open for itself and shows nobody more than their names.
                 Err(ERROR_SHARING_VIOLATION)
-                    if top && !named && settings::is_kept_open(&entry.name) => {}
+                    if !named
+                        && volume.is_some_and(|volume| {
+                            settings::is_kept_open(volume, &entry.name, &self.system_drive)
+                        }) => {}
                 Err(code) => {
                     self.gap(path, code);
                     if named {
@@ -139,6 +144,7 @@ mod search {
             let (mut below, mut data) = (Vec::new(), vec![0u64; ROOM / 8]);
             let top = directory.path.ends_with('\\'); // Only a root is given with it.
             let base = directory.path.trim_end_matches('\\');
+            let volume = top.then(|| base.trim_start_matches(r"\\?\"));
             // If somebody has just put a link in its place, the link itself is opened.
             let itself = if directory.placeholder {
                 0
@@ -174,7 +180,7 @@ mod search {
                         continue;
                     }
                     let path = format!(r"{base}\{}", entry.name);
-                    self.look(&path, &entry, top);
+                    self.look(&path, &entry, volume);
                     let reparse = entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
                     if entry.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
                         && !(reparse && entry.tag & SURROGATE != 0)
@@ -214,11 +220,11 @@ mod search {
 
     pub fn main() {
         let words: Vec<String> = std::env::args().skip(1).collect();
-        let [name, owners, roots @ ..] = &words[..] else {
-            eprintln!("usage: pvb-search NAME SIDS ROOT...");
+        let [stand, name, owners, roots @ ..] = &words[..] else {
+            eprintln!("usage: pvb-search STAND NAME SIDS ROOT...");
             std::process::exit(2)
         };
-        let Ok(created) = settings::root().metadata().map(|data| data.creation_time()) else {
+        let Ok(created) = std::fs::metadata(stand).map(|data| data.creation_time()) else {
             eprintln!("the directory of the stand cannot be read");
             std::process::exit(2)
         };
@@ -231,6 +237,7 @@ mod search {
             name: name.to_lowercase(),
             owners: owners.split(',').map(String::from).collect(),
             since: created as i64 - MARGIN,
+            system_drive: std::env::var("SystemDrive").unwrap_or_default(),
             // The long form has no limit on the length of a path.
             work: Mutex::new(Work {
                 directories: roots

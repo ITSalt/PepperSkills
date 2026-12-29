@@ -6,7 +6,7 @@ through the handle that was checked, never through a name that was looked at ear
 import contextlib
 import ctypes
 from ctypes import wintypes as w
-import json
+import hashlib
 import msvcrt
 import ntpath
 import os
@@ -16,7 +16,7 @@ import threading
 import time
 import winreg
 
-from windows.stand import Info, Seen
+from windows.stand import PROBE, Info, Seen
 
 P, D, B, S = ctypes.c_void_p, w.DWORD, w.BOOL, w.LPCWSTR
 INVALID = P(-1).value
@@ -170,6 +170,9 @@ user32 = Library(
     CreateWindowStationW=("handle", S, D, D, P), CloseWindowStation=("ok", P),
     CreateDesktopW=("handle", S, P, P, D, D, P), CloseDesktop=("ok", P),
     GetShellWindow=(P,), GetWindowThreadProcessId=(D, P, P))
+secur32 = Library(
+    "secur32",
+    LsaEnumerateLogonSessions=(ctypes.c_long, P, P), LsaFreeReturnBuffer=(ctypes.c_long, P))
 wtsapi32 = Library(
     "wtsapi32",
     WTSEnumerateProcessesW=("ok", P, D, D, P, P), WTSFreeMemory=(None, P))
@@ -406,6 +409,7 @@ class Token:
     def __init__(self, raw, profile=None):
         self.raw, self.profile = raw, profile
         self.sid, self.logon = token_user(raw), self.session()
+        self.session_id = token_information(raw, 10).raw[8:16].hex()  # TokenStatistics
 
     def session(self):
         data = token_information(self.raw, 2)
@@ -517,6 +521,9 @@ class Host:
         self.service_users = ntpath.join(os.environ["SystemRoot"], "ServiceProfiles")
         self.pictures = ntpath.join(os.environ["ProgramData"], "Microsoft",
                                     "User Account Pictures")
+        # Windows opens these for itself and shows nobody more than their names.
+        self.kept = {ntpath.join(os.environ["SystemDrive"] + "\\", name).casefold() for name in (
+            "pagefile.sys", "swapfile.sys", "hiberfil.sys", "DumpStack.log.tmp")}
         self.manager = None
         self.stations = []
 
@@ -561,7 +568,7 @@ class Host:
             advapi32.SetNamedSecurityInfoW(path, 1, 0x80000004, None, None, dacl, None)
 
     def volumes(self):
-        """The first path of every local volume that has one."""
+        """The first path of every fixed volume that has a letter or a folder."""
         name, found = ctypes.create_unicode_buffer(64), []
         search = kernel32.FindFirstVolumeW(name, 64)
         try:
@@ -580,9 +587,13 @@ class Host:
             kernel32.FindVolumeClose(search)
 
     def search(self, program, name, sids):
-        """Look at every object of every local volume. Return {path: owner} and the gaps."""
+        """Look at every name on these volumes. Return {path: owner} and the gaps.
+
+        Owners are read only from objects that changed since the day before the installation, see
+        the program. So the search of owners is not complete.
+        """
         seen = Seen()
-        answer = subprocess.run([program, name, ",".join(sids), *self.volumes()],
+        answer = subprocess.run([program, self.root, name, ",".join(sids), *self.volumes()],
                                 stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=3600)
         lines = answer.stdout.decode("utf-8", "replace").splitlines()
         if answer.returncode or not lines or not lines[-1].startswith("searched\t"):
@@ -740,11 +751,45 @@ class Host:
         return True
 
     @staticmethod
-    def unload(sid):
+    def keys(sid, start):
+        """The keys right below `Software` of this account whose names start like this.
+
+        Each comes with the digest of its content if that is a single text named `value`, else with
+        None. Raise FileNotFoundError if the registry of the account is not loaded.
+        """
+        found = {}
+        with winreg.OpenKey(winreg.HKEY_USERS, f"{sid}\\Software") as software:
+            for name in [winreg.EnumKey(software, index)
+                         for index in range(winreg.QueryInfoKey(software)[0])]:
+                if not name.casefold().startswith(start.casefold()):
+                    continue
+                found[name] = None
+                with winreg.OpenKey(software, name) as key:
+                    if winreg.QueryInfoKey(key)[:2] == (0, 1):
+                        what, value, kind = winreg.EnumValue(key, 0)
+                        if (what, kind) == ("value", winreg.REG_SZ):
+                            found[name] = hashlib.sha256(value.encode()).hexdigest()
+        return found
+
+    @staticmethod
+    def signed_in(session):
+        """Whether a sign-in with this number, see `Token`, still exists."""
+        count, data = w.ULONG(), P()
+        status = secur32.LsaEnumerateLogonSessions(ctypes.byref(count), ctypes.byref(data))
+        if status:
+            raise ctypes.WinError(advapi32.LsaNtStatusToWinError(status))
+        try:
+            return bytes.fromhex(session) in [
+                ctypes.string_at(data.value + index * 8, 8) for index in range(count.value)]
+        finally:
+            secur32.LsaFreeReturnBuffer(data)
+
+    @staticmethod
+    def unload(sid, force):
         """Take the registry of an account without programs out of memory.
 
         Services of Windows can keep it open for the account of a service until the next restart.
-        Then it goes all the same, as when Windows itself signs an account off.
+        With `force` it goes all the same, as when Windows itself signs an account off.
         """
         for name in (f"{sid}_Classes", sid):
             try:
@@ -752,6 +797,8 @@ class Host:
             except FileNotFoundError:
                 pass
             except PermissionError:
+                if not force:
+                    raise
                 text = ctypes.create_unicode_buffer("\\Registry\\User\\" + name)
                 size = ctypes.sizeof(text)
                 path = LsaString(size - 2, size, ctypes.addressof(text))
@@ -776,7 +823,11 @@ class Host:
         hive = None
         if profile:
             info = ProfileInfo(size=ctypes.sizeof(ProfileInfo), flags=1, user=name)
-            userenv.LoadUserProfileW(raw, ctypes.byref(info))
+            try:
+                userenv.LoadUserProfileW(raw, ctypes.byref(info))
+            except OSError:
+                kernel32.CloseHandle(raw)
+                raise
             hive = info.hive
         return Token(raw.value, hive)
 
@@ -892,7 +943,7 @@ class Host:
     # The state of the computer
 
     @staticmethod
-    def registered(name):
+    def has_class(name):
         """Whether Windows has a runtime class of this name."""
         path = "SOFTWARE\\Microsoft\\WindowsRuntime\\ActivatableClassId\\" + name
         try:
@@ -915,34 +966,26 @@ class Host:
                 ("HKLM", self.PROFILES, 1),
                 ("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", 1),
                 ("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", 0),
-                ("HKLM", machine + r"Schedule\TaskCache\Tree", 9),
+                ("HKLM", machine + r"Schedule\TaskCache\Tree", float("inf")),
                 ("HKLM", machine + r"Winlogon\SpecialAccounts\UserList", 0),
                 ("HKLM", r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters"
                          r"\FirewallPolicy\FirewallRules", 0),
                 ("HKU", "", 1)):
             self.registry(seen, hive, path, depth)
-        drive = os.environ["SystemDrive"] + "\\"
-        for place in (drive, self.users, self.service_users, self.pictures,
-                      os.environ["ProgramFiles"],
-                      os.environ["ProgramData"], os.environ["ProgramFiles(x86)"],
-                      os.environ["SystemRoot"]):
+        people = "HKU\\S-1-5-21-", "HKU\\S-1-12-1-"  # Local, of a domain, of the cloud.
+        for key in [key for key in seen.found
+                    if key.startswith(people) and not key.endswith("_Classes")]:
+            sid = key.removeprefix("HKU\\")  # What the access probe leaves if it is interrupted.
             try:
-                names = self.names(place)
+                seen.found.update({f"{key}\\Software\\{name}": value
+                                   for name, value in self.keys(sid, PROBE).items()})
+            except FileNotFoundError:
+                pass  # That person has just signed out, or has no settings of programs.
             except OSError as error:
-                seen.gaps[place] = str(error)
-                continue
-            for name in names:
-                path = ntpath.join(place, name)
-                try:
-                    info = self.look(path)
-                    seen.found[f"file {path}"] = [info.number, info.owner]
-                except FileNotFoundError:
-                    pass
-                except OSError as error:
-                    if error.winerror == 32:  # The paging file. It has a name and that is all.
-                        seen.found[f"file {path}"] = None
-                    else:
-                        seen.gaps[path] = str(error)
+                seen.gaps[f"{key}\\Software"] = str(error)
+        seen.list(self, (os.environ["SystemDrive"] + "\\", self.users, self.service_users,
+                         self.pictures, os.environ["ProgramFiles"], os.environ["ProgramData"],
+                         os.environ["ProgramFiles(x86)"], os.environ["SystemRoot"]), self.kept)
         return seen
 
     @staticmethod

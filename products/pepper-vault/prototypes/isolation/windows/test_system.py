@@ -11,7 +11,20 @@ from unittest.mock import patch
 from access import common
 from windows import stand
 
+STREAM = Path(__file__).resolve().parents[1]
 OPEN = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+
+
+def windows_session(system):
+    """The number of the sign-in that runs these tests."""
+    raw = system.P()
+    system.advapi32.OpenProcessToken(system.kernel32.GetCurrentProcess(), 0x8,
+                                     system.ctypes.byref(raw))
+    token = system.Token(raw.value)
+    try:
+        return token.session_id
+    finally:
+        token.close()
 
 
 @unittest.skipUnless(sys.platform == "win32", "needs Windows")
@@ -165,6 +178,54 @@ class RealFiles(unittest.TestCase):
         self.assertIsNone(self.host.profile("S-1-5-21-1-2-3-4321"))
         self.assertFalse(self.host.hive("S-1-5-21-1-2-3-4321"))
         self.assertEqual(self.host.processes({"S-1-5-21-1-2-3-4321"}), {})
+
+    def test_a_file_in_use_is_a_gap_unless_windows_keeps_it(self):
+        """The same error for a file of Windows and for one of a program."""
+        look, program = self.host.look, os.path.join(os.environ["ProgramFiles"], "locked.txt")
+        paging = os.environ["SystemDrive"] + "\\pagefile.sys"
+        names = self.host.names
+
+        def refuse(path):
+            if path in (program, paging):
+                raise PermissionError(13, "in use", path, 32)
+            return look(path)
+
+        def more(place):
+            return sorted({*names(place), *(os.path.basename(path) for path in (program, paging)
+                                            if os.path.dirname(path) == place)})
+        with patch.object(self.host, "look", refuse), patch.object(self.host, "names", more):
+            seen = self.host.facts()
+        self.assertEqual(seen.gaps.keys(), {program})
+        self.assertIn(f"file {paging}", seen.found)
+        self.assertNotIn(f"file {program}", seen.found)
+
+    def test_what_the_access_probe_leaves_is_found(self):
+        import winreg
+        from access import windows
+        name, value = f"{stand.PROBE}test-{os.getpid()}", "synthetic"
+        path, own = f"Software\\{name}", windows.own_sid()
+
+        def left():
+            return subprocess.run(
+                [sys.executable, "-B", str(STREAM / "windows" / "leftovers.py"), name],
+                env={**os.environ, "PYTHONPATH": str(STREAM)}, capture_output=True, text=True,
+                check=True).stdout.strip()
+        self.assertEqual((left(), self.host.keys(own, name)), ("nothing left", {}))
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, path) as key:
+            self.addCleanup(winreg.DeleteKey, winreg.HKEY_CURRENT_USER, path)
+            self.assertEqual(self.host.keys(own, name), {name: None})
+            winreg.SetValueEx(key, "value", 0, winreg.REG_SZ, value)
+        self.assertEqual(left(), "left: the registry key")
+        self.assertEqual(self.host.keys(own, name), {name: common.digest(value)})
+        self.assertEqual(self.host.facts().found[f"HKU\\{own}\\{path}"], common.digest(value))
+        windows.credential_write(name, value)
+        self.addCleanup(windows.credential_delete, name)
+        self.assertEqual(left(), "left: the registry key, the credential")
+
+    def test_a_sign_in_is_known_while_it_lasts(self):
+        own = windows_session(self.system)
+        self.assertTrue(self.host.signed_in(own))
+        self.assertFalse(self.host.signed_in("ff" * 8))
 
     def test_the_snapshot_sees_what_windows_has(self):
         seen = self.host.facts()
