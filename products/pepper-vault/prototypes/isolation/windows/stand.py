@@ -372,24 +372,26 @@ class Stand:
     def plan_profile(self, sid, name):
         service = sid == self.service_sid
         path = ntpath.join(self.host.service_users if service else self.host.users, name)
-        try:
-            self.host.look(path)
-        except FileNotFoundError:
-            self.note("profiles", sid, path=path, numbers=None)
-        else:
-            raise Failure(f"{path} exists already")
+        # Windows also draws a picture for the account and names the file after it.
+        picture = ntpath.join(self.host.pictures,
+                              f"NT SERVICE+{name}.dat" if service else f"{name}.dat")
+        for place in (path, picture):
+            with contextlib.suppress(FileNotFoundError):
+                self.host.look(place)
+                raise Failure(f"{place} exists already")
+        self.note("profiles", sid, path=path, picture=picture, numbers=None)
 
     def list_profile(self, sid):
         """Note what Windows has put there. Later only these objects and those of the account
         itself count as made for the stand."""
-        path = self.part("profiles")[sid]["path"]
+        path, picture = (self.part("profiles")[sid][key] for key in ("path", "picture"))
         registered = self.host.profile(sid)
         if registered is None:
             self.note("profiles", sid, numbers=[])
             return
         if registered.casefold() != path.casefold():
             raise Failure(f"The profile is at {registered}, not at {path}")
-        numbers, waiting = [], [path]
+        numbers, waiting = [], [path, picture]
         while waiting:
             place = waiting.pop()
             try:
@@ -416,9 +418,11 @@ class Stand:
                 self.note("files", name, digest=digest(file.read()), number=file.info.number)
 
     def confirm(self):
-        """Whether each file still holds what the stand wrote."""
+        """Whether each file still holds what the stand wrote. Those in `work` come and go."""
         found = {}
         for name, known in self.part("files").items():
+            if name.startswith("work/"):
+                continue
             with self.host.take(self.path(name)) as file:
                 found[name] = digest(file.read()) == known["digest"]
         return found
@@ -563,7 +567,8 @@ class Stand:
         found = {path.casefold(): owner for path, owner in seen.found.items()}
         if found.get(self.path(witness).casefold()) != self.part("accounts")["agent"]["sid"]:
             return ["it does not find the witness of the stand, so it proves nothing"]
-        inside = [self.root, *(known["path"] for known in self.part("profiles").values())]
+        inside = [self.root, *(known[key] for known in self.part("profiles").values()
+                               for key in ("path", "picture"))]
         problems = [f"{path} is from {sids.get(owner, 'nobody of the stand')} or has its mark, "
                     "it stays" for path, owner in sorted(seen.found.items())
                     if not any(self.below(path, place) for place in inside)]
@@ -589,13 +594,20 @@ class Stand:
             time.sleep(0.1)
         else:
             return ["its registry is still loaded"]
+        problems = []
         if known["numbers"] is None:
-            with contextlib.suppress(FileNotFoundError):
-                self.host.look(path)
-                return [f"{path} stays. The installation stopped while Windows was making this "
-                        "profile, so nothing shows which files are from Windows. Look at it and "
-                        "delete it yourself, then repeat the removal"]
-        problems = self.clear(path, {sid} & set(self.accounts()), set(known["numbers"] or ()))
+            for place in (path, known["picture"]):
+                with contextlib.suppress(FileNotFoundError):
+                    self.host.look(place)
+                    problems.append(f"{place} stays. The installation stopped while Windows was "
+                                    "making this profile, so nothing shows which files are from "
+                                    "Windows. Look at it and delete it yourself, then repeat the "
+                                    "removal")
+            if problems:
+                return problems
+        numbers = set(known["numbers"] or ())
+        problems += self.clear(path, {sid} & set(self.accounts()), numbers)
+        problems += self.clear(known["picture"], set(), numbers)
         if not problems and registered is not None:
             self.host.forget_profile(sid)
         return problems

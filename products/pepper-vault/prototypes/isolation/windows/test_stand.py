@@ -15,6 +15,7 @@ from windows.stand import ADMINISTRATORS, Failure, Info, Seen
 
 ROOT, USERS = r"C:\Program Files\PvBoundaryStand", r"C:\Users"
 SERVICES = r"C:\Windows\ServiceProfiles"
+PICTURES = r"C:\ProgramData\Microsoft\User Account Pictures"
 PERSON = "S-1-5-21-1-1-1-1001"
 
 
@@ -128,8 +129,10 @@ class FakeHost:
 
     def __init__(self):
         self.root, self.users, self.service_users = ROOT, USERS, SERVICES
+        self.pictures = PICTURES
         self.objects, self.handles, self.stations = {}, [], []
-        for path in ("C:", r"C:\Program Files", USERS, r"C:\Windows", SERVICES):
+        for path in ("C:", r"C:\Program Files", USERS, r"C:\Windows", SERVICES,
+                     PICTURES):
             self.objects[path] = Object("directory", ADMINISTRATORS)
         self.users_found = {"somebody": {"sid": PERSON, "comment": ""}}
         self.groups, self.services, self.running, self.registered = {}, {}, {4: PERSON}, {}
@@ -297,6 +300,8 @@ class FakeHost:
             self.registered[sid] = path
             self.put(path, "directory", ADMINISTRATORS)
             self.put(path + r"\NTUSER.DAT", "file", ADMINISTRATORS)
+            self.put(PICTURES + ("\\NT SERVICE+" if path.startswith(SERVICES) else "\\") + name
+                     + ".dat", "file", ADMINISTRATORS)
             self.put(path + r"\AppData", "directory", sid)
 
     def profile(self, sid):
@@ -369,7 +374,8 @@ class Case(unittest.TestCase):
             for path in [path for path in host.objects if any(  # The last one is a summary.
                     problem.startswith(path + " ") for problem in problems[:-1])]:
                 self.assertTrue(path.startswith(
-                    (ROOT + "\\", USERS + "\\pvb-", SERVICES + "\\pvb-")), path)
+                    (ROOT + "\\", USERS + "\\pvb-", SERVICES + "\\pvb-",
+                     PICTURES + "\\")), path)
                 for name in [name for name in host.objects if name == path
                              or name.startswith(path + "\\")]:
                     del host.objects[name]
@@ -639,6 +645,13 @@ class Proof(Case):
         self.host.registered[sid] = rf"{USERS}\somebody"
         self.assertTrue(any("both stay" in text for text in self.remove()))
         self.assertEqual(self.host.registered[sid], rf"{USERS}\somebody")
+
+    def test_a_replaced_picture_of_an_account_stays(self):
+        made = self.installed()
+        picture = made.part("profiles")[made.service_sid]["picture"]
+        del self.host.objects[picture]
+        self.host.put(picture, owner=PERSON, data=b"papers")
+        self.stays(picture, text="is not from the stand")
 
     def test_an_existing_profile_directory_stops_the_installation(self):
         made = stand.Stand(self.host)

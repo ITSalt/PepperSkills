@@ -168,7 +168,7 @@ class RealFiles(unittest.TestCase):
 
     def test_the_snapshot_sees_what_windows_has(self):
         seen = self.host.facts()
-        for what in (r"HKLM\SYSTEM\CurrentControlSet\Services\EventLog", r"HKU\S-1-5-18"):
+        for what in ("service EventLog", r"HKU\S-1-5-18"):
             self.assertIn(what, seen.found)
         # The built-in administrator may have any name, but always this number.
         users = [sid for what, sid in seen.found.items() if what.startswith("user ")]

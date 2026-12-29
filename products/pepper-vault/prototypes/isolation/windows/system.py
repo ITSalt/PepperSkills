@@ -505,6 +505,8 @@ class Host:
         self.root = ntpath.join(folder, "PvBoundaryStand")
         self.users = ntpath.join(os.environ["SystemDrive"] + "\\", "Users")
         self.service_users = ntpath.join(os.environ["SystemRoot"], "ServiceProfiles")
+        self.pictures = ntpath.join(os.environ["ProgramData"], "Microsoft",
+                                    "User Account Pictures")
         self.manager = None
         self.stations = []
 
@@ -879,8 +881,8 @@ class Host:
             except OSError as error:
                 seen.gaps[what] = str(error)
         machine = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\"
+        self.services(seen)
         for hive, path, depth in (
-                ("HKLM", r"SYSTEM\CurrentControlSet\Services", 1),
                 ("HKLM", self.PROFILES, 1),
                 ("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", 1),
                 ("HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", 0),
@@ -891,7 +893,8 @@ class Host:
                 ("HKU", "", 1)):
             self.registry(seen, hive, path, depth)
         drive = os.environ["SystemDrive"] + "\\"
-        for place in (drive, self.users, self.service_users, os.environ["ProgramFiles"],
+        for place in (drive, self.users, self.service_users, self.pictures,
+                      os.environ["ProgramFiles"],
                       os.environ["ProgramData"], os.environ["ProgramFiles(x86)"],
                       os.environ["SystemRoot"]):
             try:
@@ -912,6 +915,24 @@ class Host:
                     else:
                         seen.gaps[path] = str(error)
         return seen
+
+    @staticmethod
+    def services(seen):
+        """Every service, but no driver. Windows installs those by itself at any time."""
+        path = r"SYSTEM\CurrentControlSet\Services"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+            for name in [winreg.EnumKey(key, index)
+                         for index in range(winreg.QueryInfoKey(key)[0])]:
+                try:
+                    with winreg.OpenKey(key, name) as service:
+                        kind = winreg.QueryValueEx(service, "Type")[0]
+                except FileNotFoundError:
+                    kind = None  # Settings of a program, or gone again.
+                except OSError as error:
+                    seen.gaps[f"service {name}"] = str(error)
+                    continue
+                if kind is None or kind & 0xF == 0:
+                    seen.found[f"service {name}"] = kind
 
     @staticmethod
     def registry(seen, hive, path, depth):

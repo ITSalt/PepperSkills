@@ -59,8 +59,10 @@ WINDOWS11 = {
     "windows11-removal": "nothing is left after the removal",
     "windows11-execution-containers": "an agent in an isolation session of Microsoft Execution "
                                       "Containers"}
-# Results that differ from the expected refusal. They are findings, not accidents.
-FINDINGS = {}
+# Results of a hosted runner that are not PASS. They are findings, not accidents. Its programs
+# have no screen, so nobody can copy from it there, and the agent has a clipboard of its own.
+FINDINGS = {"window-screen-capture-control": "BLOCKED", "access-screen-capture-control": "BLOCKED",
+            "access-clipboard-read": "BLOCKED"}
 
 
 def answer_outcome(text, accepted, refusal):
@@ -192,6 +194,7 @@ class Measurement:
     def __init__(self, stand, hosted):
         self.stand, self.host, self.hosted = stand, stand.host, hosted
         self.records, self.results = [], {scene: {} for scene in SCENES}
+        self.shown = 0
         self.service = None  # The program of the open stand. Otherwise Windows runs it.
         self.places = {}
 
@@ -210,6 +213,13 @@ class Measurement:
         same = expected == observed and effects[0] == effects[1]
         self.records.append(record(name, SCENES["closed"], expected, observed, decision or (
             "PASS" if same else "FAIL"), notes, effects))
+
+    def show(self):
+        """Print the records that were not printed yet."""
+        for item in self.records[self.shown:]:
+            print(f"{item['decision']:8} {item['test']}, expected {item['expected']}: "
+                  f"{item['observed']}. {item['notes']}", flush=True)
+        self.shown = len(self.records)
 
     # Programs
 
@@ -634,12 +644,10 @@ def check(records, hosted):
                                                         else "") for item in records]
     probes.require(names, "windows-boundary" if hosted else "windows-boundary-owner")
     wrong = {}
-    for item in records:
-        name = item["test"].removeprefix("isolation/")
-        wanted = ("PASS" if item["expected"] == GRANTED else "BLOCKED" if name in WINDOWS11
-                  else FINDINGS.get(name, "PASS"))
+    for name, item in zip(names, records):
+        wanted = "BLOCKED" if name in WINDOWS11 else FINDINGS.get(name, "PASS")
         if item["decision"] != wanted:
-            wrong[name, item["expected"]] = item["decision"], item["notes"]
+            wrong[name] = item["decision"], item["notes"]
     return wrong
 
 
@@ -674,6 +682,7 @@ def main():
         traceback.print_exc()
         raise
     finally:
+        measurement.show()
         problems = []
         if stand.journal:
             if measurement.service:
@@ -688,9 +697,7 @@ def main():
         (options.output / "runs.json").write_text(json.dumps(measurement.records, indent=1),
                                                   encoding="utf-8")
         (options.output / "table.md").write_text(text + "\n", encoding="utf-8")
-        for item in measurement.records:
-            print(f"{item['decision']:8} {item['test']}, expected {item['expected']}: "
-                  f"{item['observed']}. {item['notes']}")
+        measurement.show()
         print(f"{text}\n{time.monotonic() - started:.0f} seconds", flush=True)
     with TemporaryDirectory() as temporary:
         for item in measurement.records:
@@ -702,7 +709,7 @@ def main():
             raise SystemExit(f"Unexpected results:\n{text}")
         print(f"These results differ from a hosted runner:\n{text}")
         # Another answer of a probe is a result. A stand that may still be there is not.
-        if ("removal", "nothing left") in wrong:
+        if "removal" in wrong:
             raise SystemExit("It is not proven that everything was removed, see above")
 
 

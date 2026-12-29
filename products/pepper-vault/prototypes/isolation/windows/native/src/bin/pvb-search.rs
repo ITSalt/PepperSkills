@@ -9,13 +9,13 @@
 #[cfg(windows)]
 mod search {
     use pvb_windows::settings;
-    use pvb_windows::sys::{self, Handle, last, wide};
+    use pvb_windows::sys::{self, Handle, wide};
     use std::os::windows::fs::MetadataExt;
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Condvar, Mutex, PoisonError};
     use windows_sys::Win32::Foundation::*;
-    use windows_sys::Win32::Security::*;
+    use windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT;
     use windows_sys::Win32::Storage::FileSystem::*;
 
     const THREADS: usize = 64; // They wait for the disk most of the time.
@@ -84,37 +84,24 @@ mod search {
         count: AtomicU64,
     }
 
+    /// Open an object itself, not what a link stands for, whatever its access list says.
+    fn open(path: &str, rights: u32, more: u32) -> sys::Result<Handle> {
+        Handle::new(unsafe {
+            CreateFileW(
+                wide(path).as_ptr(),
+                rights,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | more,
+                null_mut(),
+            )
+        })
+    }
+
     fn owner(path: &str) -> sys::Result<String> {
-        let (name, mut size) = (wide(path), 256);
-        loop {
-            let mut data = vec![0u64; (size as usize).div_ceil(8)];
-            let room = (data.len() * 8) as u32;
-            let descriptor = data.as_mut_ptr().cast();
-            // It looks at a link itself, not at what the link stands for.
-            let done = unsafe {
-                GetFileSecurityW(
-                    name.as_ptr(),
-                    OWNER_SECURITY_INFORMATION,
-                    descriptor,
-                    room,
-                    &mut size,
-                )
-            };
-            if done != 0 {
-                let (mut sid, mut given) = (null_mut(), 0);
-                sys::check(unsafe {
-                    GetSecurityDescriptorOwner(descriptor, &mut sid, &mut given)
-                })?;
-                return if sid.is_null() {
-                    Ok(String::new())
-                } else {
-                    unsafe { sys::sid_text(sid) }
-                };
-            }
-            if last() != ERROR_INSUFFICIENT_BUFFER {
-                return Err(last());
-            }
-        }
+        let object = open(path, READ_CONTROL, FILE_FLAG_OPEN_REPARSE_POINT)?;
+        sys::owner(&object, SE_FILE_OBJECT)
     }
 
     impl Search {
@@ -138,7 +125,7 @@ mod search {
                 Ok(_) => {}
                 // Windows keeps these open for itself and shows nobody more than their names.
                 Err(ERROR_SHARING_VIOLATION)
-                    if top && !named && settings::is_paging_file(&entry.name) => {}
+                    if top && !named && settings::is_kept_open(&entry.name) => {}
                 Err(code) => {
                     self.gap(path, code);
                     if named {
@@ -158,18 +145,7 @@ mod search {
             } else {
                 FILE_FLAG_OPEN_REPARSE_POINT
             };
-            let opened = Handle::new(unsafe {
-                CreateFileW(
-                    wide(&directory.path).as_ptr(),
-                    FILE_LIST_DIRECTORY,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    null(),
-                    OPEN_EXISTING,
-                    FILE_FLAG_BACKUP_SEMANTICS | itself,
-                    null_mut(),
-                )
-            });
-            let handle = match opened {
+            let handle = match open(&directory.path, FILE_LIST_DIRECTORY, itself) {
                 Ok(handle) => handle,
                 Err(code) => {
                     self.gap(&directory.path, code);

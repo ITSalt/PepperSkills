@@ -266,13 +266,13 @@ pub fn pipe_open(settings: &Settings, approval: bool, anonymous: bool) -> Result
     Err(ERROR_PIPE_BUSY)
 }
 
-/// The account that made this pipe. Only it, or an administrator, can put its SID there.
-pub fn pipe_owner(pipe: &Handle) -> Result<String> {
+/// The owner of an open object. Only this account, or an administrator, can put its SID there.
+pub fn owner(object: &Handle, kind: SE_OBJECT_TYPE) -> Result<String> {
     let (mut owner, mut descriptor) = (null_mut(), null_mut());
     let code = unsafe {
         GetSecurityInfo(
-            pipe.0,
-            SE_KERNEL_OBJECT,
+            object.0,
+            kind,
             OWNER_SECURITY_INFORMATION,
             &mut owner,
             null_mut(),
@@ -284,7 +284,11 @@ pub fn pipe_owner(pipe: &Handle) -> Result<String> {
     if code != 0 {
         return Err(code);
     }
-    let found = unsafe { sid_text(owner) };
+    let found = if owner.is_null() {
+        Ok(String::new())
+    } else {
+        unsafe { sid_text(owner) }
+    };
     unsafe { LocalFree(descriptor) };
     found
 }
@@ -292,7 +296,8 @@ pub fn pipe_owner(pipe: &Handle) -> Result<String> {
 /// Connect like the genuine programs: only to a pipe of the service account.
 pub fn dial(settings: &Settings, approval: bool) -> std::result::Result<Handle, String> {
     let pipe = pipe_open(settings, approval, false).map_err(connect_text)?;
-    if settings.checks && pipe_owner(&pipe).as_deref() != Ok(settings.service.as_str()) {
+    if settings.checks && owner(&pipe, SE_KERNEL_OBJECT).as_deref() != Ok(settings.service.as_str())
+    {
         return Err("refused: service account".into());
     }
     Ok(pipe)

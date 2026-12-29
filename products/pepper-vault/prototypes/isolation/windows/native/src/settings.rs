@@ -136,10 +136,15 @@ impl Sessions {
 }
 
 /// The files in the root of a volume that Windows opens for itself, and nobody else can.
-pub fn is_paging_file(name: &str) -> bool {
-    ["pagefile.sys", "swapfile.sys", "hiberfil.sys"]
-        .iter()
-        .any(|known| name.eq_ignore_ascii_case(known))
+pub fn is_kept_open(name: &str) -> bool {
+    [
+        "pagefile.sys",
+        "swapfile.sys",
+        "hiberfil.sys",
+        "DumpStack.log.tmp",
+    ]
+    .iter()
+    .any(|known| name.eq_ignore_ascii_case(known))
 }
 
 /// The directory of the stand. The programs are in `bin` below it.
@@ -245,9 +250,9 @@ mod tests {
     }
 
     #[test]
-    fn only_exact_names_are_paging_files() {
-        assert!(is_paging_file("pagefile.sys") && is_paging_file("SWAPFILE.SYS"));
-        assert!(!is_paging_file("pagefile.sys.bak") && !is_paging_file("my-pagefile.sys"));
+    fn only_exact_names_are_files_of_windows() {
+        assert!(is_kept_open("pagefile.sys") && is_kept_open("SWAPFILE.SYS"));
+        assert!(!is_kept_open("pagefile.sys.bak") && !is_kept_open("my-pagefile.sys"));
     }
 
     #[test]
