@@ -1,0 +1,91 @@
+//! The system refuses a request.
+use super::*;
+
+#[derive(Clone, Copy, Debug)]
+enum Style {
+    /// Only this one.
+    Once,
+    /// This one and every later one, as on a full or lost volume.
+    FromHere,
+    /// Only this one, and it was carried out all the same.
+    Late,
+}
+
+const KINDS: [ErrorKind; 3] = [
+    ErrorKind::StorageFull,
+    ErrorKind::PermissionDenied,
+    ErrorKind::Other,
+];
+
+const STYLES: [Style; 3] = [Style::Once, Style::FromHere, Style::Late];
+
+test_each! { refused_anywhere:
+    set_up "set up",
+    save "save",
+    take_theirs "take theirs",
+    take_theirs_of_a_conflict "take theirs of a conflict",
+    put_ours_of_a_conflict "put ours of a conflict",
+    undo_theirs "undo theirs",
+    restore "restore",
+    new_registry "new registry",
+    mend_the_copy "mend the copy",
+    compare "compare",
+    recover "recover",
+}
+
+/// Refuse every request in turn. The operation must fail, or say what it
+/// left unfinished, and lose nothing.
+fn refused_anywhere(mode: &str) {
+    let requests = requests(mode);
+    let passed = Mutex::new(BTreeSet::new());
+    in_lanes(requests.len() * STYLES.len(), |round| {
+        let (index, style) = (round / STYLES.len(), STYLES[round % STYLES.len()]);
+        let kind = KINDS[round / 2 % KINDS.len()];
+        let scratch = prepared(mode);
+        let before = Before::of(mode, &scratch);
+        let mut count = 0;
+        let hook = move |_: &Request| {
+            count += 1;
+            match style {
+                Style::Once if count == index + 1 => Reply::Refuse(kind),
+                Style::FromHere if count > index => Reply::Refuse(kind),
+                Style::Late if count == index + 1 => Reply::Late(kind),
+                _ => Reply::Go,
+            }
+        };
+        let (vault, result) = hooked(hook, || attempt(mode, &scratch));
+        let request = &requests[index];
+        let at = format!("{mode}, {style:?} {kind} at {index} {request}: {result:?}");
+        // The same writer goes on as soon as the system works again.
+        if let Some(mut vault) = vault {
+            let blocks = vault.status().blocks;
+            scratch.assert_clean(&at);
+            if result.is_ok() && !["compare", "recover"].contains(&mode) {
+                assert_eq!(blocks, [], "{at}");
+                assert_eq!(vault.status().accepted.unwrap().id, id(&wanted(mode)));
+            }
+        }
+        if let Ok(unfinished) = result
+            && mode != "recover"
+        {
+            // A change of the disk that was refused is never passed over. The
+            // lock file is there already, and the first flush of the exchange
+            // is repeated.
+            let known = ["create lock", "flush-entry vault.kdbx"];
+            assert!(
+                unfinished || request.only_looks() || known.contains(&request.to_string().as_str()),
+                "{at}"
+            );
+            passed.lock().unwrap().insert(request.to_string());
+        }
+        before.assert_kept(mode, &scratch, &at);
+        scratch.settle(&at);
+    });
+    let passed = passed.into_inner().unwrap();
+    report(&format!(
+        "{mode}: each of {} requests refused once, from there on, and late. \
+         Went through all the same: {}",
+        requests.len(),
+        Vec::from_iter(passed).join(", ")
+    ));
+}
