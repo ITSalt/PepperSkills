@@ -224,8 +224,26 @@ All 39 lack a UUID (27), a Key or a Value (10), hold a UUID of another length
 (1) or repeat an entry (1). No file was refused for a harmless property.
 fuzz_worker.py now also reads one random field of every file that opens and
 compares it with dom_reader.py. Another 145 runs with seeds 831 and 833, 100 s
-each, opened 52 files, saved 27 and found no wrong value. The long runs were
-not repeated, because the library and the fuzz targets are unchanged.
+each, opened 52 files and saved 27. How many of the 52 had a field to read was
+not recorded, and a file without one counted as read correctly. So those runs
+show no number of compared values. The long runs were not repeated, because
+the library and the fuzz targets are unchanged.
+
+The script now counts a read that compared a value apart from one that it
+skipped for lack of a field, as reads_compared and reads_skipped. Its check of
+saved values also used to tie an attachment and a custom data item to its
+position, so two exchanged values passed as unchanged. Now the name ties them.
+test_fuzz.py fails without either correction. Two runs after them, 100 s each
+on the repository seeds from fuzz_seeds.py:
+
+         seed   files   opened   saved   compared   skipped
+inner     831      39       19      12         13         6
+xml       833      37       25       9         18         7
+
+No value was read wrong and none was lost. 23 files were set aside for a look:
+15 are not well-formed XML and get the error invalid, 8 lack an identity and
+get reader-disagreement. The guard of the previous package gives the same 23
+answers. This is a count of 31 compared values, not a measure of coverage.
 
 What this does not prove
 ------------------------

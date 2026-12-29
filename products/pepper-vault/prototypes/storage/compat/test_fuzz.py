@@ -190,3 +190,16 @@ class Evidence(TestCase):
                 # Each of the two owners lost its value and got the other one.
                 self.assertEqual(sum((before - after).values()), 2)
                 self.assertEqual(sum((after - before).values()), 2)
+
+    def test_a_skipped_read_is_not_a_comparison(self):
+        with patch.object(fuzz_worker, "PASSWORD", entry_trial.PASSWORD):
+            for count, expected in ((0, None), (1, False)):
+                with self.subTest(count=count):
+                    data = entry_trial.database(count, 1)
+                    with patch.object(adapter.Adapter, "read_entry", autospec=True,
+                                      side_effect=adapter.Adapter.read_entry) as read:
+                        self.assertIs(fuzz_worker.misread(Random(0), data), expected)
+                    self.assertEqual(read.call_count, count)
+            # A wrong value is still reported.
+            with patch.object(adapter.Adapter, "read_entry", return_value="marker-other"):
+                self.assertIs(fuzz_worker.misread(Random(0), entry_trial.database(1, 1)), True)
