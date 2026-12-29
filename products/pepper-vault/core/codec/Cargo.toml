@@ -5,5 +5,23 @@ edition = "2024"
 license = "GPL-3.0-only"
 publish = false
 
+[features]
+# The KDBX codec. Off by default: without it this crate is the contract alone.
+kdbx = ["dep:getrandom", "dep:openvireo-kdbx", "dep:pepper-vault-kdbx-reader"]
+
 [dependencies]
+getrandom = { version = "0.4", optional = true }
+# Never without the guard in src/kdbx. See README.md.
+openvireo-kdbx = { version = "=1.2.2", optional = true }
+pepper-vault-kdbx-reader = { path = "reader", optional = true }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+# For the tests of the feature `kdbx` only: they make files of their own.
+[dev-dependencies]
+aes = { version = "=0.8.4", default-features = false }
+argon2 = { version = "=0.5.3", default-features = false, features = ["alloc"] }
+cbc = { version = "=0.1.2", default-features = false, features = ["alloc", "block-padding"] }
+chacha20 = { version = "=0.9.1", default-features = false }
+hmac = { version = "=0.12.1", default-features = false }
+miniz_oxide = { version = "=0.9.1" }
+sha2 = { version = "=0.10.9", default-features = false }
