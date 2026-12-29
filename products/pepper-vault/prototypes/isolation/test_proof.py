@@ -1,0 +1,712 @@
+"""The one way to create, write, replace and delete, and the search for calls that go around it.
+
+`Sources` reads the code of the macOS, Windows and rights stands, of their builds and of the
+commands that the owner is given. It fails on every call that creates, writes, replaces or
+deletes by a name outside `proof.py`, unless the call is in the list of exceptions below with
+its reason. The other classes try the module itself.
+"""
+import ast
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest import mock
+
+import proof
+
+STREAM = Path(__file__).resolve().parent
+WINDOWS = sys.platform == "win32"
+
+# Code of the stands. Tests are left out: they play the other program that takes a name.
+PYTHON = sorted(path.relative_to(STREAM).as_posix()
+                for folder in ("macos", "windows", "rights", "ci")
+                for path in (STREAM / folder).glob("*.py")
+                if not path.name.startswith("test_"))
+SHELL = ["macos/build", "macos/run", "ci/access", "ci/linux", "ci/macos", "ci/macos-tools",
+         "ci/rights", "ci/windows"]
+DOCUMENTS = ["README.md"] + sorted(
+    path.relative_to(STREAM).as_posix() for path in (STREAM / "docs").glob("*.md"))
+NATIVE = sorted(path.relative_to(STREAM).as_posix()
+                for pattern in ("macos/native/*.[chm]", "rights/native/src/**/*.rs",
+                                "windows/native/src/**/*.rs")
+                for path in STREAM.glob(pattern))
+
+# Calls of `os` that take a name and create, change or delete what it leads to.
+BY_NAME = {"unlink", "remove", "rmdir", "removedirs", "replace", "rename", "renames", "mkdir",
+           "makedirs", "link", "symlink", "truncate", "chmod", "lchmod", "chown", "lchown",
+           "mkfifo", "mknod", "utime"}
+# Methods of a path that do the same. `proof` has functions of two of these names.
+OF_A_PATH = {"unlink", "rmdir", "mkdir", "write_text", "write_bytes", "touch", "symlink_to",
+             "hardlink_to", "link_to", "chmod", "lchmod"}
+WRITING = ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND")
+# Calls of Windows that create, replace or delete by a name, or delete through a handle.
+WIN32 = {"CreateFileW", "CreateDirectoryW", "DeleteFileW", "RemoveDirectoryW", "MoveFileW",
+         "MoveFileExW", "ReplaceFileW", "CopyFileW", "CopyFileExW", "CreateHardLinkW",
+         "CreateSymbolicLinkW", "SetFileInformationByHandle", "DeleteProfileW",
+         "SHFileOperationW"}
+# Programs that create, replace or delete under the names they are given.
+TOOLS = {"rm", "rmdir", "mv", "cp", "ln", "chmod", "chown", "touch", "tee", "ditto", "dd",
+         "mkdir", "install", "truncate", "codesign", "xcrun", "clang", "del", "rd", "erase",
+         "xcopy", "robocopy", "icacls", "takeown", "Remove-Item", "Move-Item", "Copy-Item",
+         "Rename-Item", "Set-Content", "Add-Content", "Out-File", "New-Item"}
+COMMAND = re.compile(
+    r"(?:^|[;&|({'\"]|\b(?:sudo|then|do|else|if|while|exec|command)\s)\s*(?:\S*/)?("
+    + "|".join(sorted(map(re.escape, TOOLS), key=len, reverse=True)) + r")(?=\s|$)")
+REDIRECT = re.compile(r"(?<![0-9&<>])>>?\s*(?!&|>|/dev/null)\S")
+IN_C = re.compile(r"\b(?:(?:unlink|unlinkat|rename|renameat|remove|rmdir|mkdir|mkdirat|creat|"
+                  r"truncate|chmod|chown|symlink|link)\s*\(|fopen\s*\([^)]*\"[wa+]|"
+                  r"O_CREAT\b|O_TRUNC\b|O_WRONLY\b|O_RDWR\b)")
+IN_RUST = re.compile(r"\b(fs::write|fs::remove_\w+|fs::rename|fs::create_dir\w*|fs::copy|"
+                     r"fs::hard_link|fs::set_permissions|File::create\w*|OpenOptions::new|"
+                     r"CREATE_ALWAYS|CREATE_NEW|OPEN_ALWAYS|TRUNCATE_EXISTING|"
+                     + "|".join(sorted(WIN32 - {"CreateFileW"})) + r")\b")
+
+# The exceptions: a reason, and the places it holds for. A place is a file, then for Python the
+# function and the call, and for everything else the line. A place that is listed and no
+# longer found fails the test as well, so the list cannot outlive the code.
+EXCEPTIONS = (
+    ("Windows gives a new file or directory its access list only in the call that creates it, "
+     "and Python has no such call. So the installed Windows stand has its own layer for the "
+     "same rule: a new object is made under a free name with its list, and is read, written "
+     "and deleted through the handle that proves it, never through its name.",
+     [("windows/system.py", "File.__init__", "CreateFileW"),
+      ("windows/system.py", "File.remove", "SetFileInformationByHandle"),
+      ("windows/system.py", "File.stream", "open for writing"),
+      ("windows/system.py", "Host.make_directory", "CreateDirectoryW")]),
+    ("It opens what is there to ask whether somebody else holds it, and asks for no right to "
+     "write. Nothing is created: the call is told to open only what exists.",
+     [("windows/system.py", "Host.in_use", "CreateFileW")]),
+    ("A file without a name: nothing can take its place.",
+     [("macos/boundary.py", "", "uses tempfile")]),
+    ("It reads the signature of a program (`-d`) and writes nothing.",
+     [("macos/stand.py", "Host.requirement", "tool codesign")]),
+    ("Only the other account can delete the directory that it made, so the command has to be "
+     "its own. It starts in the directory of the scene that the driver made and holds open, "
+     "and names `results` in it.",
+     [("ci/probes.py", "scene", "tool rm")]),
+    ("The compiler, cp and codesign take names and nothing else. They get names inside a "
+     "directory that the script made under a free name and has entered: it checks that the "
+     "directory was empty, and that the name still leads to it before and after the work.",
+     [("macos/build", 'mkdir "$destination"'),
+      ("macos/build", "mkdir open closed common"),
+      ("macos/build", "xcrun clang -Wall -Wextra -Werror -Wno-unused-parameter "
+       "-Wno-error=deprecated-declarations -O1 -fblocks \\"),
+      ("macos/build", 'codesign --force --sign - --identifier "local.pv-boundary.$identifier" '
+       '"$@" "$file"'),
+      ("macos/build", 'cp "closed/$name" "open/$name"'),
+      ("macos/build", 'cp common/probe "common/forged-$name"'),
+      ("macos/build", "cp common/core common/core-sandboxed")]),
+    ("The same for the signed helpers. cp and codesign work with names inside a directory "
+     "from `proof new`, after `proof inside` has seen that the script stands in that very "
+     "one. The results are then made in the directory that the script entered and found "
+     "empty, each under a name that nothing has (`noclobber`).",
+     [("ci/macos-tools", 'mkdir "$destination"'),
+      ("ci/macos-tools", 'cp "$built/access-target" target-open'),
+      ("ci/macos-tools", 'cp "$built/access-target" target-closed'),
+      ("ci/macos-tools", 'cp "$built/access-taskport" taskport'),
+      ("ci/macos-tools", 'sign() { codesign --force --sign - "$@"; }'),
+      ("ci/macos-tools", 'cat "$staged/$name" > "$name"'),
+      ("ci/macos-tools", 'chmod +x "$name"')]),
+    ("It makes the directory of the owner for results if it is missing, and changes nothing "
+     "that is there.",
+     [("docs/macos-owner-run.md", "mkdir -p ~/vault-mac-results")]),
+    ("A program that the stand measures, and no part of the stand: it runs under App Sandbox, "
+     "where no code of the stand runs with it. It keeps the same rule: its file is made under "
+     "a name that nothing has, and deleted after its number was compared.",
+     [("macos/native/core.c", "int own = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, "
+       "0600);"),
+      ("macos/native/core.c", "unlink(path);")]),
+    ("The job of the macOS stand runs as the account of the service, without Python. It keeps "
+     "the same rule: it opens the files in a directory that it proved by volume and number, "
+     "compares each of them the same way, and creates and cuts off nothing.",
+     [("macos/native/job.c", "O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);")]),
+    ("The attempt itself: a component tries to create a file where it must not. It takes a "
+     "name that nothing has.",
+     [("rights/native/src/part.rs", "let made = OpenOptions::new().write(true)"
+       ".create_new(true).open(path);")]),
+)
+
+
+def calls(source):
+    """Every call in Python code that creates, changes or deletes by a name: where, and what."""
+    found = []
+
+    def mode_writes(node, position):
+        given = [word.value for word in node.keywords if word.arg == "mode"] + node.args[
+            position:position + 1]
+        return any(not isinstance(mode, ast.Constant) or not isinstance(mode.value, str)
+                   or set(mode.value) & set("wax+") for mode in given)
+
+    def visit(node, where):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            where = f"{where}.{node.name}".lstrip(".")
+        if isinstance(node, ast.Import):
+            found.extend((where, f"uses {alias.name}") for alias in node.names
+                         if alias.name.split(".")[0] in ("shutil", "tempfile"))
+        if isinstance(node, ast.ImportFrom):
+            if node.module in ("shutil", "tempfile"):
+                found.append((where, f"uses {node.module}"))
+            if node.module == "os":
+                found.extend((where, f"os.{alias.name}") for alias in node.names
+                             if alias.name in BY_NAME | {"open"})
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) \
+                and node.value.rsplit("/", 1)[-1] in TOOLS - {"install"} \
+                and (node.value.startswith("/") or "/" not in node.value):
+            found.append((where, f"tool {node.value.rsplit('/', 1)[-1]}"))
+        if isinstance(node, ast.Call):
+            call = node.func
+            if isinstance(call, ast.Name) and call.id == "open" and mode_writes(node, 1):
+                found.append((where, "open for writing"))
+            if isinstance(call, ast.Attribute):
+                of = ast.unparse(call.value)
+                if call.attr in WIN32:
+                    found.append((where, call.attr))
+                elif of == "os" and call.attr in BY_NAME:
+                    found.append((where, f"os.{call.attr}"))
+                elif of == "os" and call.attr == "open":
+                    flags = ast.unparse(node.args[1]) if len(node.args) > 1 else ""
+                    if "O_RDONLY" not in flags or any(flag in flags for flag in WRITING):
+                        found.append((where, "os.open for writing"))
+                elif of != "proof" and call.attr in OF_A_PATH:
+                    found.append((where, f".{call.attr}"))
+                elif of not in ("os", "proof") and call.attr in ("rename", "replace") \
+                        and len(node.args) == 1 and not node.keywords:
+                    found.append((where, f".{call.attr}"))
+                elif of != "os" and call.attr == "open" and mode_writes(node, 0):
+                    found.append((where, "open for writing"))
+        for child in ast.iter_child_nodes(node):
+            visit(child, where)
+    visit(ast.parse(source), "")
+    return found
+
+
+def commands(text):
+    """Every line of a shell text that names a program which writes or deletes by a name."""
+    for line in text.splitlines():
+        line = line.strip()
+        # Inside [[ ]] the sign compares and writes nothing.
+        if not line.startswith("#") and (COMMAND.search(line) or REDIRECT.search(
+                re.sub(r"\[\[.*?\]\]", "", line))):
+            yield line
+
+
+def blocks(text):
+    """The lines of the code blocks of a document."""
+    inside, lines = False, []
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            inside = not inside
+        elif inside:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def native(text, pattern):
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("//") and pattern.search(line):
+            yield line
+
+
+def places():
+    """Every place in the stands that creates, writes, replaces or deletes outside `proof`."""
+    found = set()
+    for name in PYTHON:
+        text = (STREAM / name).read_text(encoding="utf-8")
+        found |= {(name, *call) for call in calls(text)}
+    for name in SHELL + DOCUMENTS:
+        text = (STREAM / name).read_text(encoding="utf-8")
+        found |= {(name, line) for line in commands(blocks(text) if name.endswith(".md")
+                                                    else text)}
+    for name in NATIVE:
+        text = (STREAM / name).read_text(encoding="utf-8")
+        found |= {(name, line) for line in native(
+            text, IN_RUST if name.endswith(".rs") else IN_C)}
+    return found
+
+
+class Sources(unittest.TestCase):
+    """AC-2. Each place that creates, writes, replaces or deletes goes through `proof`."""
+
+    def test_the_search_covers_the_stands(self):
+        for name in ("macos/stand.py", "macos/boundary.py", "macos/snapshot.py",
+                     "windows/stand.py", "windows/boundary.py", "windows/build.py",
+                     "windows/system.py", "windows/leftovers.py", "rights/stand.py",
+                     "rights/dispatcher.py", "rights/build.py", "ci/probes.py"):
+            self.assertIn(name, PYTHON)
+        for name in SHELL:
+            self.assertTrue((STREAM / name).is_file(), name)
+        self.assertIn("docs/macos-owner-run.md", DOCUMENTS)
+        self.assertIn("docs/windows-owner-run.md", DOCUMENTS)
+        self.assertIn("macos/native/core.c", NATIVE)
+        self.assertIn("rights/native/src/part.rs", NATIVE)
+        self.assertIn("windows/native/src/sys.rs", NATIVE)
+
+    def test_every_place_goes_through_the_one_way_or_is_an_exception_with_its_reason(self):
+        allowed = {place for _, listed in EXCEPTIONS for place in listed}
+        found = places()
+        self.assertEqual(sorted(found - allowed, key=str), [],
+                         "These calls create, write, replace or delete by a name. Use proof.py, "
+                         "or add the place to EXCEPTIONS with the reason why the system does "
+                         "not allow it")
+        self.assertEqual(sorted(allowed - found, key=str), [],
+                         "These exceptions name nothing that is in the code any more")
+        for reason, listed in EXCEPTIONS:
+            self.assertGreater(len(reason), 40)
+            self.assertTrue(listed)
+
+    def test_a_new_direct_call_is_found(self):
+        direct = {
+            "os.unlink(path)": "os.unlink", "os.remove(path)": "os.remove",
+            "os.rmdir(path)": "os.rmdir", "os.replace(draft, path)": "os.replace",
+            "os.rename(a, b, src_dir_fd=at)": "os.rename", "os.mkdir(path)": "os.mkdir",
+            "os.makedirs(path, exist_ok=True)": "os.makedirs", "os.chmod(path, 0o700)": "os.chmod",
+            "os.open(path, os.O_WRONLY | os.O_CREAT)": "os.open for writing",
+            "os.open(path, flags)": "os.open for writing",
+            "os.open(path, os.O_RDONLY | os.O_TRUNC)": "os.open for writing",
+            "open(path, 'w')": "open for writing", "open(path, mode='ab')": "open for writing",
+            "open(path, how)": "open for writing", "path.open('wb')": "open for writing",
+            "path.write_text('x')": ".write_text", "path.write_bytes(b'x')": ".write_bytes",
+            "path.unlink()": ".unlink", "(root / 'a').rmdir()": ".rmdir",
+            "path.mkdir(parents=True)": ".mkdir", "path.touch()": ".touch",
+            "path.rename(target)": ".rename", "draft.replace(path)": ".replace",
+            "path.chmod(0o755)": ".chmod", "import shutil": "uses shutil",
+            "from shutil import rmtree": "uses shutil", "import tempfile": "uses tempfile",
+            "from tempfile import TemporaryDirectory": "uses tempfile",
+            "from os import unlink": "os.unlink",
+            "subprocess.run(['rm', '-rf', path])": "tool rm",
+            "run('/bin/cp', a, b)": "tool cp",
+            "kernel32.DeleteFileW(path)": "DeleteFileW",
+            "kernel32.MoveFileExW(a, b, 1)": "MoveFileExW",
+            "kernel32.CreateFileW(path, 0, 0, None, 2, 0, None)": "CreateFileW",
+        }
+        for text, what in direct.items():
+            with self.subTest(text=text):
+                self.assertEqual(calls(f"def work():\n    {text}\n"), [("work", what)])
+        through = (
+            "proof.unlink(name, at, known)", "proof.rmdir(name, at, known)",
+            "proof.create(name, data)", "place.replace(name, data)", "place.remove(name)",
+            "place.copy(name, source)", "above.move(old, new, known)", "place.create(name)",
+            "os.open(path, os.O_RDONLY | NOFOLLOW)", "open(path, 'rb')", "open(path)",
+            "path.open()", "path.read_bytes()", "os.fchmod(descriptor, 0o700)",
+            "os.fchown(descriptor, 0, 0)", "os.write(descriptor, data)",
+            "os.ftruncate(descriptor, 0)", "name.replace('/', '-')", "os.fdopen(number, 'wb')",
+            "actions.add_parser('install')", "os.close(descriptor)",
+        )
+        for text in through:
+            with self.subTest(text=text):
+                self.assertEqual(calls(f"def work():\n    {text}\n"), [])
+        shell = ('rm -rf "$work"', 'trap \'rm -rf "$work"\' EXIT', "sudo rm /tmp/x",
+                 'mv "$a" "$b"', "if ok; then rm x; fi", 'cp a "$b"', "echo text > file",
+                 "echo text >> file", '/bin/rm -f "$x"', "Remove-Item -Recurse $build",
+                 "a && rmdir b", 'made=$(rm x)', "mkdir -p results", "codesign --force x")
+        for line in shell:
+            with self.subTest(line=line):
+                self.assertEqual(list(commands(line)), [line])
+        harmless = ('work=$(python3 -B -m proof new)', 'python3 -B -m proof discard "$work"',
+                    "echo 'usage' >&2", "command -v cargo >/dev/null", "# rm -rf /",
+                    'grep -q performClick "$builds/robot/closed/window"', "build=$(mktemp -d)",
+                    'if [[ $a > $b ]]; then', "cd \"$destination\"", "2>/dev/null || true")
+        for line in harmless:
+            with self.subTest(line=line):
+                self.assertEqual(list(commands(line)), [])
+        self.assertEqual(list(commands(blocks("text rm x\n```bash\nrm y\n```\nmv z\n"))),
+                         ["rm y"])
+        self.assertEqual(list(native("int a = open(p, O_WRONLY | O_CREAT);\n// unlink(p)\n"
+                                     "unlink(p);\nread(a);", IN_C)),
+                         ["int a = open(p, O_WRONLY | O_CREAT);", "unlink(p);"])
+        self.assertEqual(list(native("fs::remove_file(path)?;\nlet a = File::open(p);\n"
+                                     "DeleteFileW(name);", IN_RUST)),
+                         ["fs::remove_file(path)?;", "DeleteFileW(name);"])
+
+
+class Way(unittest.TestCase):
+    """The module itself: what is not proven to be the stand's own stays as it is."""
+
+    def setUp(self):
+        temporary = TemporaryDirectory(prefix="pv-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(os.path.realpath(temporary.name))
+        self.place = proof.Directory.new(self.root / "own")
+        self.addCleanup(self.place.close)
+        self.path = self.place.path
+
+    def taken(self, name, data=b"foreign"):
+        """Another program moves the file of the stand aside and puts its own under the name."""
+        os.rename(self.path / name, self.path / f"{name}.aside")
+        (self.path / name).write_bytes(data)
+
+    def test_a_new_file_takes_only_a_free_name(self):
+        (self.path / "theirs").write_bytes(b"foreign")
+        with self.assertRaises(FileExistsError):
+            self.place.create("theirs", b"own")
+        self.assertEqual((self.path / "theirs").read_bytes(), b"foreign")
+        self.assertNotIn("theirs", self.place.files)
+        with self.assertRaises(FileExistsError):
+            proof.Directory.new(self.path)
+        with self.assertRaises(ValueError):
+            self.place.create("../outside", b"own")
+        self.assertEqual(self.place.names(), ["theirs"])
+
+    @unittest.skipIf(WINDOWS, "A link needs a right of its own there")
+    def test_a_link_under_the_name_is_not_written_through(self):
+        (self.root / "target").write_bytes(b"foreign")
+        os.symlink(self.root / "target", self.path / "linked")
+        with self.assertRaises(FileExistsError):
+            self.place.create("linked", b"own")
+        os.symlink(self.root, self.root / "to-a-directory")
+        with self.assertRaises(proof.NotOurs):
+            proof.Directory.known(self.root / "to-a-directory", proof.mark(os.stat(self.root)))
+        self.assertEqual((self.root / "target").read_bytes(), b"foreign")
+
+    def test_only_the_file_that_was_made_is_deleted(self):
+        self.place.create("data", b"own")
+        self.taken("data")
+        with self.assertRaises(proof.NotOurs) as refused:
+            self.place.remove("data")
+        self.assertIn(str(self.path / "data"), str(refused.exception))
+        self.assertEqual((self.path / "data").read_bytes(), b"foreign")
+        self.assertEqual((self.path / "data.aside").read_bytes(), b"own")
+        made = self.place.create("more", b"own")
+        self.assertIs(self.place.remove("more"), True)
+        self.assertIs(proof.unlink(*self.place.at("more"), made), False)
+
+    def test_only_the_file_that_was_written_before_is_replaced(self):
+        self.place.replace("note", b"first")
+        self.place.replace("note", b"second")
+        self.assertEqual((self.path / "note").read_bytes(), b"second")
+        self.taken("note")
+        with self.assertRaises(proof.NotOurs) as refused:
+            self.place.replace("note", b"third")
+        self.assertIn(str(self.path), str(refused.exception))
+        self.assertEqual((self.path / "note").read_bytes(), b"foreign")
+        # The draft is gone again, and what the stand wrote before is where it was moved to.
+        self.assertEqual(self.place.names(), ["note", "note.aside"])
+        self.assertEqual((self.path / "note.aside").read_bytes(), b"second")
+
+    def test_a_first_version_takes_only_a_free_name(self):
+        (self.path / "note").write_bytes(b"foreign")
+        with self.assertRaises(proof.NotOurs):
+            self.place.replace("note", b"own")
+        self.assertEqual((self.path / "note").read_bytes(), b"foreign")
+        self.assertEqual(self.place.names(), ["note"])
+
+    def test_a_draft_that_was_replaced_takes_no_name(self):
+        real = proof.replace
+
+        def late(draft, name, at, new, old):
+            # Between the writing of the draft and the call that gives it the name.
+            os.rename(self.path / "note.new", self.path / "draft.aside")
+            (self.path / "note.new").write_bytes(b"foreign")
+            return real(draft, name, at, new, old)
+        self.place.replace("note", b"first")
+        with mock.patch.object(proof, "replace", late), \
+                self.assertRaises(proof.NotOurs):
+            self.place.replace("note", b"second")
+        self.assertEqual((self.path / "note").read_bytes(), b"first")
+        self.assertEqual((self.path / "note.new").read_bytes(), b"foreign")
+
+    def test_writing_goes_to_the_file_that_was_made_whatever_has_its_name(self):
+        self.place.rewrite("run.json", b"first")
+        self.assertTrue(self.place.holds("run.json"))
+        self.taken("run.json")
+        self.assertFalse(self.place.holds("run.json"))
+        self.place.rewrite("run.json", b"second")
+        self.assertEqual((self.path / "run.json").read_bytes(), b"foreign")
+        self.assertEqual((self.path / "run.json.aside").read_bytes(), b"second")
+        with self.assertRaises(proof.NotOurs):
+            self.place.read("run.json")
+
+    def replaced(self):
+        """Another program moves the directory aside and puts its own under the name."""
+        aside = self.root / "aside"
+        try:
+            os.rename(self.path, aside)
+        except PermissionError:
+            # Windows keeps the name of a directory that is held open: nothing can take it.
+            self.assertTrue(WINDOWS)
+            self.assertTrue(self.place.here())
+            return None
+        self.path.mkdir()
+        (self.path / "theirs").write_bytes(b"foreign")
+        return aside
+
+    def test_a_directory_that_was_replaced_is_noticed_after_long_work(self):
+        self.place.create("data", b"own")
+        self.place.check()
+        aside = self.replaced()
+        if aside is None:
+            return
+        self.assertFalse(self.place.here())
+        with self.assertRaises(proof.NotOurs) as refused:
+            self.place.check()
+        self.assertIn(str(self.path), str(refused.exception))
+        # What is made through the object lands in the directory of the stand, wherever it is.
+        self.place.create("later", b"own")
+        self.assertEqual(sorted(os.listdir(aside)), ["data", "later"])
+        self.assertEqual(os.listdir(self.path), ["theirs"])
+
+    def test_a_directory_that_was_replaced_is_not_cleared(self):
+        self.place.create("data", b"own")
+        aside = self.replaced()
+        if aside is None:
+            return
+        kept = self.place.clear()
+        self.assertEqual(len(kept), 1)
+        self.assertIn(str(self.path), kept[0])
+        self.assertEqual((self.path / "theirs").read_bytes(), b"foreign")
+        self.assertEqual((aside / "data").read_bytes(), b"own")
+
+    def test_a_directory_goes_with_all_that_is_in_it(self):
+        self.place.create("data", b"own")
+        with self.place.directory("below") as below:
+            below.create("deeper", b"own")
+        (self.path / "below" / "by-a-child").write_bytes(b"made by a child process")
+        self.assertEqual(self.place.clear(), [])
+        self.assertEqual(os.listdir(self.root), [])
+
+    @unittest.skipIf(WINDOWS, "A link needs a right of its own there")
+    def test_a_link_in_a_directory_is_deleted_and_never_followed(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "theirs").write_bytes(b"foreign")
+        os.symlink(outside, self.path / "leads-out")
+        os.symlink(outside / "theirs", self.path / "to-a-file")
+        self.assertEqual(self.place.clear(), [])
+        self.assertEqual(os.listdir(self.root), ["outside"])
+        self.assertEqual((outside / "theirs").read_bytes(), b"foreign")
+
+    def test_a_copy_of_a_tree(self):
+        source = self.root / "source"
+        (source / "inner" / "__pycache__").mkdir(parents=True)
+        (source / "a").write_bytes(b"1")
+        (source / "inner" / "b").write_bytes(b"2")
+        (source / "inner" / "__pycache__" / "c").write_bytes(b"3")
+        with self.place.tree("copy", source, ("__pycache__",)) as copy:
+            self.assertEqual(list(copy.files), ["a"])
+        self.assertEqual(sorted(path.relative_to(self.path).as_posix()
+                                for path in self.path.rglob("*")),
+                         ["copy", "copy/a", "copy/inner", "copy/inner/b"])
+        (self.path / "taken").mkdir()
+        with self.assertRaises(FileExistsError):
+            self.place.tree("taken", source)
+
+    def test_a_temporary_directory_that_was_replaced_stays_and_is_named(self):
+        with proof.temporary("pv-test-") as place:
+            place.create("data", b"own")
+            where = place.path
+        self.assertFalse(where.exists())
+        if WINDOWS:
+            return
+        with self.assertRaises(proof.NotOurs) as refused, proof.temporary("pv-test-") as place:
+            where = place.path
+            os.rename(where, self.root / "moved")
+            where.mkdir()
+            (where / "theirs").write_bytes(b"foreign")
+        self.addCleanup(shutil.rmtree, where)
+        self.assertIn(str(where), str(refused.exception))
+        self.assertEqual((where / "theirs").read_bytes(), b"foreign")
+        self.assertTrue((self.root / "moved").is_dir())
+
+
+def command(*arguments, cwd=None):
+    return subprocess.run([sys.executable, "-B", str(STREAM / "proof.py"), *arguments],
+                          cwd=cwd, capture_output=True, text=True)
+
+
+class Shell(unittest.TestCase):
+    """The commands for scripts and for the owner: a temporary directory that proves itself."""
+
+    def made(self):
+        answer = command("new")
+        self.assertEqual(answer.returncode, 0, answer.stderr)
+        self.assertNotIn("\r", answer.stdout)
+        work = Path(answer.stdout.rstrip("\n"))
+        self.assertTrue(work.is_dir())
+        found = proof.mark(proof.look(str(work)))
+        self.assertEqual(proof.CARRIED.search(work.name).groups(), tuple(map(str, found)))
+        return work
+
+    def test_the_directory_goes_with_all_that_is_in_it(self):
+        work = self.made()
+        (work / "build" / "deep").mkdir(parents=True)
+        (work / "build" / "deep" / "program").write_bytes(b"built")
+        answer = command("discard", str(work))
+        self.assertEqual((answer.returncode, answer.stderr.strip()), (0, ""))
+        self.assertFalse(work.exists())
+        # Gone already: nothing is left to say.
+        self.assertEqual(command("discard", str(work)).returncode, 0)
+
+    def test_another_directory_under_the_name_stays_and_is_named(self):
+        """RB-106. Whatever took the name of the temporary directory is not deleted."""
+        work = self.made()
+        aside = work.with_name(work.name + "-aside")
+        os.rename(work, aside)
+        work.mkdir()
+        (work / "theirs").write_bytes(b"foreign")
+        self.addCleanup(shutil.rmtree, work)
+        self.addCleanup(shutil.rmtree, aside)
+        answer = command("discard", str(work))
+        self.assertEqual(answer.returncode, 1)
+        self.assertIn(work.as_posix(), answer.stderr.replace("\\", "/"))
+        self.assertEqual((work / "theirs").read_bytes(), b"foreign")
+        self.assertTrue(aside.is_dir())
+
+    def test_a_path_without_a_mark_is_never_deleted(self):
+        with TemporaryDirectory(prefix="pv-") as temporary:
+            for name in ("plain", "pv-work-1-x", "pv-work-0-0"):
+                target = Path(temporary) / name
+                target.mkdir()
+                (target / "theirs").write_bytes(b"foreign")
+                with self.subTest(name=name):
+                    self.assertEqual(command("discard", str(target)).returncode, 1)
+                    self.assertEqual((target / "theirs").read_bytes(), b"foreign")
+
+    def test_a_script_learns_whether_it_stands_in_the_directory(self):
+        work = self.made()
+        try:
+            self.assertEqual(command("inside", str(work), cwd=work).returncode, 0)
+            answer = command("inside", str(work), cwd=work.parent)
+            self.assertEqual(answer.returncode, 1)
+            self.assertIn("not the directory", answer.stderr)
+        finally:
+            self.assertEqual(command("discard", str(work)).returncode, 0)
+
+    def test_anything_else_is_a_usage_error(self):
+        for arguments in ((), ("remove", "x"), ("discard",), ("new", "a", "b")):
+            self.assertEqual(command(*arguments).returncode, 2, arguments)
+
+
+FAKE_COMPILER = """#!/bin/sh
+# In the place of `xcrun clang`: write the file that -o names, then do what the test wants.
+while [ $# -gt 0 ]; do
+    if [ "$1" = -o ]; then
+        printf built > "$2"
+    fi
+    shift
+done
+if [ -n "${PV_TEST_DURING:-}" ] && [ ! -e "$PV_TEST_DURING.done" ]; then
+    : > "$PV_TEST_DURING.done"
+    sh "$PV_TEST_DURING"
+fi
+"""
+
+
+@unittest.skipIf(WINDOWS, "The scripts of the macOS stand")
+class Scripts(unittest.TestCase):
+    """`macos/build` and `macos/run`, with programs of the test in the place of the tools."""
+
+    def setUp(self):
+        temporary = TemporaryDirectory(prefix="pv-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(os.path.realpath(temporary.name))
+        self.tools = self.root / "tools"
+        self.tools.mkdir()
+        self.tool("xcrun", FAKE_COMPILER)
+        self.tool("codesign", "#!/bin/sh\n")
+
+    def tool(self, name, text):
+        (self.tools / name).write_text(text)
+        (self.tools / name).chmod(0o755)
+
+    def run_script(self, script, *arguments, during=None, **variables):
+        environment = {**os.environ, "PATH": f"{self.tools}{os.pathsep}{os.environ['PATH']}",
+                       "PYTHON": sys.executable, **variables}
+        if during:
+            (self.root / "during").write_text(during)
+            environment["PV_TEST_DURING"] = str(self.root / "during")
+        return subprocess.run(["bash", str(script), *map(str, arguments)], cwd=self.root,
+                              env=environment, capture_output=True, text=True)
+
+    def swap(self, path):
+        """What another program does: move the directory aside and put its own there."""
+        return (f"mv '{path}' '{path}.aside' && /bin/mkdir '{path}' && "
+                f"printf foreign > '{path}/theirs'\n")
+
+    def test_the_build_fills_a_new_directory(self):
+        answer = self.run_script(STREAM / "macos" / "build", "made")
+        self.assertEqual(answer.returncode, 0, answer.stderr)
+        self.assertEqual(sorted(path.relative_to(self.root / "made").as_posix()
+                                for path in (self.root / "made").rglob("*") if path.is_file()),
+                         ["closed/service", "closed/window", "common/client", "common/core",
+                          "common/core-sandboxed", "common/forged-client",
+                          "common/forged-window", "common/job", "common/probe",
+                          "common/target", "open/service", "open/window"])
+
+    def test_the_build_takes_only_a_free_name(self):
+        (self.root / "made").mkdir()
+        (self.root / "made" / "theirs").write_bytes(b"foreign")
+        answer = self.run_script(STREAM / "macos" / "build", "made")
+        self.assertNotEqual(answer.returncode, 0)
+        self.assertEqual(os.listdir(self.root / "made"), ["theirs"])
+
+    def test_a_directory_that_was_replaced_during_the_compiler_gets_nothing(self):
+        made = self.root / "made"
+        answer = self.run_script(STREAM / "macos" / "build", "made", during=self.swap(made))
+        self.assertEqual(answer.returncode, 1, answer.stderr)
+        self.assertIn(f"{made} is not the directory that this build made any more",
+                      " ".join(answer.stderr.split()))
+        self.assertEqual(os.listdir(made), ["theirs"])
+        self.assertEqual((made / "theirs").read_bytes(), b"foreign")
+        # The programs are where the directory of the build was moved to.
+        self.assertTrue((self.root / "made.aside" / "common" / "core").is_file())
+
+    def test_a_directory_that_took_the_name_right_after_its_creation_gets_nothing(self):
+        made = self.root / "made"
+        # A `mkdir` that lets another program in right after the directory was made.
+        self.tool("mkdir", "#!/bin/sh\n/bin/mkdir \"$@\" || exit 1\n"
+                  f"if [ \"$1\" = '{made}' ]; then\n{self.swap(made)}fi\n")
+        answer = self.run_script(STREAM / "macos" / "build", "made")
+        self.assertEqual(answer.returncode, 1, answer.stderr)
+        self.assertIn(f"{made} is not the directory that this build made",
+                      " ".join(answer.stderr.split()))
+        self.assertEqual(os.listdir(made), ["theirs"])
+        self.assertEqual(os.listdir(self.root / "made.aside"), [])
+
+    def stream(self, boundary):
+        """A copy of `macos/run` beside programs of the test in the place of what it starts."""
+        copy = self.root / "stream"
+        for name in ("macos", "ci"):
+            (copy / name).mkdir(parents=True)
+        shutil.copy(STREAM / "macos" / "run", copy / "macos" / "run")
+        shutil.copy(STREAM / "proof.py", copy / "proof.py")
+        (copy / "macos" / "__init__.py").write_bytes(b"")
+        (copy / "macos" / "build").write_text('mkdir "$1" && printf built > "$1/program"\n')
+        (copy / "ci" / "macos-tools").write_text('mkdir "$1"\n')
+        (copy / "macos" / "boundary.py").write_text(
+            "import os, pathlib, sys\n"
+            "work = pathlib.Path(sys.argv[sys.argv.index('--build') + 1]).parent\n"
+            "pathlib.Path(os.environ['PV_TEST_SEEN']).write_text(str(work))\n" + boundary)
+        return copy / "macos" / "run"
+
+    def test_the_run_deletes_its_temporary_directory(self):
+        answer = self.run_script(self.stream(""), "results", PV_TEST_SEEN=self.root / "seen")
+        self.assertEqual(answer.returncode, 0, answer.stderr)
+        work = Path((self.root / "seen").read_text())
+        self.assertTrue(proof.CARRIED.search(work.name))
+        self.assertFalse(work.exists())
+
+    def test_the_run_deletes_it_after_a_failure_as_well(self):
+        answer = self.run_script(self.stream("sys.exit(3)\n"), "results",
+                                 PV_TEST_SEEN=self.root / "seen")
+        self.assertEqual(answer.returncode, 3)
+        self.assertFalse(Path((self.root / "seen").read_text()).exists())
+
+    def test_the_run_leaves_another_directory_under_the_name_of_its_own(self):
+        """RB-106. The measurement takes long, and the name can lead elsewhere after it."""
+        answer = self.run_script(
+            self.stream("aside = str(work) + '.aside'\nos.rename(work, aside)\n"
+                        "os.mkdir(work)\n(work / 'theirs').write_bytes(b'foreign')\n"),
+            "results", PV_TEST_SEEN=self.root / "seen")
+        work = Path((self.root / "seen").read_text())
+        self.addCleanup(shutil.rmtree, work)
+        self.addCleanup(shutil.rmtree, f"{work}.aside")
+        self.assertEqual(answer.returncode, 1, answer.stderr)
+        self.assertIn(f"{work} is not the directory that the stand made", answer.stderr)
+        self.assertEqual(os.listdir(work), ["theirs"])
+        self.assertEqual((work / "theirs").read_bytes(), b"foreign")
+        self.assertEqual((Path(f"{work}.aside") / "build" / "program").read_bytes(), b"built")

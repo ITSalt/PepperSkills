@@ -11,6 +11,9 @@ version=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
 if [[ $(rustc +stable --version 2>/dev/null || true) == "rustc $version "* ]]; then
     export RUSTUP_TOOLCHAIN=stable  # As in check.sh.
 fi
+# The one way to create, write, replace and delete, and the search of the code of all three
+# stands for calls that go around it. Here, because this script runs on every system.
+"$python" -B -m unittest test_proof
 # Deleted at the end only while its name still leads to this very directory, see proof.py.
 work=$("$python" -B -m proof new)
 trap '"$python" -B -m proof discard "$work" || exit 1' EXIT

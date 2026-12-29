@@ -220,5 +220,50 @@ The probes above ask what an account can reach. Three stands build on them.
   probes and with attacks on the approval channel.
 - [The rights of the Vault components](docs/component-rights.md): a core for each base,
   executors and the controller, each under its own profile. `bash ci/rights` builds and tests
-  it, and measures it on macOS and Windows. The measurement opens a few TCP connections to a
-  public address and sends nothing over them.
+  it, and measures it on macOS and Windows. The measurement uses the network: what it sends,
+  and where to, is in [Run it](docs/component-rights.md#run-it).
+
+## One way to create, write, replace and delete
+
+A person or another program can move a directory of a stand aside at any moment and put
+something else under its name. The three stands above, their builds and the commands that the
+owner is given therefore change files in one way only, which is [`proof.py`](proof.py).
+
+- An object is the stand's own only by proof: the open descriptor of the call that made it, or
+  the volume and the file number that were noted then.
+- A new file or directory is made only under a name that nothing has.
+- Writing goes through the descriptor of the creation, never through a name.
+- A name is replaced or deleted only after a look right before the call found the proven
+  object under it. On macOS and Linux that look and the call go through the open directory
+  that was proven. Windows has no such call: there a proven directory is held open so that it
+  keeps its name, and a deletion compares the number on the very handle that deletes.
+- After long work of something else (a compiler, a copy, a child process, the validator of
+  the records) the stand asks again before it goes on.
+- Whatever else is under a name stays as it is, the message says where it is, and the run is
+  no success.
+
+**What stays open.** The instant between that look and the call. No system that the stands run
+on can replace or delete "this name, if it is still that object" in one call. Long work
+between the two is not covered by this, and is followed by a new look.
+
+**Programs that take names.** A compiler, `cargo`, `codesign`, the validator and the first
+stand are other programs: they can only be told a path. They get a path in a directory that
+the stand made and holds, or they start in a directory that the script entered and checked.
+What they find there afterwards is compared again before it is used.
+
+**For scripts and for the owner.** `python3 -B -m proof new` makes a temporary directory whose
+name ends with its volume and number, and `python3 -B -m proof discard PATH` deletes it with
+all that is in it only while the path still leads to that very directory. Otherwise it names
+what is there, changes nothing and ends with 1.
+
+[`test_proof.py`](test_proof.py) reads the code of the three stands, of their builds, of the CI
+scripts and of the commands in the documents. It fails on any call that creates, writes,
+replaces or deletes by a name outside `proof.py`. The few places where a system leaves no
+other way are listed in that file, each with its reason: the layer of the installed Windows
+stand, which has to give a new object its access list in the call that creates it and works
+through handles for the same rule, the programs that take names, and the programs that the
+stands measure. The first stand keeps its own module, [`access/owned.py`](access/owned.py):
+one process holds every object open for as long as the stand lives and deletes a file only
+while it has exactly the bytes that this process wrote. The other stands span several
+processes and runs, and delete what a compiler or a child wrote, so they need the noted
+volume and number as a second proof.
