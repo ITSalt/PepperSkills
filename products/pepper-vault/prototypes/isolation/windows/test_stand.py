@@ -1507,7 +1507,9 @@ class Summaries(Case):
         measurement.window = lambda *_, **__: boundary.Window(
             Ended(*events, code=code, running=running))
         measurement.start = lambda *_, **__: boundary.Program(Ended("pending\tx", "closed"))
-        self.enterContext(patch.object(boundary.Program, "find", self.at_once))
+        find = patch.object(boundary.Program, "find", self.at_once)
+        find.start()
+        self.addCleanup(find.stop)
         measurement.run = lambda *_, **__: "expired"
         last, state, _, _, witnessed = measurement.decide(action, "")
         self.assertEqual((last, state), ("closed", "expired"))
