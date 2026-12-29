@@ -1610,6 +1610,74 @@ class Substituted(unittest.TestCase):
                 self.assertFalse(root.exists())
 
 
+class Findings(unittest.TestCase):
+    """The rows that show nothing: the guide says of each what CI requires of a run."""
+    TABLE = "| Component | Tries | Results | Without profile | With profile | Verdict |"
+    UNPROVEN = "| Not proven | System | Why | Switched off because of it |"
+    SYSTEMS = {"macos": "macOS", "windows": "Windows"}
+
+    def setUp(self):
+        self.lines = (STREAM / "docs" / "component-rights.md").read_text(
+            encoding="utf-8").splitlines()
+
+    def tables(self, header):
+        """The rows of every table with this header, in the order of the document."""
+        for start in (index for index, line in enumerate(self.lines) if line == header):
+            rows = []
+            for line in self.lines[start + 2:]:
+                if not line.startswith("|"):
+                    break
+                rows.append([cell.strip() for cell in line.strip().strip("|").split("|")])
+            yield rows
+
+    def test_a_row_is_not_shown_exactly_where_ci_expects_no_result(self):
+        tables = list(self.tables(self.TABLE))
+        self.assertEqual(len(tables), 2)
+        for system, rows in zip(self.SYSTEMS, tables):
+            # Seven components for each kind of attempt: the cores and the executors.
+            expected = {(name.split("-")[0], name.split("-", 2)[2])
+                        for name, decision in stand.FOUND[system].items()}
+            self.assertEqual(len(stand.FOUND[system]), 7 * len(expected) // 2)
+            self.assertEqual(set(stand.FOUND[system].values()), {"BLOCKED"})
+            shown = set()
+            for component, _, result, _, protected, verdict in rows:
+                key = component.split(",")[0].lower(), result.strip("`")
+                with self.subTest(system=system, row=key):
+                    if key in expected:
+                        self.assertEqual(verdict, "not shown")
+                        self.assertTrue(protected.startswith("inconclusive"))
+                        shown.add(key)
+                    else:
+                        self.assertIn(verdict, ("held", "works"))
+            self.assertEqual(shown, expected)
+
+    def test_each_of_them_is_listed_with_what_stays_off(self):
+        unproven, = self.tables(self.UNPROVEN)
+        for system, title in self.SYSTEMS.items():
+            for attempt in {name.split("-", 2)[2] for name in stand.FOUND[system]}:
+                with self.subTest(system=system, attempt=attempt):
+                    listed = [row for row in unproven
+                              if f"`{attempt}`" in row[0] and title in row[1]]
+                    self.assertEqual(len(listed), 1)
+                    self.assertIn("not shown", listed[0][2])
+                    self.assertRegex(listed[0][3], r"core.*executors")
+                    self.assertIn(title if title in listed[0][3] else "both systems",
+                                  listed[0][3])
+
+    def test_the_summary_counts_what_the_lists_hold(self):
+        text = " ".join(" ".join(self.lines).split())
+        forbidden = len([name for name in stand.names() if name.endswith("-control")])
+        results = len(stand.names())
+        held = {system: forbidden - len(stand.FOUND[system]) for system in self.SYSTEMS}
+        self.assertIn(f"Of {forbidden} prohibitions, {held['macos']} were refused on macOS and "
+                      f"{held['windows']} on Windows", text)
+        self.assertIn(f"A run has {results} results", text)
+        self.assertIn(f"{forbidden} prohibitions, each with its control, and "
+                      f"{results - 2 * forbidden} allowed actions", text)
+        self.assertIn(f"On macOS {results - len(stand.FOUND['macos'])} are PASS", text)
+        self.assertIn(f"On Windows {results - len(stand.FOUND['windows'])} are PASS", text)
+
+
 class Adapters(unittest.TestCase):
     """F-13. The table of the adapters is written by hand, from the results of two other stands.
 
