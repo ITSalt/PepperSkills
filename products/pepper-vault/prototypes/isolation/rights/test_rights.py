@@ -1551,7 +1551,14 @@ class Substituted(unittest.TestCase):
         root = self.work / "root"
         with proof.Directory.new(root) as place, self.validator():
             probes.validate(self.record(1), place)
-            (root / "run.json").rename(root / "moved.json")
+            try:
+                (root / "run.json").rename(root / "moved.json")
+            except PermissionError:
+                # Windows renames no file that is held open for writing, so nothing can take
+                # the name of the file that the run writes through its descriptor.
+                self.assertFalse(POSIX)
+                probes.validate(self.record(2), place)
+                return
             (root / "run.json").write_bytes(b"of a person")
             with self.assertRaisesRegex(SystemExit, "is not the file that this run wrote, seen "
                                         "before the validator"):

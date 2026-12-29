@@ -413,7 +413,15 @@ class Way(unittest.TestCase):
     def test_writing_goes_to_the_file_that_was_made_whatever_has_its_name(self):
         self.place.rewrite("run.json", b"first")
         self.assertTrue(self.place.holds("run.json"))
-        self.taken("run.json")
+        try:
+            self.taken("run.json")
+        except PermissionError:
+            # Windows renames no file that is held open for writing: nothing can take its name.
+            self.assertTrue(WINDOWS)
+            self.place.rewrite("run.json", b"second")
+            self.assertTrue(self.place.holds("run.json"))
+            self.assertEqual((self.path / "run.json").read_bytes(), b"second")
+            return
         self.assertFalse(self.place.holds("run.json"))
         self.place.rewrite("run.json", b"second")
         self.assertEqual((self.path / "run.json").read_bytes(), b"foreign")
