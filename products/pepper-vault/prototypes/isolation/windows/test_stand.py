@@ -902,6 +902,67 @@ class Proof(Case):
         self.assertEqual(self.remove(), [])
         self.assert_clean()
 
+    def displaced(self, made, name):
+        """Another directory takes this name of the stand. Return what is in it."""
+        path = rf"{ROOT}\{name}".replace("/", "\\")
+        del self.host.objects[path]
+        self.host.put(path, "directory", PERSON)
+        self.host.put(rf"{path}\papers.txt", "file", PERSON, b"of a person")
+        return lambda: {key: item.data for key, item in self.host.objects.items()
+                        if key.startswith(path)}
+
+    def test_nothing_is_made_in_a_directory_that_took_a_name_of_the_stand(self):
+        """F-3 on this system. Not only removal asks whether the directory is its own."""
+        made = self.install(person=Person())
+        made.directory("work/abc", "")
+        for parent in ("work", "work/abc"):
+            with self.subTest(parent=parent):
+                inside = self.displaced(made, parent)
+                before, records = inside(), len(made.journal.records)
+                self.host.put(rf"{ROOT}\{parent}\runs.json".replace("/", "\\"), "file", PERSON)
+                before = inside()
+                for action in (lambda: made.directory(f"{parent}/new", ""),
+                               lambda: made.file(f"{parent}/new.txt", b"synthetic"),
+                               lambda: made.adopt(f"{parent}/runs.json")):
+                    with self.assertRaisesRegex(Failure, "is not the directory that the stand "
+                                                "made. Nothing in it was changed"):
+                        action()
+                self.assertEqual(inside(), before)
+                # Nothing was announced either: removal would look for it under this name.
+                self.assertEqual(len(made.journal.records), records)
+
+    def test_nothing_is_made_in_a_directory_that_the_journal_does_not_know(self):
+        made = self.install(person=Person())
+        self.host.put(rf"{ROOT}\work\other", "directory", PERSON)
+        with self.assertRaisesRegex(Failure, "is not the directory that the stand made"):
+            made.file("work/other/new.txt", b"synthetic")
+        with self.assertRaisesRegex(Failure, "is not the directory that the stand made"):
+            made.file("work/missing/new.txt", b"synthetic")
+        self.assertNotIn(rf"{ROOT}\work\other\new.txt", self.host.objects)
+
+    def test_a_directory_keeps_its_name_while_something_is_made_in_it(self):
+        made = self.install(person=Person())
+        held = []
+
+        def make(path, sddl, real=self.host.make_file):
+            held.extend(handle.path for handle in self.host.handles
+                        if not handle.removal and not handle.gone)
+            return real(path, sddl)
+        with patch.object(self.host, "make_file", make):
+            made.file("work/new.txt", b"synthetic")
+        self.assertEqual(held, [rf"{ROOT}\work"])
+
+    def test_no_password_is_set_for_an_account_that_took_the_name(self):
+        """The account of the stand is gone, and another one has its name and another SID."""
+        made = self.install()
+        name = made.name("agent")
+        del self.host.users_found[name]
+        self.host.users_found[name] = {"sid": "S-1-5-21-1-1-1-9999", "comment": made.title}
+        with patch.object(self.host, "set_password") as set_password, \
+                self.assertRaisesRegex(Failure, "is not the stand's own account"):
+            made.sign_in("agent")
+        set_password.assert_not_called()
+
     def test_files_of_a_person_that_were_not_adopted_stay(self):
         made = self.install(person=Person())
         made.directory("work/abc", "")

@@ -139,6 +139,30 @@ class RealFiles(unittest.TestCase):
         self.assertEqual((place / "own.txt").read_bytes(), b"papers")
         self.assertEqual((self.base / "moved/own.txt").read_bytes(), b"own")
 
+    def test_a_file_goes_only_into_a_directory_that_the_stand_made(self):
+        place = self.root / "work"
+        self.stand.file("work/first.txt", b"synthetic")
+        os.rename(place, self.base / "moved")
+        place.mkdir()
+        for action in (lambda: self.stand.file("work/second.txt", b"synthetic"),
+                       lambda: self.stand.directory("work/second", OPEN[4:])):
+            with self.assertRaisesRegex(stand.Failure, "is not the directory that the stand made. "
+                                        "Nothing in it was changed"):
+                action()
+        self.assertEqual(os.listdir(place), [])
+        self.assertEqual(sorted(os.listdir(self.base / "moved")), ["first.txt", "own.txt"])
+
+    def test_a_held_directory_and_what_is_above_it_keep_their_names(self):
+        """What `within` relies on while it makes an object by name."""
+        inner = self.root / "work" / "inner"
+        inner.mkdir()
+        with self.host.hold(str(inner)):
+            for path in (inner, self.root / "work"):
+                with self.assertRaises(PermissionError):
+                    os.rename(path, self.base / "moved")
+            (inner / "new.txt").write_bytes(b"synthetic")
+        self.assertEqual(os.listdir(inner), ["new.txt"])
+
     def test_an_open_stand_cannot_be_replaced(self):
         for path in (self.root, self.root / stand.NAME):
             with self.assertRaises(PermissionError):

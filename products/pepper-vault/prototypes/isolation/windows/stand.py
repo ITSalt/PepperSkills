@@ -403,7 +403,10 @@ class Stand:
     def sign_in(self, role, key=None):
         """A new logon session of a stand account."""
         name, password = self.name(role), self.password()
-        if self.sid(role) is None:
+        sid, found = self.sid(role), self.host.account(name)
+        # The password is set by name. An account that took the name after ours was deleted has
+        # another SID, and `sid` alone does not see it.
+        if sid is None or not found or found != {"sid": sid, "comment": self.title}:
             raise Failure(f"{name} is not the stand's own account")
         self.host.set_password(name, password)
         profile = role == "owner" and key is None  # Its registry belongs to the measurement.
@@ -411,16 +414,43 @@ class Stand:
             token = self.tokens[key or role] = self.host.logon(name, password, profile)
         return token
 
+    @contextlib.contextmanager
+    def within(self, name):
+        """Hold the directory that this name is in, if it is the one that the stand made.
+
+        A new object goes in by name. The root is held open since the installation. Any other
+        directory is opened here and compared with its number in the journal, and while it is
+        held open, its name cannot lead to another one.
+        """
+        parent = name.rpartition("/")[0]
+        if not parent:
+            yield
+            return
+        path, known = self.path(parent), self.part("directories").get(parent)
+        refusal = f"{path} is not the directory that the stand made. Nothing in it was changed"
+        try:
+            held = self.host.hold(path)
+        except FileNotFoundError:
+            raise Failure(refusal) from None
+        with held:
+            if not known or known["number"] is None or [
+                    held.info.volume, held.info.number, held.info.kind] != [
+                        self.held.info.volume, known["number"], "directory"]:
+                raise Failure(refusal)
+            yield
+
     def directory(self, name, access):
-        self.note("directories", name, number=None)
-        info = self.host.make_directory(self.path(name), "O:BA" + access)
-        self.note("directories", name, number=info.number)
+        with self.within(name):
+            self.note("directories", name, number=None)
+            info = self.host.make_directory(self.path(name), "O:BA" + access)
+            self.note("directories", name, number=info.number)
 
     def file(self, name, data, access="O:BA"):
         """The number is in the journal before the first byte is in the file."""
-        self.note("files", name, digest=digest(data), number=None)
-        with self.host.make_file(self.path(name), access) as file:  # Fails if anything is there.
-            self.fill(file, data, lambda number: self.note("files", name, number=number))
+        with self.within(name):
+            self.note("files", name, digest=digest(data), number=None)
+            with self.host.make_file(self.path(name), access) as file:  # Fails if it is there.
+                self.fill(file, data, lambda number: self.note("files", name, number=number))
 
     @staticmethod
     def fill(file, data, confirm):
@@ -637,7 +667,7 @@ class Stand:
         program has reported success that never uses an object which was there before, and only in
         a new directory of the stand that nobody else knows.
         """
-        with self.host.take(self.path(name)) as file:
+        with self.within(name), self.host.take(self.path(name)) as file:
             if file.info.kind == "link" or file.info.volume != self.held.info.volume or (
                     file.info.owner not in {self.owner, *self.accounts()}):
                 raise Failure(f"{self.path(name)} is not from the measurement, it stays")
