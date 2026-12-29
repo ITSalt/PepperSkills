@@ -80,11 +80,11 @@ def digest(path):
 def install(directory, files):
     """Copy the files into a new directory and return what the launcher will check."""
     directory.mkdir()
+    made = identity(directory)  # Right after its creation, before anything is in it.
     for name, source in files.items():
         shutil.copyfile(source, directory / name)
         (directory / name).chmod(0o755)
-    return {"identity": identity(directory),
-            "files": {name: digest(directory / name) for name in files}}
+    return {"identity": made, "files": {name: digest(directory / name) for name in files}}
 
 
 def verify(directory, known):
@@ -218,6 +218,9 @@ class Container(Bare):
     this very name anew, and a line `gone NAME` after a look that found nothing of it. Only a
     name with `made` is ever removed. A name that the note only announced may be the container
     of somebody else, so it is named and stays.
+
+    The note lies in the directory that the run made for its results. A line goes only into
+    that very directory: another one under its name gets none, and then nothing is registered.
     """
     name = "container"
     # The starter passes on the first two. Windows adds the others and points them, like the
@@ -227,6 +230,7 @@ class Container(Bare):
     def __init__(self, starter, tag, note, look=None, project=None):
         super().__init__(starter, project)
         self.tag, self.note, self.look = tag, note, look or registration
+        self.place = identity(note.parent)
         self.system = Path(os.environ["SystemRoot"]) / "System32"
         self.registered, self.seen = {}, set()
 
@@ -234,6 +238,13 @@ class Container(Bare):
         return f"pv-rights-{self.tag}-{component.name}"
 
     def write(self, line):
+        try:
+            same = identity(self.note.parent) == self.place
+        except (Refused, OSError):
+            same = False
+        if not same:
+            raise Unchecked(f"the directory of {self.note.name} is not the one that the run "
+                            "made, so nothing is written there")
         with open(self.note, "a", encoding="utf-8") as note:
             note.write(line + "\n")
             note.flush()
@@ -257,8 +268,9 @@ class Container(Bare):
         if done.returncode or not SID.fullmatch(sid):
             # Windows made nothing new, or did not say what. The name stays announced only.
             raise Unchecked(f"the container {name} was not registered")
-        self.write(f"made {name} {sid}")
+        # Known here first: if the line cannot be written, the end of the run still removes it.
         self.registered[name] = sid
+        self.write(f"made {name} {sid}")
         # The look that will later say "gone" has to find what is there now.
         try:
             if self.look(name, sid):
@@ -276,8 +288,11 @@ class Container(Bare):
             if reason is None and name not in self.seen:
                 reason = "the look never found it, so it cannot say that it is gone"
             if reason is None:
-                self.write(f"gone {name}")
-            else:
+                try:
+                    self.write(f"gone {name}")
+                except (Refused, OSError) as error:
+                    reason = f"removed and seen gone, but the journal does not say so: {error}"
+            if reason is not None:
                 left[name] = reason
         self.registered = {name: self.registered[name] for name in left}
         return [f"{name}: {reason}" for name, reason in left.items()]

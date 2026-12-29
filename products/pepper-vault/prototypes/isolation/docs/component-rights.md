@@ -328,6 +328,10 @@ What follows does not switch anything off. It limits what the results mean.
   starts it by name. Somebody who can write into the program directory could change a file in
   between. Only the rights on that directory prevent it, and the
   [boundary stands](macos-boundary.md) measured those for the agent.
+- **Between a look and the call of the system.** The stand looks at a directory right before
+  it creates, replaces or deletes something in it, and before a component starts that reaches
+  its files by names. The instant between that look and the call stays open, and so does the
+  time in which a started component runs. Nothing is built against either.
 - **One address outside.** It is one address of one service, over IPv4, on one port. Another
   address, another port and IPv6 were not tried. Both systems decide them by the rule that
   refused this one, which is a reading of the profiles and no measurement.
@@ -369,7 +373,8 @@ directory, with one exception on Windows. It also uses the network, see [Run it]
 
 | What | Where | How it goes |
 | --- | --- | --- |
-| Bases, programs, the directory of the agent, answers | A new temporary directory | Deleted at the end, also after a failed run, and only while the name still holds the directory that the run made: the volume and the file number are compared first. Otherwise it stays and is named |
+| Bases, programs, the directory of the agent, answers | A new temporary directory | Deleted at the end, also after a failed run. The stand notes the volume and the file number of every directory when it makes it. A directory goes only if it is noted and still that very directory, and a file only out of such a directory. Whatever else is found under a name stays with all that is in it, up to the temporary directory itself, is named, and the run ends with an error |
+| `runs.json`, `table.md`, on Windows `containers.txt` | The output directory, which the run makes | They stay. They are written only while the name still holds the directory that the run made, and the two files of results replace nothing |
 | Windows: entries for the SIDs of the containers in access lists | Only on directories inside that temporary directory, and only on one that is still the directory that the stand made | With the directory. No access list outside it is changed |
 | Windows: eight registered app containers, `pv-rights-`, eight random hexadecimal digits, then the name of the component | The registry of the account, and for each one a directory under `Packages` in its local application data. Windows makes both | The launcher removes them at the end, also after a failed run, then looks whether both are gone. A run fails if one stays |
 
@@ -402,7 +407,14 @@ refused the registration because the name was taken, it is the container of anot
 A line in the journal that the stand did not write stops the command, and nothing is removed.
 
 No account, no service, no rule of a firewall and no exemption for the loopback address is
-made, on either system. On macOS and Linux nothing is outside the temporary directory.
+made, on either system. On macOS and Linux nothing is outside the temporary directory and the
+output directory.
+
+**Nothing is written or deleted in a directory that is not the one of the run any more.** Before
+each component starts, before a search and before each write of its own, the stand compares
+the directories with what it noted. If one is another directory by then, or a link, nothing is
+started and nothing is written, the rows that needed it are BLOCKED, and the clean-up leaves
+that directory as it is.
 
 ## Run it
 
