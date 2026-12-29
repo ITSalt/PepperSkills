@@ -16,7 +16,7 @@ import threading
 import time
 import winreg
 
-from windows.stand import PEOPLE, PROBE, Info, Seen
+from windows.stand import PROBE, Info, Seen
 
 P, D, B, S = ctypes.c_void_p, w.DWORD, w.BOOL, w.LPCWSTR
 INVALID = P(-1).value
@@ -122,7 +122,8 @@ kernel32 = Library(
     WaitForSingleObject=(D, P, D), GetExitCodeProcess=("ok", P, P), GetCurrentProcess=(P,),
     ResumeThread=(D, P), CreateJobObjectW=("handle", P, S),
     SetInformationJobObject=("ok", P, ctypes.c_int, P, D), AssignProcessToJobObject=("ok", P, P),
-    GetDriveTypeW=(w.UINT, S), FindFirstVolumeW=("handle", w.LPWSTR, D),
+    GetDriveTypeW=(w.UINT, S), QueryDosDeviceW=("ok", S, P, D),
+    FindFirstVolumeW=("handle", w.LPWSTR, D),
     FindNextVolumeW=(B, P, w.LPWSTR, D), FindVolumeClose=("ok", P),
     GetVolumePathNamesForVolumeNameW=("ok", S, P, D, P),
     DuplicateHandle=("ok", P, P, P, P, D, B, D))
@@ -162,7 +163,7 @@ netapi32 = Library(
 userenv = Library(
     "userenv",
     LoadUserProfileW=("ok", P, P), UnloadUserProfile=("ok", P, P),
-    DeleteProfileW=("ok", S, S, S), CreateEnvironmentBlock=("ok", P, P, B),
+    CreateEnvironmentBlock=("ok", P, P, B),
     DestroyEnvironmentBlock=("ok", P))
 user32 = Library(
     "user32",
@@ -526,7 +527,8 @@ class Host:
             "pagefile.sys", "swapfile.sys", "hiberfil.sys", "DumpStack.log.tmp")}
         self.manager = None
         self.stations = []
-        self.user = self.process_user(kernel32.GetCurrentProcess())  # Who runs the stand.
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, self.PROFILES) as key:
+            self.default_profile = os.path.expandvars(winreg.QueryValueEx(key, "Default")[0])
 
     def prepare(self):
         """Rights that an administrator has to switch on: any file, any process."""
@@ -541,6 +543,23 @@ class Host:
 
     def names(self, path):
         return sorted(os.listdir(path))
+
+    @staticmethod
+    def target(path):
+        """Where a link leads to."""
+        return os.readlink(path).removeprefix("\\\\?\\")
+
+    @staticmethod
+    def in_use(path):
+        """Whether somebody has this file open and lets nobody read it, as the registry does."""
+        try:
+            raw = kernel32.CreateFileW(path, 0x80000000, 7, None, 3, 0x02200000, None)
+        except OSError as error:
+            if error.winerror == 32:  # ERROR_SHARING_VIOLATION
+                return True
+            raise
+        kernel32.CloseHandle(raw)
+        return False
 
     def make_directory(self, path, sddl):
         with attributes(sddl) as security:
@@ -743,6 +762,21 @@ class Host:
         except FileNotFoundError:
             return None
 
+    @staticmethod
+    def registry_file(name):
+        """The file that Windows has loaded as this part of `HKEY_USERS`, or None."""
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SYSTEM\CurrentControlSet\Control\hivelist") as key:
+            try:
+                path = winreg.QueryValueEx(key, "\\REGISTRY\\USER\\" + name)[0]
+            except FileNotFoundError:
+                return None
+        drive, device = os.environ["SystemDrive"], ctypes.create_unicode_buffer(1024)
+        kernel32.QueryDosDeviceW(drive, device, 1024)
+        start = device.value + "\\"
+        same = path.casefold().startswith(start.casefold())
+        return f"{drive}\\{path[len(start):]}" if same else None
+
     def hive(self, sid):
         """Whether the registry of this account is loaded."""
         try:
@@ -810,10 +844,11 @@ class Host:
                     raise ctypes.WinError(ntdll.RtlNtStatusToDosError(status))
 
     def forget_profile(self, sid):
-        """Drop the registration. The directory has to be gone already."""
-        with contextlib.suppress(OSError):  # It may miss the directory. The registration counts.
-            userenv.DeleteProfileW(sid, None, None)
-        if self.profile(sid) is not None:
+        """Drop the registration and nothing else.
+
+        `DeleteProfileW` would also delete the directory with whatever is in it by then.
+        """
+        with contextlib.suppress(FileNotFoundError):
             winreg.DeleteKey(winreg.HKEY_LOCAL_MACHINE, f"{self.PROFILES}\\{sid}")
 
     # Signing in and starting programs
@@ -973,7 +1008,7 @@ class Host:
                          r"\FirewallPolicy\FirewallRules", 0),
                 ("HKU", "", 1)):
             self.registry(seen, hive, path, depth)
-        people = tuple(f"HKU\\{start}" for start in PEOPLE)
+        people = "HKU\\S-1-5-21-", "HKU\\S-1-12-1-"  # Local, of a domain, of the cloud.
         for key in [key for key in seen.found
                     if key.startswith(people) and not key.endswith("_Classes")]:
             sid = key.removeprefix("HKU\\")  # What the access probe leaves if it is interrupted.

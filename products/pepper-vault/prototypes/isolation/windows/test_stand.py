@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+import uuid
 
 from access import common
 from access.common import DENIED, GRANTED, INCONCLUSIVE
@@ -17,7 +18,9 @@ from windows.stand import ADMINISTRATORS, Failure, Info, Seen
 ROOT, USERS = r"C:\Program Files\PvBoundaryStand", r"C:\Users"
 SERVICES = r"C:\Windows\ServiceProfiles"
 PICTURES = r"C:\ProgramData\Microsoft\User Account Pictures"
-PERSON = "S-1-5-21-1-1-1-1001"
+DEFAULT = rf"{USERS}\Default"
+WINDOWS = r"AppData\Local\Microsoft\Windows"
+PERSON, SYSTEM = "S-1-5-21-1-1-1-1001", "S-1-5-18"
 
 
 class Killed(BaseException):
@@ -134,11 +137,18 @@ class FakeHost:
 
     def __init__(self):
         self.root, self.users, self.service_users = ROOT, USERS, SERVICES
-        self.pictures, self.user = PICTURES, "S-1-5-21-1-1-1-500"
+        self.pictures, self.default_profile = PICTURES, DEFAULT
         self.objects, self.handles, self.stations = {}, [], []
         for path in ("C:", r"C:\Program Files", USERS, r"C:\Windows", SERVICES,
                      PICTURES):
             self.objects[path] = Object("directory", ADMINISTRATORS)
+        for name in ("", r"\AppData", r"\AppData\Local", r"\AppData\Local\Microsoft",
+                     "\\" + WINDOWS, r"\Desktop"):
+            self.put(DEFAULT + name, "directory", SYSTEM)
+        self.put(DEFAULT + r"\Desktop\Tool.lnk", owner=SYSTEM, data=b"a tool")
+        self.put(DEFAULT + r"\NTUSER.DAT", owner=SYSTEM, data=b"of the default profile")
+        self.put(DEFAULT + r"\Local Settings", "link", SYSTEM,
+                 rf"{DEFAULT}\AppData\Local".encode())
         self.users_found = {"somebody": {"sid": PERSON, "comment": ""}}
         self.groups, self.services, self.running, self.registered = {}, {}, {4: PERSON}, {}
         self.hives, self.gaps, self.blind, self.names_seen = set(), {}, False, {}
@@ -317,12 +327,37 @@ class FakeHost:
                 path += ".000"
             self.registered[sid] = path
             self.put(path, "directory", ADMINISTRATORS)
-            self.put(path + r"\NTUSER.DAT", "file", ADMINISTRATORS)
+            for inner in [inner for inner in self.objects if inner.startswith(DEFAULT + "\\")
+                          and not inner.endswith("NTUSER.DAT")]:
+                item = self.objects[inner]
+                self.put(path + inner[len(DEFAULT):], item.kind, SYSTEM, item.data.replace(
+                    DEFAULT.encode(), path.encode()))
+            for hive in stand.HIVES:
+                number = uuid.uuid4()
+                head = b"regf".ljust(112, b"\0") + 2 * number.bytes_le + bytes(20) + b"rmtm"
+                self.put(rf"{path}\{hive}", owner=SYSTEM, data=head + b"the registry")
+                for end in (".LOG1", ".LOG2", *(f"{{{number}}}.TM{rest}" for rest in (
+                        ".blf", "Container00000000000000000001.regtrans-ms",
+                        "Container00000000000000000002.regtrans-ms"))):
+                    self.put(rf"{path}\{hive}{end}", owner=ADMINISTRATORS)
             picture = self.key(picture + ".dat")
             if picture not in [handle.path for handle in self.handles]:  # Else Windows goes on.
                 self.objects.pop(picture, None)
                 self.put(picture, owner=ADMINISTRATORS, data=b"drawn by Windows")
-            self.put(path + r"\AppData", "directory", sid)
+            self.put(rf"{path}\AppData\Local\own.txt", owner=sid)
+
+    def target(self, path):
+        return self.get(path)[1].data.decode()
+
+    def registry_file(self, name):
+        sid, _, classes = name.partition("_")
+        if sid not in self.registered or sid not in self.hives:
+            return None
+        return ntpath.join(self.registered[sid], [*stand.HIVES][bool(classes)])
+
+    def in_use(self, path):
+        return any(self.get(path)[0].startswith(self.registry_file(sid + suffix) or "?")
+                   for sid in self.hives for suffix in stand.HIVES.values())
 
     def profile(self, sid):
         return self.registered.get(sid)
@@ -1059,6 +1094,123 @@ class Again(Case):
             self.install()
         self.assertEqual(self.host.searches, 1)
         self.assert_clean()
+
+
+class Profiles(Case):
+    """In a profile that Windows made, only what is proven goes. An owner is no proof."""
+    OTHERS = ADMINISTRATORS, SYSTEM, "S-1-5-80-9-9-9-9-9", PERSON
+
+    def with_change(self, change, early, service=True, person=None):
+        """Install, and let `change` work on the new profile before or after it is listed."""
+        self.setUp()
+        original, places = self.host.make_profile, []
+
+        def make(sid, name):
+            new = sid not in self.host.registered
+            original(sid, name)
+            if new and sid.startswith("S-1-5-80-") == service:
+                places.append(self.host.registered[sid])
+                if early:
+                    change(places[0])
+        with patch.object(self.host, "make_profile", make):
+            made = self.install(person=person)
+        self.host.restart()
+        if not early:
+            change(places[0])
+        return made, places[0]
+
+    def kept(self, path, place):
+        """The object stays, it is named, and so is every directory above it."""
+        for _ in range(2):
+            problems = self.stays(path)
+            self.assertTrue(any(text.startswith(path + " ") for text in problems[:-1]), problems)
+            above = ntpath.dirname(path)
+            while above != ntpath.dirname(place):
+                self.assertIn(above, self.host.objects)
+                self.assertTrue(any(text.startswith(above + " stays") for text in problems), above)
+                above = ntpath.dirname(above)
+            self.assertIn(place, self.host.registered.values())
+            self.host.restart()
+
+    def test_files_of_others_stay_whoever_owns_them(self):
+        whose = ((True, None), (False, None), (True, Person()))
+        for owner, inner, early, (service, person) in itertools.product(
+                self.OTHERS, ("papers.txt", r"AppData\Local\papers.txt", rf"{WINDOWS}\papers.txt"),
+                (True, False), whose):
+            with self.subTest(owner=owner, inner=inner, early=early, service=service,
+                              person=person):
+                made, place = self.with_change(lambda place: self.host.put(
+                    rf"{place}\{inner}", owner=owner, data=b"papers"), early, service, person)
+                path = rf"{place}\{inner}"
+                self.assertEqual(made.unknown, [f"{path}, file of {owner}"] if early else [])
+                self.kept(path, place)
+                del self.host.objects[path]
+                self.assertEqual(self.remove(), [])
+                self.assert_clean()
+
+    def replace(self, inner, kind="file", data=b"papers"):
+        def change(place):
+            del self.host.objects[rf"{place}\{inner}"]
+            self.host.put(rf"{place}\{inner}", kind, SYSTEM, data)
+        return change
+
+    def test_the_name_of_a_file_of_windows_proves_nothing(self):
+        def rewrite(inner):
+            def change(place):
+                self.host.objects[rf"{place}\{inner}"].data = b"papers"
+            return change
+        for inner in (r"Desktop\Tool.lnk", "Local Settings"):
+            for early in (True, False):
+                for change in (self.replace(inner), rewrite(inner),
+                               self.replace(inner, "link", rb"C:\Users\somebody")):
+                    with self.subTest(inner=inner, early=early):
+                        _, place = self.with_change(change, early)
+                        self.kept(rf"{place}\{inner}", place)
+        # The same content, but another file, once the profile is listed.
+        _, place = self.with_change(self.replace(r"Desktop\Tool.lnk", data=b"a tool"), False)
+        self.kept(rf"{place}\Desktop\Tool.lnk", place)
+        for hive in stand.HIVES:  # Nobody can replace these while Windows has them open.
+            for end in ("", ".LOG1", ".LOG2"):
+                with self.subTest(hive=hive, end=end):
+                    _, place = self.with_change(self.replace(hive + end), False)
+                    self.kept(rf"{place}\{hive}{end}", place)
+
+    def test_a_log_has_to_be_named_in_the_registry_file(self):
+        for hive in stand.HIVES:
+            inner = f"{hive}{{{uuid.uuid4()}}}.TM.blf"
+            for early in (True, False):
+                with self.subTest(hive=hive, early=early):
+                    _, place = self.with_change(lambda place: self.host.put(
+                        rf"{place}\{inner}", owner=SYSTEM), early)
+                    self.kept(rf"{place}\{inner}", place)
+
+    def test_a_registry_that_is_not_loaded_from_there_proves_nothing(self):
+        for loaded, in_use in ((None, True), (r"C:\other\NTUSER.DAT", True), ("", False)):
+            with self.subTest(loaded=loaded, in_use=in_use):
+                self.setUp()
+                where = self.host.registry_file
+                with patch.object(self.host, "registry_file",
+                                  lambda name: where(name) if loaded == "" else loaded), (
+                        patch.object(self.host, "in_use", lambda _: in_use)):
+                    made = self.installed()
+                place = made.part("profiles")[made.service_sid]["path"]
+                self.stays(rf"{place}\NTUSER.DAT", rf"{place}\NTUSER.DAT.LOG1")
+
+    def test_an_empty_directory_of_somebody_else_stays(self):
+        _, place = self.with_change(
+            lambda place: self.host.put(rf"{place}\papers", "directory", ADMINISTRATORS), True)
+        self.kept(rf"{place}\papers", place)
+
+    def test_a_file_that_nobody_can_read_is_not_proven(self):
+        take = self.host.take
+
+        def refuse(path, write=False):
+            if path.endswith("Tool.lnk"):
+                raise PermissionError(13, "in use", path)
+            return take(path, write)
+        with patch.object(self.host, "take", refuse):
+            made = self.installed()
+        self.stays(made.part("profiles")[made.service_sid]["path"] + r"\Desktop\Tool.lnk")
 
 
 class Verdict(Case):

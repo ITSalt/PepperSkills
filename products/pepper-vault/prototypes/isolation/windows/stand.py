@@ -34,13 +34,15 @@ import hashlib
 import json
 import ntpath
 from pathlib import Path
+import re
 import secrets
 import signal
 import sys
 import time
 from typing import NamedTuple
+import uuid
 
-JOURNAL = 3  # The format. Another number for every change, removal must never guess a key.
+JOURNAL = 4  # The format. Another number for every change, removal must never guess a key.
 NAME = "journal.txt"
 PROGRAMS = ("service", "raise", "window", "client", "probe", "search")
 ADMINISTRATORS = "S-1-5-32-544"
@@ -49,7 +51,10 @@ CHANGE = "0x1301bf"  # Read, write, delete, but not the access list.
 MEDIUM, HIGH = 0x2000, 0x3000
 FAILED = 70  # Exit code of the stand itself.
 SEARCH = "pvb-search.exe"
-PEOPLE = "S-1-5-21-", "S-1-12-1-"  # Accounts of this computer, of a domain, of the cloud.
+# The two files of a profile with the registry of its account, and the ends of their log names.
+HIVES = {"NTUSER.DAT": "", r"AppData\Local\Microsoft\Windows\UsrClass.dat": "_Classes"}
+LOG = re.compile(r"\{[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\}"
+                 r"\.TM(\.blf|Container0{19}[12]\.regtrans-ms)", re.IGNORECASE)
 PICTURE = b"synthetic"  # What the stand puts there instead of the picture of an account.
 PROBE = "PepperVaultStand-"  # How the access probe names what it puts outside its directory.
 UNCONFIRMED = ("The journal announced it, but does not show that the stand made it. It may be from "
@@ -158,6 +163,7 @@ class Stand:
         self.state, self.tokens = {}, {}
         self.build = None  # Where else the search program is, if that of the stand is gone.
         self.problems = []  # What the installation could not undo.
+        self.unknown = []  # What is in a new profile without a proof that Windows made it.
         self.searched = None  # How many objects this very removal has searched.
 
     def path(self, name):
@@ -428,7 +434,7 @@ class Stand:
                 raise Failure(f"{place} exists already")
         if self.host.profile(sid) is not None or self.host.hive(sid):
             raise Failure(f"Windows has a profile for {sid} already")
-        self.note("profiles", sid, path=path, picture=picture, drawn=None, numbers=None,
+        self.note("profiles", sid, path=path, picture=picture, drawn=None, objects=None,
                   registered=False)
         # Nothing about a picture tells who made it. Windows would delete this file and draw a new
         # one, but nobody can while it is open. A later one is not the stand's.
@@ -440,29 +446,107 @@ class Stand:
     def list_profile(self, sid):
         """Note what Windows has put there, right after it reported success.
 
-        Later only these objects and those of the account itself count as made for the stand. What
-        already belongs to another person is not from Windows.
+        Whoever owns an object may have got it from any program. So each one needs its own proof,
+        see `origin`. What has none is not noted, and removal keeps it.
         """
         path, registered = self.part("profiles")[sid]["path"], self.host.profile(sid)
-        # Windows makes the profile of a sign-in partly in the name of whoever asks for it.
-        makers = {sid, self.host.user} if self.hosted else {sid}
         if registered is None:
-            self.note("profiles", sid, numbers=[])
+            self.note("profiles", sid, objects={})
             return
         if registered.casefold() != path.casefold():
             raise Failure(f"The profile is at {registered}, not at {path}")
-        numbers, waiting = [], [path]
+        objects, waiting = {}, [""]
         while waiting:
-            place = waiting.pop()
+            inner = waiting.pop()
+            place = ntpath.join(path, inner) if inner else path
             try:
                 info = self.host.look(place)
                 names = self.host.names(place) if info.kind == "directory" else ()
             except FileNotFoundError:
                 continue  # Windows is still busy with it, and this one has gone again.
-            if info.owner in makers or not info.owner.startswith(PEOPLE):
-                numbers.append(info.number)
-            waiting += [ntpath.join(place, name) for name in names]
-        self.note("profiles", sid, numbers=numbers, registered=True)
+            proof = "directory"
+            if inner:
+                try:
+                    proof = self.origin(sid, path, inner, info)
+                except OSError:  # Not in the default profile, or nobody can read it now.
+                    proof = None
+            if proof:
+                objects[inner.casefold()] = [info.number, proof]
+            elif info.owner != sid:
+                self.unknown.append(f"{place}, {info.kind} of {info.owner}")
+            waiting += [ntpath.join(inner, name) for name in names]
+        self.note("profiles", sid, objects=objects, registered=True)
+
+    def origin(self, sid, path, inner, info):
+        """What shows that Windows made this object for the new profile, or None.
+
+        Windows copies the default profile, so the same object is there. Only the registry of the
+        account differs. Windows says which files that is, and nobody else can open them now.
+        """
+        place = ntpath.join(path, inner)
+        for hive, suffix in HIVES.items():
+            rest = inner[len(hive):]
+            if inner.casefold().startswith(hive.casefold()) and info.kind == "file" and (
+                    self.host.registry_file(sid + suffix) or "").casefold() == ntpath.join(
+                        path, hive).casefold() and self.host.in_use(place):
+                if rest.upper() in ("", ".LOG1", ".LOG2"):
+                    return "registry"
+                if LOG.fullmatch(rest):
+                    return "log"  # Its name still has to fit, see `registry_logs`.
+        twin = ntpath.join(self.host.default_profile, inner)
+        if self.host.look(twin).kind != info.kind:
+            return None
+        if info.kind == "directory":
+            return "directory"
+        if info.kind == "link":
+            target = self.host.target(place).casefold()
+            wanted = self.host.target(twin).casefold().replace(
+                self.host.default_profile.casefold(), path.casefold())
+            return f"link {target}" if target == wanted else None
+        with self.host.take(place) as file, self.host.take(twin) as model:
+            data = file.read()
+            return digest(data) if file.info.number == info.number and (
+                data == model.read()) else None
+
+    def registry_logs(self, sid):
+        """The exact names of the logs that the registry of this account has made.
+
+        The head of its file has the number that is part of these names. It can only be read once
+        Windows has closed it. The journal keeps the names, because that file may go first.
+        """
+        known, names = self.part("profiles")[sid], []
+        if known.get("logs") is not None:
+            return
+        for hive in HIVES:
+            number, proof = known["objects"].get(hive.casefold(), (None, None))
+            if proof != "registry":
+                continue
+            with contextlib.suppress(FileNotFoundError), self.host.take(
+                    ntpath.join(known["path"], hive)) as file:
+                head = file.read()[:168]
+                if file.info.number == number and head[:4] == b"regf" and (
+                        head[164:] == b"rmtm" and any(head[112:128])):
+                    start = f"{hive}{{{uuid.UUID(bytes_le=head[128:144])}}}.TM"
+                    names += [f"{start}.blf".casefold(), *(
+                        f"{start}Container{part:020}.regtrans-ms".casefold() for part in (1, 2))]
+        self.note("profiles", sid, logs=names)
+
+    def from_windows(self, sid, path, file):
+        """Whether this open object of a profile is one that Windows made, and still the same."""
+        known = self.part("profiles")[sid]
+        inner = path[len(known["path"]) + 1:].casefold()
+        number, proof = (known["objects"] or {}).get(inner, (None, None))
+        if proof is None or file.info.number != number:
+            return False
+        if proof == "directory":
+            return file.info.kind == "directory"
+        if proof.startswith("link "):
+            return file.info.kind == "link" and (
+                f"link {self.host.target(path).casefold()}" == proof)
+        if file.info.kind != "file":
+            return False
+        return proof == "registry" or (inner in known["logs"] if proof == "log"
+                                       else digest(file.read()) == proof)
 
     def adopt(self, name):
         """Note what a program of the owner has just made on behalf of the stand.
@@ -639,7 +723,7 @@ class Stand:
         """The three things that Windows makes for an account, as far as nothing proves it."""
         known, problems = self.part("profiles")[sid], []
         with contextlib.suppress(FileNotFoundError):
-            if known["numbers"] is None and self.host.look(known["path"]):
+            if known["objects"] is None and self.host.look(known["path"]):
                 problems.append(f"{known['path']} stays. {UNCONFIRMED}")
         with contextlib.suppress(FileNotFoundError):
             number = self.host.look(known["picture"]).number
@@ -802,7 +886,10 @@ class Stand:
             return [f"it is registered at {registered}, not at {path}, both stay"]
         if self.host.hive(sid):
             return ["its registry is still loaded"]
-        problems = self.clear(path, {sid} & set(self.accounts()), set(known["numbers"] or ()))
+        if known["objects"]:
+            self.registry_logs(sid)
+        problems = self.clear(path, {sid} & set(self.accounts()),
+                              lambda place, file: self.from_windows(sid, place, file))
         problems += self.remove_picture(known)
         if not problems and registered is not None:
             self.host.forget_profile(sid)
@@ -820,10 +907,11 @@ class Stand:
             held.remove()
         return []
 
-    def clear(self, path, sids, numbers):
+    def clear(self, path, sids, proven=lambda path, file: False):
         """Delete a file or a directory. Return a reason for each path that stays.
 
-        An object goes if its number is known or if its owner is one of these accounts.
+        An object goes if its owner is one of these accounts of the stand or if it is proven
+        otherwise. A directory stays with what is in it.
         """
         try:
             taken = self.host.take(path)
@@ -838,12 +926,13 @@ class Stand:
                 problems = []
                 if held.info.kind == "directory":  # A link has another kind and is not entered.
                     for name in self.host.names(path):
-                        problems += self.clear(ntpath.join(path, name), sids, numbers)
-                if held.info.number not in numbers and held.info.owner not in sids:
+                        problems += self.clear(ntpath.join(path, name), sids, proven)
+                if held.info.owner not in sids and not proven(path, held):
                     return problems + [f"{path} is not from the stand, it stays"]
-                if not problems:
-                    held.remove()
-                return problems
+                if problems:
+                    return problems + [f"{path} stays with what is in it"]
+                held.remove()
+                return []
         except OSError as error:
             return [f"{path}: {error}, it stays"]
 
@@ -870,7 +959,7 @@ class Stand:
                     except (Failure, OSError) as error:
                         problems.append(str(error))
                 elif inner not in self.part("directories"):  # Those were named already.
-                    problems += self.clear(ntpath.join(path, entry), sids, set())
+                    problems += self.clear(ntpath.join(path, entry), sids)
             if not problems:
                 held.remove()
             return problems

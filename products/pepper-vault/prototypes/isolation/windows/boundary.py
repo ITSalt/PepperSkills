@@ -721,6 +721,8 @@ class Measurement:
     def install(self, programs, person):
         self.stand.install(programs, person)
         self.installed = True
+        for what in self.stand.unknown:
+            print(f"No proof that Windows made this for the stand: {what}")
 
     def finish(self, before):
         """Remove the stand and write the summaries, whatever has happened so far."""

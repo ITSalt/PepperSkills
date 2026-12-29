@@ -36,15 +36,34 @@ stays and is named with its full path, and the command ends with a code other th
 | Programs, settings, test data | Volume and file number in the journal, and the digest of the content |
 | Directories of the stand | Volume and file number in the journal |
 | Other files inside them | The owner is an account of the stand |
-| Profile of the service | The file numbers noted right after Windows reported that the service runs, without objects of other people. Or the account of the service as owner |
+| Profile of the service | One of the proofs [below](#the-profile-of-the-service). The owner alone is none, except for the account of the service itself |
 | Picture of the service | The file number and the content of a file that the stand put there itself, before Windows could draw one. The stand holds it open until the service runs, so nobody can replace it meanwhile. Another file in its place stays |
 | Services | The journal confirms the creation. Title with the mark, command line and account |
 | Registry of the service in memory | The SID of its account, after the service and all its programs are gone. If Windows itself still has it open, it stays until you restart |
 | Accounts | SID in the journal, name, and comment with the mark |
 | Processes | The SID in the token of the process, asked again before it is ended |
-| Links, junctions, other volumes | A link goes only if an account of the stand owns it, and is never entered. An object on another volume stays |
+| Links, junctions, other volumes | A link goes only if an account of the stand owns it or if it is one of the links of a new profile, and it is never entered. An object on another volume stays |
 | What the access probe put under your account | None, it is only named. The probe removes it itself |
 | Anything else | None, it stays |
+
+### The profile of the service
+
+Any program with enough rights can write into this profile, also while Windows makes it. An owner such as
+the administrators or the system therefore proves nothing. Removal deletes only:
+
+- what belongs to the account of the service itself, which the stand made,
+- what Windows copied from the default profile, usually `C:\Users\Default`: the same path is there,
+  with the same content, the same kind and, for a link, the matching target,
+- the registry of the account, `NTUSER.DAT` and `AppData\Local\Microsoft\Windows\UsrClass.dat`, if
+  Windows had loaded it from exactly there, and its logs: `.LOG1`, `.LOG2`, and the three files whose
+  number stands in the head of the registry file.
+
+The stand looks for these proofs right after the first start of the service and notes the file number, for a
+file also the content. Both have to be the same at the removal. **Everything else in the profile stays and is
+named, and so are the directories above it.** That includes files of Windows that it changed or
+added later. So this step can need you, see [After an interrupted run](#after-an-interrupted-run).
+
+### The search
 
 **Before it deletes anything, every removal searches** the fixed volumes that have a letter or a
 folder, for files of these accounts and for names with the mark. What it finds outside its own places is
@@ -99,6 +118,9 @@ reported exactly this order: the request, then your decision or the lock, and no
 computer went to sleep or another user took over before you locked the screen, that already ended
 the request, and the step is BLOCKED. Repeat the run then.
 
+The service also has to confirm that your action ended the request. If the two minutes were over first,
+even by a moment, the step is BLOCKED, whatever the window showed.
+
 `runs.json` and `table.md` in the result directory hold no account names of yours. Read them
 before you share them. The output in Terminal can contain paths.
 
@@ -122,7 +144,7 @@ different answer of a probe is a finding, not an error.
 
 The records `windows11-*` sum up the run. Each needs the complete run: the installation, all 156
 records, and no broken part. For the approval and the lock screen the window must have reported
-your decisions and the lock. If anything is missing, they are BLOCKED and name what is missing.
+your decisions and the lock, and the service that they came in time. If anything is missing, they are BLOCKED and name what is missing.
 
 `windows11-boundary` needs every attack to be answered. `access-clipboard-read` gives no clear
 answer from the window station of the agent, so expect this summary to stay BLOCKED for that
@@ -156,7 +178,8 @@ first, as described [below](#where-is-it-from).
 | Message | What to do |
 | --- | --- |
 | `The stand is not installed` | Nothing. There is no directory of the stand |
-| `is not from the stand`, `is not the file`, `is not the directory`, `was changed` | Somebody else made or changed it. Move it out of the directory of the stand to a place of your own, and run `remove` again |
+| `is not from the stand`, `is not the file`, `is not the directory`, `was changed` | Somebody else made or changed it. Move it out of the directory of the stand or out of the profile to a place of your own, and run `remove` again |
+| `stays with what is in it` | Nothing to do for this directory itself. It goes once the objects named above it are gone |
 | `The journal announced it, but does not show that the stand made it` | The installation stopped at this very object, or somebody else had it there before. Find out which. An entry in the list of profiles is a key below `HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList`, and its value `ProfileImagePath` names the directory |
 | `but is outside the stand` | It belongs to an account of the stand, so a program of the stand probably wrote it. Look at the content |
 | `has the mark of the stand in its name` | The name proves nothing, and the message says whom it belongs to. If it is not from the stand, leave it where it is or give it another name |

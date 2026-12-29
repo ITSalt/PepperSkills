@@ -112,6 +112,9 @@ could not be read, and an access probe that was seen to clean up.
 - The registry of the account of the service can stay loaded after its service is gone. On a hosted runner it is
   unloaded by force, with a call that Microsoft does not document. On a personal computer it stays
   until a restart, and the removal has to be repeated then.
+- In the profile that Windows makes for the service, an object goes only if it is proven to come from
+  Windows or from the account of the service. A file that Windows changes or adds later has no such proof.
+  It stays, and [somebody has to look at it](windows-owner-run.md#the-profile-of-the-service).
 - Drivers are not compared. Windows installs them by itself, on the runner in the middle of a run.
 - The event logs of Windows keep their entries.
 
@@ -127,6 +130,7 @@ could not be read, and an access probe that was seen to clean up.
 - **Lock, sleep and user switching** reach the window as notifications. CI calls the handler
   directly. That Windows sends them has to be seen on a personal computer. There the lock counts only
   as the first thing that happens to the request on display. After sleep the request has ended already.
+  The service keeps the reason of the end, so a lock just after the two minutes does not count either.
 - **The registry of the owner.** The raised window runs under the account of the owner, so other
   programs of the owner can change settings that it reads. Whether they get code into it that way
   was not tried.
