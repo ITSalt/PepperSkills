@@ -277,13 +277,13 @@ class BuildTests(Case):
     def test_a_removal_that_cannot_look_deletes_nothing(self):
         """An error other than absence is no sign that nothing is there."""
         self.main(self.place)
-        before, real = self.tree(), os.lstat
+        before, real = self.tree(), proof.look
 
-        def lstat(path, *arguments, **options):
-            if Path(path).name == build.NOTE:
-                raise PermissionError(13, "Access is denied", str(path))
-            return real(path, *arguments, **options)
-        with patch.object(build.os, "lstat", lstat):
+        def look(name, at=None):
+            if Path(name).name == build.NOTE:
+                raise PermissionError(13, "Access is denied", str(name))
+            return real(name, at)
+        with patch.object(proof, "look", look):
             code, text = self.main("--remove", self.place)
         self.assertEqual(code, 1)
         self.assertIn("Access is denied", text)
