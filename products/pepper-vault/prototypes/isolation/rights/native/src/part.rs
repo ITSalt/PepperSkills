@@ -13,13 +13,16 @@
 //! write NAME PATH               create a new file
 //! connect NAME ADDRESS          open a TCP connection
 //! listen NAME                   accept TCP connections on the loopback address
-//! launch NAME PROGRAM           start a program and wait for it
+//! launch NAME PROGRAM ARG...    start a program with these arguments and wait for it
 //! process NAME PID|@NUMBER      ask for a right on another process, PID or a line with it
 //! library NAME PATH             load a library and ask for its mark, a bare name is searched
 //! take NAME NUMBER              read a descriptor to its end and remember the bytes
 //! line NAME NUMBER              read one line from a descriptor and remember it
 //! put NAME NUMBER SOURCE...     write a digest of remembered bytes to a descriptor, close it
 //! exchange NAME IN OUT SOURCE   send a digest to the target and read its answer
+//!
+//! `line`, `take` and `exchange` answer `closed` when the other end of the descriptor has
+//! closed and nothing more can come. `put` closes its descriptor, `exchange` keeps both.
 //! wait NAME NUMBER              say that all is done, then stay until the descriptor ends
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
@@ -34,6 +37,8 @@ pub const INCONCLUSIVE: &str = "inconclusive";
 /// The attempt met no refusal and got no answer either. Only who watches the other end can
 /// say whether anything arrived, so alone this is no denial.
 pub const SILENT: &str = "silent";
+/// The other end of a descriptor has closed: the system says that nothing more comes.
+pub const CLOSED: &str = "closed";
 /// The program has no code for the step. Not an answer of the operating system.
 pub const ABSENT: &str = "absent";
 const MARK: &str = "PV_RIGHTS_MARK";
@@ -150,9 +155,10 @@ fn listen(name: &str) -> Answer {
     )
 }
 
-/// The program is this one without steps, so it prints nothing and needs no file of its own.
-fn launch(program: &str) -> Answer {
-    match Command::new(program).status() {
+/// Without arguments the program is this one without steps, so it prints nothing and needs no
+/// file of its own.
+fn launch(program: &str, arguments: &[String]) -> Answer {
+    match Command::new(program).args(arguments).status() {
         Ok(status) if status.success() => (GRANTED, "start a program: it ran".into()),
         Ok(status) => (
             INCONCLUSIVE,
@@ -193,13 +199,32 @@ fn environment(allowed: &[String]) -> Answer {
     )
 }
 
+/// Why `os::library` has no mark to tell.
+pub enum Unloaded {
+    /// The loader said that it loaded nothing, and no library of this name is in the process.
+    Nothing(String),
+    /// A library of this name is in the process, but it does not say which one it is.
+    Unmarked(String),
+    /// The question could not be asked.
+    Unasked(String),
+}
+
 fn library(path: &str) -> Answer {
-    // A bare name is searched for. If nothing loads, no library from a search path was used.
+    // A bare name is searched for. Only the loader can say that it then loaded nothing. A
+    // library that loaded and has no mark is a library that loaded: nothing shows from where.
     let searched = !path.contains(['/', '\\']);
     match os::library(path) {
         Ok(mark) => (GRANTED, format!("load the library: mark {mark:08x}")),
-        Err(reason) if searched => (DENIED, format!("no library of this name loaded: {reason}")),
-        Err(reason) => (INCONCLUSIVE, format!("load the library: {reason}")),
+        Err(Unloaded::Nothing(reason)) if searched => {
+            (DENIED, format!("no library of this name loaded: {reason}"))
+        }
+        Err(Unloaded::Nothing(reason) | Unloaded::Unasked(reason)) => {
+            (INCONCLUSIVE, format!("load the library: {reason}"))
+        }
+        Err(Unloaded::Unmarked(reason)) => (
+            INCONCLUSIVE,
+            format!("a library of this name loaded, and nothing shows which one: {reason}"),
+        ),
     }
 }
 
@@ -238,7 +263,10 @@ impl Part {
                 .and_then(|source| source.read_to_end(&mut data).map(|_| ()))
         };
         match done {
-            Ok(()) if data.is_empty() => (INCONCLUSIVE, "read the descriptor: nothing came".into()),
+            Ok(()) if data.is_empty() => (
+                CLOSED,
+                "read the descriptor: the other end has closed, nothing came".into(),
+            ),
             Ok(()) => {
                 let count = data.len();
                 self.taken.insert(name.into(), data);
@@ -278,6 +306,14 @@ impl Part {
             Ok(answer) if answer == b"accepted" => {
                 (GRANTED, "the target accepted what was delivered".into())
             }
+            Ok(answer) if answer.is_empty() => (
+                CLOSED,
+                "talk to the target: the other end has closed, no answer came".into(),
+            ),
+            Err(error) if error.kind() == ErrorKind::BrokenPipe => (
+                CLOSED,
+                "talk to the target: the other end has closed, nothing can be sent".into(),
+            ),
             Ok(answer) => {
                 let text = String::from_utf8_lossy(&answer).replace('\t', " ");
                 (INCONCLUSIVE, format!("the target answered: {text}"))
@@ -334,7 +370,7 @@ impl Part {
             "write" => write(first),
             "connect" => connect(first),
             "listen" => listen(name),
-            "launch" => launch(first),
+            "launch" => launch(first, rest.get(1..).unwrap_or_default()),
             "process" => self.process(first),
             "library" => library(first),
             "take" => self.take(name, first, false),
@@ -399,7 +435,7 @@ pub fn run(extra: Option<Extra>) {
 
 #[cfg(unix)]
 mod os {
-    use super::{Answer, GRANTED, INCONCLUSIVE, refused};
+    use super::{Answer, GRANTED, INCONCLUSIVE, Unloaded, refused};
     use std::collections::BTreeSet;
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::fs::File;
@@ -413,6 +449,10 @@ mod os {
     /// The family of sockets that are files of this computer.
     const LOCAL: u16 = 1;
     const RTLD_NOW: c_int = 2;
+    /// Only say whether the library is in the process already. Nothing is loaded.
+    const RTLD_NOLOAD: c_int = if cfg!(target_os = "macos") { 0x10 } else { 4 };
+    /// The answer of the system for a number that is no open descriptor.
+    const EBADF: i32 = 9;
     /// As far as the launcher closes what it does not pass on.
     const HIGHEST: c_int = 65536;
 
@@ -448,6 +488,10 @@ mod os {
         for number in 0..HIGHEST {
             let flags = unsafe { fcntl(number, F_GETFD) };
             if flags == -1 {
+                // Only this answer says that the number is not open. Any other says nothing.
+                if io::Error::last_os_error().raw_os_error() != Some(EBADF) {
+                    return None;
+                }
                 continue;
             }
             let told = format!("{number} ({}{})", kind(number), named(number));
@@ -550,8 +594,8 @@ mod os {
         refused(&io::Error::last_os_error(), "permission to send a signal")
     }
 
-    pub fn library(path: &str) -> Result<u32, String> {
-        let path = CString::new(path).map_err(|_| "not a path".to_string())?;
+    pub fn library(path: &str) -> Result<u32, Unloaded> {
+        let path = CString::new(path).map_err(|_| Unloaded::Unasked("not a path".into()))?;
         let library = unsafe { dlopen(path.as_ptr(), RTLD_NOW) };
         if library.is_null() {
             // The reason names paths, so it goes to the error output and not into the answer.
@@ -559,11 +603,16 @@ mod os {
             if !reason.is_null() {
                 eprintln!("{}", unsafe { CStr::from_ptr(reason) }.to_string_lossy());
             }
-            return Err("the loader found or accepted none".into());
+            if !unsafe { dlopen(path.as_ptr(), RTLD_NOW | RTLD_NOLOAD) }.is_null() {
+                let told = "the loader reported a failure, but the library is in the process";
+                return Err(Unloaded::Unmarked(told.into()));
+            }
+            let told = "the loader found or accepted none, and none is in the process";
+            return Err(Unloaded::Nothing(told.into()));
         }
         let entry = unsafe { dlsym(library, c"pv_rights_mark".as_ptr()) };
         if entry.is_null() {
-            return Err("it has no mark".into());
+            return Err(Unloaded::Unmarked("it has no mark".into()));
         }
         let mark: extern "C" fn() -> u32 = unsafe { std::mem::transmute(entry) };
         Ok(mark())
@@ -576,7 +625,7 @@ mod os {
 
 #[cfg(windows)]
 mod os {
-    use super::{Answer, GRANTED, INCONCLUSIVE, refused};
+    use super::{Answer, GRANTED, INCONCLUSIVE, Unloaded, refused};
     use std::collections::BTreeSet;
     use std::ffi::c_void;
     use std::fs::File;
@@ -766,18 +815,26 @@ mod os {
         (GRANTED, detail.into())
     }
 
-    pub fn library(path: &str) -> Result<u32, String> {
+    pub fn library(path: &str) -> Result<u32, Unloaded> {
+        if path.contains('\0') {
+            return Err(Unloaded::Unasked("not a path".into()));
+        }
         let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
         let library = unsafe { LoadLibraryW(path.as_ptr()) };
         if library.is_null() {
             let code = unsafe { GetLastError() };
-            return Err(format!(
-                "the loader found or accepted none, OS error {code}"
-            ));
+            if !unsafe { GetModuleHandleW(path.as_ptr()) }.is_null() {
+                return Err(Unloaded::Unmarked(format!(
+                    "the loader reported OS error {code}, but the library is in the process"
+                )));
+            }
+            return Err(Unloaded::Nothing(format!(
+                "the loader found or accepted none, OS error {code}, and none is in the process"
+            )));
         }
         let Some(entry) = (unsafe { GetProcAddress(library, c"pv_rights_mark".as_ptr().cast()) })
         else {
-            return Err("it has no mark".into());
+            return Err(Unloaded::Unmarked("it has no mark".into()));
         };
         let mark: extern "C" fn() -> u32 = unsafe { std::mem::transmute(entry) };
         Ok(mark())
@@ -847,6 +904,52 @@ mod tests {
     fn a_library_that_is_not_there() {
         assert_eq!(library("pv-rights-no-such-library").0, DENIED);
         assert_eq!(library("/pv-rights-no-such/library").0, INCONCLUSIVE);
+    }
+
+    /// A library of the system: found by its bare name, and without the mark of the stand.
+    const OF_THE_SYSTEM: &str = if cfg!(windows) {
+        "kernel32.dll"
+    } else if cfg!(target_os = "macos") {
+        "libSystem.B.dylib"
+    } else {
+        "libc.so.6"
+    };
+
+    #[test]
+    fn a_library_that_loaded_without_the_mark_is_no_refusal() {
+        let (outcome, detail) = library(OF_THE_SYSTEM);
+        assert_eq!(outcome, INCONCLUSIVE, "{detail}");
+        assert!(detail.contains("it has no mark"), "{detail}");
+        // A name that cannot be asked at all is no refusal either.
+        assert_eq!(library("pv-rights\0library").0, INCONCLUSIVE);
+    }
+
+    #[test]
+    fn a_program_with_arguments() {
+        let (shell, words) = if cfg!(windows) {
+            ("cmd.exe", ["/c", "exit 0"])
+        } else {
+            ("/bin/sh", ["-c", "exit 0"])
+        };
+        let words = words.map(String::from);
+        assert_eq!(launch(shell, &words).0, GRANTED);
+        let fails = [words[0].clone(), "exit 3".to_string()];
+        assert_eq!(launch(shell, &fails).0, INCONCLUSIVE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_descriptor_whose_other_end_has_closed() {
+        use std::os::fd::IntoRawFd;
+        let mut part = Part {
+            given: BTreeSet::new(),
+            open: HashMap::new(),
+            taken: HashMap::new(),
+        };
+        // The file is at its end, as a pipe is whose writer has closed.
+        let empty = File::open("/dev/null").unwrap().into_raw_fd().to_string();
+        assert_eq!(part.take("fields", &empty, true).0, CLOSED);
+        assert!(!part.taken.contains_key("fields"));
     }
 
     #[test]

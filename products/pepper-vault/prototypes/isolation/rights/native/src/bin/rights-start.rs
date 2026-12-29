@@ -6,13 +6,16 @@
 //!     register an app container with this name for this account and print its SID
 //! rights-start forget NAME
 //!     remove that registration and the directory that Windows made for it
+//! rights-start sid NAME
+//!     print the SID that a container of this name has, registered or not
 //! rights-start run NAME DIRECTORY HANDLES PROGRAM ARGUMENT...
 //!     start PROGRAM in that container and exit with its code
 //!
 //! HANDLES are numbers with commas between them: standard output, standard error, then every
 //! other handle that the component may use. It gets these, an empty standard input and no
 //! other handle. The container has no capability, the process may start no other one, and a
-//! job ends it together with this program.
+//! job ends it together with this program. This program closes its own copies of the handles
+//! once the component has them, so that a pipe ends when the component closes its end.
 //!
 //! Windows starts nothing in a container that is not registered, and nothing without the name
 //! `LOCALAPPDATA` in the environment: both were measured, the errors are 2 and 203. So the
@@ -294,6 +297,15 @@ mod start {
         let sid = container(name)?;
         // The job lives as long as this program, and ends the component with it.
         let (made, _job) = create(sid, directory, &given, command)?;
+        // The component has its copies. While this program kept its own, a pipe would not end
+        // for its reader when the component closes it, and a one-time channel would stay open.
+        let mut closed: Vec<HANDLE> = Vec::new();
+        for handle in &given {
+            if !closed.contains(handle) {
+                unsafe { CloseHandle(*handle) };
+                closed.push(*handle);
+            }
+        }
         unsafe { ResumeThread(made.hThread) };
         unsafe { WaitForSingleObject(made.hProcess, INFINITE) };
         let mut code = 3;
@@ -327,6 +339,13 @@ mod start {
         Ok(0)
     }
 
+    fn sid(name: &str) -> Result<u32> {
+        let sid = container(name)?;
+        println!("{}", sid_text(sid)?);
+        unsafe { FreeSid(sid) };
+        Ok(0)
+    }
+
     fn forget(name: &str) -> Result<u32> {
         let code = unsafe { DeleteAppContainerProfile(wide(name).as_ptr()) };
         if code != 0 {
@@ -340,13 +359,14 @@ mod start {
         let done = match words.as_slice() {
             [verb, name] if verb == "register" => register(name),
             [verb, name] if verb == "forget" => forget(name),
+            [verb, name] if verb == "sid" => sid(name),
             [verb, name, directory, given, command @ ..]
                 if verb == "run" && !command.is_empty() =>
             {
                 run(name, directory, given, command)
             }
             _ => Err(
-                "usage: rights-start register|forget NAME | run NAME DIRECTORY HANDLES \
+                "usage: rights-start register|forget|sid NAME | run NAME DIRECTORY HANDLES \
                       PROGRAM..."
                     .into(),
             ),
