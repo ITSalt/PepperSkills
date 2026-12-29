@@ -81,6 +81,7 @@ class FakeService:
         sid = stand.service_sid(self.name)
         self.host.running[next(self.host.pids)] = sid
         self.host.make_profile(sid, self.name)
+        self.host.hives.add(sid)  # And it stays there after the service has ended.
         self.known["running"] = True
         self.host.after()
         return 1
@@ -309,6 +310,11 @@ class FakeHost:
 
     def hive(self, sid):
         return sid in self.hives
+
+    def unload(self, sid):
+        self.step("unload")
+        self.hives.discard(sid)
+        self.after()
 
     def forget_profile(self, sid):
         self.step("forget profile")

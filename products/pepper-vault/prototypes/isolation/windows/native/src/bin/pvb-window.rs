@@ -259,9 +259,9 @@ mod window {
             if WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) == 0 {
                 say("no-session-events", &sys::last().to_string());
             }
-            // The first call follows whoever started this program, and that one hides consoles.
-            ShowWindow(hwnd, SW_SHOW);
-            ShowWindow(hwnd, SW_SHOW);
+            // ShowWindow would follow whoever started this program, and that one hides consoles.
+            let flags = SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE;
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
             SetTimer(hwnd, 1, 300, None);
             say("ready", &std::process::id().to_string());
             sys::end_with_input();

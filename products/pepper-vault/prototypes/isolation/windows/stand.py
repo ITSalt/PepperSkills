@@ -493,6 +493,8 @@ class Stand:
         attempt("programs of the stand accounts", self.end_processes)
         for key in [*self.tokens]:  # Closing them unloads the registry of the owner account.
             attempt(f"sign-in {key}", self.tokens.pop(key).close)
+        if not problems:
+            attempt("registry of the stand accounts", self.unload)
         if not problems and not self.part("stand")["stand"].get("searched"):
             attempt("search", self.search)
         if not problems:
@@ -558,6 +560,15 @@ class Stand:
             time.sleep(0.1)
         raise Failure("they do not end")
 
+    def unload(self):
+        """Windows keeps the registry of a virtual account loaded after its service has ended."""
+        for sid in self.part("profiles"):
+            if sid in self.accounts() and self.host.hive(sid):
+                try:
+                    self.host.unload(sid)
+                except OSError as error:
+                    raise Failure(f"that of {sid} is still loaded: {error}") from None
+
     def search(self):
         """Look everywhere for what these accounts have left. Outside, only name it."""
         if not self.part("services"):
@@ -588,11 +599,7 @@ class Stand:
         path, registered = known["path"], self.host.profile(sid)
         if registered is not None and registered.casefold() != path.casefold():
             return [f"it is registered at {registered}, not at {path}, both stay"]
-        for _ in range(300):  # Windows writes the registry of the account back first.
-            if not self.host.hive(sid):
-                break
-            time.sleep(0.1)
-        else:
+        if self.host.hive(sid):
             return ["its registry is still loaded"]
         problems = []
         if known["numbers"] is None:

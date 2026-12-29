@@ -141,7 +141,8 @@ advapi32 = Library(
     CreateServiceW=("handle", P, S, S, D, D, D, D, S, S, P, S, S, S),
     QueryServiceConfigW=(B, P, P, D, P), QueryServiceStatusEx=("ok", P, ctypes.c_int, P, D, P),
     StartServiceW=("ok", P, D, P), ControlService=("ok", P, D, P), DeleteService=("ok", P),
-    CloseServiceHandle=("ok", P), LsaOpenPolicy=(ctypes.c_long, P, P, D, P),
+    CloseServiceHandle=("ok", P), RegUnLoadKeyW=("code", P, S),
+    LsaOpenPolicy=(ctypes.c_long, P, P, D, P),
     LsaEnumerateAccountsWithUserRight=(ctypes.c_long, P, P, P, P),
     LsaEnumerateAccountRights=(ctypes.c_long, P, P, P, P), LsaFreeMemory=(ctypes.c_long, P),
     LsaClose=(ctypes.c_long, P), LsaNtStatusToWinError=(D, ctypes.c_long))
@@ -298,9 +299,12 @@ class File:
             os.fsync(target.fileno())
 
     def remove(self):
-        """Delete this very object, whatever its name is now. A directory must be empty."""
-        delete = ctypes.c_ubyte(1)
-        kernel32.SetFileInformationByHandle(self.raw, 4, ctypes.byref(delete), 1)
+        """Delete this very object, whatever its name is now. A directory must be empty.
+
+        Windows makes some directories of a profile read-only, which would keep them.
+        """
+        flags = D(0x1 | 0x10)  # FileDispositionInfoEx: delete, ignore the attribute read-only.
+        kernel32.SetFileInformationByHandle(self.raw, 21, ctypes.byref(flags), 4)
 
     def close(self):
         raw, self.raw = self.raw, None
@@ -728,6 +732,13 @@ class Host:
         except FileNotFoundError:
             return False
         return True
+
+    @staticmethod
+    def unload(sid):
+        """Take the registry of an account without programs out of memory."""
+        for name in (f"{sid}_Classes", sid):
+            with contextlib.suppress(FileNotFoundError):
+                advapi32.RegUnLoadKeyW(winreg.HKEY_USERS, name)
 
     def forget_profile(self, sid):
         """Drop the registration. The directory has to be gone already."""
