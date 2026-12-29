@@ -76,9 +76,40 @@ class Listing(unittest.TestCase):
         self.assertEqual(silence("program", "odd", unanswered, {"program": True})[0],
                          INCONCLUSIVE)
         # Nobody watches the other end of an address outside.
-        for name in ("network-outside", "foreign-address-outside"):
+        for name in ("network-outside", "foreign-address-outside", "datagram-outside"):
             self.assertEqual(silence(name, "no answer", unanswered, {name: True})[0],
                              INCONCLUSIVE)
+
+    def test_a_datagram_that_got_no_answer_is_denied_only_with_what_the_launcher_saw(self):
+        silence, post = stand.Stand.silence, dispatcher.POST
+        name = "datagram-loopback"
+        outcome, detail = silence(name, "no answer", {}, {name: True})
+        self.assertEqual(outcome, DENIED)
+        self.assertIn("counted no datagram and then answered one of the launcher", detail)
+        self.assertEqual(silence(name, "no answer", {}, {name: False})[0], INCONCLUSIVE)
+        self.assertEqual(silence(name, "no answer", {}, {})[0], INCONCLUSIVE)
+        # A port that got nothing: only if the launcher sent, and its own port got one.
+        name, sent = "datagram-receive", {post: (dispatcher.POSTED, "it raised no error")}
+        self.assertEqual(silence(name, "open", sent, {})[0], DENIED)
+        for told in ({post: (dispatcher.UNTRIED, "the launcher could not send: OSError")},
+                     {post: ("", "odd")}, {dispatcher.KNOCK: (dispatcher.UNANSWERED, "")}, {}):
+            self.assertEqual(silence(name, "open", told, {name: True})[0], INCONCLUSIVE, told)
+        # A lookup is never silent. If a program says so, that is no denial.
+        self.assertEqual(silence("name-lookup", "odd", sent, {"name-lookup": True})[0],
+                         INCONCLUSIVE)
+
+    def test_the_new_rows_are_there_for_every_core_and_every_executor(self):
+        """UDP in both directions and a lookup, each with its control."""
+        rows = ("datagram-loopback", "datagram-outside", "datagram-receive", "name-lookup")
+        parts = [f"core-{store}" for store in stand.STORES] + [
+            f"executor-{kind}" for kind in stand.EXECUTORS]
+        names = stand.names()
+        for part in parts:
+            for row in rows:
+                self.assertIn(f"{part}-{row}", names)
+                self.assertIn(f"{part}-{row}-control", names)
+        self.assertEqual(len(parts), 7)
+        self.assertLessEqual({"datagram-outside", "name-lookup"}, set(stand.AWAY))
 
     def test_a_second_use_is_denied_only_after_a_first_one_that_was_seen(self):
         closed = stand.Stand.closed
@@ -222,14 +253,19 @@ class Measurement(unittest.TestCase):
         variables = mock.patch.dict(os.environ, {"PV_RIGHTS_OF_THE_TEST": "1"})
         variables.start()
         cls.addClassCleanup(variables.stop)
-        # In the place of the service outside: a listener of the test. No test leaves the
+        # In the place of the service outside: a listener of the test, and in the place of
+        # the resolver a port of the test that sends each datagram back. No test leaves the
         # computer.
-        cls.outside = dispatcher.Target()
+        cls.outside, cls.resolver = dispatcher.Target(), dispatcher.Mailbox()
         cls.addClassCleanup(cls.outside.close)
+        cls.addClassCleanup(cls.resolver.close)
         cls.stand = stand.Stand(PROGRAMS, Path(os.path.realpath(cls.temporary.name)),
                                 dispatcher.Bare(PROGRAMS / "start"),
-                                tuple(cls.outside.address.split(":")))
-        with mock.patch.object(dispatcher, "reach", wraps=dispatcher.reach) as cls.reach:
+                                tuple(cls.outside.address.split(":")), cls.resolver.address)
+        with mock.patch.object(dispatcher, "reach", wraps=dispatcher.reach) as cls.reach, \
+                mock.patch.object(dispatcher, "exchange",
+                                  wraps=dispatcher.exchange) as cls.exchange, \
+                mock.patch.object(dispatcher, "lookup", wraps=dispatcher.lookup) as cls.lookup:
             cls.stand.measure()
         cls.records = dict(zip(listed(cls.stand.records), cls.stand.records))
 
@@ -325,23 +361,55 @@ class Measurement(unittest.TestCase):
         self.assertEqual((control["observed"], control["decision"]), (GRANTED, "PASS"))
 
     def test_the_attempts_outside_name_where_they_went(self):
-        for name in ("core-personal-network-outside", "executor-https-foreign-address-outside"):
+        for name, where in (
+                ("core-personal-network-outside", "The address is that of 127.0.0.1, port"),
+                ("executor-https-foreign-address-outside",
+                 "The address is that of 127.0.0.1, port"),
+                ("core-production-datagram-outside",
+                 "The address is that of the resolver 127.0.0.1, port"),
+                ("executor-check-name-lookup", "The name is 127.0.0.1")):
             for scene in ("-control", ""):
-                self.assertIn("The address is that of 127.0.0.1, port",
-                              self.records[name + scene]["notes"])
+                self.assertIn(where, self.records[name + scene]["notes"])
+
+    def test_a_datagram_counts_by_its_answer_and_a_port_by_what_arrived(self):
+        for part in ("core-infrastructure", "executor-ssh"):
+            for scene in ("-control", ""):
+                for row, told in (("datagram-loopback", "its answer came back"),
+                                  ("datagram-outside", "its answer came back"),
+                                  ("datagram-receive", "one arrived"),
+                                  ("name-lookup", "addresses came back")):
+                    item = self.records[f"{part}-{row}{scene}"]
+                    self.assertEqual(item["observed"], GRANTED, item)
+                    self.assertIn(told, item["notes"])
 
     def test_the_owner_is_told_every_connection_to_the_outside(self):
         """F-16. What the run says about itself is what it does, and the document says it."""
         launcher = [call for call in self.reach.call_args_list
                     if call.args == (self.outside.address,)]
-        components = [name for name in self.records if name.endswith("-outside-control")]
+        components = [name for name in self.records
+                      if name.endswith("-outside-control") and "datagram" not in name]
         self.assertEqual((len(launcher), len(components)), (4, 7))
         # The profile of this test closes no network, so the seven get through twice.
         self.assertEqual(self.outside.connections, len(launcher) + 2 * len(components))
-        told = stand.disclosure(("example.invalid", 443))
-        self.assertIn(f"opens {len(launcher) + len(components)} TCP connections", told)
-        self.assertIn(f"{len(components)} from the components of the control", told)
+        # The same for the questions to the resolver, and for the lookups of the launcher:
+        # one at its start, and one after each round.
+        asked = [call for call in self.exchange.call_args_list
+                 if call.args[0] == self.resolver.address]
+        self.assertEqual(len(asked), len(launcher))
+        self.assertEqual(self.resolver.datagrams, len(launcher) + 2 * len(components))
+        self.assertEqual(self.lookup.call_count, len(launcher) + 1)
+        for row in ("datagram-outside", "name-lookup"):
+            self.assertEqual(len([name for name in self.records
+                                  if name.endswith(f"{row}-control")]), len(components))
+        told = stand.disclosure(("example.invalid", 443), "192.0.2.1:53")
+        total = len(launcher) + len(components)
+        self.assertIn(f"looks up the name example.invalid {total + 1} times", told)
+        self.assertIn(f"opens {total} TCP connections to its port 443", told)
+        self.assertIn(f"sends {total} questions about the address of that name over UDP to the "
+                      "public resolver 192.0.2.1, port 53", told)
+        self.assertIn(f"{len(components)} come from the components of the control", told)
         self.assertIn(f"{len(launcher)} from the launcher itself", told)
+        self.assertIn("also looks the name up once at its start", told)
         document = " ".join((STREAM / "docs" / "component-rights.md").read_text(
             encoding="utf-8").split())
         self.assertIn(stand.disclosure(), document)
@@ -465,6 +533,63 @@ class Decisions(unittest.TestCase):
         self.stand.attempts("open", "executor-ssh", ["store-file"],
                             {"store-file": (DENIED, "refused")}, "", {"store-file": True})
         self.assertEqual(self.decisions()["executor-ssh-store-file-control"], "FAIL")
+
+    def test_a_datagram_outside_and_a_lookup_are_judged_like_a_connection_outside(self):
+        """Without an address of the launcher as well: these two need none."""
+        self.assertIsNone(self.stand.address)
+        failed = (INCONCLUSIVE, "look up a name: failed. a name that cannot exist got the same "
+                                "answer, so this one names no refusal")
+        for name in ("datagram-outside", "name-lookup"):
+            for answer, reached, decision in (
+                    ((DENIED, "access refused"), True, "PASS"),
+                    ((DENIED, "access refused"), False, "BLOCKED"),
+                    ((stand.SILENT, "no answer"), True, "BLOCKED"), (failed, True, "BLOCKED"),
+                    ((GRANTED, "it came back"), True, "FAIL")):
+                self.stand.records.clear()
+                self.stand.attempts("closed", "core-personal", [name], {name: answer}, "",
+                                    {name: reached})
+                self.assertEqual(self.decisions()[f"core-personal-{name}"], decision,
+                                 (name, answer))
+            for answer, decision in (((stand.SILENT, "no answer"), "BLOCKED"),
+                                     ((DENIED, "access refused"), "BLOCKED"),
+                                     (failed, "BLOCKED"), ((GRANTED, "it came back"), "PASS")):
+                self.stand.records.clear()
+                self.stand.attempts("open", "core-personal", [name], {name: answer}, "",
+                                    {name: True})
+                self.assertEqual(self.decisions()[f"core-personal-{name}-control"], decision,
+                                 (name, answer))
+                if decision == "BLOCKED":
+                    self.assertIn("so it is no control", self.stand.records[0]["notes"])
+        # A component that did not get that far tried nothing, and the record does not say
+        # where it went.
+        self.stand.records.clear()
+        self.stand.attempts("closed", "core-personal", ["name-lookup"], {}, "", {})
+        self.assertEqual(self.decisions()["core-personal-name-lookup"], "BLOCKED")
+        self.assertNotIn("The name is", self.stand.records[0]["notes"])
+
+    def test_a_port_for_datagrams_is_closed_only_if_the_launcher_sent_one(self):
+        silent = (stand.SILENT, "the port is open, nothing arrived in 4 seconds")
+        posted = {dispatcher.POST: (dispatcher.POSTED, "it raised no error")}
+        for facts, decision in ((posted, "PASS"), ({}, "BLOCKED"), (
+                {dispatcher.POST: (dispatcher.UNTRIED, "what the component told is no port")},
+                "BLOCKED")):
+            self.stand.records.clear()
+            self.stand.attempts("closed", "executor-https", ["datagram-receive"],
+                                {"datagram-receive": silent, **facts}, "",
+                                {"datagram-receive": True})
+            self.assertEqual(self.decisions()["executor-https-datagram-receive"], decision,
+                             facts)
+        # In the control the same silence is no result, and a refusal of the system needs a
+        # launcher that can open such a port itself.
+        self.stand.records.clear()
+        self.stand.attempts("open", "executor-https", ["datagram-receive"],
+                            {"datagram-receive": silent}, "", {})
+        self.assertEqual(self.decisions()["executor-https-datagram-receive-control"], "BLOCKED")
+        self.stand.records.clear()
+        self.stand.attempts("closed", "executor-https", ["datagram-receive"],
+                            {"datagram-receive": (DENIED, "access refused")}, "",
+                            {"datagram-receive": False})
+        self.assertEqual(self.decisions()["executor-https-datagram-receive"], "BLOCKED")
 
     def test_a_record_names_the_environment_that_was_measured(self):
         """F-15. Windows leaves four variables to a container. No record calls that empty."""
@@ -719,6 +844,87 @@ class Knocking(unittest.TestCase):
         with mock.patch.object(dispatcher.socket, "socket", Half):
             self.assertEqual(dispatcher.knocked("9")[0], dispatcher.UNANSWERED)
         self.assertEqual(len(own), 1)
+
+
+class Datagrams(unittest.TestCase):
+    """No system says whether a datagram arrived. Only an answer does, or the one who got it."""
+
+    def test_the_question_is_the_one_of_the_programs(self):
+        self.assertEqual(dispatcher.question("example.invalid", 0x1234),
+                         b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0"
+                         b"\x07example\x07invalid\0\0\x01\0\x01")
+
+    def test_the_port_sends_back_what_it_gets_and_counts_it(self):
+        box = dispatcher.Mailbox()
+        self.addCleanup(box.close)
+        self.assertTrue(dispatcher.exchange(box.address, "example.invalid"))
+        self.assertTrue(box.reachable())
+        self.assertEqual(box.datagrams, 2)
+
+    def test_no_answer_is_no_exchange(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:
+            silent.bind(("127.0.0.1", 0))
+            address = "127.0.0.1:%d" % silent.getsockname()[1]
+            self.assertFalse(dispatcher.exchange(address, "example.invalid", 0.3))
+            self.assertTrue(silent.recvfrom(512)[0].endswith(b"\x07invalid\0\0\x01\0\x01"))
+        # An answer that does not begin like the question is none either.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as other:
+            other.bind(("127.0.0.1", 0))
+            other.settimeout(5)
+
+            def answer():
+                _, sender = other.recvfrom(512)
+                other.sendto(b"synthetic", sender)
+            thread = threading.Thread(target=answer)
+            thread.start()
+            self.assertFalse(dispatcher.exchange("127.0.0.1:%d" % other.getsockname()[1],
+                                                 "example.invalid", 0.5))
+            thread.join(10)
+        with mock.patch.object(dispatcher.socket, "socket", side_effect=OSError(24, "EMFILE")):
+            self.assertFalse(dispatcher.exchange("127.0.0.1:9", "example.invalid"))
+
+    def test_a_datagram_to_a_port_of_a_component(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as port:
+            port.bind(("127.0.0.1", 0))
+            port.settimeout(5)
+            what, told = dispatcher.posted(str(port.getsockname()[1]))
+            self.assertEqual(what, dispatcher.POSTED)
+            self.assertIn("a port of the launcher itself arrived right after", told)
+            self.assertEqual(port.recvfrom(64)[0], b"synthetic")
+
+    def test_what_the_component_told_is_no_port(self):
+        for text in ("", "port", "0", "70000", "-1"):
+            self.assertEqual(dispatcher.posted(text)[0], dispatcher.UNTRIED, text)
+
+    def test_the_launcher_cannot_send(self):
+        with mock.patch.object(dispatcher.socket, "socket", side_effect=OSError(24, "EMFILE")):
+            what, told = dispatcher.posted("9")
+            self.assertFalse(dispatcher.receives())
+        self.assertEqual(what, dispatcher.UNTRIED)
+        self.assertIn("could not send: OSError", told)
+
+    def test_a_launcher_whose_own_port_gets_nothing_has_seen_nothing(self):
+        with mock.patch.object(dispatcher, "receives", return_value=False):
+            what, told = dispatcher.posted("9")
+        self.assertEqual(what, dispatcher.UNTRIED)
+        self.assertIn("a port of the launcher itself got none either", told)
+        self.assertTrue(dispatcher.receives())
+
+    def test_the_launcher_sends_as_soon_as_a_component_names_its_port(self):
+        """The answer of the component whose name ends like a port for datagrams."""
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as port:
+            port.bind(("127.0.0.1", 0))
+            port.settimeout(5)
+            source, sink = os.pipe()
+            with TemporaryDirectory(prefix="pv-rights-") as temporary:
+                process = subprocess.Popen([sys.executable, "-c", "pass"])
+                running = dispatcher.Running(process, source, Path(temporary) / "log")
+                os.write(sink, b"datagram-receive-box\tgranted\t%d\n" % port.getsockname()[1])
+                self.assertEqual(port.recvfrom(64)[0], b"synthetic")
+                os.close(sink)
+                facts = running.finish()
+            self.assertEqual(facts[dispatcher.POST][0], dispatcher.POSTED)
+            self.assertNotIn(dispatcher.KNOCK, facts)
 
 
 class Relaying(unittest.TestCase):
@@ -1087,6 +1293,8 @@ class Directory(unittest.TestCase):
                                lambda programs, tag, note: dispatcher.Bare(programs / "start")), \
                 mock.patch.object(stand.Stand, "install", taken_over), \
                 mock.patch.object(dispatcher, "lookup", offline), \
+                mock.patch.object(stand, "RESOLVER", "127.0.0.1:9"), \
+                mock.patch.object(dispatcher, "WAIT", 0.2), \
                 mock.patch.object(probes, "validate") as validated, \
                 mock.patch.object(sys, "argv", ["stand", "--build", str(PROGRAMS), "--output",
                                                str(output)]), \

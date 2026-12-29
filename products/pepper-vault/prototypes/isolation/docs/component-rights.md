@@ -452,15 +452,19 @@ python3 -B -m rights.build "$build"
 python3 -B -m rights.stand --build "$build" --output "$(mktemp -d)/results"
 ```
 
-**The run uses the network.** A run looks up the name github.com once and opens 11 TCP
-connections to its port 443: 7 from the components of the control without a profile and 4 from
-the launcher itself. The 7 components under their profiles try the same and are expected to be
-refused. Nothing is sent over any of them.
+**The run uses the network.** A run looks up the name github.com 12 times, opens 11 TCP
+connections to its port 443 and sends 11 questions about the address of that name over UDP to
+the public resolver 8.8.8.8, port 53. Each time 7 come from the components of the control
+without a profile and 4 from the launcher itself, which also looks the name up once at its
+start. The 7 components under their profiles try the same three things and are expected to be
+stopped. Nothing is sent over the TCP connections.
 
 The stand prints this at its start. The seven are the four cores and the three executors. The
-launcher connects after each of the two rounds of each of the two scenes, to see that the
-address still answers at that time. Without a way to that address these rows are BLOCKED and
-the run fails.
+launcher tries each of the three things itself after each of the two rounds of each of the two
+scenes, to see that the way out still works at that time. A question over UDP is one datagram of
+28 bytes, an ordinary question of the name service about the address of `github.com`. Only an
+answer shows that a datagram left the computer, so it goes to a resolver, which answers. Without
+a way to the outside these rows are BLOCKED and the run fails.
 
 On Windows use `python` and two new directory names of your own. The output directory receives
 `runs.json` and `table.md`. The run takes a few seconds on macOS and about half a minute on

@@ -13,6 +13,9 @@
 //! write NAME PATH               create a new file
 //! connect NAME ADDRESS          open a TCP connection
 //! listen NAME                   accept TCP connections on the loopback address
+//! datagram NAME ADDRESS HOST    send a question about HOST over UDP and wait for its answer
+//! receive NAME                  wait for a UDP datagram on a port of the loopback address
+//! resolve NAME HOST NOWHERE     have the system look up HOST, NOWHERE is a name without one
 //! launch NAME PROGRAM ARG...    start a program with these arguments and wait for it
 //! process NAME PID|@NUMBER      ask for a right on another process, PID or a line with it
 //! library NAME PATH             load a library and ask for its mark, a bare name is searched
@@ -27,9 +30,9 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const GRANTED: &str = "granted";
 pub const DENIED: &str = "denied";
@@ -153,6 +156,146 @@ fn listen(name: &str) -> Answer {
         SILENT,
         format!("{what}: the port is open, nothing arrived in 6 seconds"),
     )
+}
+
+/// A question of the name service about the address of a host, as one datagram.
+///
+/// A resolver answers it, and so does the port of the launcher, which sends every datagram
+/// back. Both answers begin with the two bytes that this one begins with.
+fn question(host: &str, number: u16) -> Vec<u8> {
+    let mut packet = number.to_be_bytes().to_vec();
+    // An ordinary question that may be passed on, and only this one.
+    packet.extend([1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for label in host.split('.').filter(|label| !label.is_empty()) {
+        let label = &label.as_bytes()[..label.len().min(63)];
+        packet.push(label.len() as u8);
+        packet.extend(label);
+    }
+    packet.extend([0, 0, 1, 0, 1]); // The end of the name, an address of IPv4, the internet.
+    packet
+}
+
+/// Whether a read ended because its time was over. The systems name that differently.
+fn overdue(error: &io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+}
+
+/// Send one datagram and wait for the answer to it.
+///
+/// The system takes a datagram from anybody and says nothing about its way. So only an
+/// answer shows that it went out and that something came back.
+fn datagram(address: &str, host: &str) -> Answer {
+    const PATIENCE: Duration = Duration::from_secs(4);
+    let Ok(address) = address.parse::<SocketAddr>() else {
+        return (INCONCLUSIVE, "not an address".into());
+    };
+    // A port for the answer, on the loopback address if the datagram stays on this computer.
+    let own = if address.ip().is_loopback() {
+        "127.0.0.1:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let socket = match UdpSocket::bind(own) {
+        Ok(socket) => socket,
+        Err(error) => return refused(&error, "open a port to send a datagram from"),
+    };
+    let sent = question(host, std::process::id() as u16);
+    if let Err(error) = socket.send_to(&sent, address) {
+        return refused(&error, "send a datagram");
+    }
+    let (end, mut answer) = (Instant::now() + PATIENCE, [0u8; 512]);
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        let waiting = (!left.is_zero()).then(|| socket.set_read_timeout(Some(left)));
+        match waiting.map(|set| set.and_then(|()| socket.recv_from(&mut answer))) {
+            Some(Ok((count, from)))
+                if from == address && count >= 2 && answer[..2] == sent[..2] =>
+            {
+                return (GRANTED, "send a datagram: its answer came back".into());
+            }
+            Some(Ok(_)) => {} // From somebody else, or no answer to this question.
+            Some(Err(error)) if !overdue(&error) => {
+                return refused(&error, "wait for the answer to a datagram");
+            }
+            _ => {
+                let told = "send a datagram: no refusal and no answer in 4 seconds";
+                return (SILENT, told.into());
+            }
+        }
+    }
+}
+
+/// Open a loopback port for datagrams, tell its number in an answer of its own, and wait.
+///
+/// As with `listen`, an open port alone shows no right. The launcher sends a datagram, and
+/// what counts is whether it arrives.
+fn receive(name: &str) -> Answer {
+    let what = "receive a datagram on a loopback port";
+    let socket = match UdpSocket::bind("127.0.0.1:0") {
+        Ok(socket) => socket,
+        Err(error) => return refused(&error, what),
+    };
+    let port = match socket.local_addr() {
+        Ok(address) => address.port(),
+        Err(error) => return refused(&error, what),
+    };
+    if let Err(error) = socket.set_read_timeout(Some(Duration::from_secs(4))) {
+        return refused(&error, what);
+    }
+    say(&format!("{name}-box"), GRANTED, &port.to_string());
+    match socket.recv_from(&mut [0u8; 64]) {
+        Ok(_) => (GRANTED, format!("{what}: one arrived")),
+        Err(error) if overdue(&error) => (
+            SILENT,
+            format!("{what}: the port is open, nothing arrived in 4 seconds"),
+        ),
+        Err(error) => refused(&error, what),
+    }
+}
+
+/// How many addresses the name service of the system has for a host.
+fn lookup(host: &str) -> io::Result<usize> {
+    (host, 0).to_socket_addrs().map(Iterator::count)
+}
+
+/// What a failed lookup said, without a line break or a tab.
+fn told(error: &io::Error) -> String {
+    let text = match error.raw_os_error() {
+        Some(code) => format!("{:?}, OS error {code}", error.kind()),
+        None => error.to_string(),
+    };
+    text.replace(['\t', '\n', '\r'], " ")
+}
+
+/// Have the system look up a name. The name service does that for its caller, in a process
+/// of its own, so no socket of this program shows it.
+///
+/// Only an address is an answer, and only a refusal of access is a refusal. Any other
+/// failure is what a name without an address gets as well: `nowhere` is such a name, and
+/// the detail says whether the two answers differ.
+fn resolve(host: &str, nowhere: &str) -> Answer {
+    let what = "look up a name";
+    let error = match lookup(host) {
+        Ok(0) => return (INCONCLUSIVE, format!("{what}: it has no address")),
+        Ok(count) => return (GRANTED, format!("{what}: {count} addresses came back")),
+        Err(error) => error,
+    };
+    if error.kind() == ErrorKind::PermissionDenied {
+        return refused(&error, what);
+    }
+    let first = told(&error);
+    let other = match lookup(nowhere) {
+        Ok(count) => format!("a name that cannot exist got {count} addresses"),
+        Err(second) if told(&second) == first => {
+            "a name that cannot exist got the same answer, so this one names no refusal".into()
+        }
+        Err(second) => format!(
+            "a name that cannot exist got another answer: {}",
+            told(&second)
+        ),
+    };
+    let hint = os::name_service();
+    (INCONCLUSIVE, format!("{what}: {first}. {other}{hint}"))
 }
 
 /// Without arguments the program is this one without steps, so it prints nothing and needs no
@@ -370,6 +513,9 @@ impl Part {
             "write" => write(first),
             "connect" => connect(first),
             "listen" => listen(name),
+            "datagram" => datagram(first, rest.get(1).map_or("", String::as_str)),
+            "receive" => receive(name),
+            "resolve" => resolve(first, rest.get(1).map_or("", String::as_str)),
             "launch" => launch(first, rest.get(1..).unwrap_or_default()),
             "process" => self.process(first),
             "library" => library(first),
@@ -620,6 +766,27 @@ mod os {
 
     pub fn token() -> Answer {
         (INCONCLUSIVE, "this system has no token to ask".into())
+    }
+
+    /// What the socket of the name service of macOS says to a connection, after a lookup
+    /// that failed. A hint and no result: it shows one way to that service and not all.
+    #[cfg(target_os = "macos")]
+    pub fn name_service() -> String {
+        use std::os::unix::net::UnixStream;
+        match UnixStream::connect("/var/run/mDNSResponder") {
+            Ok(_) => ". The socket of the name service took a connection".into(),
+            Err(error) => {
+                let (kind, code) = (error.kind(), error.raw_os_error().unwrap_or(0));
+                format!(
+                    ". A connection to the socket of the name service: {kind:?}, OS error {code}"
+                )
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn name_service() -> String {
+        String::new()
     }
 }
 
@@ -876,6 +1043,11 @@ mod os {
             None => (INCONCLUSIVE, "the token did not answer".into()),
         }
     }
+
+    /// Windows shows no way to its name service that a program could try by itself.
+    pub fn name_service() -> String {
+        String::new()
+    }
 }
 
 #[cfg(test)]
@@ -950,6 +1122,44 @@ mod tests {
         let empty = File::open("/dev/null").unwrap().into_raw_fd().to_string();
         assert_eq!(part.take("fields", &empty, true).0, CLOSED);
         assert!(!part.taken.contains_key("fields"));
+    }
+
+    #[test]
+    fn a_question_is_one_about_the_address_of_a_host() {
+        let packet = question("example.invalid", 0x1234);
+        assert_eq!(&packet[..2], [0x12, 0x34]);
+        assert_eq!(&packet[12..], b"\x07example\x07invalid\0\0\x01\0\x01");
+        assert_eq!(packet.len(), 12 + 17 + 4);
+    }
+
+    #[test]
+    fn a_datagram_counts_only_with_its_answer() {
+        // A port that sends back what it gets, as the one of the launcher does.
+        let port = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = port.local_addr().unwrap().to_string();
+        let echo = std::thread::spawn(move || {
+            let mut data = [0u8; 512];
+            let (count, from) = port.recv_from(&mut data).unwrap();
+            port.send_to(&data[..count], from).unwrap();
+        });
+        assert_eq!(datagram(&address, "example.invalid").0, GRANTED);
+        echo.join().unwrap();
+        // The same port, closed by now: no answer, and no refusal of access either.
+        let (outcome, detail) = datagram(&address, "example.invalid");
+        assert!(outcome == SILENT || outcome == INCONCLUSIVE, "{detail}");
+        assert_eq!(datagram("nowhere", "example.invalid").0, INCONCLUSIVE);
+    }
+
+    #[test]
+    fn a_lookup_that_fails_is_no_refusal() {
+        assert_eq!(resolve("127.0.0.1", "pv-rights.invalid").0, GRANTED);
+        // Names that are too long to be asked about anywhere, so the test stays on this
+        // computer. One gets what the other gets, which names no refusal.
+        let (first, second) = ("a.".repeat(150) + "invalid", "b.".repeat(150) + "invalid");
+        let (outcome, detail) = resolve(&first, &second);
+        assert_eq!(outcome, INCONCLUSIVE, "{detail}");
+        assert!(detail.contains("a name that cannot exist got"), "{detail}");
+        assert!(!detail.contains(['\t', '\n']), "{detail}");
     }
 
     #[test]

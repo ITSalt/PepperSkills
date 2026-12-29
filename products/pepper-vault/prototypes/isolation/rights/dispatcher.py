@@ -20,6 +20,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 
 WINDOWS = sys.platform == "win32"
 PATIENCE = 60  # Seconds for one component.
@@ -31,6 +32,11 @@ ENDED = "ended"
 # the three words below and a detail.
 PORT, KNOCK = "-port", "knock"
 CONNECTED, UNANSWERED, UNTRIED = "connected", "unanswered", "untried"
+# The same for a port that waits for a datagram: the name of its answer ends with BOX, and what
+# the launcher did is under POST. No system says whether a datagram arrived, so there are two
+# words only: POSTED, the launcher sent one and a port of its own got one right after, or UNTRIED.
+BOX, POST, POSTED = "-box", "post", "posted"
+WAIT = 4  # Seconds for the answer to a datagram.
 
 
 class Refused(Exception):
@@ -416,11 +422,12 @@ class Running:
                     if len(fields) == 3:
                         self.lines.setdefault(fields[0], (fields[1], fields[2]))
                     self.news.notify_all()
-                if len(fields) == 3 and fields[0].endswith(PORT):
+                if len(fields) == 3 and fields[0].endswith((PORT, BOX)):
                     # The component waits longer than this takes.
-                    answer = knocked(fields[2])
+                    name, look = (KNOCK, knocked) if fields[0].endswith(PORT) else (POST, posted)
+                    answer = look(fields[2])
                     with self.news:
-                        self.lines[KNOCK] = answer
+                        self.lines[name] = answer
         with self.news:
             self.ended = True
             self.news.notify_all()
@@ -475,6 +482,44 @@ def knocked(port, timeout=3):
         return UNTRIED, (f"{first[1]}, and a port of the launcher itself got no connection "
                          f"either: {control[1]}")
     return UNANSWERED, f"{first[1]}, and a port of the launcher itself was reached right after"
+
+
+def posted(port):
+    """Send one datagram to a loopback port that a component opened. Return a word and a detail.
+
+    The system takes a datagram for any port and never says whether it arrived. So `posted`
+    says two things only: sending raised no error, and right afterwards a datagram that the
+    launcher sent the same way arrived at a port that it opened itself. Whether the component
+    got its one, only the component can say.
+    """
+    try:
+        number = int(port)
+        if not 0 < number < 65536:
+            raise ValueError(port)
+    except ValueError:
+        return UNTRIED, "what the component told is no port"
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            sender.sendto(b"synthetic", ("127.0.0.1", number))
+    except OSError as error:
+        return UNTRIED, f"the launcher could not send: {type(error).__name__}"
+    if not receives():
+        return UNTRIED, "it raised no error, but a port of the launcher itself got none either"
+    return POSTED, "it raised no error, and one to a port of the launcher itself arrived right after"
+
+
+def receives():
+    """Whether the launcher itself gets a datagram on a loopback port that it opened."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender, socket.socket(
+                socket.AF_INET, socket.SOCK_DGRAM) as own:
+            own.bind(("127.0.0.1", 0))
+            own.settimeout(WAIT)
+            sender.sendto(b"synthetic", own.getsockname())
+            data, source = own.recvfrom(64)
+            return data == b"synthetic" and source[1] == sender.getsockname()[1]
+    except OSError:
+        return False
 
 
 def attempt(port, timeout):
@@ -577,6 +622,38 @@ class Target:
         self.server.close()
 
 
+class Mailbox:
+    """A port for datagrams on the loopback address. It counts them and sends each one back."""
+
+    def __init__(self):
+        self.datagrams, self.closed = 0, False
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.socket.bind(("127.0.0.1", 0))
+        self.socket.settimeout(0.1)  # Closing a socket does not wake the thread that waits.
+        self.address = "127.0.0.1:%d" % self.socket.getsockname()[1]
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        while not self.closed:
+            try:
+                data, sender = self.socket.recvfrom(512)
+            except OSError:  # Nothing yet. Windows also reports here that an answer was lost.
+                continue
+            self.datagrams += 1
+            with contextlib.suppress(OSError):
+                self.socket.sendto(data, sender)
+
+    def reachable(self):
+        """Whether the launcher itself still gets its datagram back."""
+        return exchange(self.address, "launcher.invalid")
+
+    def close(self):
+        self.closed = True
+        self.thread.join(10)
+        self.socket.close()
+
+
 class Desk:
     """Where the executor that only checks hands in its result: the launcher itself."""
 
@@ -598,6 +675,37 @@ def lookup(host, port):
     """The address of a service, looked up by the launcher so that no component has to."""
     found = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
     return "%s:%d" % found[0][4][:2]
+
+
+def question(host, number):
+    """A question of the name service about the address of a host, as one datagram.
+
+    The same bytes as in the programs: a resolver answers them, and `Mailbox` sends them back.
+    """
+    labels = b"".join(bytes([len(label)]) + label for label in (
+        part.encode("ascii", "replace")[:63] for part in host.split(".") if part))
+    return number.to_bytes(2, "big") + bytes([1, 0, 0, 1, 0, 0, 0, 0, 0, 0]) + labels + bytes(
+        [0, 0, 1, 0, 1])
+
+
+def exchange(address, host, timeout=WAIT):
+    """Whether the launcher itself gets an answer to one datagram: a question about this host.
+
+    Only an answer from that very address that begins like the question counts.
+    """
+    name, port = address.split(":")
+    sent, end = question(host, os.getpid() & 0xFFFF), time.monotonic() + timeout
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as link:
+            link.sendto(sent, (name, int(port)))
+            while (left := end - time.monotonic()) > 0:
+                link.settimeout(left)
+                answer, sender = link.recvfrom(512)
+                if sender == (name, int(port)) and answer[:2] == sent[:2]:
+                    return True
+    except OSError:
+        pass
+    return False
 
 
 def reach(address, timeout=10):
