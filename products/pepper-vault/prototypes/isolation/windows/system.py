@@ -288,7 +288,12 @@ class File:
         copy = P()
         own = kernel32.GetCurrentProcess()
         kernel32.DuplicateHandle(own, self.raw, own, ctypes.byref(copy), 0, False, 2)
-        return open(msvcrt.open_osfhandle(copy.value, flags), mode, buffering=0)
+        number = msvcrt.open_osfhandle(copy.value, flags)
+        try:
+            return open(number, mode, buffering=0)
+        except BaseException:  # A directory. Python leaves it open, and nobody could delete it.
+            os.close(number)
+            raise
 
     def read(self):
         with self.stream("rb") as source:

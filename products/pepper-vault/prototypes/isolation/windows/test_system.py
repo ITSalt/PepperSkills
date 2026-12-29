@@ -271,6 +271,15 @@ class RealFiles(unittest.TestCase):
         self.assertLessEqual({name.casefold() for name in names},
                              {name.casefold() for name in os.listdir(place)})
 
+    def test_a_directory_that_cannot_be_read_does_not_stay_open(self):
+        place = self.base / "place"
+        place.mkdir()
+        with self.host.take(str(place)) as held, self.assertRaises(OSError):
+            held.read()
+        with self.host.take(str(place)) as held:
+            held.remove()
+        self.assertFalse(place.exists())
+
     def test_a_sign_in_is_known_while_it_lasts(self):
         own = windows_session(self.system)
         self.assertTrue(self.host.signed_in(own))

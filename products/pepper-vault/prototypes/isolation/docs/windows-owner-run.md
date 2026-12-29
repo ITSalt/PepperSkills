@@ -60,10 +60,17 @@ the administrators or the system therefore proves nothing. Removal deletes only:
 - two things that Windows makes in every new profile: the directory `AppData\LocalLow`, and `ntuser.ini`
   with a content that is always the same.
 
+The names of these three logs are exact: `NTUSER.DAT` or `UsrClass.dat` in its own directory, the number, and
+`.TM.blf` or `.TMContainer0000000000000000000` with `1` or `2` and `.regtrans-ms`. A file with any other
+number stays. Such a name proves that the file belongs to a registry that the stand itself saw loaded
+for this account. It does not prove what is in it: Windows writes into the registry and its logs all the
+time, so their content is not compared. An administrator who writes into one of these very files is not noticed.
+
 The stand looks for these proofs right after the first start of the service and notes the file number, for a
-file also the content. Both have to be the same at the removal. **Everything else in the profile stays and is
-named, and so are the directories above it.** That includes files of Windows that it changed or
-added later. The list is from Windows Server, and Windows 11 may make more. So this step can need you, see [After an interrupted run](#after-an-interrupted-run).
+file outside the registry also the content. Both have to be the same at the removal. **Everything else
+in the profile stays and is named, and so are the directories above it.** That includes files of Windows
+that it changed or added later. The list is from Windows Server, and Windows 11 may make more. So this
+step can need you, see [After an interrupted run](#after-an-interrupted-run).
 
 ### The search
 
