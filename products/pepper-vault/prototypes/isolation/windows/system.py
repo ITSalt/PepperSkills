@@ -20,7 +20,6 @@ from windows.stand import Info, Seen
 
 P, D, B, S = ctypes.c_void_p, w.DWORD, w.BOOL, w.LPCWSTR
 INVALID = P(-1).value
-GONE = (2, 3)  # File or path not found.
 QUERY_LIMITED, INHERIT = 0x1000, 1
 LOGON_GROUP = 0xC0000000
 
@@ -105,6 +104,11 @@ class LsaString(ctypes.Structure):
     _fields_ = [("length", w.USHORT), ("room", w.USHORT), ("buffer", P)]
 
 
+class ObjectAttributes(ctypes.Structure):
+    _fields_ = [("size", w.ULONG), ("root", P), ("name", P), ("flags", w.ULONG),
+                ("descriptor", P), ("quality", P)]
+
+
 class JobLimits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, 64 bit
     _fields_ = [("times", ctypes.c_int64 * 2), ("flags", D), ("rest", ctypes.c_uint64 * 15)]
 
@@ -146,6 +150,8 @@ advapi32 = Library(
     LsaEnumerateAccountsWithUserRight=(ctypes.c_long, P, P, P, P),
     LsaEnumerateAccountRights=(ctypes.c_long, P, P, P, P), LsaFreeMemory=(ctypes.c_long, P),
     LsaClose=(ctypes.c_long, P), LsaNtStatusToWinError=(D, ctypes.c_long))
+ntdll = Library("ntdll", NtUnloadKey2=(ctypes.c_long, P, w.ULONG),
+                RtlNtStatusToDosError=(D, ctypes.c_long))
 netapi32 = Library(
     "netapi32",
     NetUserAdd=("code", S, D, P, P), NetUserDel=("code", S, S),
@@ -735,18 +741,30 @@ class Host:
 
     @staticmethod
     def unload(sid):
-        """Take the registry of an account without programs out of memory."""
+        """Take the registry of an account without programs out of memory.
+
+        Services of Windows can keep it open for the account of a service until the next restart.
+        Then it goes all the same, as when Windows itself signs an account off.
+        """
         for name in (f"{sid}_Classes", sid):
-            with contextlib.suppress(FileNotFoundError):
+            try:
                 advapi32.RegUnLoadKeyW(winreg.HKEY_USERS, name)
+            except FileNotFoundError:
+                pass
+            except PermissionError:
+                text = ctypes.create_unicode_buffer("\\Registry\\User\\" + name)
+                size = ctypes.sizeof(text)
+                path = LsaString(size - 2, size, ctypes.addressof(text))
+                target = ObjectAttributes(ctypes.sizeof(ObjectAttributes), None,
+                                          ctypes.addressof(path), 0x40, None, None)
+                status = ntdll.NtUnloadKey2(ctypes.byref(target), 1)  # REG_FORCE_UNLOAD
+                if status:
+                    raise ctypes.WinError(ntdll.RtlNtStatusToDosError(status))
 
     def forget_profile(self, sid):
         """Drop the registration. The directory has to be gone already."""
-        try:
+        with contextlib.suppress(OSError):  # It may miss the directory. The registration counts.
             userenv.DeleteProfileW(sid, None, None)
-        except OSError as error:
-            if error.winerror not in GONE:
-                raise
         if self.profile(sid) is not None:
             winreg.DeleteKey(winreg.HKEY_LOCAL_MACHINE, f"{self.PROFILES}\\{sid}")
 

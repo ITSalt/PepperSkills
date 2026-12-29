@@ -375,10 +375,9 @@ class Measurement:
 
         def works(name):
             return one(name, request, "owner", {})[0] == GRANTED
-        window_now = self.run("owner", self.program("probe"), "window")
-        if window_now != own:
-            print(f"The window should be {own}, but it is {window_now}", flush=True)
-        there = window_now == own
+        pid, _, hidden = self.run("owner", self.program("probe"), "window").partition(" ")
+        # Windows calls no window visible on a station without a screen.
+        there = pid == own and (self.hosted or not hidden)
         with self.service_alive() as alive:
             confirmed = {
                 "service-file-read": files["service/secret.bin"],
