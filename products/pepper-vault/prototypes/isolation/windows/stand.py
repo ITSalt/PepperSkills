@@ -370,7 +370,8 @@ class Stand:
             service.stop()
 
     def plan_profile(self, sid, name):
-        path = ntpath.join(self.host.users, name)
+        service = sid == self.service_sid
+        path = ntpath.join(self.host.service_users if service else self.host.users, name)
         try:
             self.host.look(path)
         except FileNotFoundError:

@@ -488,6 +488,7 @@ class Host:
         folder = os.environ["ProgramFiles"]
         self.root = ntpath.join(folder, "PvBoundaryStand")
         self.users = ntpath.join(os.environ["SystemDrive"] + "\\", "Users")
+        self.service_users = ntpath.join(os.environ["SystemRoot"], "ServiceProfiles")
         self.job = self.manager = None
         self.stations = []
 
@@ -877,8 +878,9 @@ class Host:
                 ("HKU", "", 1)):
             self.registry(seen, hive, path, depth)
         drive = os.environ["SystemDrive"] + "\\"
-        for place in (drive, self.users, os.environ["ProgramFiles"], os.environ["ProgramData"],
-                      os.environ["ProgramFiles(x86)"], os.environ["SystemRoot"]):
+        for place in (drive, self.users, self.service_users, os.environ["ProgramFiles"],
+                      os.environ["ProgramData"], os.environ["ProgramFiles(x86)"],
+                      os.environ["SystemRoot"]):
             try:
                 names = self.names(place)
             except OSError as error:

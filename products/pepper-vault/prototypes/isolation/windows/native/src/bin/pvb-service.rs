@@ -115,8 +115,8 @@ mod service {
 
     unsafe extern "system" fn control(code: u32) {
         if code == SERVICE_CONTROL_STOP {
+            // The main thread ends the program then. Ending it here would cut off the answer.
             tell(SERVICE_STOPPED, 0);
-            std::process::exit(0);
         }
     }
 
