@@ -152,16 +152,45 @@ class RealFiles(unittest.TestCase):
         self.assertEqual(os.listdir(place), [])
         self.assertEqual(sorted(os.listdir(self.base / "moved")), ["first.txt", "own.txt"])
 
-    def test_a_held_directory_and_what_is_above_it_keep_their_names(self):
-        """What `within` relies on while it makes an object by name."""
+    def test_a_held_directory_keeps_its_name(self):
+        """What `within` and `allow` rely on while they work by name."""
         inner = self.root / "work" / "inner"
         inner.mkdir()
         with self.host.hold(str(inner)):
-            for path in (inner, self.root / "work"):
+            for action in (lambda: os.rename(inner, self.base / "moved"), lambda: os.rmdir(inner)):
                 with self.assertRaises(PermissionError):
-                    os.rename(path, self.base / "moved")
-            (inner / "new.txt").write_bytes(b"synthetic")
+                    action()
+            (inner / "new.txt").write_bytes(b"synthetic")  # Others can still work in it.
         self.assertEqual(os.listdir(inner), ["new.txt"])
+        os.rename(inner, self.base / "moved")  # The control: without the handle it moves.
+
+    def test_an_access_list_reaches_the_file_below_a_held_directory(self):
+        """The handle that keeps the name must not stop Windows from passing the list on."""
+        sid = "S-1-5-21-1-2-3-1234"  # Nobody has it, so `icacls` shows it as it is.
+        path = self.root / "work" / "own.txt"
+
+        def shown():
+            return subprocess.run(["icacls", str(path)], capture_output=True, text=True,
+                                  check=True).stdout
+        self.assertNotIn(sid, shown())
+        self.stand.allow("work", f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;{sid})")
+        self.assertIn(sid, shown())
+
+    def test_every_directory_above_a_new_object_is_held(self):
+        self.stand.directory("work/inner", OPEN[4:])
+        real, seen = self.host.make_file, []
+
+        def make(path, sddl):
+            for place in (self.root / "work", self.root / "work" / "inner"):
+                try:
+                    os.rename(place, self.base / "moved")
+                except PermissionError:
+                    seen.append(place.name)
+            return real(path, sddl)
+        with patch.object(self.host, "make_file", make):
+            self.stand.file("work/inner/new.txt", b"synthetic")
+        self.assertEqual(seen, ["work", "inner"])
+        self.assertEqual((self.root / "work/inner/new.txt").read_bytes(), b"synthetic")
 
     def test_an_open_stand_cannot_be_replaced(self):
         for path in (self.root, self.root / stand.NAME):

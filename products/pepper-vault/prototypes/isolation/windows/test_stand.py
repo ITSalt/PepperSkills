@@ -948,9 +948,12 @@ class Proof(Case):
             held.extend(handle.path for handle in self.host.handles
                         if not handle.removal and not handle.gone)
             return real(path, sddl)
+        made.directory("work/abc", "")
         with patch.object(self.host, "make_file", make):
-            made.file("work/new.txt", b"synthetic")
-        self.assertEqual(held, [rf"{ROOT}\work"])
+            made.file("work/abc/new.txt", b"synthetic")
+        self.assertEqual(held, [rf"{ROOT}\work", rf"{ROOT}\work\abc"])
+        self.assertFalse([handle for handle in self.host.handles
+                          if not handle.removal and not handle.gone])
 
     def test_no_password_is_set_for_an_account_that_took_the_name(self):
         """The account of the stand is gone, and another one has its name and another SID."""

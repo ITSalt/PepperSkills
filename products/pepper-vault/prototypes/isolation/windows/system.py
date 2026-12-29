@@ -585,14 +585,16 @@ class Host:
         return File(path, access, 3 if info.kind == "directory" else 1 if write else 0, 3)
 
     def hold(self, path):
-        """Open a directory so that it keeps its name, and ask for nothing else.
+        """Open a directory so that it keeps its name.
 
-        Unlike `take` this asks for no right to delete it and none to read what is in it. To
-        pass an access list on to what is below, Windows opens the directory again. That fails
-        while somebody holds such a right, and `allow` would set the list of the directory
-        alone. Nobody else can rename or delete the directory meanwhile.
+        It asks for the right to list the directory and shares reading and writing, but not
+        deletion. The right to list is what makes Windows apply the sharing rules to this
+        handle: one that only reads attributes takes no part in them, and the directory could
+        be renamed under it. Unlike `take` it asks for no right to delete. To pass an access
+        list on to what is below, Windows opens the directory again, and that fails while
+        somebody holds the right to delete: `allow` would set the list of the directory alone.
         """
-        return File(path, 0x00020080, 3, 3)  # Read its access list and its attributes.
+        return File(path, 0x00020081, 3, 3)  # List it, read its access list and its attributes.
 
     def allow(self, path, sddl):
         """Set the access list. Windows passes it on to what is below."""

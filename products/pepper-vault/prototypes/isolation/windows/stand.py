@@ -416,27 +416,27 @@ class Stand:
 
     @contextlib.contextmanager
     def within(self, name):
-        """Hold the directory that this name is in, if it is the one that the stand made.
+        """Hold the directories that this name is in, if they are those that the stand made.
 
-        A new object goes in by name. The root is held open since the installation. Any other
-        directory is opened here and compared with its number in the journal, and while it is
-        held open, its name cannot lead to another one.
+        A new object goes in by name. The root is held open since the installation. Every
+        directory between the root and the object is opened here, compared with its number in
+        the journal and kept open, so that no part of the name can lead to another one.
         """
-        parent = name.rpartition("/")[0]
-        if not parent:
-            yield
-            return
-        path, known = self.path(parent), self.part("directories").get(parent)
-        refusal = f"{path} is not the directory that the stand made. Nothing in it was changed"
-        try:
-            held = self.host.hold(path)
-        except FileNotFoundError:
-            raise Failure(refusal) from None
-        with held:
-            if not known or known["number"] is None or [
-                    held.info.volume, held.info.number, held.info.kind] != [
-                        self.held.info.volume, known["number"], "directory"]:
-                raise Failure(refusal)
+        parts = name.split("/")[:-1]
+        with contextlib.ExitStack() as stack:
+            for count in range(1, len(parts) + 1):
+                parent = "/".join(parts[:count])
+                path, known = self.path(parent), self.part("directories").get(parent)
+                refusal = (f"{path} is not the directory that the stand made. Nothing in it was "
+                           "changed")
+                try:
+                    held = stack.enter_context(self.host.hold(path))
+                except FileNotFoundError:
+                    raise Failure(refusal) from None
+                if not known or known["number"] is None or [
+                        held.info.volume, held.info.number, held.info.kind] != [
+                            self.held.info.volume, known["number"], "directory"]:
+                    raise Failure(refusal)
             yield
 
     def directory(self, name, access):
