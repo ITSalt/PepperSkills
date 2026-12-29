@@ -187,13 +187,15 @@ def create(name, data=b"", mode=None, at=None, own=None, keep=False, read=False)
         if own:
             own(descriptor)
         made = mark(descriptor)
-    except Exception:
+    except BaseException as error:
         # A part of a file would look like a foreign one. Another file that took the name in
-        # the meantime stays. An interruption leaves it, as a kill would.
+        # the meantime stays. An interruption leaves the file, as a kill would, but not the
+        # descriptor: Windows deletes no file that is still held open.
         made = mark(descriptor)
         os.close(descriptor)
-        with contextlib.suppress(OSError, NotOurs):
-            unlink(name, at, made)
+        if isinstance(error, Exception):
+            with contextlib.suppress(OSError, NotOurs):
+                unlink(name, at, made)
         raise
     if keep:
         return descriptor
