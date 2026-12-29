@@ -136,6 +136,20 @@ closes, the screen is locked or goes dark, the Mac sleeps or another user takes 
 service drops pending requests and closes the channels of the agent. While no window is
 attached, it refuses new requests.
 
+**A refused peer keeps its connection.** The service used to close the connection of a peer
+right after it had sent the refusal. In one run of CI the record of `window-self-approval` then
+said `closed` where every other run said `refused: user`, and the result was BLOCKED. An answer
+and the end of its connection reach the peer separately, so the peer can learn of the end
+first. This was the only place where the service ended a connection that still carried an
+answer. **That it was the cause is not proven.** `approval-refusal-repeated` sent 5600 refused
+requests to the old service in three runs of
+[pull request 104](https://github.com/ITSalt/PepperSkills/pull/104), 25 at a time and each on
+its own connection, and every answer arrived. The service now leaves the connection open and
+checks every message as before. The measurement stays with 100 requests in each scene. One
+answer that does not arrive makes it BLOCKED, and CI stops. A refused peer on the channel of
+the agent now keeps one of its 32 places until it disconnects, as a peer that connects and
+says nothing always could. The stand does not measure these places as a protection.
+
 ## App Sandbox
 
 App Sandbox [limits the app itself](https://developer.apple.com/documentation/security/app-sandbox).
