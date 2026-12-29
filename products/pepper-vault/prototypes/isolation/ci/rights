@@ -27,17 +27,13 @@ if grep -q 'issues-fields-to-a-channel' "$work/build/part$suffix"; then
 fi
 PV_RIGHTS_PROGRAMS=$work/build "$python" -B -m unittest rights.test_rights
 if [[ -n $suffix ]]; then
-    # Temporary: which part of a start in a container does this system refuse?
+    # Temporary: which names does Windows want in the environment, and which does it add?
     "$python" -B - "$work/build" <<'PROBE'
 import pathlib, subprocess, sys
-build = pathlib.Path(sys.argv[1]).resolve()
-start = str(build / "start.exe")
-sid = subprocess.run([start, "sid", "pv-rights-probe"], check=True, capture_output=True,
-                     text=True).stdout.strip()
-subprocess.run(["icacls", str(build), "/grant", f"*{sid}:(OI)(CI)(RX)"], check=True,
-               capture_output=True)
-done = subprocess.run([start, "probe", str(build / "part.exe")], capture_output=True, text=True)
-print(done.stdout, done.stderr, done.returncode)
+start = str(pathlib.Path(sys.argv[1]).resolve() / "start.exe")
+for verb in ("register", "probe", "forget"):
+    done = subprocess.run([start, verb, "pv-rights-probe"], capture_output=True, text=True)
+    print(verb, done.returncode, done.stdout, done.stderr)
 PROBE
 fi
 if [[ $(uname) != Linux ]]; then

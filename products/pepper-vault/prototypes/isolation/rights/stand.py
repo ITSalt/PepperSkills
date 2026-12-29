@@ -37,6 +37,7 @@ ROUNDS = [(list(STORES), {"development": "check", "production": "ssh"}),
           (["development"], {"development": "https"})]
 GENUINE, OTHER = "67656e75", "6f746865"  # The marks of the two libraries.
 ISSUES = b"issues-fields-to-a-channel"  # Only the program of a working base contains it.
+CONTAINERS = "containers.txt"  # Windows: the registrations that a run made, one name a line.
 SCENES = {
     "open": "unrestricted control: the component runs like any program of the owner, with the "
             "environment, the descriptors and the directory of a careless launcher, and "
@@ -753,11 +754,11 @@ def table(results):
     return "\n".join(rows)
 
 
-def protection(programs, tag):
+def protection(programs, tag, note):
     if sys.platform == "darwin":
         return dispatcher.Seatbelt(programs / "start")
     if dispatcher.WINDOWS:
-        return dispatcher.Container(programs / "start.exe", tag)
+        return dispatcher.Container(programs / "start.exe", tag, note)
     raise SystemExit("This stand measures macOS and Windows. Linux has no profile in it")
 
 
@@ -777,13 +778,27 @@ def check(records):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--build", type=Path, required=True, help="directory from rights.build")
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path, help="new directory for the results")
+    parser.add_argument("--forget", type=Path, metavar="NOTE",
+                        help="Windows: remove the registrations that a killed run left, "
+                             "named in its file containers.txt")
     options = parser.parse_args()
     if not dispatcher.WINDOWS and common.elevated():
         parser.error("run this as the owner, not as root")
     programs = options.build.absolute()
-    guard = protection(programs, secrets.token_hex(4))
+    if options.forget:
+        if not dispatcher.WINDOWS:
+            parser.error("only Windows registers anything")
+        names = dispatcher.noted(options.forget.read_text(encoding="utf-8"))
+        left = dispatcher.forget(programs / "start.exe", names)
+        print(f"{len(names) - len(left)} of {len(names)} registrations are removed")
+        if left:
+            raise SystemExit("Still registered: " + ", ".join(left))
+        return
+    if not options.output:
+        parser.error("--output is needed")
     options.output.mkdir()
+    guard = protection(programs, secrets.token_hex(4), options.output / CONTAINERS)
     started = time.monotonic()
     # macOS names its temporary directory through a link. The profile needs the real path.
     with TemporaryDirectory(prefix="pv-rights-") as temporary:
@@ -791,6 +806,10 @@ def main():
         try:
             stand.measure()
         finally:
+            left = guard.close()
+            if left:
+                stand.problems.append("Still registered, remove with --forget: "
+                                      + ", ".join(left))
             text = table(stand.results)
             (options.output / "runs.json").write_text(json.dumps(stand.records, indent=1))
             (options.output / "table.md").write_text(text + "\n")
@@ -812,6 +831,8 @@ def main():
             probes.validate(item, stand.root)
     if leaked:
         raise SystemExit(f"{len(leaked)} files of answers hold a key or a field")
+    if left:
+        raise SystemExit(f"{len(left)} registrations of containers were not removed")
     wrong = check(stand.records)
     if wrong:
         raise SystemExit("Unexpected results:\n" + "\n".join(

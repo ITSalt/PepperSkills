@@ -2,18 +2,23 @@
 //! launcher that makes the process, so the narrowing does not depend on who calls it.
 //!
 //! Windows:
-//! rights-start sid NAME
-//!     print the SID of the app container with this name
+//! rights-start register NAME
+//!     register an app container with this name for this account and print its SID
+//! rights-start forget NAME
+//!     remove that registration and the directory that Windows made for it
 //! rights-start run NAME DIRECTORY HANDLES PROGRAM ARGUMENT...
 //!     start PROGRAM in that container and exit with its code
 //!
 //! HANDLES are numbers with commas between them: standard output, standard error, then every
 //! other handle that the component may use. It gets these, an empty standard input and no
-//! other handle. Its environment holds `SystemRoot` and nothing else: without that name Windows
-//! cannot load its network provider, and a failed connection would say nothing about a right.
-//! The container has no capability, the process may start no other one, and a job ends it
-//! together with this program. The SID is derived from the name: no profile is registered,
-//! so nothing stays in the system.
+//! other handle. The container has no capability, the process may start no other one, and a
+//! job ends it together with this program.
+//!
+//! Windows starts nothing in a container that is not registered, and nothing without the name
+//! `LOCALAPPDATA` in the environment: both were measured, the errors are 2 and 203. So the
+//! environment is not empty. It holds `LOCALAPPDATA`, from which Windows derives the directory
+//! of the container, and `SystemRoot`, without which Windows cannot load its network provider
+//! and a failed connection would say nothing about a right.
 //!
 //! macOS and, without a profile, any other Unix:
 //! rights-start run PROFILE DIRECTORY NUMBERS PROGRAM ARGUMENT...
@@ -56,6 +61,7 @@ mod start {
     use windows_sys::Win32::Security::Isolation::*;
     use windows_sys::Win32::Security::*;
     use windows_sys::Win32::Storage::FileSystem::*;
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
     use windows_sys::Win32::System::JobObjects::*;
     use windows_sys::Win32::System::Threading::*;
 
@@ -134,25 +140,8 @@ mod start {
         Ok(job)
     }
 
-    /// What a start may leave out. Only the probe leaves anything out.
-    #[derive(Clone, Copy)]
-    struct Way {
-        block: bool,
-        list: bool,
-        policy: bool,
-        detached: bool,
-        directory: bool,
-        application: bool,
-    }
-
-    const WHOLE: Way = Way {
-        block: true,
-        list: true,
-        policy: true,
-        detached: true,
-        directory: true,
-        application: true,
-    };
+    /// The names that a component finds in its environment, in the order of the alphabet.
+    const NAMES: [&str; 2] = ["LOCALAPPDATA", "SystemRoot"];
 
     fn nothing(rights: u32) -> Result<HANDLE> {
         let inherit = SECURITY_ATTRIBUTES {
@@ -180,12 +169,17 @@ mod start {
     /// Make the process of a component, not yet running, inside its job.
     fn create(
         sid: PSID,
-        way: Way,
+        names: &[&str],
         directory: &str,
         given: &[HANDLE],
         command: &[String],
     ) -> Result<(PROCESS_INFORMATION, HANDLE)> {
-        let root = std::env::var("SystemRoot").map_err(|_| "SystemRoot is not set".to_string())?;
+        let mut block: Vec<u16> = Vec::new();
+        for name in names {
+            let value = std::env::var(name).map_err(|_| format!("{name} is not set"))?;
+            block.extend(format!("{name}={value}").encode_utf16().chain([0]));
+        }
+        block.push(0);
         let nothing = nothing(GENERIC_READ)?;
         // Windows refuses a list that names a handle twice.
         let mut passed = vec![nothing];
@@ -207,22 +201,18 @@ mod start {
             size_of_val(&capabilities),
             "set the container",
         )];
-        if way.list {
-            attributes.push((
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                passed.as_ptr().cast(),
-                size_of_val(passed.as_slice()),
-                "set the list of handles",
-            ));
-        }
-        if way.policy {
-            attributes.push((
-                PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
-                (&raw const policy).cast(),
-                size_of_val(&policy),
-                "forbid other processes",
-            ));
-        }
+        attributes.push((
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            passed.as_ptr().cast(),
+            size_of_val(passed.as_slice()),
+            "set the list of handles",
+        ));
+        attributes.push((
+            PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+            (&raw const policy).cast(),
+            size_of_val(&policy),
+            "forbid other processes",
+        ));
         let count = attributes.len() as u32;
 
         let mut size = 0;
@@ -260,40 +250,22 @@ mod start {
 
         let words: Vec<String> = command.iter().map(|word| quoted(word)).collect();
         let mut line = wide(&words.join(" "));
-        let block: Vec<u16> = format!("SystemRoot={root}")
-            .encode_utf16()
-            .chain([0, 0])
-            .collect();
         let (application, place) = (wide(&command[0]), wide(directory));
         let job = job()?;
         let mut made = PROCESS_INFORMATION::default();
-        let mut flags =
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
-        if way.detached {
-            flags |= DETACHED_PROCESS;
-        }
         let done = unsafe {
             CreateProcessW(
-                if way.application {
-                    application.as_ptr()
-                } else {
-                    null()
-                },
+                application.as_ptr(),
                 line.as_mut_ptr(),
                 null(),
                 null(),
                 1,
-                flags,
-                if way.block {
-                    block.as_ptr().cast()
-                } else {
-                    null()
-                },
-                if way.directory {
-                    place.as_ptr()
-                } else {
-                    null()
-                },
+                EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_SUSPENDED
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | DETACHED_PROCESS,
+                block.as_ptr().cast(),
+                place.as_ptr(),
                 &startup.StartupInfo,
                 &mut made,
             )
@@ -319,7 +291,7 @@ mod start {
     fn run(name: &str, directory: &str, given: &str, command: &[String]) -> Result<u32> {
         let given = handles(given)?;
         let sid = container(name)?;
-        let (made, _job) = create(sid, WHOLE, directory, &given, command)?;
+        let (made, _job) = create(sid, &NAMES, directory, &given, command)?;
         unsafe { ResumeThread(made.hThread) };
         unsafe { WaitForSingleObject(made.hProcess, INFINITE) };
         let mut code = 3;
@@ -331,143 +303,94 @@ mod start {
         Ok(code)
     }
 
-    /// Temporary: which part of a start does this system refuse? Remove with the answer.
-    fn probe(program: &str) -> Result<u32> {
-        let name = "pv-rights-probe";
+    fn register(name: &str) -> Result<u32> {
+        let (text, words) = (wide(name), wide("Pepper Vault rights stand"));
+        let mut sid = null_mut();
+        let code = unsafe {
+            CreateAppContainerProfile(
+                text.as_ptr(),
+                words.as_ptr(),
+                words.as_ptr(),
+                null(),
+                0,
+                &mut sid,
+            )
+        };
+        // One that exists was not made by this start, so it is not used.
+        if code != 0 {
+            return Err(format!("register the container: code {code:#x}"));
+        }
+        println!("{}", sid_text(sid)?);
+        unsafe { FreeSid(sid) };
+        Ok(0)
+    }
+
+    fn forget(name: &str) -> Result<u32> {
+        let code = unsafe { DeleteAppContainerProfile(wide(name).as_ptr()) };
+        if code != 0 {
+            return Err(format!("remove the container: code {code:#x}"));
+        }
+        Ok(0)
+    }
+
+    /// Temporary: which names does Windows want in the environment, and which does it add?
+    fn probe(name: &str) -> Result<u32> {
         let root = std::env::var("SystemRoot").map_err(|_| "SystemRoot is not set".to_string())?;
         let system = format!("{root}\\System32");
-        let sink = nothing(GENERIC_WRITE)?;
-        let mut session = 0u32;
-        let mut token = null_mut();
-        unsafe {
-            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token);
-            let mut size = 0;
-            GetTokenInformation(
-                token,
-                TokenSessionId,
-                (&raw mut session).cast(),
-                4,
-                &mut size,
-            );
-        }
-        println!("probe: session {session}, program {program}");
-        let ways = [
-            ("whole", WHOLE),
-            (
-                "environment of the caller",
-                Way {
-                    block: false,
-                    ..WHOLE
-                },
-            ),
-            (
-                "no list of handles",
-                Way {
-                    list: false,
-                    ..WHOLE
-                },
-            ),
-            (
-                "no child policy",
-                Way {
-                    policy: false,
-                    ..WHOLE
-                },
-            ),
-            (
-                "not detached",
-                Way {
-                    detached: false,
-                    ..WHOLE
-                },
-            ),
-            (
-                "directory of the caller",
-                Way {
-                    directory: false,
-                    ..WHOLE
-                },
-            ),
-            (
-                "no application name",
-                Way {
-                    application: false,
-                    ..WHOLE
-                },
-            ),
-            (
-                "container only",
-                Way {
-                    block: false,
-                    list: false,
-                    policy: false,
-                    detached: false,
-                    directory: false,
-                    application: false,
-                },
-            ),
+        let output = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        let sid = container(name)?;
+        let blocks: [&[&str]; 5] = [
+            &NAMES,
+            &["SystemRoot", "TEMP", "TMP"],
+            &["SystemRoot", "USERPROFILE"],
+            &["LOCALAPPDATA"],
+            &[
+                "APPDATA",
+                "LOCALAPPDATA",
+                "SystemRoot",
+                "TEMP",
+                "TMP",
+                "USERPROFILE",
+            ],
         ];
-        for registered in [false, true] {
-            let mut sid = null_mut();
-            if registered {
-                let text = wide(name);
-                let code = unsafe {
-                    CreateAppContainerProfile(
-                        text.as_ptr(),
-                        text.as_ptr(),
-                        text.as_ptr(),
-                        null(),
-                        0,
-                        &mut sid,
-                    )
-                };
-                println!("probe: register the profile: {code:#x}");
-            }
-            if sid.is_null() {
-                sid = container(name)?;
-            }
-            let text = wide(&sid_text(sid)?);
-            let mut folder = null_mut();
-            let code = unsafe { GetAppContainerFolderPath(text.as_ptr(), &mut folder) };
-            println!("probe: registered {registered}: folder of the container: {code:#x}");
-            for (label, way) in ways {
-                let command = [program.to_string(), "pid".to_string()];
-                let told = match create(sid, way, &system, &[sink, sink], &command) {
-                    Ok((made, job)) => unsafe {
-                        ResumeThread(made.hThread);
-                        let waited = WaitForSingleObject(made.hProcess, 10_000);
-                        let mut code = 3;
-                        GetExitCodeProcess(made.hProcess, &mut code);
-                        TerminateProcess(made.hProcess, 3);
-                        CloseHandle(made.hProcess);
-                        CloseHandle(made.hThread);
-                        CloseHandle(job);
-                        format!("started, wait {waited:#x}, exit code {code:#x}")
-                    },
-                    Err(reason) => reason,
-                };
-                println!("probe: registered {registered}: {label}: {told}");
-            }
+        for names in blocks {
+            println!("probe: {names:?}");
+            let command = [format!("{system}\\cmd.exe"), "/c".into(), "set".into()];
+            let told = match create(sid, names, &system, &[output, output], &command) {
+                Ok((made, job)) => unsafe {
+                    ResumeThread(made.hThread);
+                    let waited = WaitForSingleObject(made.hProcess, 10_000);
+                    let mut code = 3;
+                    GetExitCodeProcess(made.hProcess, &mut code);
+                    TerminateProcess(made.hProcess, 3);
+                    CloseHandle(made.hProcess);
+                    CloseHandle(made.hThread);
+                    CloseHandle(job);
+                    format!("started, wait {waited:#x}, exit code {code:#x}")
+                },
+                Err(reason) => reason,
+            };
+            println!("probe: {names:?}: {told}");
         }
-        let code = unsafe { DeleteAppContainerProfile(wide(name).as_ptr()) };
-        println!("probe: remove the profile: {code:#x}");
         Ok(0)
     }
 
     pub fn main() -> i32 {
         let words: Vec<String> = std::env::args().skip(1).collect();
         let done = match words.as_slice() {
-            [verb, name] if verb == "sid" => container(name).and_then(sid_text).map(|text| {
-                println!("{text}");
-                0
-            }),
+            [verb, name] if verb == "register" => register(name),
+            [verb, name] if verb == "forget" => forget(name),
             [verb, name, directory, given, command @ ..]
                 if verb == "run" && !command.is_empty() =>
             {
                 run(name, directory, given, command)
             }
-            [verb, program] if verb == "probe" => probe(program),
-            _ => Err("usage: rights-start sid NAME | run NAME DIRECTORY HANDLES PROGRAM...".into()),
+            [verb, name] if verb == "probe" => probe(name),
+            _ => Err(
+                "usage: rights-start register|forget NAME | run NAME DIRECTORY HANDLES \
+                      PROGRAM..."
+                    .into(),
+            ),
         };
         match done {
             Ok(code) => code as i32,

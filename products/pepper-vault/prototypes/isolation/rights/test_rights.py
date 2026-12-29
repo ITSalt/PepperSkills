@@ -50,6 +50,16 @@ class Listing(unittest.TestCase):
         probes.require(stand.names(), "rights")
         self.assertEqual(len(set(stand.names())), len(stand.names()))
 
+    def test_only_registrations_of_the_stand_are_removed(self):
+        names = ["pv-rights-0a1b2c3d-core-personal", "pv-rights-0a1b2c3d-executor-ssh"]
+        self.assertEqual(dispatcher.noted("\n".join(names) + "\n"), names)
+        self.assertEqual(dispatcher.noted(""), [])
+        for text in (names[0] + "\nanother-container\n", "pv-rights-core-personal",
+                     "pv-rights-0A1B2C3D-core-personal", "pv-rights-0a1b2c3d-core personal",
+                     "pv-rights-0a1b2c3d-", "pv-rights-0a1b2c3d-core.personal"):
+            with self.assertRaises(dispatcher.Refused, msg=text):
+                dispatcher.noted(text)
+
     def test_a_base_of_the_owner_has_no_executor(self):
         for kind, store in stand.EXECUTORS.items():
             self.assertEqual(stand.STORES[store], "work", kind)

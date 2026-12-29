@@ -9,6 +9,7 @@ import contextlib
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import stat
@@ -104,6 +105,10 @@ class Open:
     def prepare(self, component):
         pass
 
+    def close(self):
+        """Remove what the protection left in the system. Return the names that stayed."""
+        return []
+
     def command(self, component, words, output, errors, passed):
         # Started from the project, with a search path into it, as a careless launcher would.
         names = ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "PATH")
@@ -158,31 +163,76 @@ class Seatbelt(Bare):
 
 
 class Container(Open):
-    """Windows: an app container without capabilities, started by `rights-start`."""
-    name = "container"
-    allowed = ("SystemRoot",)
+    """Windows: an app container without capabilities, started by `rights-start`.
 
-    def __init__(self, starter, tag):
-        self.starter, self.tag = starter, tag
+    Windows starts nothing in a container that is not registered. So each component gets a
+    registration of its own for the time of the run. Its name goes into the file `note`
+    before Windows is asked, so that a run that is killed leaves the names behind.
+    """
+    name = "container"
+    # The starter passes on the first two. Windows adds the others and points them, like the
+    # first, to the directory that it made for the container.
+    allowed = ("LOCALAPPDATA", "SystemRoot", "TEMP", "TMP")
+
+    def __init__(self, starter, tag, note):
+        self.starter, self.tag, self.note = starter, tag, note
         self.system = Path(os.environ["SystemRoot"]) / "System32"
+        self.registered = {}
 
     def container(self, component):
         return f"pv-rights-{self.tag}-{component.name}"
 
     def prepare(self, component):
         """Let the container read its own program, and write where its profile says."""
-        sid = subprocess.run([self.starter, "sid", self.container(component)], check=True,
-                             capture_output=True, text=True).stdout.strip()
+        name = self.container(component)
+        if name not in self.registered:
+            with open(self.note, "a", encoding="utf-8") as note:
+                note.write(name + "\n")
+            self.registered[name] = subprocess.run(
+                [self.starter, "register", name], check=True, capture_output=True,
+                text=True).stdout.strip()
         for path, rights in [(component.directory, "RX")] + [(path, "M")
                                                              for path in component.writes]:
             subprocess.run([self.system / "icacls.exe", path, "/grant",
-                            f"*{sid}:(OI)(CI)({rights})"], check=True, capture_output=True)
+                            f"*{self.registered[name]}:(OI)(CI)({rights})"], check=True,
+                           capture_output=True)
+
+    def close(self):
+        left = forget(self.starter, self.registered)
+        self.registered = {name: self.registered[name] for name in left}
+        return left
 
     def command(self, component, words, output, errors, passed):
         handles = [number(descriptor) for descriptor in (output, errors, *passed)]
         startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": handles})
         return [self.starter, "run", self.container(component), self.system,
                 ",".join(map(str, handles)), *words], {"startupinfo": startup, "close_fds": True}
+
+
+REGISTERED = re.compile(r"pv-rights-[0-9a-f]{8}-[a-z-]{1,40}")
+
+
+def noted(text):
+    """The registrations that a note of a run names. Any other line stops the removal."""
+    names = text.split()
+    for name in names:
+        if not REGISTERED.fullmatch(name):
+            raise Refused("the note names something that this stand did not register")
+    return names
+
+
+def forget(starter, names):
+    """Remove registrations of containers. Return the names that Windows did not remove."""
+    left = []
+    for name in names:
+        try:
+            done = subprocess.run([starter, "forget", name], capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            left.append(name)
+        else:
+            if done.returncode:
+                left.append(name)
+    return left
 
 
 # Running components
