@@ -10,6 +10,11 @@ license = "GPL-3.0-only"
 publish = false
 
 [dependencies]
+# The primitives that openvireo-kdbx uses, for the Python readers outside Linux.
+aes = "=0.8.4"
+argon2 = { version = "=0.5.3", default-features = false, features = ["alloc"] }
+cbc = { version = "=0.1.2", default-features = false, features = ["alloc", "block-padding"] }
+chacha20 = { version = "=0.9.1", default-features = false }
 getrandom = "0.4"
 keepass = { version = "=0.18.9", features = ["save_kdbx4"] }
 neotales-keepass = "=0.1.0"

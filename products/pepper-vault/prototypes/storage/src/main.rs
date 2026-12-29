@@ -250,10 +250,66 @@ impl Request {
     }
 }
 
+/// Argon2id, AES-256-CBC and ChaCha20 for the Python readers where ctypes
+/// finds no libcrypto and libargon2, that is outside Linux. These are the
+/// crates that the library uses, so there the readers share primitives with
+/// it. Their parsing stays separate.
+fn primitive(operation: &str) -> Result<Vec<u8>> {
+    use aes::cipher::{
+        BlockDecryptMut, BlockEncryptMut, KeyIvInit, StreamCipher, StreamCipherSeek,
+    };
+    use cbc::cipher::block_padding::Pkcs7;
+    let mut input = io::stdin().lock();
+    let (first, second) = (component(&mut input)?, component(&mut input)?);
+    if operation == "derive" {
+        let costs = component(&mut input)?;
+        let [memory, passes, lanes] = *costs.as_chunks::<4>().0 else {
+            return Err("frame");
+        };
+        let [memory, passes, lanes] = [memory, passes, lanes].map(u32::from_le_bytes);
+        let params = argon2::Params::new(memory, passes, lanes, Some(32)).map_err(|_| "kdf")?;
+        let mut key = vec![0; 32];
+        argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+            .hash_password_into(&first, &second, &mut key)
+            .map_err(|_| "kdf")?;
+        return Ok(key);
+    }
+    let (key, iv) = (first, second);
+    let mut data = Vec::new();
+    input.read_to_end(&mut data).map_err(|_| "input")?;
+    match operation {
+        "encrypt" => Ok(cbc::Encryptor::<aes::Aes256>::new_from_slices(&key, &iv)
+            .map_err(|_| "key")?
+            .encrypt_padded_vec_mut::<Pkcs7>(&data)),
+        "decrypt" => cbc::Decryptor::<aes::Aes256>::new_from_slices(&key, &iv)
+            .map_err(|_| "key")?
+            .decrypt_padded_vec_mut::<Pkcs7>(&data)
+            .map_err(|_| "cipher"),
+        // The 16 bytes are the block counter and the nonce, as OpenSSL takes them.
+        "stream" => {
+            let (counter, nonce) = iv.split_first_chunk::<4>().ok_or("key")?;
+            let mut cipher = chacha20::ChaCha20::new_from_slices(&key, nonce).map_err(|_| "key")?;
+            cipher
+                .try_seek(u64::from(u32::from_le_bytes(*counter)) * 64)
+                .map_err(|_| "key")?;
+            cipher
+                .try_apply_keystream(&mut data)
+                .map_err(|_| "cipher")?;
+            Ok(data)
+        }
+        _ => Err("operation"),
+    }
+}
+
 fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let candidate = args.next().ok_or("candidate")?;
-    let request = Request::receive(&args.next().ok_or("operation")?)?;
+    let operation = args.next().ok_or("operation")?;
+    if candidate == "primitive" {
+        let output = primitive(&operation)?;
+        return io::stdout().lock().write_all(&output).map_err(|_| "output");
+    }
+    let request = Request::receive(&operation)?;
     let output = match candidate.as_str() {
         "keepass" => request.keepass(),
         "neotales" => request.neotales(),
