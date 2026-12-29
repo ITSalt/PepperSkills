@@ -10,12 +10,12 @@ a time limit or an answer that did not come is no refusal. And the launcher remo
 system only what it has seen itself make.
 """
 import contextlib
+import errno
 import hashlib
 import os
 from pathlib import Path
 import re
 import socket
-import stat
 import subprocess
 import sys
 import threading
@@ -71,13 +71,16 @@ def number(descriptor):
 
 
 def identity(path):
-    """Volume and file number of a directory itself, never of what a link leads to."""
-    found = os.lstat(path)
-    reparse = getattr(found, "st_file_attributes", 0) & getattr(
-        stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-    if not stat.S_ISDIR(found.st_mode) or reparse:
+    """Volume and file number of a directory itself, never of what a link leads to.
+
+    Read the way `proof` reads them, so that the two can be compared on every system.
+    """
+    found = proof.look(str(path))
+    if found is None:
+        raise FileNotFoundError(errno.ENOENT, "nothing has this name", str(path))
+    if not proof.plain(found):
         raise Refused(f"{Path(path).name} is not a directory", "directory")
-    return [found.st_dev, found.st_ino]
+    return proof.mark(found)
 
 
 def digest(path):
