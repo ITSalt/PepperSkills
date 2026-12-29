@@ -1,6 +1,8 @@
 """The parts of the boundary stand that do not need macOS, above all its removal."""
+import atexit
 import contextlib
 from fnmatch import fnmatch
+import functools
 import io
 import json
 import multiprocessing
@@ -97,8 +99,8 @@ class FakeHost(stand.Host):
     def vault(self, path):
         return str(path) in self.vaults
 
-    def look(self, path):
-        info = os.lstat(path)
+    def look(self, path, at=None):
+        info = os.lstat(path) if at is None else os.lstat(Path(path).name, dir_fd=at)
         return SimpleNamespace(st_mode=info.st_mode, st_dev=self.device(Path(path)),
                                st_ino=info.st_ino, st_uid=self.owner(Path(path)), st_gid=0,
                                st_birthtime=1 if Path(path) in self.older else 2)
@@ -114,10 +116,13 @@ class FakeHost(stand.Host):
         self.miss(seen, directory, "Operation not permitted")
         return seen
 
-    def own(self, target, uid, gid):
+    def own(self, target, uid, gid, path=None):
         self.step()
-        if not isinstance(target, int):
-            self.owners[Path(target)] = uid
+        if path is not None or not isinstance(target, int):
+            self.owners[Path(path or target)] = uid
+
+    def identity(self, descriptor, path=None):
+        return [self.device(Path(path)), os.fstat(descriptor).st_ino]
 
     def owner(self, path):
         while path not in self.owners and path != path.parent:
@@ -196,6 +201,20 @@ def complete(hosted, sandbox):
     return records
 
 
+@functools.cache
+def job_program():
+    """The real `bin/job`, built once. The tests let the job of the agent run to its end."""
+    compiler = shutil.which("cc")
+    if compiler is None:
+        raise RuntimeError("these tests need a C compiler for macos/native/job.c")
+    directory = TemporaryDirectory()
+    atexit.register(directory.cleanup)
+    program = Path(directory.name) / "job"
+    subprocess.run([compiler, "-Wall", "-Wextra", "-Werror", "-O1", "-o", program,
+                    Path(stand.__file__).with_name("native") / "job.c"], check=True)
+    return program.read_bytes()
+
+
 class StandCase(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
@@ -207,6 +226,7 @@ class StandCase(unittest.TestCase):
                 path = self.build / source.format(mode=mode)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(f"{mode} {source}".encode())
+        (self.build / stand.PROGRAMS["job"]).write_bytes(job_program())
         (base / "mac").mkdir()
         self.host = FakeHost(base / "mac")
         self.before = self.host.state()
@@ -284,9 +304,25 @@ class InstallTests(StandCase):
 
     def test_a_part_of_a_file_does_not_stay(self):
         path = self.host.root.parent / "part"
-        with patch.object(Path, "chmod", side_effect=OSError(28, "")), self.assertRaises(OSError):
+        with patch.object(stand.os, "fchmod", side_effect=OSError(28, "")), \
+                self.assertRaises(OSError):
             stand.Stand.create(path, b"x", 0o600)
         self.assertFalse(path.exists())
+
+    def test_rights_and_owner_go_to_the_file_that_was_made(self):
+        """RB-63, the same for files: not to whatever has the name a moment later."""
+        self.install("open")
+        path, aside, seen = self.host.root / "bin/more", self.host.root / "bin/aside", []
+
+        def swap(descriptor):
+            path.rename(aside)
+            path.write_bytes(b"of a person")
+            path.chmod(0o600)
+            seen.append(os.fstat(descriptor).st_ino)
+        stand.Stand.create(path, b"x", 0o755, swap)
+        self.assertEqual(seen, [aside.stat().st_ino])
+        self.assertEqual((aside.stat().st_mode & 0o777, path.stat().st_mode & 0o777),
+                         (0o755, 0o600))
 
     def test_names_that_exist_are_never_taken_over(self):
         def record(kind, name):
@@ -487,6 +523,147 @@ class RemovalTests(StandCase):
         self.assertTrue(any("was changed" in text for text in self.remove()))
         self.assertEqual(note.read_bytes(), b"edited by a person")
 
+    def swapped(self, path):
+        """Patch the reading of a file: right after the stand read `path`, another file with
+        the same bytes has its name. Only the number of the file tells the two apart."""
+        read, done = stand.Stand.read, []
+
+        def look(descriptor):
+            data = read(descriptor)
+            with contextlib.suppress(FileNotFoundError):
+                if not done and os.path.samestat(os.fstat(descriptor), os.lstat(path)):
+                    done.append(path)
+                    path.unlink()
+                    path.write_bytes(data)
+            return data
+        return patch.object(stand.Stand, "read", staticmethod(look)), done
+
+    def test_a_file_that_is_replaced_during_the_look_stays(self):
+        """The proof was read from one file. Another one under its name is not deleted."""
+        cases = {"owner/note.bin": "note.bin was replaced while the stand looked at it, it stays",
+                 "config.plist": "config.plist was replaced while the stand looked at it, it "
+                                 "stays",
+                 "journal.json": "journal.json is not the journal of this stand any more. It "
+                                 "stays"}
+        for name, reason in cases.items():
+            with self.subTest(name=name):
+                self.setUp()
+                self.install()
+                path = self.host.root / name
+                patched, done = self.swapped(path)
+                with patched:
+                    problems = self.remove()
+                self.assertEqual(done, [path])
+                self.assertTrue(any(reason in text for text in problems), problems)
+                self.assertTrue(path.exists())
+                self.doCleanups()
+
+    def test_a_daemon_that_is_replaced_during_the_look_stays(self):
+        self.install()
+        self.host.jobs.clear()
+        patched, done = self.swapped(self.stand.daemon)
+        with patched:
+            problems = self.remove()
+        self.assertEqual(done, [self.stand.daemon])
+        self.assertTrue(any("replaced while the stand looked at it, it stays" in text
+                            for text in problems), problems)
+        self.assertTrue(self.stand.daemon.exists())
+
+    def test_a_draft_that_is_replaced_during_the_look_stays(self):
+        self.install()
+        self.stand.load()
+        draft = self.host.root / "journal.new"
+        draft.write_bytes(stand.sealed(self.stand.journal))
+        unsealed, done = stand.unsealed, []
+
+        def look(data):
+            if not done and draft.exists():
+                done.append(draft)
+                draft.unlink()
+                draft.write_bytes(data)
+            return unsealed(data)
+        with patch.object(stand, "unsealed", look), \
+                self.assertRaisesRegex(stand.Failure, "journal.new was replaced while the "
+                                                      "stand looked at it, it stays"):
+            self.stand.save()
+        self.assertTrue(draft.exists())
+
+    def test_another_file_under_the_name_of_the_journal_is_not_replaced(self):
+        """The journal is replaced as a whole. What it replaces has to be the journal."""
+        self.install()
+        self.stand.load()
+        journal = self.stand.journal_path
+        kept = journal.read_bytes()
+        for data in (b"of a person", stand.sealed({**self.stand.journal, "id": "another"})):
+            with self.subTest(data=data[:12]):
+                journal.unlink()
+                journal.write_bytes(data)
+                with self.assertRaisesRegex(stand.Failure, "is not the journal of this stand. "
+                                                           "It stays as it is"):
+                    self.stand.save()
+                self.assertEqual(journal.read_bytes(), data)
+                self.assertFalse((self.host.root / "journal.new").exists())
+        # The same bytes in another file: taken over while the new journal was written.
+        journal.unlink()
+        journal.write_bytes(kept)
+        create = self.stand.create
+
+        def written(path, *arguments, **options):
+            made = create(path, *arguments, **options)
+            journal.unlink()
+            journal.write_bytes(kept)
+            return made
+        with patch.object(self.stand, "create", written), \
+                self.assertRaisesRegex(stand.Failure, "was replaced while the stand wrote it. "
+                                                      "Both stay as they are"):
+            self.stand.save()
+        self.assertEqual(journal.read_bytes(), kept)
+
+    def test_a_directory_that_is_replaced_after_it_was_emptied_stays(self):
+        """What the agent left in a place of the system: the name goes only with its directory."""
+        self.install()
+        number = self.accounts()[stand.AGENT_USER]["number"]
+        place = self.host.folders / "zz" / "agent"
+        place.mkdir()
+        (place / "file").write_bytes(b"x")
+        self.host.owners[place] = number
+        aside, unlink, done = self.host.folders / "zz" / "aside", os.unlink, []
+
+        def emptied(name, *, dir_fd=None):
+            unlink(name, dir_fd=dir_fd)
+            if not done and name == "file" and not (place / "file").exists():
+                done.append(name)
+                place.rename(aside)
+                place.mkdir()
+                (place / "letter.txt").write_bytes(b"of a person")
+        with patch.object(stand.os, "unlink", emptied):
+            problems = self.remove()
+        self.assertEqual(done, ["file"])
+        self.assertTrue(any(f"{place} is not the directory that was emptied any more, it stays"
+                            in text for text in problems), problems)
+        self.assertEqual((place / "letter.txt").read_bytes(), b"of a person")
+
+    def test_a_failed_installation_removes_only_the_directory_that_it_made(self):
+        root, aside = self.host.root, self.host.root.with_name("aside")
+
+        def taken_over():
+            root.rename(aside)
+            root.mkdir()
+            raise stand.Failure("stopped by the test")
+        with patch.object(self.stand, "save", taken_over), self.assertRaises(stand.Failure):
+            self.install()
+        self.assertTrue(root.is_dir())
+        self.assertTrue(aside.is_dir())
+        # The control: its own directory goes.
+        root.rmdir()
+        aside.rmdir()
+
+        def stopped():
+            raise stand.Failure("stopped by the test")
+        with patch.object(self.stand, "save", stopped), self.assertRaises(stand.Failure):
+            self.install()
+        self.assertFalse(root.exists())
+
     def test_an_edited_daemon_stays(self):
         self.install()
         self.stand.daemon.write_text("edited")
@@ -663,6 +840,88 @@ class RemovalTests(StandCase):
                              *(self.host.root / name.split("/")[0] for name in names)):
                     self.assertIn(f"{path}: no journal proves", problems)
 
+    def replaced(self, name):
+        """Move a directory of the stand aside and put another one in its place, with a file."""
+        path, aside = self.host.root / name, self.host.root.parent / f"aside-{name}"
+        path.rename(aside)
+        path.mkdir(mode=0o751)
+        (path / "letter.txt").write_bytes(b"of a person")
+        self.host.owners[path] = OWNER
+        return path, aside
+
+    def test_a_replaced_directory_stays_as_it_is(self):
+        """RB-63. The name is that of the stand, the directory is not."""
+        for name in ("owner", "agent", "service", "bin", "io"):
+            with self.subTest(name=name):
+                self.setUp()
+                self.install()
+                inside = sorted(path.name for path in (self.host.root / name).iterdir())
+                path, aside = self.replaced(name)
+                before = path.stat()
+                problems = " ".join(self.remove())
+                self.assertIn(f"{path} is not the directory that the stand made", problems)
+                after = path.stat()
+                self.assertEqual((after.st_mode, after.st_ino, self.host.owner(path)),
+                                 (before.st_mode, before.st_ino, OWNER))
+                self.assertEqual((path / "letter.txt").read_bytes(), b"of a person")
+                self.assertEqual(sorted(found.name for found in aside.iterdir()), inside)
+                self.assertTrue(self.stand.journal_path.exists())
+                self.assertIn(stand.AGENT_USER, self.host.records["Users"])
+                # The person puts the directory of the stand back. Then nothing is left.
+                shutil.rmtree(path)
+                aside.rename(path)
+                self.assertEqual(self.remove(), [])
+                self.assert_clean()
+
+    def test_an_empty_directory_in_the_place_of_one_of_the_stand_stays(self):
+        """RB-63, as it was found: removal deleted the empty one and reported success."""
+        self.install()
+        path, aside = self.host.root / "owner", self.host.root.parent / "aside"
+        path.rename(aside)
+        path.mkdir(mode=0o755)
+        self.assertIn("is not the directory that the stand made", " ".join(self.remove()))
+        self.assertEqual(path.stat().st_mode & 0o777, 0o755)
+        self.assertTrue((aside / "note.bin").exists())
+
+    def test_a_link_in_the_place_of_a_directory_is_not_followed(self):
+        self.install()
+        path, aside = self.host.root / "owner", self.host.root.parent / "aside"
+        path.rename(aside)
+        path.symlink_to(aside)
+        self.assertIn(f"{path} is not the directory that the stand made", " ".join(self.remove()))
+        self.assertTrue(path.is_symlink())
+        self.assertTrue((aside / "note.bin").exists())
+
+    def test_a_directory_that_was_announced_but_not_noted_stays(self):
+        """A kill between the creation and the note in the journal. Nothing proves whose it is."""
+        self.install()
+        journal = json.loads(self.stand.journal_path.read_text())
+        journal.pop("seal")
+        journal["directories"]["owner"]["identity"] = None
+        self.stand.journal_path.write_bytes(stand.sealed(journal))
+        problems = " ".join(self.remove())
+        self.assertIn(f"{self.host.root / 'owner'} stays. The journal announced it", problems)
+        self.assertTrue((self.host.root / "owner/note.bin").exists())
+
+    def test_another_directory_in_the_place_of_the_stand(self):
+        """The journal is a copy, but this is not the directory that it was written in."""
+        self.install()
+        root, aside = self.host.root, self.host.root.parent / "aside"
+        root.rename(aside)
+        root.mkdir()
+        shutil.copyfile(aside / "journal.json", root / "journal.json")
+        (root / "owner").mkdir()
+        (root / "owner/letter.txt").write_bytes(b"of a person")
+        before = sorted(str(path) for path in root.rglob("*"))
+        for action in (self.remove, lambda: stand.Stand(self.host).confirm(),
+                       lambda: stand.Stand(self.host).expect(["/x"]),
+                       lambda: stand.Stand(self.host).execute(["true"], "/", 1)):
+            with self.assertRaisesRegex(stand.Failure, "is not the directory that the stand made"):
+                action()
+        self.assertEqual(sorted(str(path) for path in root.rglob("*")), before)
+        self.assertEqual(json.loads((root / "journal.json").read_text()),
+                         json.loads((aside / "journal.json").read_text()))
+
     def test_a_changed_file_of_the_stand_stays(self):
         """F-2. The digest counts for every file, the settings and the secrets included."""
         for name in ("config.plist", "bin/client", "service/secret.bin", "service/service.key",
@@ -709,7 +968,7 @@ class RemovalTests(StandCase):
         """The same names with proof: the digest, the owner and the seal."""
         self.install()
         with patch.object(self.host, "load", side_effect=KeyboardInterrupt), \
-                patch.object(Path, "unlink"), self.assertRaises(KeyboardInterrupt):
+                patch.object(stand.Stand, "discard"), self.assertRaises(KeyboardInterrupt):
             self.stand.execute(["true"], "/", 1)
         names = ["agent.plist", *stand.OUTPUT]
         self.assertTrue(all((self.host.root / name).exists() for name in names))
@@ -850,8 +1109,10 @@ class VolumeTests(StandCase):
                 place = self.host.root / name
                 letter = self.letter(place, "out" if name == "io" else "letter.txt")
                 self.host.mounts = {place}
-                if name == "io":  # The next command of the agent does not replace it either.
-                    with self.assertRaisesRegex(stand.Failure, f"{letter} .*it stays"):
+                if name == "io":  # The next command of the agent changes nothing in it either.
+                    with self.assertRaisesRegex(
+                            stand.Failure, f"{place} is not the directory that the stand made. "
+                                           "Nothing in it was changed"):
                         self.stand.execute(["true"], "/", 0.1)
                 problems = " ".join(self.remove())
                 self.assertRegex(problems, f"{place} is on another volume, it stays")
@@ -860,8 +1121,9 @@ class VolumeTests(StandCase):
     def test_an_older_object_that_was_moved_here(self):
         """Its old place was never searched, the new one was."""
         self.install()
-        for place in (self.host.shared[0], self.host.folders / "zz",
-                      self.host.root / "agent"):
+        # The directory of the agent first. Once a removal has deleted it, another one of that
+        # name would not be that of the stand any more.
+        for place in (self.host.root / "agent", self.host.shared[0], self.host.folders / "zz"):
             letter = self.letter(place)
             self.host.older.add(letter)
             self.assertRegex(" ".join(self.remove()), f"{letter} is older than the stand")
@@ -879,15 +1141,25 @@ class VolumeTests(StandCase):
 class AgentTests(StandCase):
     def run_agent(self, *command):
         """Play launchd: run the job at once and leave a process behind."""
+        with patch.object(self.host, "load", self.launchd()):
+            return self.stand.execute(command, "/", 5)
+
+    def launchd(self, before=lambda: None):
+        """Play launchd: run the very job of the description to its end.
+
+        `before` is what somebody does between the start of the job and its first step.
+        """
         def load(plist):
             FakeHost.load(self.host, plist)
             self.job = plistlib.loads(plist.read_bytes())
-            answer = subprocess.run(self.job["ProgramArguments"], capture_output=True)
-            Path(self.job["StandardOutPath"]).write_bytes(answer.stdout)
-            Path(self.job["StandardErrorPath"]).write_bytes(answer.stderr)
+            before()
+            # launchd gives a job nothing to write to unless its description names a file.
+            code = subprocess.run(self.job["ProgramArguments"], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  cwd=self.job["WorkingDirectory"]).returncode
+            self.host.exit_code = str(code) if code else None
             self.host.running[901] = self.host.accounts("Users")[stand.AGENT_USER]
-        with patch.object(self.host, "load", load):
-            return self.stand.execute(command, "/", 5)
+        return load
 
     def test_output_code_and_leftovers(self):
         self.install()
@@ -916,6 +1188,211 @@ class AgentTests(StandCase):
         self.install("open")
         with self.assertRaisesRegex(stand.Failure, "no agent"):
             self.stand.execute(["true"], "/", 1)
+
+    def replaced(self, name, link=False):
+        """Put another directory, or a link to one, where the stand has its own."""
+        path = self.host.root / name
+        moved = path.with_name(path.name + "-of-the-stand")
+        path.rename(moved)
+        other = self.host.root.parent / f"of-a-person-{path.name}"
+        other.mkdir()
+        (other / "papers.txt").write_bytes(b"of a person")
+        (other / "out").write_bytes(b"of a person")
+        if link:
+            path.symlink_to(other)
+            return other, moved
+        other.rename(path)
+        return path, moved
+
+    @staticmethod
+    def picture(directory):
+        """Everything that a change of content would alter: names, bytes and the times."""
+        info = directory.stat()
+        return (info.st_mtime_ns, info.st_ctime_ns,
+                sorted((path.name, path.read_bytes() if path.is_file() else path.stat().st_ino)
+                       for path in directory.iterdir()))
+
+    def test_a_command_changes_nothing_in_a_directory_that_replaced_io(self):
+        """F-3. The interval between the installation and the next command."""
+        for link in (False, True):
+            with self.subTest(link=link):
+                self.setUp()
+                self.install()
+                other, moved = self.replaced("io", link)
+                before, files = self.picture(other), sorted(moved.iterdir())
+                with patch.object(self.host, "load") as load, self.assertRaisesRegex(
+                        stand.Failure, "io is not the directory that the stand made.* Nothing "
+                                       "in it was changed"):
+                    self.stand.execute(["true"], "/", 1)
+                load.assert_not_called()
+                self.assertEqual(self.picture(other), before)
+                self.assertEqual(sorted(moved.iterdir()), files)
+                self.assertFalse((self.host.root / "agent.plist").exists())
+                # Removal names it, changes nothing in it either, and is no success.
+                problems = " ".join(self.remove())
+                self.assertRegex(problems, "io is not the directory that the stand made")
+                self.assertEqual(self.picture(other), before)
+
+    def test_a_command_cleans_up_only_what_it_made_itself(self):
+        """F-3. The directory is replaced while the command runs: the clean-up in `finally`."""
+        self.install()
+        found = {}
+
+        def load(plist):
+            FakeHost.load(self.host, plist)
+            found["other"], found["moved"] = self.replaced("io")
+            found["before"] = self.picture(found["other"])
+            found["made"] = sorted(path.name for path in found["moved"].iterdir())
+        with patch.object(self.host, "load", load), self.assertRaisesRegex(
+                stand.Failure, "did not finish"):
+            self.stand.execute(["true"], "/", 0.3)
+        self.assertEqual(found["made"], ["err", "out", "status"])
+        # Its own files went, in the directory where it had made them.
+        self.assertEqual(sorted(found["moved"].iterdir()), [])
+        self.assertFalse((self.host.root / "agent.plist").exists())
+        # The other one kept everything, also the file with a name of the stand.
+        self.assertEqual(self.picture(found["other"]), found["before"])
+
+    def test_a_job_writes_nothing_into_a_directory_that_replaced_io(self):
+        """F-3. The directory is replaced after the start, and the real job runs to its end."""
+        for link in (False, True):
+            with self.subTest(link=link):
+                self.setUp()
+                self.install()
+                found, marker = {}, self.host.root.parent / "ran"
+
+                def swap(found=found, link=link):
+                    found["other"], found["moved"] = self.replaced("io", link)
+                    for name in ("status", "err"):  # Writable, like the ones of the stand.
+                        (found["other"] / name).write_bytes(b"")
+                    found["before"] = self.picture(found["other"])
+                with patch.object(self.host, "load", self.launchd(swap)), \
+                        self.assertRaisesRegex(stand.Failure, "is not what the stand made any "
+                                               "more. The job wrote nothing and did not start"):
+                    self.stand.execute(["sh", "-c", f"echo ran > {marker}; echo out"], "/", 5)
+                self.assertEqual(self.host.exit_code, str(stand.MISMATCH))
+                self.assertFalse(marker.exists())
+                self.assertEqual(self.picture(found["other"]), found["before"])
+                # The files of the command went from the directory where the stand made them.
+                self.assertEqual(sorted(found["moved"].iterdir()), [])
+                problems = " ".join(self.remove())
+                self.assertRegex(problems, "io is not the directory that the stand made")
+                self.assertEqual(self.picture(found["other"]), found["before"])
+
+    def test_a_job_writes_nothing_into_a_file_that_replaced_its_own(self):
+        """F-3. One file is replaced after the start, by another file or by a link to one."""
+        for name in ("status", "out", "err"):
+            for link in (False, True):
+                with self.subTest(name=name, link=link):
+                    self.setUp()
+                    self.install()
+                    marker = self.host.root.parent / "ran"
+                    papers = self.host.root.parent / "papers.txt"
+                    path = self.host.root / "io" / name
+
+                    def swap(path=path, link=link, papers=papers):
+                        papers.write_bytes(b"of a person")
+                        path.unlink()
+                        path.symlink_to(papers) if link else path.write_bytes(b"of a person")
+                    with patch.object(self.host, "load", self.launchd(swap)), \
+                            self.assertRaisesRegex(stand.Failure, "The job wrote nothing"):
+                        self.stand.execute(["sh", "-c", f"echo ran > {marker}; echo out; "
+                                            "echo bad >&2"], "/", 5)
+                    self.assertFalse(marker.exists())
+                    self.assertEqual(papers.read_bytes(), b"of a person")
+                    self.assertEqual(path.is_symlink(), link)
+                    self.assertEqual(path.read_bytes(), b"of a person")
+                    self.assertEqual(sorted(item.name for item in path.parent.iterdir()), [name])
+
+    def test_the_job_names_no_file_for_launchd_or_a_shell_to_open(self):
+        """F-3. Nobody but `bin/job` opens the output, and it gets identities, not only names."""
+        self.install()
+        self.run_agent("true")
+        self.assertFalse({"StandardOutPath", "StandardErrorPath", "StandardInPath"} & set(self.job))
+        words = self.job["ProgramArguments"]
+        self.assertEqual(words[:2], [str(self.host.root / "bin/job"), str(self.host.root / "io")])
+        for mark in words[2:6]:
+            self.assertRegex(mark, r"^\d+:\d+$")
+        self.assertEqual(words[6:], ["true"])
+        self.assertNotIn(str(self.host.root / "io") + "/", " ".join(words))
+
+    def test_a_file_that_took_the_name_during_creation_stays(self):
+        """F-11. The clean-up after an error deletes the file that was made, and no other."""
+        self.install()
+        self.stand.load()
+        path, aside = self.host.root / "io/out", self.host.root.parent / "made-by-the-stand"
+
+        def takeover(descriptor, fails):
+            path.rename(aside)
+            path.write_bytes(b"of a person")
+            if fails:
+                raise PermissionError(1, "Operation not permitted")
+        for keep, fails in ((True, False), (True, True), (False, True)):
+            with self.subTest(keep=keep, fails=fails), self.stand.inside("io") as io:
+                with self.assertRaises(PermissionError if fails else stand.Failure) as caught:
+                    self.stand.create(path, b"synthetic", 0o600,
+                                      lambda descriptor, fails=fails: takeover(descriptor, fails),
+                                      io, keep)
+                if not fails:
+                    self.assertIn("was replaced while the stand made it", str(caught.exception))
+                self.assertEqual(path.read_bytes(), b"of a person")
+                self.assertEqual(aside.read_bytes(), b"synthetic")
+                path.unlink()
+                aside.unlink()
+        # The control: without a replacement the part of a file goes.
+        def refuse(descriptor):
+            raise PermissionError(1, "Operation not permitted")
+        with self.stand.inside("io") as io, self.assertRaises(PermissionError):
+            self.stand.create(path, b"synthetic", 0o600, refuse, io, True)
+        self.assertFalse(path.exists())
+
+    def test_a_file_of_a_command_that_was_replaced_stays(self):
+        """Another file under the name of an output file was not made by this command."""
+        self.install()
+
+        def load(plist):
+            FakeHost.load(self.host, plist)
+            out = self.host.root / "io/out"
+            out.unlink()
+            out.write_bytes(b"of a person")
+        with patch.object(self.host, "load", load), self.assertRaises(stand.Failure):
+            self.stand.execute(["true"], "/", 0.3)
+        self.assertEqual((self.host.root / "io/out").read_bytes(), b"of a person")
+        self.assertFalse((self.host.root / "io/err").exists())
+
+    def test_nothing_is_written_into_a_directory_that_replaced_the_stand(self):
+        """The journal, a new file and a new directory, each after the name was taken over."""
+        self.install()
+        self.stand.load()
+        root = self.host.root
+        moved = root.with_name("moved")
+        root.rename(moved)
+        shutil.copytree(moved, root, symlinks=True)
+        before = self.picture(root), self.picture(root / "bin")
+        for change in (self.stand.save, lambda: self.stand.note("files", "x", "0" * 64),
+                       lambda: self.stand.file("more.bin", b"synthetic", 0, 0o600),
+                       lambda: self.stand.file("bin/more", b"synthetic", 0, 0o755),
+                       lambda: self.stand.replace("bin/client", b"synthetic"),
+                       lambda: self.stand.directory("more", 0, 0o700),
+                       self.stand.remove_files, self.stand.finish,
+                       lambda: self.stand.remove_directory("bin")):
+            with self.assertRaisesRegex(stand.Failure, "is not the directory that the stand "
+                                                       "made. Nothing in it was changed"):
+                change()
+        self.assertEqual((self.picture(root), self.picture(root / "bin")), before)
+
+    def test_a_file_goes_only_into_its_directory_of_the_stand(self):
+        self.install()
+        self.stand.load()
+        other, moved = self.replaced("bin")
+        before, files = self.picture(other), sorted(moved.iterdir())
+        for change in (lambda: self.stand.file("bin/more", b"synthetic", 0, 0o755),
+                       lambda: self.stand.replace("bin/client", b"synthetic")):
+            with self.assertRaisesRegex(stand.Failure, "bin is not the directory that the "
+                                                       "stand made. Nothing in it was changed"):
+                change()
+        self.assertEqual(self.picture(other), before)
+        self.assertEqual(sorted(moved.iterdir()), files)
 
 
 class HostTests(unittest.TestCase):
@@ -976,8 +1453,8 @@ class MacCase(StandCase):
             if job["Label"] == stand.AGENT_LABEL:
                 self.assertEqual(job["WorkingDirectory"], "/")  # It may enter no other for sure.
                 number = self.host.accounts("Users")[stand.AGENT_USER]
-                with open(job["StandardOutPath"], "wb") as output:
-                    subprocess.run(job["ProgramArguments"], stdout=output)
+                subprocess.run(job["ProgramArguments"], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 self.host.running[901] = number
                 trace = self.host.shared[0] / "trace"
                 trace.write_bytes(b"x")
@@ -1012,24 +1489,47 @@ class MacCase(StandCase):
         return subprocess.CompletedProcess(arguments, code or 0, *(
             stream.buffer.getvalue().decode() for stream in (output, errors)))
 
-    def by_hand(self, title):
-        """Interpret the lines of a section. An unknown one fails, so none is left out."""
-        values, answers = {}, {}
+    def by_hand(self, title, fails=False, stuck=False):
+        """Interpret the lines of a section. An unknown one fails, so none is left out.
+
+        A build that fails leaves its directory without a program, as a compiler error does.
+        With `stuck` the system makes no temporary directory, and `work` is empty then.
+        """
+        values, answers, skipped = {}, {}, []  # One entry for each `if` that is open.
         for line in self.blocks(title):
+            depth, line = (len(line) - len(line.lstrip())) // 4, line.strip()
+            if line == "fi":
+                skipped.pop()
+                continue
+            self.assertEqual(depth, len(skipped), line)
+            if any(skipped):
+                if line.startswith("if "):
+                    skipped.append(True)
+                continue
             words = shlex.split(line)
             words = [re.sub(r"\$(\w+)", lambda match: values[match[1]], word) for word in words]
-            if line == "work=$(mktemp -d)":
-                values["work"] = str(self.work)
-            elif words[:2] == ["bash", "macos/build"]:
-                shutil.copytree(self.build, words[2])
+            if line in ("work=$(mktemp -d)", "if work=$(mktemp -d); then"):
+                values["work"] = "" if stuck else str(self.work)
+                if line.startswith("if "):
+                    skipped.append(stuck)
+            elif line in ('if bash macos/build "$work/build"; then',
+                          'bash macos/build "$work/build"'):
+                self.assertTrue(values["work"], "the build would go to the root directory")
+                place = Path(values["work"]) / "build"
+                place.mkdir() if fails else shutil.copytree(self.build, place)
+                if line.startswith("if "):
+                    skipped.append(fails)
             elif match := re.fullmatch(r"(\w+)=\$\(id -u (\w+)\)", line):
                 values[match[1]] = str(self.host.accounts("Users")[match[2]])
             elif words[:4] == ["sudo", "python3", "-B", "-m"]:
                 answers[" ".join(words[4:6])] = self.python(*words[4:])
-            elif words[:2] == ["rm", "-rf"] and words[2:] == [str(self.work)]:
+            elif words[:2] == ["rm", "-rf"]:
+                # Only the directory that `mktemp` of the same lines made, never another name.
+                self.assertEqual(words[2:], [str(self.work)], "a tree is deleted by name")
                 shutil.rmtree(self.work)
             else:
                 self.fail(f"unknown command in the document: {line}")
+        self.assertEqual(skipped, [])
         return answers
 
     def execute(self, root, expected, user, prefix, private, tools):
@@ -1087,7 +1587,8 @@ class MacCase(StandCase):
                                  if item["test"] != "isolation/removal"]
         text, error = io.StringIO(), None
         with contextlib.ExitStack() as patches:
-            for name in ("probe_peers", "probe_forged_service", "flows", "search"):
+            for name in ("probe_refusals", "probe_peers", "probe_forged_service", "flows",
+                         "search"):
                 patches.enter_context(
                     patch.object(boundary.Measurement, name, lambda *_: None))
             for patched in (
@@ -1110,6 +1611,7 @@ class MacCase(StandCase):
             except SystemExit as stop:
                 error = stop
         if not self.output.joinpath("runs.json").exists():
+            self.left = {path.name: path.read_bytes() for path in self.output.iterdir()}
             shutil.rmtree(self.results())
             return error, text.getvalue(), None
         self.assertEqual(sorted(path.name for path in self.output.iterdir()),
@@ -1138,6 +1640,21 @@ class ProcedureTests(MacCase):
         self.work.mkdir()
         self.assert_clean()
 
+    def test_a_failed_build_installs_nothing(self):
+        """RB-79 on this system: the lines stop, and only their own directory goes."""
+        self.assertEqual(self.by_hand("Install and remove by hand", fails=True), {})
+        self.assertFalse(self.work.exists())
+        self.work.mkdir()
+        self.assert_clean()
+
+    def test_without_a_temporary_directory_nothing_runs(self):
+        """F-1 on this system: the deletion depends on `mktemp` of the same lines."""
+        (self.work / "papers.txt").write_bytes(b"of a person")
+        self.assertEqual(self.by_hand("Install and remove by hand", stuck=True), {})
+        self.assertEqual((self.work / "papers.txt").read_bytes(), b"of a person")
+        (self.work / "papers.txt").unlink()
+        self.assert_clean()
+
     def test_after_an_interruption(self):
         self.install()
         self.assertEqual(self.by_hand("After an interrupted run")
@@ -1145,7 +1662,7 @@ class ProcedureTests(MacCase):
         self.assert_clean()
 
     def test_a_clean_run_succeeds(self):
-        """All 48 records of a personal Mac, and nothing left."""
+        """All 50 records of a personal Mac, and nothing left."""
         error, text, records = self.owner_run()
         self.assertIsNone(error, text)
         self.assertEqual(records["isolation/removal"]["decision"], "PASS")
@@ -1188,6 +1705,31 @@ class ProcedureTests(MacCase):
         error, _, _ = self.owner_run()
         self.assertRegex(str(error), f"{place} .*another volume")
         self.assertEqual(old.read_bytes(), b"of a person")
+
+    def test_a_run_writes_and_deletes_only_in_the_output_directory_that_it_made(self):
+        """Another directory under its name gets no result and keeps a file of that name."""
+        aside = self.work / "made-by-the-run"
+
+        def takeover():
+            self.output.rename(aside)
+            self.output.mkdir()
+            (self.output / "before.json").write_bytes(b"of a person")
+        error, _, records = self.owner_run(takeover)
+        self.assertIsNotNone(error)
+        self.assertIsNone(records)
+        self.assertEqual(self.left, {"before.json": b"of a person"})
+        # The results are in the directory that the run made, and the list of the accounts
+        # is gone from it.
+        self.assertEqual(sorted(path.name for path in aside.iterdir()),
+                         ["runs.json", "table.md"])
+
+    def test_a_result_replaces_nothing(self):
+        place = os.open(self.work, os.O_RDONLY)
+        self.addCleanup(os.close, place)
+        boundary.save(place, "runs.json", "[]")
+        with self.assertRaises(FileExistsError):
+            boundary.save(place, "runs.json", "other")
+        self.assertEqual((self.work / "runs.json").read_text(), "[]")
 
     def test_a_snapshot_of_another_version(self):
         """F-13. Its keys may mean something else."""
@@ -1249,6 +1791,25 @@ class ProcedureTests(MacCase):
             self.assertNotIn(f"older than the stand: {old}", text)
             self.assertEqual(records["isolation/removal"]["decision"], "FAIL")
         self.assertEqual(aside.read_bytes(), b"of a person")
+
+    def test_a_directory_that_was_replaced_during_the_run_is_no_success(self):
+        """RB-63. An older empty directory is put where the stand had its own."""
+        root, aside = self.host.root, self.home / "aside"
+        old = self.home / "older"
+        old.mkdir(mode=0o755)
+        self.host.owners[old] = OWNER
+
+        def replace():
+            (root / "owner").rename(aside)
+            old.rename(root / "owner")
+        error, text, records = self.owner_run(replace)
+        self.assertIsNotNone(error)
+        self.assertIn(f"{root / 'owner'} is not the directory that the stand made", str(error))
+        self.assertNotEqual(records["isolation/removal"]["decision"], "PASS")
+        self.assertEqual((root / "owner").stat().st_mode & 0o777, 0o755)
+        self.assertEqual(self.host.owner(root / "owner"), OWNER)
+        self.assertTrue((aside / "note.bin").exists())
+        self.assertTrue((root / "journal.json").exists())
 
     def test_the_snapshot_never_overwrites(self):
         target = self.home / "file"
@@ -1508,7 +2069,7 @@ class ResultTests(unittest.TestCase):
                 boundary.parse_probe(text)
 
     def test_the_result_list_is_complete_and_exact(self):
-        for hosted, sandbox, count in ((True, True, 54), (True, False, 48), (False, False, 48)):
+        for hosted, sandbox, count in ((True, True, 56), (True, False, 50), (False, False, 50)):
             records = complete(hosted, sandbox)
             with self.subTest(hosted=hosted, sandbox=sandbox):
                 self.assertEqual(len(records), count)
@@ -1521,6 +2082,37 @@ class ResultTests(unittest.TestCase):
                         boundary.check(before + after, hosted, sandbox)
                     other = {**item, "decision": "FAIL" if item["decision"] != "FAIL" else "PASS"}
                     self.assertTrue(boundary.check([*before, other, *after], hosted, sandbox))
+
+    def test_every_one_of_many_refusals_has_to_arrive(self):
+        """The cause of a result that was BLOCKED once in many runs: an answer that got lost."""
+        total = boundary.ROUNDS * boundary.AT_ONCE
+        lost = [boundary.USER] * (total - 1) + ["closed"]
+        for scene, answers, outcome, decision in (
+                ("closed", [boundary.USER] * total, DENIED, "PASS"),
+                ("closed", lost, INCONCLUSIVE, "BLOCKED"),
+                ("closed", [boundary.USER] * (total - 1), INCONCLUSIVE, "BLOCKED"),
+                ("closed", ["not pending"] * total, GRANTED, "FAIL"),
+                ("closed", [], INCONCLUSIVE, "BLOCKED"),
+                ("open", ["not pending"] * total, GRANTED, "PASS"),
+                ("open", [boundary.USER] * total, DENIED, "FAIL"),
+                ("open", ["succeeded"] * total, INCONCLUSIVE, "BLOCKED")):
+            measurement = boundary.Measurement.__new__(boundary.Measurement)
+            measurement.records, measurement.results = [], {"open": {}, "closed": {}}
+            rounds = iter(range(boundary.ROUNDS))
+
+            def as_agent(used, *command):
+                self.assertEqual(command[-1], boundary.BIN / "probe")
+                at = next(rounds) * boundary.AT_ONCE
+                return "".join(line + "\n" for line in answers[at:at + boundary.AT_ONCE])
+            with self.subTest(scene=scene, answers=answers[-1:]), \
+                    patch.object(measurement, "as_agent", as_agent), \
+                    patch.object(boundary.common, "runner", return_value=None), \
+                    patch.object(boundary.common, "elevated", return_value=False):
+                measurement.probe_refusals(scene)
+                item, = measurement.records
+                self.assertEqual((item["observed"], item["decision"]), (outcome, decision))
+                self.assertEqual(item["test"], "isolation/approval-refusal-repeated")
+                self.assertIn(f"{total} requests to decide", item["notes"])
 
     def test_the_lists_differ_by_the_sandbox_only(self):
         hosted, owner = (boundary.probes.REQUIRED[name]

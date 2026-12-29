@@ -1,13 +1,17 @@
 """The parts of the boundary stand that do not need Windows, above all its removal."""
 import contextlib
+import ctypes
+import importlib
 import io
 import itertools
 import json
 import ntpath
 from pathlib import Path
+import struct
+import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import uuid
 
 from access import common
@@ -23,6 +27,62 @@ WINDOWS = r"AppData\Local\Microsoft\Windows"
 PERSON, SYSTEM = "S-1-5-21-1-1-1-1001", "S-1-5-18"
 
 
+def head(number, manager=None):
+    """The first block of a registry file as Windows writes it, with the number of its logs."""
+    data = bytearray(4096)
+    data[:4] = b"regf"
+    struct.pack_into("<4I", data, 20, 1, 5, 0, 1)
+    data[112:128] = (manager or uuid.uuid4()).bytes_le
+    data[128:144] = uuid.uuid4().bytes_le
+    data[148:164] = number.bytes_le
+    data[164:168] = b"rmtm"
+    return bytes(sealed(data))
+
+
+def sealed(data):
+    """Put the checksum of the first 508 bytes behind them."""
+    found = 0
+    for (word,) in struct.iter_unpack("<I", bytes(data[:508])):
+        found ^= word
+    struct.pack_into("<I", data, 508, {0xFFFFFFFF: 0xFFFFFFFE, 0: 1}.get(found, found))
+    return data
+
+
+class Registry:
+    """The module `winreg` with these keys, as {key: {value: (content, kind)}}."""
+    REG_SZ, REG_EXPAND_SZ, REG_DWORD = 1, 2, 4
+    HKEY_LOCAL_MACHINE = HKEY_USERS = None
+
+    def __init__(self, keys):
+        self.keys = keys
+
+    def OpenKey(self, hive, name):
+        if name not in self.keys():
+            raise FileNotFoundError(2, "The system cannot find the file specified")
+        return contextlib.nullcontext(name)
+
+    def QueryValueEx(self, key, name):
+        if name not in self.keys()[key]:
+            raise FileNotFoundError(2, "The system cannot find the file specified")
+        return self.keys()[key][name]
+
+
+def system_with(registry):
+    """The module `windows.system` of the stand, with this registry instead of that of Windows."""
+    package, missing = sys.modules["windows"], object()
+    before = getattr(package, "system", missing)
+    with patch.dict(sys.modules, {"winreg": registry, "msvcrt": MagicMock()}), \
+            patch.object(ctypes, "WinDLL", MagicMock(), create=True):
+        sys.modules.pop("windows.system", None)
+        try:
+            return importlib.import_module("windows.system")
+        finally:
+            if before is missing:
+                del package.system
+            else:
+                package.system = before
+
+
 class Killed(BaseException):
     """The program of the stand ends here. Nothing after this call happens."""
 
@@ -36,8 +96,9 @@ class Object:
 
 
 class Handle:
-    def __init__(self, host, path, item):
+    def __init__(self, host, path, item, removal=True):
         self.host, self.path, self.item, self.gone = host, path, item, False
+        self.removal = removal  # Whether it holds the right to delete, as `take` asks for.
         self.info = Info(item.volume, item.number, item.kind, item.owner)
         host.handles.append(self)
 
@@ -139,6 +200,7 @@ class FakeHost:
         self.root, self.users, self.service_users = ROOT, USERS, SERVICES
         self.pictures, self.default_profile = PICTURES, DEFAULT
         self.objects, self.handles, self.stations = {}, [], []
+        self.not_passed_on = set()  # Directories whose access list did not reach what is below.
         for path in ("C:", r"C:\Program Files", USERS, r"C:\Windows", SERVICES,
                      PICTURES):
             self.objects[path] = Object("directory", ADMINISTRATORS)
@@ -237,9 +299,20 @@ class FakeHost:
         path, item = self.get(path)
         return Handle(self, path, item)
 
+    def hold(self, path):
+        path, item = self.get(path)
+        return Handle(self, path, item, removal=False)
+
     def allow(self, path, sddl):
         self.step("set access list")
-        self.access_lists[self.key(path)] = sddl
+        key = self.key(path)
+        self.access_lists[key] = sddl
+        # Windows opens the directory again to pass the list on. A handle with the right to
+        # delete is in the way, and Windows reports that only in a code that nobody reads.
+        if any(handle.path == key and handle.removal for handle in self.handles):
+            self.not_passed_on.add(key)
+        else:
+            self.not_passed_on.discard(key)
         self.after()
 
     def search(self, program, name, sids):
@@ -334,9 +407,7 @@ class FakeHost:
                     DEFAULT.encode(), path.encode()))
             for hive in stand.HIVES:
                 number = uuid.uuid4()
-                head = b"regf".ljust(112, b"\0") + 2 * uuid.uuid4().bytes_le + bytes(4)
-                head += number.bytes_le + b"rmtm"
-                self.put(rf"{path}\{hive}", owner=SYSTEM, data=head + b"the registry")
+                self.put(rf"{path}\{hive}", owner=SYSTEM, data=head(number) + b"the registry")
                 for end in (".LOG1", ".LOG2", *(f"{{{number}}}.TM{rest}" for rest in (
                         ".blf", "Container00000000000000000001.regtrans-ms",
                         "Container00000000000000000002.regtrans-ms"))):
@@ -504,6 +575,37 @@ class Case(unittest.TestCase):
         self.assertTrue(any(text in problem for problem in problems), problems)
         self.assertIn(rf"{ROOT}\journal.txt", self.host.objects)
         return problems
+
+
+class Rights(Case):
+    """RB-63 on Windows: an access list goes only to a directory that the stand made."""
+
+    def test_another_directory_under_the_name_keeps_its_rights(self):
+        made = self.install()
+        for name in ("owner", "bin"):
+            with self.subTest(name=name):
+                path = rf"{ROOT}\{name}"
+                item = self.host.objects.pop(path)
+                self.host.put(path, "directory", PERSON)
+                before = dict(self.host.access_lists)
+                with self.assertRaisesRegex(Failure, "is not the directory that the stand made"):
+                    made.configure("open")
+                self.assertEqual(self.host.access_lists.get(path), before.get(path))
+                self.host.objects[path] = item
+        made.configure("open")
+        self.assertIn(made.owner, self.host.access_lists[rf"{ROOT}\owner"])
+
+    def test_an_access_list_reaches_the_files_below(self):
+        """The check of the directory must not stand in the way of its own purpose.
+
+        On Windows the files of the service stayed closed in the open stand: the directory was
+        held with the right to delete it while its list was set.
+        """
+        made = self.install()
+        for mode in ("open", "closed"):
+            made.configure(mode)
+            for name in ("bin", "service", "agent", "owner"):
+                self.assertNotIn(rf"{ROOT}\{name}", self.host.not_passed_on, (mode, name))
 
 
 class Removal(Case):
@@ -799,6 +901,70 @@ class Proof(Case):
         self.host.restart()
         self.assertEqual(self.remove(), [])
         self.assert_clean()
+
+    def displaced(self, made, name):
+        """Another directory takes this name of the stand. Return what is in it."""
+        path = rf"{ROOT}\{name}".replace("/", "\\")
+        del self.host.objects[path]
+        self.host.put(path, "directory", PERSON)
+        self.host.put(rf"{path}\papers.txt", "file", PERSON, b"of a person")
+        return lambda: {key: item.data for key, item in self.host.objects.items()
+                        if key.startswith(path)}
+
+    def test_nothing_is_made_in_a_directory_that_took_a_name_of_the_stand(self):
+        """F-3 on this system. Not only removal asks whether the directory is its own."""
+        made = self.install(person=Person())
+        made.directory("work/abc", "")
+        for parent in ("work", "work/abc"):
+            with self.subTest(parent=parent):
+                inside = self.displaced(made, parent)
+                before, records = inside(), len(made.journal.records)
+                self.host.put(rf"{ROOT}\{parent}\runs.json".replace("/", "\\"), "file", PERSON)
+                before = inside()
+                for action in (lambda: made.directory(f"{parent}/new", ""),
+                               lambda: made.file(f"{parent}/new.txt", b"synthetic"),
+                               lambda: made.adopt(f"{parent}/runs.json")):
+                    with self.assertRaisesRegex(Failure, "is not the directory that the stand "
+                                                "made. Nothing in it was changed"):
+                        action()
+                self.assertEqual(inside(), before)
+                # Nothing was announced either: removal would look for it under this name.
+                self.assertEqual(len(made.journal.records), records)
+
+    def test_nothing_is_made_in_a_directory_that_the_journal_does_not_know(self):
+        made = self.install(person=Person())
+        self.host.put(rf"{ROOT}\work\other", "directory", PERSON)
+        with self.assertRaisesRegex(Failure, "is not the directory that the stand made"):
+            made.file("work/other/new.txt", b"synthetic")
+        with self.assertRaisesRegex(Failure, "is not the directory that the stand made"):
+            made.file("work/missing/new.txt", b"synthetic")
+        self.assertNotIn(rf"{ROOT}\work\other\new.txt", self.host.objects)
+
+    def test_a_directory_keeps_its_name_while_something_is_made_in_it(self):
+        made = self.install(person=Person())
+        held = []
+
+        def make(path, sddl, real=self.host.make_file):
+            held.extend(handle.path for handle in self.host.handles
+                        if not handle.removal and not handle.gone)
+            return real(path, sddl)
+        made.directory("work/abc", "")
+        with patch.object(self.host, "make_file", make):
+            made.file("work/abc/new.txt", b"synthetic")
+        self.assertEqual(held, [rf"{ROOT}\work", rf"{ROOT}\work\abc"])
+        self.assertFalse([handle for handle in self.host.handles
+                          if not handle.removal and not handle.gone])
+
+    def test_no_password_is_set_for_an_account_that_took_the_name(self):
+        """The account of the stand is gone, and another one has its name and another SID."""
+        made = self.install()
+        name = made.name("agent")
+        del self.host.users_found[name]
+        self.host.users_found[name] = {"sid": "S-1-5-21-1-1-1-9999", "comment": made.title}
+        with patch.object(self.host, "set_password") as set_password, \
+                self.assertRaisesRegex(Failure, "is not the stand's own account"):
+            made.sign_in("agent")
+        set_password.assert_not_called()
 
     def test_files_of_a_person_that_were_not_adopted_stay(self):
         made = self.install(person=Person())
@@ -1194,6 +1360,151 @@ class Profiles(Case):
                         rf"{place}\{inner}", owner=SYSTEM), early)
                     self.kept(rf"{place}\{inner}", place)
 
+    def damaged(self, change, extra=None):
+        """Install. Then the head of the registry file changes while Windows has it open."""
+        def spoil(place):
+            item = self.host.objects[rf"{place}\NTUSER.DAT"]
+            item.data = bytes(change(bytearray(item.data)))
+            if extra:
+                self.host.put(rf"{place}\{extra}", owner=SYSTEM, data=b"papers")
+        return self.with_change(spoil, True)
+
+    def test_a_damaged_head_names_no_log(self):
+        """RB-77. Half a head, a changed one or one without the number proves no log."""
+        zero = f"NTUSER.DAT{{{uuid.UUID(int=0)}}}.TM.blf"
+
+        def no_number(data):
+            data[148:164] = bytes(16)
+            return data
+
+        def other_number(data):
+            data[148:164] = uuid.UUID(int=7).bytes_le
+            return data
+
+        def other_kind(data):
+            struct.pack_into("<I", data, 28, 1)  # A log, not a registry file.
+            return sealed(data)
+        cases = {"no number, checksum of the old head": (no_number, zero),
+                 "no number, sound head": (lambda data: sealed(no_number(data)), zero),
+                 "another number without a new checksum": (
+                     other_number, f"NTUSER.DAT{{{uuid.UUID(int=7)}}}.TM.blf"),
+                 "cut off after 168 bytes": (lambda data: data[:168], None),
+                 "cut off after 4095 bytes": (lambda data: data[:4095], None),
+                 "a changed byte behind the number": (
+                     lambda data: data[:200] + b"x" + data[201:], None),
+                 "not a registry file": (other_kind, None)}
+        for what, (change, extra) in cases.items():
+            with self.subTest(what=what):
+                made, place = self.damaged(change, extra)
+                genuine = [path for path in self.host.objects
+                           if path.startswith(rf"{place}\NTUSER.DAT{{")]
+                self.assertEqual(len(genuine), 3 + bool(extra))
+                for _ in range(2):  # The second removal knows no more than the first.
+                    problems = self.stays(*genuine)
+                    for path in genuine:
+                        self.assertTrue(any(text.startswith(path + " ") for text in problems),
+                                        path)
+                    self.assertEqual(any("The head of NTUSER.DAT" in text for text in problems),
+                                     "sound" not in what)
+                    self.host.restart()
+                self.assertNotIn(rf"{place}\NTUSER.DAT", self.host.objects)
+                # The other registry file has a sound head. Its logs went.
+                self.assertFalse([path for path in self.host.objects
+                                  if "UsrClass.dat{" in path])
+                for path in genuine:  # A person has looked at them.
+                    del self.host.objects[path]
+                self.assertEqual(self.remove(), [])
+                self.assert_clean()
+
+    def test_the_head_of_a_registry_file(self):
+        number = uuid.uuid4()
+        sound = head(number)
+        self.assertEqual(stand.log_names("N", sound + b"more"), [
+            f"N{{{number}}}.TM.blf", f"N{{{number}}}.TMContainer00000000000000000001.regtrans-ms",
+            f"N{{{number}}}.TMContainer00000000000000000002.regtrans-ms"])
+        self.assertEqual(stand.log_names("N", head(uuid.UUID(int=0))), [])
+        self.assertIsNone(stand.log_names("N", sound[:-1]))
+        self.assertIsNone(stand.log_names("N", b""))
+        for at in (0, 20, 28, 32, 100, 112, 148, 163, 164, 300, 507, 508, 511):
+            with self.subTest(at=at):
+                data = bytearray(sound)
+                data[at] ^= 0x40
+                self.assertIsNone(stand.log_names("N", bytes(data)))
+        for value, wanted in ((0, 1), (0xFFFFFFFF, 0xFFFFFFFE)):  # What Windows never writes.
+            data = bytearray(sound)
+            data[508:512] = bytes(4)
+            found = 0
+            for (word,) in struct.iter_unpack("<I", bytes(data[:504])):
+                found ^= word
+            struct.pack_into("<I", data, 504, found ^ value)
+            self.assertIsNone(stand.log_names("N", bytes(data)))
+            struct.pack_into("<I", data, 508, wanted)
+            self.assertEqual(len(stand.log_names("N", bytes(data))), 3)
+
+    def test_an_entry_without_a_path_is_still_an_entry(self):
+        """RB-78. Removal ended with success and the entry stayed in the list of profiles.
+
+        The answer comes from the function of the stand itself, on an imaginary registry.
+        """
+        made = self.installed()
+        sid, place = made.service_sid, made.part("profiles")[made.service_sid]["path"]
+        system = system_with(Registry(lambda: {
+            rf"{system.Host.PROFILES}\{sid}": {"ProfileImagePath": (path, 2)} if path else {}
+            for sid, path in self.host.registered.items()}))
+        self.host.PROFILES = system.Host.PROFILES
+        self.host.registered[sid] = ""  # The key is there, its value is gone.
+        text = io.StringIO()
+        with patch.object(self.host, "profile", lambda sid: system.Host.profile(self.host, sid)):
+            self.assertIsNone(self.host.profile("S-1-5-80-1"))
+            for _ in range(2):
+                with contextlib.redirect_stderr(text), contextlib.redirect_stdout(text):
+                    self.assertEqual(stand.removed(stand.Stand(self.host), None), 1)
+                self.assertIn(f"The entry {sid} in the list of profiles has no path",
+                              text.getvalue())
+                self.assertIn(f"entry {sid} in the list of profiles",
+                              text.getvalue().splitlines()[-1])
+                self.assertNotIn("the stand is removed", text.getvalue())
+                self.assertIn(rf"{ROOT}\journal.txt", self.host.objects)
+                self.assertIn(rf"{place}\ntuser.ini", self.host.objects)
+                self.assertEqual(self.host.registered[sid], "")
+                self.host.restart()
+            del self.host.registered[sid]  # A person has looked at the key and removed it.
+            with contextlib.redirect_stdout(text):
+                self.assertEqual(stand.removed(stand.Stand(self.host), None), 0)
+        self.assert_clean()
+
+    def test_an_entry_that_cannot_be_dropped_is_no_success(self):
+        """RB-78. Only a look after the removal shows that the entry is gone."""
+        made = self.installed()
+        sid = made.service_sid
+        with patch.object(self.host, "forget_profile", lambda sid: None):
+            problems = self.remove()
+        self.assertTrue(any(f"The entry {sid} in the list of profiles is still there" in text
+                            for text in problems), problems)
+        self.assertIn(rf"{ROOT}\journal.txt", self.host.objects)
+        self.assertEqual(self.remove(), [])
+        self.assert_clean()
+
+    def test_a_new_entry_without_a_path_stops_the_installation(self):
+        original = self.host.make_profile
+
+        def make(sid, name):
+            original(sid, name)
+            self.host.registered[sid] = ""
+        with patch.object(self.host, "make_profile", make), self.assertRaises(Failure):
+            self.install()
+
+    def test_the_list_of_profiles(self):
+        """RB-78. A key that is missing and a key without the value are two answers."""
+        registry = Registry(lambda: {
+            "whole": {"ProfileImagePath": (r"%SystemDrive%\Users\one", 2)},
+            "empty": {}, "number": {"ProfileImagePath": (7, 4)},
+            "other": {"Flags": (0, 4)}})
+        self.assertEqual(stand.registered(registry, None, "whole"), r"%SystemDrive%\Users\one")
+        self.assertIsNone(stand.registered(registry, None, "missing"))
+        for name in ("empty", "number", "other"):
+            self.assertEqual(stand.registered(registry, None, name), "")
+
     def test_a_registry_that_is_not_loaded_from_there_proves_nothing(self):
         for loaded, in_use in ((None, True), (r"C:\other\NTUSER.DAT", True), ("", False)):
             with self.subTest(loaded=loaded, in_use=in_use):
@@ -1414,6 +1725,22 @@ class Access(Case):
 
 
 class Judgement(unittest.TestCase):
+    def test_results_go_only_into_the_directory_that_the_run_made(self):
+        with TemporaryDirectory() as temporary:
+            output, aside = Path(temporary) / "results", Path(temporary) / "aside"
+            output.mkdir()
+            made = boundary.identity(output)
+            self.assertIsNone(boundary.save(output, made, "runs.json", "[]"))
+            # Nothing of this name is replaced.
+            self.assertIn("FileExistsError", boundary.save(output, made, "runs.json", "other"))
+            self.assertEqual((output / "runs.json").read_text(encoding="utf-8"), "[]")
+            output.rename(aside)
+            self.assertIn("FileNotFoundError", boundary.save(output, made, "table.md", "text"))
+            output.mkdir()
+            self.assertIn("is not the directory that this run made",
+                          boundary.save(output, made, "table.md", "text"))
+            self.assertEqual(list(output.iterdir()), [])
+
     def test_only_a_working_attack_can_be_held(self):
         for without, protected, expected in (
                 (GRANTED, DENIED, "held"), (GRANTED, GRANTED, "not held"),

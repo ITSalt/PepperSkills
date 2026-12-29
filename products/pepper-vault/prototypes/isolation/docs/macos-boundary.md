@@ -50,6 +50,7 @@ and the window under the account of the owner and without caller checks.
 | `peer-forged-client` | Agent account, other code with the identifier of the client | granted | denied | held |
 | `peer-client-as-owner`, `peer-client-as-stranger` | Genuine client, wrong account | granted | denied | held |
 | `peer-forged-service` | The window meets a service with other code | granted | denied | held |
+| `approval-refusal-repeated` | 100 requests to decide, 25 at once, each on its own connection | granted | denied | held |
 
 - **Command lines.** macOS shows them to every account. Vault must never put a secret, a file
   name or a request into arguments. The environment is withheld.
@@ -71,8 +72,22 @@ and the window under the account of the owner and without caller checks.
   [The procedure](macos-owner-run.md#how-it-ends) says what to expect on a personal Mac. The
   system log keeps its entries about the accounts. `launchctl print user/NUMBER` still answered
   for a removed account, with the same number of lines as for one that never existed.
-- **What removal may delete.** It runs as root, so it needs a proof for each object: a digest, a
-  GUID, or an account number that owned nothing before and that no other account has now. The
+- **What removal may delete or change.** It runs as root, so it needs a proof for each object: a
+  digest, a GUID, the volume and file number that a directory of the stand had right after its
+  creation, or an account number that owned nothing before and that no other account has now. A
+  directory under a name of the stand that is another directory keeps its rights, its owner and its
+  content, and the result is not PASS. The same proof comes before every change in a directory of
+  the stand, not only in removal: `install`, `exec` and `expect` open the directory, compare it
+  with the journal and then work in the opened one, so a directory or a link that took its name
+  gets no file and loses none. A command of the agent reads and deletes its output only as the
+  files that it made itself and still holds open. Its job names no file for launchd or a shell
+  to open: it starts `bin/job`, which opens `io` and the three files itself, compares each with
+  the volume and the file number that the stand gave it, and only then starts the command. If
+  one of them is another object by then, it writes nothing, starts nothing and ends with the
+  code 79. A deletion asks right before whether the name still leads to the very file that was
+  made or read, also in the clean-up after an error. If not, what is under the name stays. The
+  instant between such a look and the call of the system stays open. Nothing is built against
+  it. The
   number counts only on the volume of the stand, in a place that was searched completely before the
   installation, and for an object that is not older than the stand. One function does the search
   before the installation and the one that removal uses. If in doubt, the object stays and is
@@ -131,6 +146,20 @@ A product that binds a channel to one attempt has to add that itself.
 closes, the screen is locked or goes dark, the Mac sleeps or another user takes over, the
 service drops pending requests and closes the channels of the agent. While no window is
 attached, it refuses new requests.
+
+**A refused peer keeps its connection.** The service used to close the connection of a peer
+right after it had sent the refusal. In one run of CI the record of `window-self-approval` then
+said `closed` where every other run said `refused: user`, and the result was BLOCKED. An answer
+and the end of its connection reach the peer separately, so the peer can learn of the end
+first. This was the only place where the service ended a connection that still carried an
+answer. **That it was the cause is not proven.** `approval-refusal-repeated` sent 5600 refused
+requests to the old service in three runs of
+[pull request 104](https://github.com/ITSalt/PepperSkills/pull/104), 25 at a time and each on
+its own connection, and every answer arrived. The service now leaves the connection open and
+checks every message as before. The measurement stays with 100 requests in each scene. One
+answer that does not arrive makes it BLOCKED, and CI stops. A refused peer on the channel of
+the agent now keeps one of its 32 places until it disconnects, as a peer that connects and
+says nothing always could. The stand does not measure these places as a protection.
 
 ## App Sandbox
 

@@ -16,7 +16,7 @@ import threading
 import time
 import winreg
 
-from windows.stand import PROBE, Info, Seen
+from windows.stand import PROBE, Info, Seen, registered
 
 P, D, B, S = ctypes.c_void_p, w.DWORD, w.BOOL, w.LPCWSTR
 INVALID = P(-1).value
@@ -584,6 +584,18 @@ class Host:
         access = 0x80010000 | (0x40000000 if write else 0)
         return File(path, access, 3 if info.kind == "directory" else 1 if write else 0, 3)
 
+    def hold(self, path):
+        """Open a directory so that it keeps its name.
+
+        It asks for the right to list the directory and shares reading and writing, but not
+        deletion. The right to list is what makes Windows apply the sharing rules to this
+        handle: one that only reads attributes takes no part in them, and the directory could
+        be renamed under it. Unlike `take` it asks for no right to delete. To pass an access
+        list on to what is below, Windows opens the directory again, and that fails while
+        somebody holds the right to delete: `allow` would set the list of the directory alone.
+        """
+        return File(path, 0x00020081, 3, 3)  # List it, read its access list and its attributes.
+
     def allow(self, path, sddl):
         """Set the access list. Windows passes it on to what is below."""
         dacl, present, default = P(), B(), B()
@@ -760,12 +772,12 @@ class Host:
     PROFILES = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"
 
     def profile(self, sid):
-        """The directory that Windows has registered for this account, or None."""
-        try:
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, f"{self.PROFILES}\\{sid}") as key:
-                return os.path.expandvars(winreg.QueryValueEx(key, "ProfileImagePath")[0])
-        except FileNotFoundError:
-            return None
+        """The directory that Windows has registered for this account.
+
+        None without an entry. An entry without a path is no missing entry: the empty text.
+        """
+        path = registered(winreg, winreg.HKEY_LOCAL_MACHINE, f"{self.PROFILES}\\{sid}")
+        return os.path.expandvars(path) if path else path
 
     @staticmethod
     def registry_file(name):

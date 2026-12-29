@@ -139,6 +139,59 @@ class RealFiles(unittest.TestCase):
         self.assertEqual((place / "own.txt").read_bytes(), b"papers")
         self.assertEqual((self.base / "moved/own.txt").read_bytes(), b"own")
 
+    def test_a_file_goes_only_into_a_directory_that_the_stand_made(self):
+        place = self.root / "work"
+        self.stand.file("work/first.txt", b"synthetic")
+        os.rename(place, self.base / "moved")
+        place.mkdir()
+        for action in (lambda: self.stand.file("work/second.txt", b"synthetic"),
+                       lambda: self.stand.directory("work/second", OPEN[4:])):
+            with self.assertRaisesRegex(stand.Failure, "is not the directory that the stand made. "
+                                        "Nothing in it was changed"):
+                action()
+        self.assertEqual(os.listdir(place), [])
+        self.assertEqual(sorted(os.listdir(self.base / "moved")), ["first.txt", "own.txt"])
+
+    def test_a_held_directory_keeps_its_name(self):
+        """What `within` and `allow` rely on while they work by name."""
+        inner = self.root / "work" / "inner"
+        inner.mkdir()
+        with self.host.hold(str(inner)):
+            for action in (lambda: os.rename(inner, self.base / "moved"), lambda: os.rmdir(inner)):
+                with self.assertRaises(PermissionError):
+                    action()
+            (inner / "new.txt").write_bytes(b"synthetic")  # Others can still work in it.
+        self.assertEqual(os.listdir(inner), ["new.txt"])
+        os.rename(inner, self.base / "moved")  # The control: without the handle it moves.
+
+    def test_an_access_list_reaches_the_file_below_a_held_directory(self):
+        """The handle that keeps the name must not stop Windows from passing the list on."""
+        sid = "S-1-5-21-1-2-3-1234"  # Nobody has it, so `icacls` shows it as it is.
+        path = self.root / "work" / "own.txt"
+
+        def shown():
+            return subprocess.run(["icacls", str(path)], capture_output=True, text=True,
+                                  check=True).stdout
+        self.assertNotIn(sid, shown())
+        self.stand.allow("work", f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;{sid})")
+        self.assertIn(sid, shown())
+
+    def test_every_directory_above_a_new_object_is_held(self):
+        self.stand.directory("work/inner", OPEN[4:])
+        real, seen = self.host.make_file, []
+
+        def make(path, sddl):
+            for place in (self.root / "work", self.root / "work" / "inner"):
+                try:
+                    os.rename(place, self.base / "moved")
+                except PermissionError:
+                    seen.append(place.name)
+            return real(path, sddl)
+        with patch.object(self.host, "make_file", make):
+            self.stand.file("work/inner/new.txt", b"synthetic")
+        self.assertEqual(seen, ["work", "inner"])
+        self.assertEqual((self.root / "work/inner/new.txt").read_bytes(), b"synthetic")
+
     def test_an_open_stand_cannot_be_replaced(self):
         for path in (self.root, self.root / stand.NAME):
             with self.assertRaises(PermissionError):
@@ -270,6 +323,39 @@ class RealFiles(unittest.TestCase):
         self.assertEqual(len(names), 3)
         self.assertLessEqual({name.casefold() for name in names},
                              {name.casefold() for name in os.listdir(place)})
+
+    def test_a_changed_head_names_no_log(self):
+        """RB-77, on a head that Windows wrote: the checksum covers the number of the logs."""
+        with self.host.take(os.path.join(self.host.default_profile, "NTUSER.DAT")) as file:
+            data = bytearray(file.read())
+        self.assertTrue(stand.sound_head(bytes(data)))
+        self.assertIsNone(stand.log_names("NTUSER.DAT", bytes(data[:stand.HEAD - 1])))
+        data[148:164] = bytes(16)
+        self.assertIsNone(stand.log_names("NTUSER.DAT", bytes(data)))
+
+    def test_an_entry_in_the_list_of_profiles(self):
+        """RB-78, on the registry of Windows: no key, a key without a path, a key with one."""
+        import winreg
+        name = f"Software\\{stand.PROBE}test-{os.getpid()}"
+        hive = winreg.HKEY_CURRENT_USER
+        self.assertIsNone(stand.registered(winreg, hive, name))
+        winreg.CreateKey(hive, name).Close()
+        self.addCleanup(winreg.DeleteKey, hive, name)
+        self.assertEqual(stand.registered(winreg, hive, name), "")
+        with winreg.OpenKey(hive, name, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, "ProfileImagePath", 0, winreg.REG_DWORD, 7)
+            self.assertEqual(stand.registered(winreg, hive, name), "")
+            winreg.SetValueEx(key, "ProfileImagePath", 0, winreg.REG_EXPAND_SZ, r"%TEMP%\x")
+        self.assertEqual(stand.registered(winreg, hive, name), r"%TEMP%\x")
+        self.assertIsNone(self.host.profile("S-1-5-21-1-2-3-4321"))
+        self.assertTrue(self.host.profile(self.system.token_user(self.own_token())))
+
+    def own_token(self):
+        raw = self.system.P()
+        self.system.advapi32.OpenProcessToken(self.system.kernel32.GetCurrentProcess(), 0x8,
+                                              self.system.ctypes.byref(raw))
+        self.addCleanup(self.system.kernel32.CloseHandle, raw)
+        return raw
 
     def test_a_directory_that_cannot_be_read_does_not_stay_open(self):
         place = self.base / "place"

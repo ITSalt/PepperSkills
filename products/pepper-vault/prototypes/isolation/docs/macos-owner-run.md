@@ -31,11 +31,20 @@ doubt, the object stays, `remove` prints its full path and ends with code 1.
 | Object | Proof |
 | --- | --- |
 | Programs, settings, launchd file | The digest in the journal of the stand. A changed file stays |
+| Directories of the stand, `/Library/PvBoundaryStand` itself included | The volume and the file number that the directory had right after the stand made it. `remove` compares them on the open directory. Another directory under the same name stays as it is, with its rights, its owner and what is in it |
 | Accounts | The GUID and the number that the stand gave them |
 | Processes and files of the agent | Its account number, if the account still has it and no other account does. The stand takes only numbers that own nothing in the cleaned directories before the installation. A directory that could not be searched then, another volume and a file older than the stand are not cleaned |
 | Jobs of launchd | The file that defines the job, with its digest in the journal. Another job with the same label keeps running |
 | Data of an interrupted measurement | None is needed, `remove` only names it |
 | Anything else in these places | None, it stays |
+
+**`remove` also changes rights, and only of directories that passed this check.**
+
+| Directory | While `remove` empties it | If something has to stay in it |
+| --- | --- | --- |
+| A directory of the stand | Mode 0700 and owner root, so that nobody can put anything in or change a name meanwhile | It gets its former mode and its former owner back |
+| A directory that a stand account made inside its own one | Mode 0700. Its owner stays | It gets its former mode back |
+| Any other directory, also one under a name of the stand | Nothing | Nothing was changed |
 
 The accounts and the journal go last, and only if nothing else is left. So `remove` can be
 repeated until it has nothing more to say.
@@ -94,7 +103,7 @@ yours. Read them before you share them. The output in Terminal can contain paths
 ### How it ends
 
 A personal Mac leaves out the six App Sandbox records, because macOS would not let every program
-remove their container again. The other 48 have to be complete.
+remove their container again. The other 50 have to be complete.
 
 | Record `removal` | Exit code | Meaning |
 | --- | --- | --- |
@@ -120,17 +129,23 @@ The build contains a program with the debugger entitlement, and the snapshot lis
 of the computer. Both go into a new private directory, which the last command deletes.
 
 ```bash
-work=$(mktemp -d)
-bash macos/build "$work/build"
-sudo python3 -B -m macos.snapshot take "$work/before.json"
-sudo python3 -B -m macos.stand install --build "$work/build"
-service=$(id -u pvboundary_service)
-agent=$(id -u pvboundary_agent)
-sudo python3 -B -m macos.stand exec --directory / -- /usr/bin/id
-sudo python3 -B -m macos.stand remove
-sudo python3 -B -m macos.snapshot compare "$work/before.json" "$service" "$agent"
-rm -rf "$work"
+if work=$(mktemp -d); then
+    if bash macos/build "$work/build"; then
+        sudo python3 -B -m macos.snapshot take "$work/before.json"
+        sudo python3 -B -m macos.stand install --build "$work/build"
+        service=$(id -u pvboundary_service)
+        agent=$(id -u pvboundary_agent)
+        sudo python3 -B -m macos.stand exec --directory / -- /usr/bin/id
+        sudo python3 -B -m macos.stand remove
+        sudo python3 -B -m macos.snapshot compare "$work/before.json" "$service" "$agent"
+    fi
+    rm -rf "$work"
+fi
 ```
+
+If the build fails, nothing is installed and nothing is asked of `sudo`. `rm -rf` deletes only the
+directory that the first line of this very block made: if that line fails, nothing below it runs,
+whatever `work` was before.
 
 `exec` runs a command as the agent while the protected stand is installed. `compare` ends with
 0 if nothing is left, with 1 if something is, and with 3 if the search was incomplete.
@@ -152,6 +167,10 @@ It can be repeated. What to do depends on what it says:
 | `was not searched before the installation`, `is older than the stand` | It has the number of the agent, but may be of an account that you once removed. Look at it, move it away or delete it, then run `remove` again |
 | `from another version of the stand`, `from an early version` | Nothing was changed. `git reflog` shows what was checked out when you installed. Check for other volumes [as before a run](#before-the-run), because earlier versions do not. Then check that version out, run `remove` there and return |
 | `is not the job of this stand` | Something else uses this label. Find out what it is before you stop it |
+| `is not the directory that the stand made` | Somebody put another directory or a link where the stand had its own. Nothing in it was changed. Every command says this, not only `remove`: `exec` writes and deletes nothing there either. Find the directory of the stand and put it back under this name, or move the other one away, then run the command again. If that message is about `/Library/PvBoundaryStand` itself, `remove` did nothing at all |
+| `The journal announced it, but does not show that the stand made it` | The installation was killed while it made this directory, or somebody else made it. Look at it. If it is empty and yours to delete, `sudo rmdir` with its full path, then run `remove` again |
+| `is not what the stand made any more. The job wrote nothing` | `exec` found another directory under the name `io`, or another file under the name of an output file, when the command was about to start. The command did not run, and nothing was written. Look at `/Library/PvBoundaryStand/io` as for the row above |
+| `was replaced while the stand looked at it`, `was replaced while the stand made it`, `is not the directory that was emptied`, `is not the journal of this stand` | The name led to another object than the one that the stand had just read or made. What is under the name now stays as it is. Look at it, move it away if it is yours, then run the command again |
 | `was changed`, `incomplete` | An interrupted installation can leave a part of a file. Delete it if it is not yours, then run `remove` again |
 | `no journal` | Look at what it lists and decide yourself. An empty `/Library/PvBoundaryStand` can go with `sudo rmdir /Library/PvBoundaryStand` |
 

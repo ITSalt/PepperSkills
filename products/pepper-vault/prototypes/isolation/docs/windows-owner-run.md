@@ -30,6 +30,7 @@ checks that proof on the open object, not on its name. That the journal announce
 proof. The journal also has to confirm that the stand made it, and it does so only after the creation
 itself reported success. After one that failed, whatever is there stays. If in doubt, the object
 stays and is named with its full path, and the command ends with a code other than 0.
+Removal changes no rights and no owner of anything. It only deletes.
 
 | Object | Proof |
 | --- | --- |
@@ -40,6 +41,7 @@ stays and is named with its full path, and the command ends with a code other th
 | Picture of the service | The file number and the content of a file that the stand put there itself, before Windows could draw one. The stand holds it open until the service runs, so nobody can replace it meanwhile. Another file in its place stays |
 | Services | The journal confirms the creation. Title with the mark, command line and account |
 | Registry of the service in memory | The SID of its account, after the service and all its programs are gone. If Windows itself still has it open, it stays until you restart |
+| Entry of the service account in the list of profiles | The SID of that account, and a path in the entry that leads to the profile of the stand. An entry without a path stays. After the removal a look has to show that it is gone |
 | Accounts | SID in the journal, name, and comment with the mark |
 | Processes | The SID in the token of the process, asked again before it is ended |
 | Links, junctions, other volumes | A link goes only if an account of the stand owns it or if it is one of the links of a new profile, and it is never entered. An object on another volume stays |
@@ -56,7 +58,8 @@ the administrators or the system therefore proves nothing. Removal deletes only:
   with the same content, the same kind and, for a link, the matching target,
 - the registry of the account, `NTUSER.DAT` and `AppData\Local\Microsoft\Windows\UsrClass.dat`, if
   Windows had loaded it from exactly there, and its logs: `.LOG1`, `.LOG2`, and the three files whose
-  number stands in the head of the registry file,
+  number stands in the head of the registry file. That head counts only if its whole first block of
+  4096 bytes is there, its checksum fits and it has such a number. Otherwise these three files stay,
 - two things that Windows makes in every new profile: the directory `AppData\LocalLow`, and `ntuser.ini`
   with a content that is always the same.
 
@@ -167,10 +170,26 @@ computer has the interface at all, see [the comparison](windows-boundary.md#micr
 ```powershell
 $build = Join-Path $env:TEMP "pv-build-$(Get-Random)"
 python -B -m windows.build $build
-python -B -m windows.stand install --build $build
-python -B -m windows.stand remove
-Remove-Item -Recurse $build
+if ($LASTEXITCODE -eq 0) {
+    python -B -m windows.stand install --build $build
+    python -B -m windows.stand remove
+    python -B -m windows.build --remove $build
+}
 ```
+
+The build makes its directory itself and fails if that name is taken. Then it has changed nothing,
+and nothing is installed or removed: the lines in the braces run only after the build of this very
+block has succeeded. A build that fails later, for example in the compiler, removes what it made
+itself and says so.
+
+`--remove` never deletes by name: the build leaves a note in its directory, and `--remove` deletes
+only the programs and the directory that this note proves. The note proves that a build made the
+directory, not which one. **Do not run `--remove` after `exists already`**: what is under that
+name is not from this build, and it may be an earlier build that you still need. For a directory
+without a note it says `has no note of a build` and touches nothing in it.
+
+If you stopped the build yourself, its directory stays with a note. Then, and only then, run the
+last line of the braces by hand.
 
 ## After an interrupted run
 
@@ -201,6 +220,9 @@ first, as described [below](#where-is-it-from).
 | `Could not be looked at` | Windows gave no answer about these, so they may be there or not. Run `remove` again |
 | `The volumes were not searched` | A problem in the lines above came first. Solve it and run `remove` again |
 | `is missing or was changed, so nothing shows what is left` | The search program of the stand is not there, or the installation stopped before it was. Build it again as in [Install and remove by hand](#install-and-remove-by-hand), then run `python -B -m windows.stand remove --build $build` |
+| `has no path any more` | The entry of the service account in the list of profiles lost its value `ProfileImagePath`, so somebody changed it. The key is `HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList` and below it the SID that the message names. Look at it in the Registry Editor. If nothing else uses it, delete this one key and run `remove` again |
+| `is still there` after `The entry` | Windows did not drop the entry in the list of profiles. Run `remove` again. If it says the same, look at the key as in the line above |
+| `The head of`, `is incomplete or was changed` | The registry file of the service account does not show which transaction logs are its own, so they stay. They are the files in the profile whose names end in `.TM.blf` or `.regtrans-ms`. Look where they are from, [as below](#where-is-it-from), move them away and run `remove` again |
 | `belongs to someone else now`, `is not the stand's own account` | Nothing was done to it. Find out who made that account, and leave it alone |
 | `from another version of the stand` | Nothing was changed. `git reflog` shows what was checked out when you installed. Check that version out, run `remove` there and return |
 | `was changed or damaged`, `has no complete line`, `No journal proves` | Nothing was done, and no command can do more. Find out where the listed objects are from |
@@ -240,7 +262,16 @@ the account which took part in the run is not signed in.
 
 A killed run can also leave a directory `pv-…` with the built programs in the temporary directory
 of the administrator. Other programs may use such names too. It is from the run if it holds
-nothing but a directory `build` with the programs `pvb-….exe`.
+nothing but a directory `build`. Do not delete it by name. Let the build remove what it made, with
+the full path of that directory:
+
+```powershell
+python -B -m windows.build --remove PATH\build
+```
+
+It deletes the programs, the directory of the compiler and its own note, and says what else it
+found. The directory of the compiler goes with all that the compiler put below it, once it is
+proven to be the directory that the build made. Nothing below it is compared one by one. The directory `pv-…` around it is empty then, and `Remove-Item` without `-Recurse` deletes it.
 
 ## What stays
 

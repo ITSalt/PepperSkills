@@ -2,4 +2,5 @@
 set -euo pipefail
 bash ../../scripts/check.sh "isolation"
 bash ci/access
-"${PYTHON:-python3}" -B -m unittest macos.test_stand windows.test_stand
+"${PYTHON:-python3}" -B -m unittest macos.test_stand windows.test_stand windows.test_build
+bash ci/rights

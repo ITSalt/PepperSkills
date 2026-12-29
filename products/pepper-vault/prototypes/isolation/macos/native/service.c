@@ -171,9 +171,9 @@ static void receive(xpc_connection_t peer, xpc_object_t message, bool approval) 
     xpc_dictionary_set_string(reply, "answer", answer);
     xpc_connection_send_message(peer, reply);
     xpc_release(reply);
-    if (reason) {
-        xpc_connection_send_barrier(peer, ^{ xpc_connection_cancel(peer); });
-    }
+    // The connection of a refused peer stays open. Closing it here let the end of the
+    // connection race with the answer, so that a peer could see a closed channel and never
+    // the reason. Nothing is lost by keeping it: every message is checked again.
 }
 
 static void forget(xpc_connection_t peer) {

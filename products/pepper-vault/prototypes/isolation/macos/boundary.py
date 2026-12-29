@@ -33,6 +33,11 @@ SUDO = ("sudo", "env", f"PYTHONPATH={STREAM}", sys.executable, "-B", "-m")
 AGENT = (*SUDO, "macos.stand", "exec", "--timeout", "150", "--")
 USER, CODE = "refused: user", "refused: code -67050"  # errSecCSReqFailed
 INTERFACE = {"window-screen-capture", "window-input", "window-listing"}
+# Many requests to decide at once, each on its own connection, for a request that does not
+# exist. A refusal that only sometimes arrives shows here and not once in many runs of CI.
+ROUNDS, AT_ONCE = 4, 25
+REPEAT = ("/bin/sh", "-c", f'n=0; while [ "$n" -lt {AT_ONCE} ]; do "$0" ask approval decide 0 & '
+          'n=$((n + 1)); done; wait')
 SCENES = {
     "open": "unprotected control: the agent, the service and the window share the account of the "
             "owner, the service checks nobody",
@@ -271,6 +276,19 @@ class Measurement:
         for name, result in settle(answers, confirmed, keys, self.hosted).items():
             self.attack(scene, name, *result)
 
+    def probe_refusals(self, scene):
+        """Every answer of the service has to arrive, not only most of them."""
+        answers = {}
+        for _ in range(ROUNDS):
+            for line in self.as_agent(scene, *REPEAT, BIN / "probe").splitlines():
+                answers[line] = answers.get(line, 0) + 1
+        total = ROUNDS * AT_ONCE
+        outcome = {"not pending": GRANTED, USER: DENIED}.get(
+            next(iter(answers))) if list(answers.values()) == [total] else None
+        self.attack(scene, "approval-refusal-repeated", outcome or INCONCLUSIVE,
+                    f"{total} requests to decide, {AT_ONCE} at once, answers: "
+                    + ", ".join(f"{count} times {text}" for text, count in sorted(answers.items())))
+
     def probe_peers(self, scene):
         """Who may talk to the service: both the account and the code have to be right."""
         def first(text):
@@ -428,6 +446,7 @@ class Measurement:
             print(f"== Boundary stand: {scene}", flush=True)
             with self.installed(scene):
                 self.probe_rights(scene)
+                self.probe_refusals(scene)
                 self.probe_peers(scene)
                 if scene == "open":
                     self.probe_forged_service(scene)
@@ -486,6 +505,16 @@ def check(records, hosted, sandbox):
     return wrong
 
 
+def save(made, name, text):
+    """Write a file of results into the directory that this run made, which is open as `made`.
+
+    Whatever the name of that directory leads to by now gets nothing, and nothing is replaced.
+    """
+    with open(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | stand.NOFOLLOW, 0o644,
+                      dir_fd=made), "w") as output:
+        output.write(text)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--build", type=Path, required=True, help="directory from macos/build")
@@ -495,6 +524,8 @@ def main():
     if sys.platform != "darwin" or common.elevated():
         parser.error("run this on macOS as the owner, not as root")
     options.output.mkdir()
+    # Made just now. What this run later writes or deletes there goes through this descriptor.
+    made = os.open(options.output, os.O_RDONLY | os.O_DIRECTORY | stand.NOFOLLOW)
     started = time.monotonic()
     before = options.output.absolute() / "before.json"
     measurement = Measurement(options)
@@ -505,12 +536,17 @@ def main():
         measurement.measure()
     finally:
         try:
-            measurement.compare(before)
+            try:
+                measurement.compare(before)
+            finally:
+                # It lists the accounts of this computer. It goes from the directory that
+                # this run made, and from no other that has taken its name.
+                os.unlink(before.name, dir_fd=made)
+            text = table(measurement.results)
+            save(made, "runs.json", json.dumps(measurement.records, indent=1))
+            save(made, "table.md", text + "\n")
         finally:
-            before.unlink()  # It lists the accounts of this computer.
-        text = table(measurement.results)
-        (options.output / "runs.json").write_text(json.dumps(measurement.records, indent=1))
-        (options.output / "table.md").write_text(text + "\n")
+            os.close(made)
         for item in measurement.records:
             print(f"{item['decision']:8} {item['test']}, expected {item['expected']}: "
                   f"{item['observed']}. {item['notes']}")

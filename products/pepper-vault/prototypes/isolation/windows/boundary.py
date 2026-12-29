@@ -26,7 +26,7 @@ import probes
 from access import common, probe
 from access.common import DENIED, GRANTED, INCONCLUSIVE
 from windows import stand as stands
-from windows.build import build
+from windows.build import build, identity
 
 VERSION = "windows-boundary-1"
 LOCKED = "1"  # The reason that the window reports for a locked screen.
@@ -847,6 +847,22 @@ def check(records, hosted):
     return wrong
 
 
+def save(directory, made, name, text):
+    """Write a file of results into the directory that this run made. Return why not, if not.
+
+    `made` is what that directory was right after its creation. Another one under its name
+    gets nothing, and nothing is replaced.
+    """
+    try:
+        if identity(directory) != made:
+            return f"{name} was not written: {directory} is not the directory that this run made"
+        with open(directory / name, "x", encoding="utf-8") as output:
+            output.write(text)
+    except OSError as error:
+        return f"{name} was not written: {type(error).__name__}"
+    return None
+
+
 def carry_out(measurement, programs, person):
     """Install, measure and remove. `programs` gives a directory for as long as it is needed."""
     before = measurement.host.facts()
@@ -881,6 +897,7 @@ def main():
     if not system.elevated():
         parser.error("run this as an administrator")
     options.output.mkdir(parents=True)
+    made = identity(options.output)
     hosted, started, host = common.disposable(), time.monotonic(), system.Host()
     if hosted:  # Nobody watches it. Show where it hangs, the runner is thrown away then.
         faulthandler.dump_traceback_later(1200, exit=True)
@@ -892,11 +909,14 @@ def main():
                   None if hosted else host.person())
     finally:
         text = table(measurement.results)
-        (options.output / "runs.json").write_text(json.dumps(measurement.records, indent=1),
-                                                  encoding="utf-8")
-        (options.output / "table.md").write_text(text + "\n", encoding="utf-8")
+        unsaved = [reason for reason in (
+            save(options.output, made, "runs.json", json.dumps(measurement.records, indent=1)),
+            save(options.output, made, "table.md", text + "\n")) if reason]
         measurement.show()
-        print(f"{text}\n{time.monotonic() - started:.0f} seconds", flush=True)
+        print("\n".join([*unsaved, text, f"{time.monotonic() - started:.0f} seconds"]),
+              flush=True)
+    if unsaved:
+        raise SystemExit("The results were not written, see above")
     with TemporaryDirectory() as temporary:
         for item in measurement.records:
             probes.validate(item, Path(temporary))

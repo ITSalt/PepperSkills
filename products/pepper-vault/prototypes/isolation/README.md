@@ -210,3 +210,15 @@ a sandbox may treat loopback separately. The Windows input check posts a message
 window and does not cover `SendInput`, which would reach whichever window has
 the focus. Hosted Windows runners use an elevated administrator and a server
 edition. Repeat the run on Windows 11 x64 and on a Mac without preset rights.
+
+## Other stands of this stream
+
+The probes above ask what an account can reach. Three stands build on them.
+
+- [The boundary between the agent and Vault on macOS](docs/macos-boundary.md) and
+  [on Windows](docs/windows-boundary.md): a separate account for the agent, measured with these
+  probes and with attacks on the approval channel.
+- [The rights of the Vault components](docs/component-rights.md): a core for each base,
+  executors and the controller, each under its own profile. `bash ci/rights` builds and tests
+  it, and measures it on macOS and Windows. The measurement opens a few TCP connections to a
+  public address and sends nothing over them.
