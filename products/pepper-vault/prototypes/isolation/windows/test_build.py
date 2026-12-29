@@ -170,8 +170,8 @@ class BuildTests(Case):
             code, text = self.main("--remove", self.place)
         self.assertEqual(code, 1)
         self.assertIn(f"{note} is not the note of the build any more, it stays", text)
-        self.assertEqual(self.tree(), {"pv-build-1": None,
-                                       f"pv-build-1/{build.NOTE}": b"of a person"})
+        self.assertEqual(self.tree(), {self.place.name: None,
+                                       str(Path(self.place.name) / build.NOTE): b"of a person"})
 
     def test_a_removal_that_cannot_look_deletes_nothing(self):
         """An error other than absence is no sign that nothing is there."""
