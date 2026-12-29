@@ -246,8 +246,11 @@ bash scripts/check.sh
 `check.sh` without parameters runs everything in sequence. In CI the same commands are divided
 into parts that run at the same time: `bash scripts/check.sh --part NAME` runs one of them, and
 `bash scripts/check-parts.sh NAME...` runs several, each in its own clone of `HEAD`. A new command
-in `check.sh` names its part and joins the inventory in `scripts/test-check-parts.py`; a new part
-also needs a machine in `.github/workflows/check.yml`. The `composition` job runs that test apart
+in `check.sh` names its part; a new part also needs a machine in `.github/workflows/check.yml`.
+Everything the full run consists of is also named in `scripts/ci_inventory.py`: commands, steps,
+machines, suites of the archives, and every file outside Pepper Vault that is not plain data. Add
+a new test there with its command, or with the reason why it cannot run, and a new script or module
+to `PROGRAMS`; the failed check says which list to extend. The `composition` job runs that test apart
 from the parts, and the full run fails if a command or a suite of an archive is left out.
 `check-parts.sh` stops if `dist` already holds files. The jobs `ubuntu-py310`,
 `ubuntu-py312` and `macos-py312` only collect the results of the parts, and at most three macOS

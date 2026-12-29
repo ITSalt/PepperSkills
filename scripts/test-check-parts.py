@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """The parts of check.sh make the complete run, CI starts all of them, and a failed part fails.
 
-The inventories below are written by hand on purpose. Do not derive them from check.sh, check.yml or
-test-packages.py: a comparison of a list with itself cannot notice what is missing from both.
+The inventories are in ci_inventory.py. Whatever is not listed there fails the check, by name.
 """
 from collections import Counter
 import contextlib
-import copy
-import io
+import functools
+import hashlib
 import importlib.util
+import io
+import json
 import os
 from pathlib import Path
 import re
@@ -22,113 +23,14 @@ import zipfile
 
 import yaml
 
+import ci_inventory as inventory
+from ci_inventory import ARCHIVE_SUITES, COMMANDS
+
 ROOT = Path(__file__).resolve().parent.parent
-JOBS = yaml.safe_load((ROOT / '.github/workflows/check.yml').read_text(encoding='utf-8'))['jobs']
-SYSTEMS = ('ubuntu-py310', 'ubuntu-py312', 'macos-py312')
-SUITES = 'plugins/pepper-orchestrator/skills/pepper-orchestrator/scripts'
-COMPLIANCE = 'plugins/pepper-ru-web-compliance/skills/pepper-ru-web-compliance/scripts'
+WORKFLOW = yaml.safe_load((ROOT / '.github/workflows/check.yml').read_text(encoding='utf-8'))
+JOBS = WORKFLOW['jobs']
 BUILDS = {'bash scripts/build-skills.sh', 'bash scripts/build-plugins.sh'}
-COMMANDS = f"""
-python scripts/test-offline-guard.py
-python scripts/test-private-traces.py
-python scripts/check-private-traces.py
-python scripts/test-ci-scope.py
-python scripts/test-check-parts.py
-python scripts/test-github-templates.py
-python scripts/sync-orchestrator-modes.py --check
-python scripts/sync-skill-versions.py --check
-python scripts/sync-plugin-manifests.py --check
-python scripts/test-openai-listing.py
-python scripts/sync-plugin-metadata.py --check
-python scripts/build-chat-prompts.py --check
-python scripts/test-chat-prompts.py
-python {COMPLIANCE}/gen_checklist.py --check
-python {COMPLIANCE}/selftest.py
-python {COMPLIANCE}/test_modernization.py
-python {COMPLIANCE}/test_report_quality.py
-python {COMPLIANCE}/test_network_evidence.py
-python {COMPLIANCE}/test_audit_transport.py
-python plugins/pepper-prompt-engineer/skills/pepper-prompt-engineer/scripts/run_evals.py --check-only
-python {SUITES}/selftest.py
-python {SUITES}/runtime_selftest.py
-python {SUITES}/reliability_selftest.py
-python {SUITES}/autonomy_selftest.py
-python {SUITES}/regression_selftest.py
-python {SUITES}/review_selftest.py
-python {SUITES}/continuation_selftest.py
-python {SUITES}/research_selftest.py
-python {SUITES}/owner_selftest.py
-python scripts/test-orchestrator-mcp-probe.py
-python scripts/test-orchestrator-private-stdio.py
-python scripts/test-orchestrator-git-grants.py
-python scripts/test-orchestrator-macos-stdio.py
-python scripts/test-orchestrator-private-autonomy-probe.py
-python plugins/pepper-ru-web-compliance/submission/run_tests.py --out QA_DIR/submission
-bash scripts/test-install-links.sh
-python scripts/test-install-docs.py
-python scripts/test-install-skill.py
-bash scripts/build-skills.sh
-bash scripts/build-plugins.sh
-python scripts/sync-compat-archives.py --check
-python scripts/test-packages.py skill
-python scripts/test-packages.py skill-selftest
-python scripts/test-packages.py plugin
-python scripts/test-packages.py plugin-selftest
-python scripts/test-packages.py codex
-python scripts/test-packages.py archives
-python scripts/test-plugin-components.py
-python scripts/test-build-readonly.py
-""".strip().splitlines()
-# The suites that run from the built archives, by path inside them.
-ORCHESTRATOR_SUITES = ['selftest.py', 'runtime_selftest.py', 'reliability_selftest.py', 'autonomy_selftest.py',
-                       'regression_selftest.py', 'review_selftest.py', 'continuation_selftest.py',
-                       'research_selftest.py', 'owner_selftest.py']
-COMPLIANCE_SUITES = ['selftest.py', 'test_modernization.py', 'test_report_quality.py', 'test_network_evidence.py']
-ARCHIVE_SUITES = {
-    'pepper-creative-mode.zip': [],
-    'pepper-creative-mode.plugin.zip': [],
-    'pepper-orchestrator.zip': [f'scripts/{name}' for name in ORCHESTRATOR_SUITES],
-    'pepper-orchestrator.plugin.zip': [
-        *(f'skills/pepper-orchestrator/scripts/{name}' for name in ORCHESTRATOR_SUITES),
-        'codex/skills/pepper-orchestrator/scripts/autonomy_selftest.py',
-        'codex/skills/pepper-orchestrator/scripts/owner_selftest.py'],
-    'pepper-prompt-engineer.zip': ['scripts/run_evals.py'],
-    'pepper-prompt-engineer.plugin.zip': ['skills/pepper-prompt-engineer/scripts/run_evals.py'],
-    'pepper-ru-web-compliance.zip': [f'scripts/{name}' for name in COMPLIANCE_SUITES],
-    'pepper-ru-web-compliance.plugin.zip': [
-        *(f'skills/pepper-ru-web-compliance/scripts/{name}' for name in COMPLIANCE_SUITES),
-        'submission/run_tests.py'],
-}
-# Test files that the archives carry but no run from an archive ever included: the Codex copy repeats
-# the canonical skill, the others run from the sources only or need a browser or a network.
-NOT_FROM_ARCHIVES = re.compile(
-    r'codex/skills/pepper-orchestrator/scripts/(?!autonomy_|owner_)\w*selftest\.py|'
-    r'(skills/pepper-ru-web-compliance/)?scripts/'
-    r'test_(audit_transport|browser_scenarios|gateway_network|network_browser|relay_network)\.py')
-# Commands of orchestrator-runtime, with the Windows machine that runs them, and its machines.
-RUNTIME = {
-    f'python {SUITES}/runtime_selftest.py': 'others',
-    f'python {SUITES}/reliability_selftest.py': 'others',
-    f'python {SUITES}/autonomy_selftest.py': 'autonomy',
-    f'python {SUITES}/regression_selftest.py': 'others',
-    f'python {SUITES}/review_selftest.py': 'others',
-    f'python {SUITES}/owner_selftest.py': 'others',
-    'python scripts/test-orchestrator-mcp-probe.py': 'others',
-    'python scripts/test-orchestrator-git-grants.py': 'others',
-    'python scripts/test-orchestrator-macos-stdio.py': 'others',
-    'python scripts/test-orchestrator-private-autonomy-probe.py': 'others',
-    './scripts/test-orchestrator-windows.ps1': 'others',
-    'python scripts/archive-hashes.py': 'others',
-}
-WINDOWS_ONLY = {'./scripts/test-orchestrator-windows.ps1', 'python scripts/archive-hashes.py'}
-RUNTIME_MACHINES = [('macos-latest', 'all'), ('ubuntu-latest', 'all'),
-                    ('windows-latest', 'autonomy'), ('windows-latest', 'others')]
-# Need a paid model, a real client, a browser or a network, so they never were in check.sh.
-MANUAL = {'scripts/test-orchestrator-autonomy-live-claude.py', 'scripts/test-orchestrator-autonomy-live.py',
-          'scripts/test-orchestrator-local-continuation.py', 'scripts/test-orchestrator-native.py',
-          'scripts/test-orchestrator-owner-console-live.py', 'scripts/test-orchestrator-private-autonomy-live.py',
-          *(f'{COMPLIANCE}/test_{name}.py' for name in
-            ('browser_scenarios', 'gateway_network', 'network_browser', 'relay_network'))}
+LISTS = 'scripts/ci_inventory.py'
 ENV = {**{k: v for k, v in os.environ.items() if not k.startswith('GIT_')},
        'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
        'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 'test@example.invalid',
@@ -146,39 +48,173 @@ def commands(*args, script=ROOT / 'scripts/check.sh'):
     return result.stdout.splitlines()
 
 
+def difference(where, expected, actual, advice):
+    """Name everything that is on one side only."""
+    expected, actual = (side if isinstance(side, Counter) else Counter(list(side)) for side in (expected, actual))
+    return ([f'{where}: missing: {item}. Restore it, or change {advice} in {LISTS}'
+             for item in (expected - actual).elements()]
+            + [f'{where}: unknown: {item}. Add it to {advice} in {LISTS}' for item in (actual - expected).elements()])
+
+
+def described(step):
+    """A step without its name and environment; anything the inventory cannot express stays visible."""
+    known = {'name', 'id', 'env', 'if', 'shell', 'run', 'uses', 'with'}
+    action = ' '.join([step.get('uses', '').split('@')[0],
+                       *(f'{key}={value}' for key, value in step.get('with', {}).items())])
+    rest = {key: value for key, value in step.items() if key not in known}
+    if step.get('env', {}) not in ({}, {'PYTHONDONTWRITEBYTECODE': '1'}):
+        rest['env'] = step['env']
+    return (step.get('run') or action, step.get('if'), step.get('shell'), *([str(rest)] if rest else []))
+
+
+def job_problems(name, job, machines, steps, advice):
+    problems = difference(f'{name} machines', map(str, machines),
+                          map(str, job['strategy']['matrix']['include']), advice[0])
+    unknown = set(job) - {'name', 'needs', 'if', 'strategy', 'runs-on', 'outputs', 'steps'}
+    unknown -= {'env'} if name in inventory.PART_SYSTEMS else set()  # Compared in test-ci-scope.py.
+    unknown |= set(job['strategy']) - {'fail-fast', 'matrix'} | set(job['strategy']['matrix']) - {'include'}
+    problems += [f'{name}: unknown setting: {key}' for key in sorted(unknown)]
+    expected, actual = [step[1:] for step in steps], [described(step) for step in job['steps']]
+    found = difference(f'{name} steps', expected, actual, advice[1])
+    if not found and expected != actual:
+        found = [f'{name} steps: the order differs from {advice[1]} in {LISTS}']
+    return problems + found
+
+
 def composition_problems(jobs, listed=commands):
     """What the full run of these workflow jobs leaves out, repeats or adds against the inventories."""
-    problems = []
-    complete = Counter(COMMANDS)
-    if Counter(listed()) != complete:
-        problems.append(f'check.sh: {sorted((Counter(listed()) - complete) + (complete - Counter(listed())))}')
-    for system in SYSTEMS:
-        legs = jobs[f'{system}-parts']['strategy']['matrix']['include']
-        counts = Counter(line for leg in legs for part in leg['parts'].split() for line in listed('--part', part))
-        for line in sorted(set(counts) | set(complete)):
-            if not counts[line] or counts[line] != complete[line] and line not in BUILDS:
-                problems.append(f'{system}: runs {counts[line]} times: {line}')
+    problems = difference('check.yml jobs', inventory.JOBS, jobs, 'JOBS')
+    problems += difference('check.sh', COMMANDS, listed(), 'COMMANDS')
+    for name, system in inventory.PART_SYSTEMS.items():
+        job = jobs[name]
+        problems += difference(f'{name} system', [system], [job['runs-on']], 'PART_SYSTEMS')
+        problems += job_problems(name, job, inventory.PART_MACHINES, inventory.PART_STEPS,
+                                 ('PART_MACHINES', 'PART_STEPS'))
+        ran = Counter(line for leg in job['strategy']['matrix']['include'] for part in leg['parts'].split()
+                      for line in listed('--part', part))
+        ran.update({line: 1 - ran[line] for line in BUILDS if ran[line]})  # Repeated in several parts.
+        problems += difference(f'{name} commands', COMMANDS, ran, 'COMMANDS')
     runtime = jobs['orchestrator-runtime']
-    legs = runtime['strategy']['matrix']['include']
-    if sorted((leg['os'], leg['suites']) for leg in legs) != RUNTIME_MACHINES:
-        problems.append('orchestrator-runtime: machines')
-    steps = {}
-    for step in runtime['steps']:
-        if step.get('run', '').startswith(('python ', './')):
-            steps.setdefault(step['run'], []).append(step.get('if'))
-    for run in sorted(set(steps) | set(RUNTIME)):
-        windows = "runner.os == 'Windows' && " if run in WINDOWS_ONLY else ''
-        other = {'autonomy': 'others', 'others': 'autonomy'}.get(RUNTIME.get(run))
-        if steps.get(run) != [f"{windows}matrix.suites != '{other}'"]:
-            problems.append(f'orchestrator-runtime: {run}')
+    problems += difference('orchestrator-runtime system', ['${{ matrix.os }}'], [runtime['runs-on']], 'RUNTIME_MACHINES')
+    return problems + job_problems('orchestrator-runtime', runtime, inventory.RUNTIME_MACHINES,
+                                   inventory.RUNTIME_STEPS, ('RUNTIME_MACHINES', 'RUNTIME_STEPS'))
+
+
+def is_data(path, content, executable):
+    name = Path(path).name
+    known = name in inventory.DATA_NAMES or Path(path).suffix in inventory.DATA_SUFFIXES
+    return known and not executable and not content.startswith(b'#!')
+
+
+def repository():
+    """{path: (mode, content)} of every file of the repository, also of those not yet added to Git."""
+    def git(*args):
+        return subprocess.run(['git', *args, '-z'], cwd=ROOT, env=ENV, check=True,
+                              stdout=subprocess.PIPE).stdout.decode('utf-8').split('\0')[:-1]
+    files = {}
+    for path in git('ls-files', '--cached', '--others', '--exclude-standard'):
+        full = ROOT / path
+        if full.is_symlink():
+            files[path] = ('link', os.readlink(full).encode())
+        elif full.is_file():
+            files[path] = ('executable' if os.access(full, os.X_OK) else 'file', full.read_bytes())
+    return files
+
+
+def started():
+    """Files that the commands and the steps of the full run start."""
+    lines = COMMANDS + [step[1] for step in inventory.RUNTIME_STEPS + inventory.PART_STEPS if step[0] == 'test']
+    words = {word.strip('"$()').removeprefix('./') for line in lines for word in line.split()}
+    return {word for word in words if '/' in word and Path(word).suffix in ('.py', '.sh', '.ps1')}
+
+
+def repository_problems(files):
+    lists = {'COMMANDS or the steps': started(), 'NOT_RUN': set(inventory.NOT_RUN),
+             'PROGRAMS': inventory.PROGRAMS, 'LINKS': inventory.LINKS}
+    problems, listed = [], Counter(path for paths in lists.values() for path in paths)
+    problems += [f'{path}: is in several lists of {LISTS}' for path, count in listed.items() if count > 1]
+    for name, paths in lists.items():
+        problems += [f'{path}: does not exist, remove it from {name} in {LISTS}' for path in sorted(paths - set(files))]
+    problems += [f'{prefix}: has no files, remove it from OWN_CHECKS in {LISTS}' for prefix in inventory.OWN_CHECKS
+                 if not any(path.startswith(prefix) for path in files)]
+    problems += [f'{name}: NOT_RUN in {LISTS} needs a reason' for name, reason in inventory.NOT_RUN.items() if not reason]
+    for path, (kind, content) in files.items():
+        if path.startswith(inventory.OWN_CHECKS):
+            continue
+        if (kind == 'link') != (path in inventory.LINKS):
+            problems.append(f'{path}: unknown symbolic link, see LINKS in {LISTS}')
+        elif path not in listed and not is_data(path, content, kind == 'executable'):
+            problems.append(f'{path}: unknown file. Run a test from scripts/check.sh and add the command to COMMANDS in '
+                            f'{LISTS}; name one that cannot run there in NOT_RUN with the reason, and a file that is '
+                            'not a test in PROGRAMS. A new kind of data belongs to DATA_SUFFIXES or DATA_NAMES')
     return problems
 
 
-def packages():
-    spec = importlib.util.spec_from_file_location('packages', ROOT / 'scripts/test-packages.py')
+@functools.lru_cache(maxsize=None)
+def digest(content):
+    return hashlib.sha256(content).hexdigest()
+
+
+def archive_problems(archives, selected, files):
+    """Compare {archive: {path: content}} and the suites selected from them with the inventories."""
+    expected = [f'suite {archive}: {path}' for archive, paths in ARCHIVE_SUITES.items() for path in paths]
+    problems = difference('archives', ARCHIVE_SUITES, archives, 'ARCHIVE_SUITES')
+    problems += difference('test-packages.py', expected, selected, 'ARCHIVE_SUITES')
+    programs = {digest(files[path][1]) for path in inventory.PROGRAMS if path in files}
+    for (archive, path), reason in inventory.ARCHIVE_NOT_RUN.items():
+        if path not in archives.get(archive, {}):
+            problems.append(f'{archive}: {path}: does not exist, remove it from ARCHIVE_NOT_RUN in {LISTS}')
+        if not reason or path in ARCHIVE_SUITES.get(archive, []):
+            problems.append(f'{archive}: {path}: ARCHIVE_NOT_RUN in {LISTS} needs a reason and a file that does not run')
+    for archive, contents in archives.items():
+        suites = [path for path in ARCHIVE_SUITES.get(archive, []) if f'suite {archive}: {path}' in selected]
+        copies = {digest(contents[path]) for path in suites if path in contents}
+        for path, content in contents.items():
+            if (path in ARCHIVE_SUITES.get(archive, []) or (archive, path) in inventory.ARCHIVE_NOT_RUN
+                    or is_data(path, content, False) or digest(content) in copies | programs):
+                continue
+            problems.append(f'{archive}: {path}: unknown file. Run a test through scripts/test-packages.py and add it to '
+                            f'ARCHIVE_SUITES in {LISTS}; name one that cannot run there in ARCHIVE_NOT_RUN with the '
+                            'reason, and a file that is not a test in PROGRAMS')
+    return problems
+
+
+def load(path):
+    spec = importlib.util.spec_from_file_location('loaded', ROOT / path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def packages():
+    return load('scripts/test-packages.py')
+
+
+def ci_scope():
+    return load('scripts/ci_scope.py')
+
+
+def build(repository_root, output):
+    subprocess.run([sys.executable, str(ROOT / 'scripts/package.py'), '--kind', 'all', '--repo-root',
+                    str(repository_root), '--output-root', str(output)], check=True, stdout=subprocess.DEVNULL)
+
+
+def contents(dist):
+    """{archive: {path inside it: content}}"""
+    archives = {}
+    for path in dist.rglob('*.zip'):
+        with zipfile.ZipFile(path) as archive:
+            archives[path.name] = {name.split('/', 1)[1]: archive.read(name) for name in archive.namelist()}
+    return archives
+
+
+def selected(module, dist, *calls):
+    """The suites that these calls of test-packages.py would run."""
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        for groups in calls or [[]]:
+            module.main(['--list', *groups], dist=dist)
+    return Counter(output.getvalue().splitlines())
 
 
 class Listed(dict):
@@ -190,48 +226,104 @@ class Listed(dict):
 
 
 LISTED = Listed()
+FILES = repository()
 
 
-class Composition(unittest.TestCase):
+def cached(*args):
+    return LISTED[args]
+
+
+class Sweep(unittest.TestCase):
+    def sweep(self, count, cases):
+        """Every case gives problems that name everything it broke; exactly `count` cases ran."""
+        ran = 0
+        for problems, *names in cases:
+            ran += 1
+            with self.subTest(names[0]):
+                for name in names:
+                    self.assertTrue([p for p in problems if str(name) in p], f'{name} is not named in {problems}')
+        self.assertGreater(ran, 0, 'the sweep ran no case')
+        self.assertEqual(ran, count)
+
+
+class Composition(Sweep):
+    MATRICES = ('orchestrator-runtime', *inventory.PART_SYSTEMS)
+
     def test_full_run_is_complete(self):
         self.assertEqual(composition_problems(JOBS), [])
+        self.assertEqual(set(map(str, WORKFLOW)), {'name', 'True', 'permissions', 'jobs'})  # True is `on`.
+
+    def test_sweep_without_cases_fails(self):
+        with self.assertRaisesRegex(AssertionError, 'ran no case'):
+            self.sweep(0, [])
+
+    def changed(self, change):
+        """The problems of the workflow after a change; JSON gives every system its own copy of the matrix."""
+        jobs = json.loads(json.dumps(JOBS))
+        change(jobs)
+        return composition_problems(jobs, cached)
 
     def test_a_part_without_a_machine_is_noticed(self):
-        # The systems share one matrix through a YAML alias, as in a real edit of the workflow.
-        legs = JOBS['macos-py312-parts']['strategy']['matrix']['include']
-        parts = [(number, part) for number, leg in enumerate(legs) for part in leg['parts'].split()]
-        self.assertEqual(len(parts), 7)
-        for number, part in parts:
-            with self.subTest(part):
-                jobs = copy.deepcopy(JOBS)
-                leg = jobs['macos-py312-parts']['strategy']['matrix']['include'][number]
-                leg['parts'] = ' '.join(p for p in leg['parts'].split() if p != part)
-                problems = composition_problems(jobs, lambda *a: LISTED[a])
-                for system in SYSTEMS:
-                    self.assertTrue([p for p in problems if p.startswith(f'{system}: runs 0 times')], system)
+        def cases():
+            for system in inventory.PART_SYSTEMS:
+                for number, leg in enumerate(JOBS[system]['strategy']['matrix']['include']):
+                    for part in leg['parts'].split():
+                        def change(jobs):
+                            target = jobs[system]['strategy']['matrix']['include'][number]
+                            target['parts'] = ' '.join(p for p in leg['parts'].split() if p != part)
+                        lost = [line for line in cached('--part', part) if line not in BUILDS]
+                        yield (self.changed(change), system, *(f'{system} commands: missing: {c}.' for c in lost))
+        self.sweep(3 * 7, cases())
 
     def test_a_machine_that_is_gone_is_noticed(self):
-        for job in ('macos-py312-parts', 'orchestrator-runtime'):
-            for number in range(len(JOBS[job]['strategy']['matrix']['include'])):
-                with self.subTest((job, number)):
-                    jobs = copy.deepcopy(JOBS)
-                    del jobs[job]['strategy']['matrix']['include'][number]
-                    self.assertTrue(composition_problems(jobs, lambda *a: LISTED[a]))
+        def cases():
+            for name in self.MATRICES:
+                for number, leg in enumerate(JOBS[name]['strategy']['matrix']['include']):
+                    def change(jobs):
+                        del jobs[name]['strategy']['matrix']['include'][number]
+                    yield self.changed(change), f'{name} machines: missing: {leg}'
+        self.sweep(4 + 3 * 2, cases())
 
-    def test_a_missing_runtime_step_is_noticed(self):
-        for run in RUNTIME:
-            with self.subTest(run):
-                jobs = copy.deepcopy(JOBS)
-                steps = jobs['orchestrator-runtime']['steps']
-                steps[:] = [step for step in steps if step.get('run') != run]
-                problems = composition_problems(jobs, lambda *a: LISTED[a])
-                self.assertEqual(problems, [f'orchestrator-runtime: {run}'])
+    def test_a_missing_step_is_noticed(self):
+        def cases():
+            for name in self.MATRICES:
+                for number, step in enumerate(JOBS[name]['steps']):
+                    def change(jobs):
+                        del jobs[name]['steps'][number]
+                    yield self.changed(change), f'{name} steps: missing: {described(step)}'
+        self.sweep(17 + 3 * 6, cases())
+
+    def test_a_changed_step_is_noticed(self):
+        changes = {'if': 'false', 'shell': 'sh', 'run': 'true', 'continue-on-error': True, 'env': {'A': 'b'},
+                   'working-directory': 'scripts', 'timeout-minutes': 1}
+        def cases():
+            for name in self.MATRICES:
+                for number, step in enumerate(JOBS[name]['steps']):
+                    for key, value in changes.items():
+                        def change(jobs):
+                            jobs[name]['steps'][number][key] = value
+                        yield self.changed(change), f'{name} steps: missing: {described(step)}'
+        self.sweep((17 + 3 * 6) * len(changes), cases())
+
+    def test_other_changes_of_a_job_are_noticed(self):
+        def cases():
+            for name in self.MATRICES:
+                for key in ('defaults', 'continue-on-error', 'container'):
+                    yield self.changed(lambda jobs: jobs[name].update({key: {}})), f'{name}: unknown setting: {key}'
+                yield self.changed(lambda jobs: jobs[name].update({'runs-on': 'other'})), f'{name} system: missing'
+                yield self.changed(lambda jobs: jobs[name]['steps'].reverse()), f'{name} steps: the order'
+                yield (self.changed(lambda jobs: jobs[name]['steps'].append({'run': 'new test'})),
+                       f"{name} steps: unknown: ('new test'")
+            yield self.changed(lambda jobs: jobs.update(extra={})), 'jobs: unknown: extra'
+        self.sweep(4 * 6 + 1, cases())
 
     def test_a_missing_command_is_noticed(self):
-        for gone in COMMANDS:
-            with self.subTest(gone):
-                problems = composition_problems(JOBS, lambda *a: [c for c in LISTED[a] if c != gone])
-                self.assertEqual(len(problems), 1 + len(SYSTEMS), problems)
+        def cases():
+            for gone in COMMANDS:
+                problems = composition_problems(JOBS, lambda *args: [c for c in cached(*args) if c != gone])
+                yield (problems, *(f'{where}: missing: {gone}.' for where in
+                                   ('check.sh', *(f'{name} commands' for name in inventory.PART_SYSTEMS))))
+        self.sweep(49, cases())
 
     def test_a_command_outside_every_part_is_refused(self):
         text = (ROOT / 'scripts/check.sh').read_text(encoding='utf-8')
@@ -247,12 +339,27 @@ class Composition(unittest.TestCase):
                         self.assertIn('unknown part', result.stdout)
 
     def test_every_test_file_is_in_the_complete_run(self):
-        files = [*ROOT.glob('scripts/test-*.py'), *ROOT.glob('scripts/test-*.sh'),
-                 *ROOT.glob(f'{SUITES}/*selftest.py'), *ROOT.glob(f'{COMPLIANCE}/*test*.py')]
-        files = {path.relative_to(ROOT).as_posix() for path in files}
-        self.assertLessEqual(MANUAL, files)
-        words = {word for line in commands() for word in line.split()}
-        self.assertEqual(files - words, MANUAL)
+        self.assertEqual(repository_problems(FILES), [])
+        self.assertEqual(inventory.OWN_CHECKS, ci_scope().DIRECTORIES)
+
+    def test_an_unknown_file_is_noticed(self):
+        directories = sorted({os.path.dirname(path) for path in started() | set(inventory.NOT_RUN) | inventory.PROGRAMS})
+        def cases():
+            for directory in ['.github', 'tests', 'plugins/pepper-new/codex', 'products/other', *directories]:
+                for name in ('new_selftest.py', 'ordinary_name.py', 'suite.mjs', 'without_suffix'):
+                    path = f'{directory}/{name}'
+                    yield repository_problems({**FILES, path: ('file', b'assert False')}), f'{path}: unknown file'
+            for path, entry in {'a.md': ('executable', b''), 'b.txt': ('file', b'#!/bin/sh\n')}.items():
+                yield repository_problems({**FILES, path: entry}), f'{path}: unknown file'
+            yield repository_problems({**FILES, 'c.md': ('link', b'scripts')}), 'c.md: unknown symbolic link'
+        self.sweep((4 + 11) * 4 + 3, cases())
+
+    def test_an_entry_without_its_file_is_noticed(self):
+        entries = [*started(), *inventory.NOT_RUN, *inventory.PROGRAMS, *inventory.LINKS]
+        self.sweep(len(entries), ((repository_problems({p: f for p, f in FILES.items() if p != path}),
+                                   f'{path}: does not exist') for path in entries))
+        self.sweep(2, ((repository_problems({p: f for p, f in FILES.items() if not p.startswith(prefix)}),
+                        f'{prefix}: has no files') for prefix in inventory.OWN_CHECKS))
 
     def test_usage(self):
         for args in (('--part',), ('--part', ''), ('--part', 'other'), ('--part', 'source selftest'),
@@ -261,41 +368,86 @@ class Composition(unittest.TestCase):
         self.assertEqual(bash(ROOT / 'scripts/check-parts.sh').returncode, 2)
 
 
-class Archives(unittest.TestCase):
+class Archives(Sweep):
     """Compares the suites that test-packages.py selects from real archives with the inventory."""
 
     @classmethod
     def setUpClass(cls):
         temporary = tempfile.TemporaryDirectory(prefix='check-archives-')
         cls.addClassCleanup(temporary.cleanup)
-        cls.dist = Path(temporary.name) / 'dist'
-        subprocess.run([sys.executable, str(ROOT / 'scripts/package.py'), '--kind', 'all', '--output-root',
-                        str(cls.dist)], check=True, stdout=subprocess.DEVNULL)
+        cls.temp = Path(temporary.name)
+        cls.dist = cls.temp / 'dist'
+        build(ROOT, cls.dist)
+        cls.archives = contents(cls.dist)
+        cls.calls = [line.split()[2:] for line in commands() if 'scripts/test-packages.py' in line]
         cls.expected = Counter(f'suite {archive}: {path}'
                                for archive, paths in ARCHIVE_SUITES.items() for path in paths)
 
     def selected(self, module, *calls):
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            for groups in calls or [[]]:
-                module.main(['--list', *groups], dist=self.dist)
-        return Counter(output.getvalue().splitlines())
+        return selected(module, self.dist, *calls)
 
     def test_check_sh_runs_every_suite_once(self):
-        calls = [line.split()[2:] for line in commands() if 'scripts/test-packages.py' in line]
-        self.assertTrue(all(calls), 'a call without a group would repeat every suite')
-        self.assertEqual(self.selected(packages(), *calls), self.expected)
+        self.assertTrue(all(self.calls), 'a call without a group would repeat every suite')
+        self.assertEqual(self.selected(packages(), *self.calls), self.expected)
         self.assertEqual(self.selected(packages()), self.expected)
         self.assertEqual(sum(self.expected.values()), 31)
 
-    def test_inventory_covers_every_test_file_of_the_archives(self):
-        archives = {path.name: path for path in self.dist.rglob('*.zip')}
-        self.assertEqual(set(archives), set(ARCHIVE_SUITES))
-        for name, path in archives.items():
-            with self.subTest(name), zipfile.ZipFile(path) as archive:
-                files = {entry.split('/', 1)[1] for entry in archive.namelist()}
-                tests = {f for f in files if re.search(r'(^|/)(\w*selftest|test_\w+|run_evals|run_tests)\.py$', f)}
-                self.assertEqual({f for f in tests if not NOT_FROM_ARCHIVES.fullmatch(f)}, set(ARCHIVE_SUITES[name]))
+    def test_inventory_covers_every_file_of_the_archives(self):
+        self.assertEqual(archive_problems(self.archives, self.selected(packages(), *self.calls), FILES), [])
+
+    def broken(self, archive=None, path=None, content=None, gone=None):
+        """The problems after a change: `path` of `archive` gets `content` or goes, or a suite is not selected."""
+        archives = {name: dict(files) for name, files in self.archives.items()}
+        if path and content is None:
+            del archives[archive][path]
+        elif path:
+            archives[archive][path] = content
+        return archive_problems(archives, self.expected - Counter([gone]), FILES)
+
+    def test_a_suite_that_does_not_run_is_noticed(self):
+        self.sweep(31, ((self.broken(gone=suite), f'missing: {suite}.') for suite in self.expected))
+
+    def test_an_unknown_file_in_an_archive_is_noticed(self):
+        # In every directory with code, whatever the name; in archives without code, in a new one.
+        def cases():
+            for archive, files in self.archives.items():
+                directories = {os.path.dirname(path) for path, content in files.items()
+                               if not is_data(path, content, False)} | {'new'}
+                for directory in sorted(directories):
+                    for name in ('new_selftest.py', 'ordinary_name.py', 'suite.mjs'):
+                        yield (self.broken(archive, f'{directory}/{name}', b'assert False'),
+                               f'{archive}: {directory}/{name}: unknown file')
+        self.sweep((8 + 8) * 3, cases())  # Eight archives, eight directories with code.
+
+    def test_an_exemption_without_its_file_is_noticed(self):
+        self.sweep(12, ((self.broken(archive, path), f'{archive}: {path}: does not exist')
+                        for archive, path in inventory.ARCHIVE_NOT_RUN))
+
+    def test_a_copy_counts_only_while_it_is_identical_and_the_original_runs(self):
+        archive, folder = 'pepper-orchestrator.plugin.zip', 'skills/pepper-orchestrator/scripts'
+        run = ARCHIVE_SUITES[archive]
+        copies = [path.split('/')[-1] for path in run if f'codex/{path}' not in run and not path.startswith('codex/')]
+        def cases():
+            for name in copies:
+                copy = f'codex/{folder}/{name}'
+                self.assertEqual(self.archives[archive][copy], self.archives[archive][f'{folder}/{name}'])
+                yield self.broken(archive, copy, b'assert False'), f'{archive}: {copy}: unknown file'
+                yield self.broken(gone=f'suite {archive}: {folder}/{name}'), f'{archive}: {copy}: unknown file'
+        self.sweep(7 * 2, cases())
+
+    def test_a_selftest_of_the_codex_adapter_alone_is_noticed(self):
+        # F-4 through the real builder: the file has no canonical counterpart.
+        root = self.temp / 'adapter'
+        shutil.copytree(ROOT / 'plugins', root / 'plugins', ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copy(ROOT / 'LICENSE', root)
+        path = 'codex/skills/pepper-orchestrator/scripts/adapter_selftest.py'
+        source = root / 'plugins/pepper-orchestrator' / path
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text('raise SystemExit(1)\n', encoding='utf-8')
+        build(root, root / 'dist')
+        problems = archive_problems(contents(root / 'dist'), selected(packages(), root / 'dist', *self.calls), FILES)
+        self.assertEqual([p.split(': unknown')[0] for p in problems], [f'pepper-orchestrator.plugin.zip: {path}'])
+        self.assertIn('ARCHIVE_SUITES in scripts/ci_inventory.py', problems[0])
 
     def test_an_omitted_suite_is_noticed(self):
         # Each list of test-packages.py, each entry: exactly the runs of that entry are missing.
@@ -315,10 +467,11 @@ class Archives(unittest.TestCase):
 
     def test_an_omitted_group_is_noticed(self):
         module = packages()
+        runs = {group: self.selected(module, [group]) for group in module.GROUPS}
         for gone in module.GROUPS:
             with self.subTest(gone):
-                rest = [[group] for group in module.GROUPS if group != gone]
-                self.assertTrue(self.expected - self.selected(module, *rest))
+                rest = sum((run for group, run in runs.items() if group != gone), Counter())
+                self.assertTrue(self.expected - rest)
 
 
 class Runner(unittest.TestCase):
