@@ -4,7 +4,7 @@ set -euo pipefail
 features=
 case ${1:-} in
     storage|isolation|receiver) workspace=prototypes/$1 scripts=../../scripts ;;
-    # Optional parts of the product must not escape the checks.
+    # Optional parts of the product must not escape the audit and the checks.
     core) workspace=core scripts=../scripts features=--all-features ;;
     *) echo 'usage: check.sh storage|isolation|receiver|core' >&2; exit 2 ;;
 esac
@@ -25,7 +25,7 @@ fi
     echo "Rust $version required" >&2
     exit 1
 }
-"${PYTHON:-python3}" "$scripts"/dependencies.py
+"${PYTHON:-python3}" "$scripts"/dependencies.py ${features:+"$features"}
 cargo fmt --all -- --check
 cargo clippy --locked --workspace ${features:+"$features"} --all-targets -- -D warnings
 cargo test --locked --workspace ${features:+"$features"} | "${PYTHON:-python3}" "$scripts"/test_results.py

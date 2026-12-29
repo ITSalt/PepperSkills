@@ -47,8 +47,12 @@ fn store_gets_the_contract_only() {
     // Without features the codec crate is the contract and nothing else.
     let contract = tree("pepper-vault-codec", &["--edges", "normal,build"]);
     assert_eq!(names(&contract), ["pepper-vault-codec", "zeroize"]);
-    // The store turns on none, so no format reaches it.
-    let store = tree("pepper-vault-store", &["--edges", "normal,build"]);
+    // The store turns on none, not even through a feature of its own, so no
+    // format reaches it.
+    let store = tree(
+        "pepper-vault-store",
+        &["--all-features", "--edges", "normal,build"],
+    );
     let codec: Vec<_> = store
         .iter()
         .filter(|(name, _)| name == "pepper-vault-codec")

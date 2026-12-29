@@ -1,6 +1,10 @@
 import io
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -102,3 +106,51 @@ class DependencyPolicy(unittest.TestCase):
         self.exceptions(self.entry)
         with self.assertRaises(TimeoutError):
             dependencies.check(self.metadata)
+
+
+class OptionalDependency(unittest.TestCase):
+    """The real check.sh on a workspace whose only dependency is optional and unauditable."""
+
+    def check(self, stream, workspace):
+        # The same fallback as in check.sh.
+        path = os.environ["PATH"] if shutil.which("cargo") else \
+            os.pathsep.join([str(Path.home() / ".cargo/bin"), os.environ["PATH"]])
+        environment = {k: v for k, v in os.environ.items() if k != "CARGO_TARGET_DIR"}
+        environment |= dict(PATH=path, PYTHON=sys.executable, CARGO_NET_OFFLINE="true")
+
+        def run(*command, folder):
+            return subprocess.run(command, cwd=folder, env=environment, text=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+        with TemporaryDirectory() as folder:
+            product = Path(folder)
+            shutil.copytree(Path(dependencies.__file__).parent, product / "scripts",
+                            ignore=shutil.ignore_patterns("__pycache__"))
+            root, outside = product / workspace, product / "outside"
+            for package in (root, outside):
+                (package / "src").mkdir(parents=True)
+            version = run("rustc", "--version", folder=product).stdout.split()[1]
+            (root / "rust-toolchain.toml").write_text(f'[toolchain]\nchannel = "{version}"\n')
+            manifest = '[package]\nname = "{}"\nversion = "0.0.0"\nedition = "2024"\nlicense = "{}"\n'
+            (outside / "Cargo.toml").write_text(manifest.format("outside", "MIT"))
+            (outside / "src/lib.rs").write_text("//! Never compiled here.\n")
+            (root / "Cargo.toml").write_text(manifest.format("demo", "GPL-3.0-only") + (
+                "[features]\nextra = [\"dep:outside\"]\n[dependencies]\n"
+                f"outside = {{ path = {json.dumps(os.path.relpath(outside, root))}, optional = true }}\n"))
+            (root / "src/lib.rs").write_text("#[test]\nfn runs() {}\n")
+            lock = run("cargo", "generate-lockfile", folder=root)
+            self.assertEqual(lock.returncode, 0, lock.stdout)
+            result = run("bash", "scripts/check.sh", stream, folder=product)
+            return result, (root / "target").exists()
+
+    def test_core_refuses_before_compiling(self):
+        result, compiled = self.check("core", "core")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("outside: cannot audit non-registry dependency", result.stdout)
+        self.assertFalse(compiled)
+
+    def test_prototype_neither_audits_nor_compiles_it(self):
+        result, compiled = self.check("storage", "prototypes/storage")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("outside", result.stdout)
+        self.assertTrue(compiled)
