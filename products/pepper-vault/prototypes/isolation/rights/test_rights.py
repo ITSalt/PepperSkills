@@ -4,6 +4,7 @@ They run the real programs. `PV_RIGHTS_PROGRAMS` names a directory from `rights.
 Without it the programs are built first.
 """
 import contextlib
+import errno
 import io
 import json
 import os
@@ -996,7 +997,11 @@ class Relaying(unittest.TestCase):
             for _ in range(2):
                 try:
                     output.write(b"deliver 0123\n")
-                except BrokenPipeError:
+                except OSError as error:
+                    # Windows reports a pipe whose other end has closed as an invalid argument.
+                    if not isinstance(error, BrokenPipeError) and (
+                            POSIX or error.errno != errno.EINVAL):
+                        raise
                     found.append(b"closed")
                     continue
                 found.append(back.readline())
