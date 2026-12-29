@@ -474,8 +474,29 @@ class Stand:
                 objects[inner.casefold()] = [info.number, proof]
             elif info.owner != sid:
                 self.unknown.append(f"{place}, {info.kind} of {info.owner}")
+                self.examine(sid, place, inner)
             waiting += [ntpath.join(inner, name) for name in names]
         self.note("profiles", sid, objects=objects, registered=True)
+
+    def examine(self, sid, place, inner):  # Only until the list of these files is complete.
+        def attempt(action):
+            try:
+                return action()
+            except Exception as error:
+                return repr(error)
+        twin = ntpath.join(self.host.default_profile, inner)
+
+        def content(path):
+            with self.host.take(path) as file:
+                data = file.read()
+            return f"{len(data)} bytes {digest(data)} {data[:64].hex()}"
+        for what, action in (
+                ("twin", lambda: self.host.look(twin)), ("in use", lambda: self.host.in_use(place)),
+                ("target", lambda: self.host.target(place)), ("content", lambda: content(place)),
+                ("content of the twin", lambda: content(twin)),
+                *((f"registry{end}", lambda end=end: self.host.registry_file(sid + end))
+                  for end in HIVES.values())):
+            print(f"{place}: {what}: {attempt(action)}")
 
     def origin(self, sid, path, inner, info):
         """What shows that Windows made this object for the new profile, or None.
@@ -524,6 +545,7 @@ class Stand:
             with contextlib.suppress(FileNotFoundError), self.host.take(
                     ntpath.join(known["path"], hive)) as file:
                 head = file.read()[:168]
+                print(f"Head of {hive}: {head[112:].hex()}")
                 if file.info.number == number and head[:4] == b"regf" and (
                         head[164:] == b"rmtm" and any(head[112:128])):
                     start = f"{hive}{{{uuid.UUID(bytes_le=head[128:144])}}}.TM"
