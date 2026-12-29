@@ -5,21 +5,27 @@ from pathlib import Path
 import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parents[1] / "prototypes"
+ROOT = Path(__file__).resolve().parents[1]
+PRODUCT = "products/pepper-vault/"
 STREAMS = ("storage", "isolation", "receiver")
+WORKSPACES = {"core": "core/"} | {stream: f"prototypes/{stream}/" for stream in STREAMS}
 RUNNERS = {"linux": "ubuntu-latest", "macos": "macos-latest", "windows": "windows-latest"}
 
 
 def plan(paths, ready, root=ROOT):
     affected = set()
     for path in paths:
-        if path.startswith("products/pepper-vault/prototypes/") and path.split("/")[3] in STREAMS:
-            affected.add(path.split("/")[3])
-        elif path.startswith("products/pepper-vault/") or path == ".github/workflows/pepper-vault.yml":
-            affected.update(STREAMS)
+        if path == ".github/workflows/pepper-vault.yml":
+            affected.update(WORKSPACES)
+        if not path.startswith(PRODUCT):
+            continue
+        path = path.removeprefix(PRODUCT)
+        owners = [name for name, folder in WORKSPACES.items() if path.startswith(folder)]
+        # Files next to the prototypes are shared by them, everything else by all.
+        affected.update(owners or (STREAMS if path.startswith("prototypes/") else WORKSPACES))
     jobs = []
     for stream in sorted(affected):
-        ci = root / stream / "ci"
+        ci = root / WORKSPACES[stream] / "ci"
         platforms = (ci / "platforms").read_text().split()
         if ("linux" not in platforms or set(platforms) - RUNNERS.keys()
                 or len(platforms) != len(set(platforms))):
@@ -51,13 +57,22 @@ def changed_paths(event):
         ["git", "diff", "--no-renames", "--name-only", "-z", revision]).decode().split("\0")
 
 
+def split(jobs):
+    """The prototypes and the product core are separate jobs of the workflow."""
+    return ([job for job in jobs if job["stream"] != "core"],
+            [job for job in jobs if job["stream"] == "core"])
+
+
 if __name__ == "__main__":
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
-    jobs = plan(changed_paths(event), event.get("pull_request", {}).get("draft") is False)
+    prototypes, core = split(plan(
+        changed_paths(event), event.get("pull_request", {}).get("draft") is False))
     if sys.argv[1] == "plan":
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-            print("jobs=" + json.dumps(jobs), file=output)
+            print("jobs=" + json.dumps(prototypes), file=output)
+            print("core=" + json.dumps(core), file=output)
     elif sys.argv[1] == "verify":
-        verify(jobs, os.environ["RESULT"], json.loads(os.environ["OUTPUTS"]))
+        verify(prototypes, os.environ["RESULT"], json.loads(os.environ["OUTPUTS"]))
+        verify(core, os.environ["CORE_RESULT"], json.loads(os.environ["CORE_OUTPUTS"]))
     else:
         raise SystemExit("Expected plan or verify")

@@ -1,8 +1,13 @@
-"""Review every resolved package before compiling any dependencies."""
+"""Review every resolved package before compiling any dependencies.
+
+Arguments go to `cargo metadata`. Pass the feature selection of the commands
+that compile, or optional dependencies escape the review.
+"""
 import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import urllib.request
 
 LICENSES = {
@@ -135,4 +140,4 @@ def check(metadata):
 
 if __name__ == "__main__":
     check(json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--locked", "--format-version", "1"])))
+        ["cargo", "metadata", "--locked", "--format-version", "1", *sys.argv[1:]])))

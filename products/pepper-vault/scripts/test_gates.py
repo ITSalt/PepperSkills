@@ -20,42 +20,91 @@ import test_results
 
 class Pipeline(unittest.TestCase):
     def test_events(self):
-        storage = "products/pepper-vault/prototypes/storage/src/lib.rs"
-        shared = "products/pepper-vault/scripts/check.sh"
+        product = "products/pepper-vault/"
+        storage = product + "prototypes/storage/src/lib.rs"
+        core = product + "core/store/src/lib.rs"
         docs = "docs/pepper-vault/examples/test.json"
-        for event, paths, expected in [
-                ("draft", [storage], 1), ("ready", [storage, docs], 3),
-                ("push", [shared], 3), ("ready", [shared], 9),
-                ("ready", [docs], 0), ("draft", ["plugins/example/file"], 0)]:
-            with self.subTest(event=event, paths=paths):
-                jobs = ci.plan(paths, event == "ready")
-                self.assertEqual(len(jobs), expected)
-                if event != "ready":
-                    self.assertTrue(all(j["platform"] == "linux" for j in jobs))
-                if storage in paths:
-                    self.assertTrue(all(j["stream"] == "storage" for j in jobs))
+        prototypes = set(ci.STREAMS)
+        everything = prototypes | {"core"}
+        for paths, expected in [
+                ([storage], {"storage"}), ([storage, docs], {"storage"}),
+                ([core], {"core"}), ([core, docs], {"core"}),
+                ([core, storage], {"core", "storage"}),
+                ([product + "prototypes/.gitignore"], prototypes),
+                ([product + "scripts/check.sh"], everything),
+                ([product + "scripts/ci.py", core], everything),
+                ([".github/workflows/pepper-vault.yml"], everything),
+                ([product + "README.md"], everything),
+                ([product + "docs/evidence-format.md"], everything),
+                ([docs], set()), ([".github/workflows/check.yml"], set()),
+                (["plugins/example/core/file"], set()), ([""], set())]:
+            for ready in (False, True):
+                with self.subTest(paths=paths, ready=ready):
+                    jobs = ci.plan(paths, ready)
+                    found = [(j["stream"], j["platform"], j["runner"]) for j in jobs]
+                    platforms = ci.RUNNERS if ready else ["linux"]
+                    self.assertEqual(sorted(found), sorted(
+                        (s, p, ci.RUNNERS[p]) for s in expected for p in platforms))
 
-    def test_workflow_only(self):
-        jobs = ci.plan([".github/workflows/pepper-vault.yml"], True)
-        self.assertEqual({(j["stream"], j["platform"]) for j in jobs},
-                         {(s, p) for s in ci.STREAMS for p in ci.RUNNERS})
-
-    def test_push_plan(self):
+    def run_script(self, command, paths, draft=None, **environment):
+        """Run ci.py as the workflow does and return its outputs."""
+        event = {"before": "a" * 40, "after": "b" * 40}
+        if draft is not None:
+            event = {"pull_request": {"draft": draft, "base": {"sha": "a"}, "head": {"sha": "b"}}}
         with TemporaryDirectory() as folder:
-            event, output = Path(folder) / "event", Path(folder) / "output"
-            event.write_text(json.dumps({"before": "a" * 40, "after": "b" * 40}))
-            with patch.dict(os.environ, GITHUB_EVENT_PATH=str(event), GITHUB_OUTPUT=str(output)), \
-                    patch.object(sys, "argv", ["ci.py", "plan"]), \
-                    patch("subprocess.check_output", return_value=b"products/pepper-vault/scripts/ci.py\0"):
+            source, output = Path(folder) / "event", Path(folder) / "output"
+            source.write_text(json.dumps(event))
+            output.touch()
+            environment |= dict(GITHUB_EVENT_PATH=str(source), GITHUB_OUTPUT=str(output))
+            with patch.dict(os.environ, environment), patch.object(sys, "argv", ["ci.py", command]), \
+                    patch("subprocess.check_output", return_value="\0".join(paths + [""]).encode()):
                 runpy.run_path(ci.__file__, run_name="__main__")
-            jobs = json.loads(output.read_text().removeprefix("jobs="))
-            self.assertEqual([(j["stream"], j["platform"]) for j in jobs],
-                             [(s, "linux") for s in sorted(ci.STREAMS)])
+            return {name: json.loads(value) for name, value in
+                    (line.split("=", 1) for line in output.read_text().splitlines())}
+
+    def test_plan_outputs(self):
+        linux = dict(platform="linux", runner="ubuntu-latest")
+        prototypes = [dict(stream=s, **linux) for s in sorted(ci.STREAMS)]
+        core = [dict(stream="core", **linux)]
+        for path, expected in [
+                ("scripts/ci.py", dict(jobs=prototypes, core=core)),
+                ("core/Cargo.toml", dict(jobs=[], core=core)),
+                ("prototypes/.gitignore", dict(jobs=prototypes, core=[]))]:
+            with self.subTest(path=path):
+                self.assertEqual(self.run_script("plan", ["products/pepper-vault/" + path]), expected)
+
+    def test_core_result(self):
+        def check(paths, core, outputs, prototypes="skipped", others=()):
+            self.run_script("verify", ["products/pepper-vault/" + p for p in paths], draft=False,
+                            RESULT=prototypes, OUTPUTS=json.dumps(dict.fromkeys(others, "passed")),
+                            CORE_RESULT=core, CORE_OUTPUTS=json.dumps(outputs))
+
+        passed = {f"core_{platform}": "passed" for platform in ci.RUNNERS}
+        storage = [f"storage_{platform}" for platform in ci.RUNNERS]
+        change = ["core/Cargo.toml"]
+        check(change, "success", passed)
+        check(["prototypes/storage/a"], "skipped", {}, "success", storage)
+        check(change + ["prototypes/storage/a"], "success", passed, "success", storage)
+        for result in ("failure", "cancelled", "skipped", ""):
+            with self.subTest(result=result), self.assertRaisesRegex(ValueError, "Matrix"):
+                check(change, result, passed)
+        for platform in ci.RUNNERS:
+            for value in (None, ""):
+                with self.subTest(platform=platform, value=value), \
+                        self.assertRaisesRegex(ValueError, f"core_{platform}"):
+                    check(change, "success", passed | {f"core_{platform}": value})
+        # A green core does not hide the prototypes, nor they a missing core.
+        with self.assertRaisesRegex(ValueError, "storage_linux"):
+            check(change + ["prototypes/storage/a"], "success", passed, "success", storage[1:])
+        with self.assertRaisesRegex(ValueError, "core_linux"):
+            check(change + ["prototypes/storage/a"], "success", {}, "success", storage)
+        with self.assertRaisesRegex(ValueError, "extra"):
+            check(["prototypes/storage/a"], "skipped", passed, "success", storage)
 
     def test_missing_script(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)
-            scripts = root / "storage/ci"
+            scripts = root / "prototypes/storage/ci"
             scripts.mkdir(parents=True)
             (scripts / "platforms").write_text("linux windows")
             (scripts / "linux").write_text("exit 0")

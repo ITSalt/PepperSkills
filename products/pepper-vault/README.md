@@ -6,6 +6,15 @@ Pepper Vault is a standalone native application under development. See the
 [design specification](../../docs/pepper-vault/README.md) (in Russian) and
 [security policy](../../SECURITY.md#pepper-vault).
 
+## Layout
+
+| Directory | Content |
+| --- | --- |
+| [core](./core/README.md) | The product code in Rust, started with the contract between codec and store. It does not read or write a database file yet |
+| `prototypes` | Trials of single questions. Not product code |
+| `scripts` | Checks shared by all of them. Run `bash scripts/check.sh core` for the product code |
+| `docs` | [Format of the checks and evidence](./docs/evidence-format.md) and the review registry |
+
 ## Review status
 
 Changes to Pepper Vault are reviewed by AI models. **No human specialist has
