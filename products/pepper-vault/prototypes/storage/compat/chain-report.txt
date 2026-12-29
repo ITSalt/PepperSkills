@@ -442,8 +442,9 @@ S4, import and emergency restore:
 S5, admission of the library and of clients:
 
 6. Round trips with real clients per system, client version and provider:
-   our file opened and saved there, their file edited here. Here only one
-   file last saved by keepassxc-cli 2.8.0 on Linux is a reference.
+   our file opened and saved there, their file edited here. Done later for
+   keepassxc-cli 2.8.0 on three systems, without a provider and without its
+   windows: see client-report.txt.
 7. An edit from a phone and rereading it.
 8. Parallel offline edits on two real devices through a real provider, and
    what each provider names its conflict copies.
