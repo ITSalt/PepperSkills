@@ -15,8 +15,9 @@ with proof, which it checks on the open object itself:
 
 - a file or directory of the stand by the volume and the file number in the journal, a file also
   by the digest of its content,
-- the picture that Windows draws for an account by its file number as well. The stand takes that
-  name with a file of its own before Windows can,
+- the picture of an account by its file number and its content as well. Windows would draw one, and
+  nothing would show who made it. So the stand puts a file of its own there first and holds it open
+  until Windows is done,
 - what a program of the stand wrote, by the SID of its account. Only in directories of the stand
   and in the profile that Windows made for the account. Windows never gives a SID out again, and
   a SID that someone else holds now proves nothing,
@@ -49,6 +50,7 @@ MEDIUM, HIGH = 0x2000, 0x3000
 FAILED = 70  # Exit code of the stand itself.
 SEARCH = "pvb-search.exe"
 PEOPLE = "S-1-5-21-", "S-1-12-1-"  # Accounts of this computer, of a domain, of the cloud.
+PICTURE = b"synthetic"  # What the stand puts there instead of the picture of an account.
 PROBE = "PepperVaultStand-"  # How the access probe names what it puts outside its directory.
 UNCONFIRMED = ("The journal announced it, but does not show that the stand made it. It may be from "
                "somebody else, so it stays")
@@ -339,11 +341,8 @@ class Stand:
             raise Failure(f"{name} is not the stand's own account")
         self.host.set_password(name, password)
         profile = role == "owner" and key is None  # Its registry belongs to the measurement.
-        if profile:
-            self.plan_profile(self.sid(role), name)
-        token = self.tokens[key or role] = self.host.logon(name, password, profile)
-        if profile:
-            self.list_profile(self.sid(role))
+        with self.new_profile(self.sid(role), name) if profile else contextlib.nullcontext():
+            token = self.tokens[key or role] = self.host.logon(name, password, profile)
         return token
 
     def directory(self, name, access):
@@ -354,17 +353,18 @@ class Stand:
     def file(self, name, data, access="O:BA"):
         """The number is in the journal before the first byte is in the file."""
         self.note("files", name, digest=digest(data), number=None)
-        self.write_new(self.path(name), access, data,
-                       lambda number: self.note("files", name, number=number))
+        with self.host.make_file(self.path(name), access) as file:  # Fails if anything is there.
+            self.fill(file, data, lambda number: self.note("files", name, number=number))
 
-    def write_new(self, path, access, data, confirm):
-        with self.host.make_file(path, access) as file:  # Fails if anything is there.
-            try:
-                confirm(file.info.number)
-                file.write(data)
-            except BaseException:
-                file.remove()  # Made just now by this very handle.
-                raise
+    @staticmethod
+    def fill(file, data, confirm):
+        """Confirm and write a file that was made just now by this very handle."""
+        try:
+            confirm(file.info.number)
+            file.write(data)
+        except BaseException:
+            file.remove()
+            raise
 
     def replace(self, name, data, access):
         if name in self.part("files"):
@@ -405,19 +405,18 @@ class Stand:
         """Windows makes a profile for the account of the service at its first start."""
         sid, name = self.service_sid, self.name("service")
         first = sid not in self.part("profiles")
-        if first:
-            self.plan_profile(sid, name)
-        with self.own_service("service") as service:
-            pid = service.start()
-        if first:
-            self.list_profile(sid)
+        with self.new_profile(sid, name) if first else contextlib.nullcontext():
+            with self.own_service("service") as service:
+                pid = service.start()
         return pid
 
     def stop_service(self):
         with self.own_service("service") as service:
             service.stop()
 
-    def plan_profile(self, sid, name):
+    @contextlib.contextmanager
+    def new_profile(self, sid, name):
+        """In here Windows makes a profile. After an error its objects are not looked at."""
         service = sid == self.service_sid
         path = ntpath.join(self.host.service_users if service else self.host.users, name)
         # Windows also draws a picture for the account and names the file after it.
@@ -431,10 +430,12 @@ class Stand:
             raise Failure(f"Windows has a profile for {sid} already")
         self.note("profiles", sid, path=path, picture=picture, drawn=None, numbers=None,
                   registered=False)
-        # Nothing about a picture tells who made it. So this file is there first, and Windows
-        # draws into it. If another file is there later, it is not known whose it is.
-        self.write_new(picture, "O:BA", b"synthetic",
-                       lambda number: self.note("profiles", sid, drawn=number))
+        # Nothing about a picture tells who made it. Windows would delete this file and draw a new
+        # one, but nobody can while it is open. A later one is not the stand's.
+        with self.host.make_file(picture, "O:BA") as file:
+            self.fill(file, PICTURE, lambda number: self.note("profiles", sid, drawn=number))
+            yield
+            self.list_profile(sid)
 
     def list_profile(self, sid):
         """Note what Windows has put there, right after it reported success.
@@ -802,10 +803,22 @@ class Stand:
         if self.host.hive(sid):
             return ["its registry is still loaded"]
         problems = self.clear(path, {sid} & set(self.accounts()), set(known["numbers"] or ()))
-        problems += self.clear(known["picture"], set(), {known["drawn"]})
+        problems += self.remove_picture(known)
         if not problems and registered is not None:
             self.host.forget_profile(sid)
         return problems
+
+    def remove_picture(self, known):
+        try:
+            taken = self.host.take(known["picture"])
+        except FileNotFoundError:
+            return []
+        with taken as held:
+            if [held.info.volume, held.info.number] != [self.held.info.volume, known["drawn"]] or (
+                    held.read() not in (PICTURE, b"")):  # An empty one was never finished.
+                return [f"{known['picture']} is not the file that the stand put there, it stays"]
+            held.remove()
+        return []
 
     def clear(self, path, sids, numbers):
         """Delete a file or a directory. Return a reason for each path that stays.

@@ -15,7 +15,7 @@ characters, new for each installation.
 | Accounts | `pvb-agent-MARK`, `pvb-other-MARK` |
 | Services, started only on demand | `pvb-service-MARK` under a virtual account, `pvb-raise-MARK` under LocalSystem |
 | Everything else | `C:\Program Files\PvBoundaryStand` |
-| Created by Windows for the service | A profile `C:\Windows\ServiceProfiles\pvb-service-MARK`, its entry in the list of profiles, and a picture `NT SERVICE+pvb-service-MARK.dat` in `C:\ProgramData\Microsoft\User Account Pictures` |
+| For the account of the service | Windows makes a profile `C:\Windows\ServiceProfiles\pvb-service-MARK` and its entry in the list of profiles. The stand puts a file in the place of the picture that Windows would draw, `NT SERVICE+pvb-service-MARK.dat` in `C:\ProgramData\Microsoft\User Account Pictures` |
 | Until the measurement ends | Two window stations, a second desktop, two named pipes |
 | Until the access probe ends | An entry in Credential Manager, a key `Software\PepperVaultStand-…` in your registry, a synthetic text in an empty clipboard |
 | The results, which stay | The directory that you name, below `vault-windows-results` in your home directory |
@@ -37,7 +37,7 @@ stays and is named with its full path, and the command ends with a code other th
 | Directories of the stand | Volume and file number in the journal |
 | Other files inside them | The owner is an account of the stand |
 | Profile of the service | The file numbers noted right after Windows reported that the service runs, without objects of other people. Or the account of the service as owner |
-| Picture of the service | The file number of a file that the stand put there itself before Windows could. Windows draws into it. Another file in its place stays |
+| Picture of the service | The file number and the content of a file that the stand put there itself, before Windows could draw one. The stand holds it open until the service runs, so nobody can replace it meanwhile. Another file in its place stays |
 | Services | The journal confirms the creation. Title with the mark, command line and account |
 | Registry of the service in memory | The SID of its account, after the service and all its programs are gone. If Windows itself still has it open, it stays until you restart |
 | Accounts | SID in the journal, name, and comment with the mark |

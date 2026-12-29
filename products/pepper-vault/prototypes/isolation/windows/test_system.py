@@ -143,6 +143,18 @@ class RealFiles(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 os.rename(path, self.base / "moved")
 
+    def test_a_new_file_cannot_be_replaced_while_it_is_open(self):
+        """So Windows cannot put its own picture of an account there."""
+        path = self.base / "picture.dat"
+        with self.host.make_file(str(path), "O:BA") as file:
+            file.write(b"synthetic")
+            for action in (path.unlink, lambda: os.replace(self.outside / "papers.txt", path),
+                           lambda: path.write_bytes(b"other")):
+                with self.assertRaises(PermissionError):
+                    action()
+        self.assertEqual(self.host.look(str(path)).number, file.info.number)
+        self.assertEqual(path.read_bytes(), b"synthetic")
+
     def test_a_copy_of_the_stand_proves_nothing(self):
         self.stand.close()
         os.rename(self.root, self.base / "original")

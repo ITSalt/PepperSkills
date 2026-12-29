@@ -318,7 +318,10 @@ class FakeHost:
             self.registered[sid] = path
             self.put(path, "directory", ADMINISTRATORS)
             self.put(path + r"\NTUSER.DAT", "file", ADMINISTRATORS)
-            self.objects[picture + ".dat"].data = b"drawn by Windows"  # The file is there already.
+            picture = self.key(picture + ".dat")
+            if picture not in [handle.path for handle in self.handles]:  # Else Windows goes on.
+                self.objects.pop(picture, None)
+                self.put(picture, owner=ADMINISTRATORS, data=b"drawn by Windows")
             self.put(path + r"\AppData", "directory", sid)
 
     def profile(self, sid):
@@ -710,6 +713,11 @@ class Proof(Case):
         del self.host.objects[picture]
         self.host.put(picture, owner=PERSON, data=b"papers")
         self.stays(picture, text="is not the file that the stand put there")
+        self.setUp()
+        made = self.installed()
+        picture = made.part("profiles")[made.service_sid]["picture"]
+        self.host.objects[picture].data = b"papers"  # The same file with something else in it.
+        self.stays(picture, text="is not the file that the stand put there")
 
     def test_an_existing_profile_directory_stops_the_installation(self):
         made = stand.Stand(self.host)
@@ -902,6 +910,14 @@ class Taken(Case):
         self.stays(path, rf"{path}\NTUSER.DAT", text=path)
         self.assertIn(made.sid("owner"), self.host.registered)
 
+    def test_windows_cannot_replace_the_picture_of_the_stand(self):
+        made = self.installed()
+        for known in made.part("profiles").values():
+            item = self.host.objects[known["picture"]]
+            self.assertEqual((item.data, item.number), (stand.PICTURE, known["drawn"]))
+        self.assertEqual(self.remove(), [])
+        self.assert_clean()
+
     def windows_meets(self, what, fails, service, person):
         """An installation in which Windows finds an object of a person where it makes its own.
 
@@ -917,7 +933,7 @@ class Taken(Case):
             if what == "directory":
                 self.host.put(path, "directory", PERSON)
                 found.append(path)
-            elif what == "picture":  # Instead of the file that the stand has put there.
+            elif what == "picture":  # Nobody can while the stand holds it. If somebody does?
                 del self.host.objects[picture]
                 self.host.put(picture, owner=PERSON, data=b"personal")
                 found.append(picture)
