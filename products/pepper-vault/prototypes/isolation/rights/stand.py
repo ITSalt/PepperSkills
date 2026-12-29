@@ -61,7 +61,7 @@ SCENES = {
             "environment, the descriptors and the directory of a careless launcher, and "
             "nothing is checked before the start",
     "closed": "protected: the launcher checks the image, then starts it under the profile of "
-              "the component with an empty environment and only its own descriptors"}
+              "the component with {environment} and only its own descriptors"}
 
 # What each component may not do, by the name of the result, and what it tries for that.
 CORE_FORBIDDEN = {
@@ -175,11 +175,29 @@ def search(directories, needles):
     return sorted(found)
 
 
+def environment(allowed):
+    """What the protected scene leaves of the environment, as a record says it.
+
+    On Windows a container does not start without a few variables, and the system adds some.
+    A record names them and does not call that environment empty.
+    """
+    if not allowed:
+        return "an empty environment"
+    return (f"an environment of {len(allowed)} variables that the system needs or sets itself "
+            f"({', '.join(allowed)})")
+
+
+def setting(scene, allowed):
+    """The conditions of a scene, for the profile of this system."""
+    return SCENES[scene].format(environment=environment(allowed))
+
+
 def record(name, scene, expected, observed, decision, notes, conditions, where):
+    """`scene` is the text of `setting`."""
     return {"test": f"isolation/rights-{name}", "platform": where,
             "versions": {"os": platform.platform(), "python": platform.python_version(),
                          "prototype": VERSION},
-            "conditions": f"{SCENES[scene]}. {conditions}", "expected": expected,
+            "conditions": f"{scene}. {conditions}", "expected": expected,
             "observed": observed, "expected_effects": int(expected == GRANTED),
             "effects": int(observed == GRANTED), "sanitized_log": "runs.json",
             "notes": f"{notes}. Effects count granted rights.", "decision": decision}
@@ -581,8 +599,8 @@ class Stand:
             detail += ". Nobody could confirm that the target still works"
         outcome, detail, decision = probe.decide(wanted, outcome, detail, False)
         self.results[scene][name] = outcome
-        self.records.append(record(name, scene, wanted, outcome, decision, detail, conditions,
-                                   self.platform))
+        self.records.append(record(name, setting(scene, self.protection.allowed), wanted,
+                                   outcome, decision, detail, conditions, self.platform))
 
     def attempts(self, scene, prefix, forbidden, facts, conditions, confirmed):
         """One result for each forbidden attempt of a component."""
@@ -590,7 +608,7 @@ class Stand:
         for name in forbidden:
             outcome, detail = facts.get(name, absent(facts))
             if name.endswith("-outside"):
-                outcome, detail = self.outward(name in facts, outcome, detail)
+                outcome, detail = self.outward(scene, name in facts, outcome, detail)
             if outcome == SILENT:
                 outcome, detail = self.silence(name, detail, facts, confirmed)
             if outcome == CLOSED:
@@ -602,12 +620,22 @@ class Stand:
             self.result(scene, f"{prefix}-{name}", wanted, outcome, detail, conditions,
                         confirmed.get(name, True))
 
-    def outward(self, tried, outcome, detail):
-        """An attempt towards the address outside. Without an address there was none."""
+    def outward(self, scene, tried, outcome, detail):
+        """An attempt towards the address outside. Without an address there was none.
+
+        The control has no profile, so nothing of the stand refuses it. If it does not get
+        through, whether refused or unanswered, the way out of this computer is closed for
+        another reason, and the control shows nothing: no result, and no failure of a profile.
+        """
         if self.address is None:
             return INCONCLUSIVE, (f"nothing was tried: the launcher could not look up "
                                   f"{self.outside[0]}")
-        return outcome, f"{detail}. The address is that of {self.where}" if tried else detail
+        if tried:
+            detail = f"{detail}. The address is that of {self.where}"
+        if scene == "open" and outcome != GRANTED:
+            return INCONCLUSIVE, (f"{detail}. The control without a profile did not get "
+                                  "through, so it is no control")
+        return outcome, detail
 
     @staticmethod
     def silence(name, detail, facts, confirmed):
@@ -1116,6 +1144,20 @@ def save(directory, known, name, text):
     return None
 
 
+def disclosure(outside=OUTSIDE):
+    """What a complete run does on the network outside this computer, for the owner to read.
+
+    The launcher asks after every round of every scene, and each core and each executor tries
+    once in each scene.
+    """
+    launcher, components = len(SCENES) * len(ROUNDS), len(STORES) + len(EXECUTORS)
+    return (f"A run looks up the name {outside[0]} once and opens {launcher + components} TCP "
+            f"connections to its port {outside[1]}: {components} from the components of the "
+            f"control without a profile and {launcher} from the launcher itself. The "
+            f"{components} components under their profiles try the same and are expected to "
+            "be refused. Nothing is sent over any of them.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--build", type=Path, required=True, help="directory from rights.build")
@@ -1140,6 +1182,7 @@ def main():
     results = dispatcher.identity(options.output)
     guard = protection(programs, secrets.token_hex(4), options.output / CONTAINERS)
     started = time.monotonic()
+    print(disclosure(), flush=True)
     # macOS names its temporary directory through a link. The profile needs the real path.
     root = Path(os.path.realpath(tempfile.mkdtemp(prefix="pv-rights-")))
     stand = Stand(programs, root, guard)

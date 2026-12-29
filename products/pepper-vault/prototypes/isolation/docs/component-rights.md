@@ -76,11 +76,15 @@ of the launcher itself, a name that could not be looked up, a library that loade
 mark of the stand, a time limit, a silence that nobody watched, a refusal on Windows from a
 process whose token shows no container. Towards the address outside nobody watches the other
 end, so silence there is never a denial. If the control does not get through to that address,
-or the launcher itself does not, the row is BLOCKED.
+or the launcher itself does not, the row is BLOCKED. That holds for a control that was refused
+as well as for one without an answer: the control has no profile, so nothing of the stand
+refused it, and the row is no failure of a profile.
 
 The column of results names the records in `runs.json`: `rights-`, then the component, then
 the name in the table, and `-control` for the run without profile. The numbers count
-components: four cores, three executors.
+components: four cores, three executors. The conditions of a record with a profile say what
+the component finds in its environment: nothing on macOS, and on Windows the four names that
+[the comparison](#what-each-component-gets) explains.
 
 **Descriptors.** A component reports every open descriptor that it was not given. One that is
 marked to close at the start of a program cannot have come through the start of this one. The
@@ -426,11 +430,15 @@ python3 -B -m rights.build "$build"
 python3 -B -m rights.stand --build "$build" --output "$(mktemp -d)/results"
 ```
 
-**The run uses the network.** It opens TCP connections to `github.com`, port 443, and sends
-nothing over them: one from each core and each executor without a profile, seven in all, and
-two of the launcher itself, which looks the name up once. The seven attempts under a profile
-are refused before anything leaves the computer. Without a way to that address these rows are
-BLOCKED and the run fails.
+**The run uses the network.** A run looks up the name github.com once and opens 11 TCP
+connections to its port 443: 7 from the components of the control without a profile and 4 from
+the launcher itself. The 7 components under their profiles try the same and are expected to be
+refused. Nothing is sent over any of them.
+
+The stand prints this at its start. The seven are the four cores and the three executors. The
+launcher connects after each of the two rounds of each of the two scenes, to see that the
+address still answers at that time. Without a way to that address these rows are BLOCKED and
+the run fails.
 
 On Windows use `python` and two new directory names of your own. The output directory receives
 `runs.json` and `table.md`. The run takes a few seconds on macOS and about half a minute on

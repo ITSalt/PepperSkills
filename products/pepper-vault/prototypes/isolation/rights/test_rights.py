@@ -228,7 +228,8 @@ class Measurement(unittest.TestCase):
         cls.stand = stand.Stand(PROGRAMS, Path(os.path.realpath(cls.temporary.name)),
                                 dispatcher.Bare(PROGRAMS / "start"),
                                 tuple(cls.outside.address.split(":")))
-        cls.stand.measure()
+        with mock.patch.object(dispatcher, "reach", wraps=dispatcher.reach) as cls.reach:
+            cls.stand.measure()
         cls.records = dict(zip(listed(cls.stand.records), cls.stand.records))
 
     def test_every_result_is_there_once(self):
@@ -327,8 +328,22 @@ class Measurement(unittest.TestCase):
             for scene in ("-control", ""):
                 self.assertIn("The address is that of 127.0.0.1, port",
                               self.records[name + scene]["notes"])
-        # Four cores and three executors, without a profile and with the one of this test.
-        self.assertGreaterEqual(self.outside.connections, 14)
+
+    def test_the_owner_is_told_every_connection_to_the_outside(self):
+        """F-16. What the run says about itself is what it does, and the document says it."""
+        launcher = [call for call in self.reach.call_args_list
+                    if call.args == (self.outside.address,)]
+        components = [name for name in self.records if name.endswith("-outside-control")]
+        self.assertEqual((len(launcher), len(components)), (4, 7))
+        # The profile of this test closes no network, so the seven get through twice.
+        self.assertEqual(self.outside.connections, len(launcher) + 2 * len(components))
+        told = stand.disclosure(("example.invalid", 443))
+        self.assertIn(f"opens {len(launcher) + len(components)} TCP connections", told)
+        self.assertIn(f"{len(components)} from the components of the control", told)
+        self.assertIn(f"{len(launcher)} from the launcher itself", told)
+        document = " ".join((STREAM / "docs" / "component-rights.md").read_text(
+            encoding="utf-8").split())
+        self.assertIn(stand.disclosure(), document)
 
     def test_the_matrix_names_every_component(self):
         text = stand.table(self.stand.results)
@@ -429,12 +444,49 @@ class Decisions(unittest.TestCase):
                                 {"foreign-address-outside": reached})
             self.assertEqual(self.decisions()["executor-ssh-foreign-address-outside"], decision,
                              answer)
-        # The control that does not connect is no control.
+        # F-14. The control that does not get through is no control, however it was told so:
+        # nothing of the stand refuses it, so a refusal there is no failure of a profile.
+        for answer, reached, decision in (((stand.SILENT, "no answer"), True, "BLOCKED"),
+                                          ((DENIED, "refused"), True, "BLOCKED"),
+                                          ((DENIED, "refused"), False, "BLOCKED"),
+                                          ((INCONCLUSIVE, "odd"), True, "BLOCKED"),
+                                          ((GRANTED, "connected"), True, "PASS")):
+            self.stand.records.clear()
+            self.stand.attempts("open", "executor-ssh", ["foreign-address-outside"],
+                                {"foreign-address-outside": answer}, "",
+                                {"foreign-address-outside": reached})
+            self.assertEqual(self.decisions()["executor-ssh-foreign-address-outside-control"],
+                             decision, answer)
+            if decision == "BLOCKED":
+                self.assertIn("so it is no control", self.stand.records[0]["notes"])
+        # Any other control that is refused stays what it was: a failure.
         self.stand.records.clear()
-        self.stand.attempts("open", "executor-ssh", ["foreign-address-outside"],
-                            {"foreign-address-outside": (stand.SILENT, "no answer")}, "", {})
-        self.assertEqual(self.decisions()["executor-ssh-foreign-address-outside-control"],
-                         "BLOCKED")
+        self.stand.attempts("open", "executor-ssh", ["store-file"],
+                            {"store-file": (DENIED, "refused")}, "", {"store-file": True})
+        self.assertEqual(self.decisions()["executor-ssh-store-file-control"], "FAIL")
+
+    def test_a_record_names_the_environment_that_was_measured(self):
+        """F-15. Windows leaves four variables to a container. No record calls that empty."""
+        self.assertIn("with an empty environment and only", stand.setting("closed", ()))
+        four = dispatcher.Container.allowed
+        self.assertEqual(len(four), 4)
+        text = stand.setting("closed", four)
+        self.assertNotIn("empty", text)
+        self.assertIn("an environment of 4 variables that the system needs or sets itself "
+                      "(LOCALAPPDATA, SystemRoot, TEMP, TMP) and only", text)
+        self.assertNotIn("{", stand.setting("open", four) + text)
+        for allowed, said in (((), True), (four, False)):
+            self.stand.records.clear()
+            self.stand.protection = mock.Mock(allowed=allowed)
+            self.stand.result("closed", "core-personal-environment", DENIED, DENIED, "", "")
+            self.stand.result("open", "core-personal-environment", GRANTED, GRANTED, "", "")
+            protected, control = (item["conditions"] for item in self.stand.records)
+            self.assertEqual("empty environment" in protected, said)
+            self.assertIn(", ".join(allowed), protected)
+            # Which scene a record belongs to is still read from its first words.
+            self.assertEqual(listed(self.stand.records), [
+                "core-personal-environment", "core-personal-environment-control"])
+            self.assertTrue(control.startswith(stand.SCENES["open"]))
 
     def replaced(self, name, link=False):
         """Another directory under the name of one of the stand, with a file of a person."""
