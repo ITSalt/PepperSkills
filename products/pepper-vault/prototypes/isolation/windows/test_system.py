@@ -194,21 +194,31 @@ class RealFiles(unittest.TestCase):
         self.assertEqual(self.host.unapplied(work, alone), [])
         self.assertEqual(self.host.unapplied(work, lists[0])[0], work)
 
-    def test_a_list_that_windows_did_not_pass_on_is_named(self):
-        """The known cause: somebody holds the directory with the right to delete it."""
-        sid = "S-1-5-21-1-2-3-1236"
+    def test_what_is_read_back_agrees_with_another_look(self):
+        """RB-83. Somebody holds the directory with the right to delete it.
+
+        `hold` says why that matters: Windows may then set the list of the directory alone.
+        Whatever this Windows does, `unapplied` has to say what `icacls` shows on the file
+        below, and the stand goes on only if the entry is there.
+        """
+        sid = "S-1-5-21-1-2-3-1236"  # Nobody has it, so `icacls` shows it as it is.
         wanted = f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;{sid})"
-        work = str(self.root / "work")
+        work, below = str(self.root / "work"), str(self.root / "work" / "own.txt")
         with self.host.take(work):
             try:
                 self.host.allow(work, wanted)
             except OSError:
                 return  # This Windows says so itself, which stops the stand as well.
             missing = self.host.unapplied(work, wanted)
-        self.assertEqual(missing, [str(self.root / "work" / "own.txt")])
-        with self.assertRaisesRegex(stand.Failure, "are not in force on"):
-            with self.host.take(work):
+            passed = sid in subprocess.run(["icacls", below], capture_output=True, text=True,
+                                           check=True).stdout
+        self.assertEqual(missing, [] if passed else [below])
+        with self.host.take(work):
+            if passed:
                 self.stand.grant(work, wanted)
+            else:
+                with self.assertRaisesRegex(stand.Failure, "are not in force on"):
+                    self.stand.grant(work, wanted)
 
     def test_every_directory_above_a_new_object_is_held(self):
         self.stand.directory("work/inner", OPEN[4:])
