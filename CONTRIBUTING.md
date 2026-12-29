@@ -254,7 +254,8 @@ the failed check shows it. A new test needs its command there, or the reason why
 Evaluation suites, all files below a directory `evals`, are named in `EVALS` with the command that runs
 them. That command is one of `check.sh` that starts a runner named in `RUNNERS` and selects the file, by
 default or through `--file`, with no other option than `--check-only`. The check reads this from the text
-of the command; a new runner needs a line in `RUNNERS` with its default suite. The check does not look for
+of the command; a new runner needs a line in `RUNNERS` with its default suite. A suite name must not have a
+space followed by `--`, which the text of a command cannot tell from an option. The check does not look for
 runnable examples inside ordinary data files, such as a doctest in a `.txt` file: run those from a
 test that is listed. The `composition` job runs that test apart
 from the parts, and the full run fails if a command or a suite of an archive is left out.

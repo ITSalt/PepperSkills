@@ -31,6 +31,7 @@ WORKFLOW = yaml.safe_load((ROOT / '.github/workflows/check.yml').read_text(encod
 JOBS = WORKFLOW['jobs']
 BUILDS = {'bash scripts/build-skills.sh', 'bash scripts/build-plugins.sh'}
 LISTS = 'scripts/ci_inventory.py'
+PROBE = f'probe-{os.urandom(4).hex()}'  # In every path that a test makes up, so that no real file can have it.
 ENV = {**{k: v for k, v in os.environ.items() if not k.startswith('GIT_')},
        'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
        'GIT_AUTHOR_NAME': 'Test', 'GIT_AUTHOR_EMAIL': 'test@example.invalid',
@@ -177,6 +178,8 @@ def repository_problems(files):
                  for path, command in inventory.EVALS.items() if command in COMMANDS and suite_of(command) != path]
     problems += [f'{path}: does not exist, remove it from RUNNERS in {LISTS}'
                  for path in sorted({*inventory.RUNNERS, *inventory.RUNNERS.values()} - set(files))]
+    problems += [f'{path}: rename the file. In the output of `--list` a space and `--` in its name look like an option'
+                 for path in sorted({*files, *inventory.EVALS}) if is_eval(path) and ' --' in path]
     for path, (kind, content) in files.items():
         if path.startswith(inventory.OWN_CHECKS):
             continue
@@ -284,22 +287,6 @@ FILES = repository()
 
 def cached(*args):
     return LISTED[args]
-
-
-def names_in_use():
-    """Every path that the tree or a list of the repository has."""
-    return {*FILES, *started(), *inventory.NOT_RUN, *inventory.PROGRAMS, *inventory.LINKS, *inventory.EVALS}
-
-
-def unused(path, taken):
-    """`path`, or a variant of it, that `taken` does not have in any letter case, which macOS ignores."""
-    taken = {name.lower() for name in taken}
-    stem, suffix = os.path.splitext(path)
-    found, number = path, 1
-    while found.lower() in taken:
-        number += 1
-        found = f'{stem}-{number}{suffix}'
-    return found
 
 
 class Sweep(unittest.TestCase):
@@ -424,15 +411,14 @@ class Composition(Sweep):
     def test_an_unknown_file_is_noticed(self):
         listed = started() | set(inventory.NOT_RUN) | inventory.PROGRAMS
         directories = sorted({os.path.dirname(path) for path in listed if not is_eval(path)}
-                             | {'.github', 'tests', 'plugins/pepper-unknown/codex', 'products/other'})
+                             | {'.github', PROBE, f'plugins/pepper-{PROBE}/codex', f'products/{PROBE}'})
         names = ('new_selftest.py', 'ordinary_name.py', 'suite.mjs', 'without_suffix')
-        taken = names_in_use()
-        others = {unused('a.md', taken): ('executable', b''), unused('b.txt', taken): ('file', b'#!/bin/sh\n')}
-        link = unused('c.md', taken)
+        others = {f'{PROBE}/{PROBE}.md': ('executable', b''), f'{PROBE}/{PROBE}.txt': ('file', b'#!/bin/sh\n')}
+        link = f'{PROBE}.md'
         def cases():
             for directory in directories:
                 for name in names:
-                    path = unused(f'{directory}/{name}', taken)
+                    path = f'{directory}/{PROBE}-{name}'
                     yield (repository_problems({**FILES, path: ('file', b'assert False')}),
                            f'{path}: unknown file', f'\n{path}\n')
             for path, entry in others.items():
@@ -443,10 +429,9 @@ class Composition(Sweep):
     def test_an_unknown_evaluation_suite_is_noticed(self):
         # F-6: next to the known suites, below them, and in a plugin that has none.
         directories = sorted({os.path.dirname(path) for path in FILES if is_eval(path)}
-                             | {'plugins/pepper-unknown/evals', 'plugins/pepper-unknown/Evals/deep'})
+                             | {f'plugins/pepper-{PROBE}/evals', f'plugins/pepper-{PROBE}/Evals/deep'})
         names = ('regression.json', 'cases.yaml', 'README.md')
-        taken = names_in_use()
-        paths = [unused(f'{directory}/{name}', taken) for directory in directories for name in names]
+        paths = [f'{directory}/{PROBE}-{name}' for directory in directories for name in names]
         self.sweep(len(directories) * len(names), (
             (repository_problems({**FILES, path: ('file', b'{}')}), f'{path}: unknown evaluation suite')
             for path in paths))
@@ -480,6 +465,13 @@ class Composition(Sweep):
                     'python scripts/test-check-parts.py', f'python scripts/package.py --file {path}'):
                 with self.subTest(command):
                     self.assertEqual(len(problems(path, command)), 1)
+        # F-5: the text of `--file PATH` does not tell where such a name ends, so the name itself is refused.
+        for name in ('holdout.json --check-only', 'en -- fr.json'):
+            path = f'{os.path.dirname(default)}/{name}'
+            found = repository_problems({**FILES, path: ('file', b'{}')})
+            self.assertTrue([p for p in found if p.startswith(f'{path}: rename the file')], found)
+            with patch.dict(inventory.EVALS, {path: run}):
+                self.assertTrue([p for p in repository_problems(FILES) if p.startswith(f'{path}: rename the file')])
 
     def test_an_entry_without_its_file_is_noticed(self):
         entries = [*started(), *inventory.NOT_RUN, *inventory.PROGRAMS, *inventory.LINKS, *inventory.EVALS]
@@ -513,11 +505,6 @@ class Archives(Sweep):
     def selected(self, module, *calls):
         return selected(module, self.dist, *calls)
 
-    def unused(self, archive, path):
-        """A path that neither the archive nor a list about it has."""
-        exempt = [name for listed, name in inventory.ARCHIVE_NOT_RUN if listed == archive]
-        return unused(path, {*self.archives[archive], *ARCHIVE_SUITES.get(archive, []), *exempt})
-
     def test_check_sh_runs_every_suite_once(self):
         self.assertTrue(all(self.calls), 'a call without a group would repeat every suite')
         self.assertEqual(self.selected(packages(), *self.calls), self.expected)
@@ -542,18 +529,17 @@ class Archives(Sweep):
     def test_an_unknown_file_in_an_archive_is_noticed(self):
         # In every directory with code, whatever the name, and in a new one of every archive.
         directories = [(archive, directory) for archive, files in self.archives.items() for directory in sorted(
-            {os.path.dirname(path) for path, content in files.items() if not is_data(path, content, False)} | {'new'})]
+            {os.path.dirname(path) for path, content in files.items() if not is_data(path, content, False)} | {PROBE})]
         names = ('new_selftest.py', 'ordinary_name.py', 'suite.mjs')
         self.assertEqual({archive for archive, _ in directories}, set(self.archives))
-        paths = [(archive, self.unused(archive, f'{directory}/{name}'))
-                 for archive, directory in directories for name in names]
+        paths = [(archive, f'{directory}/{PROBE}-{name}') for archive, directory in directories for name in names]
         self.sweep(len(directories) * len(names), (
             (self.broken(archive, path, b'assert False'), f'{archive}: {path}: unknown file') for archive, path in paths))
 
     def test_an_unknown_evaluation_suite_in_an_archive_is_noticed(self):
-        paths = [(archive, self.unused(archive, 'evals/regression.json')) for archive in self.archives]
+        path = f'evals/{PROBE}.json'
         self.sweep(len(self.archives), ((self.broken(archive, path, b'{}'),
-                                         f'{archive}: {path}: unknown evaluation suite') for archive, path in paths))
+                                         f'{archive}: {path}: unknown evaluation suite') for archive in self.archives))
 
     def test_a_missing_archive_is_noticed(self):
         self.sweep(len(self.archives), (
@@ -582,7 +568,7 @@ class Archives(Sweep):
         root = self.temp / 'adapter'
         shutil.copytree(ROOT / 'plugins', root / 'plugins', ignore=shutil.ignore_patterns('__pycache__'))
         shutil.copy(ROOT / 'LICENSE', root)
-        path = self.unused('pepper-orchestrator.plugin.zip', 'codex/skills/pepper-orchestrator/scripts/adapter_selftest.py')
+        path = f'codex/skills/pepper-orchestrator/{PROBE}/{PROBE}_selftest.py'
         source = root / 'plugins/pepper-orchestrator' / path
         source.parent.mkdir(parents=True, exist_ok=True)
         source.write_text('raise SystemExit(1)\n', encoding='utf-8')
@@ -620,7 +606,6 @@ class Contributions(unittest.TestCase):
     """Plays a contributor to other plugins on a copy of the repository and runs the classes above there."""
 
     SKILL = 'plugins/pepper-creative-mode/skills/pepper-creative-mode'
-    MODULE = f'{SKILL}/scripts/helper.py'
     PROMPT = 'plugins/pepper-prompt-engineer/skills/pepper-prompt-engineer'
     HARNESS = f'{PROMPT}/scripts/run_evals.py'
 
@@ -637,7 +622,9 @@ class Contributions(unittest.TestCase):
             else:
                 full.write_bytes(content)
                 full.chmod(0o755 if kind == 'executable' else 0o644)
-        for args in (('init', '-q'), ('add', '-A', '-f'), ('commit', '-q', '-m', 'copy')):
+        # As on a system that ignores case: a new file that differs from a known one only in case stays unseen.
+        for args in (('init', '-q'), ('config', 'core.ignorecase', 'true'), ('add', '-A', '-f'),
+                     ('commit', '-q', '-m', 'copy')):
             cls.git(*args)
 
     @classmethod
@@ -692,17 +679,14 @@ class Contributions(unittest.TestCase):
 
     def test_contributions(self):
         # Text, pictures and data, also as a new plugin, need no entry; every script needs one line (F-7).
-        taken = names_in_use()
-        texts = [unused(f'{self.SKILL}/references/new.{kind}', taken) for kind in ('md', 'PNG', 'svg', 'csv', 'json')]
+        texts = [f'{self.SKILL}/{PROBE}/{PROBE}.{kind}' for kind in ('md', 'PNG', 'svg', 'csv', 'json')]
         self.write(*texts, content='text\n')
-        plugins = {path.split('/')[1] for path in FILES if path.startswith('plugins/')}
-        text = unused('pepper-text', plugins)
-        tool = unused('pepper-tool', plugins)
+        text, tool = f'pepper-{PROBE}-text', f'pepper-{PROBE}-tool'
         self.plugin(text)
         self.assertEqual(self.check('Composition.test_every_test_file_is_in_the_complete_run',
                                     'Archives.test_inventory_covers_every_file_of_the_archives'), '')
         self.plugin(tool)
-        module, script = unused(self.MODULE, taken), f'plugins/{tool}/skills/{tool}/scripts/tool.py'
+        module, script = f'{self.SKILL}/{PROBE}/{PROBE}.py', f'plugins/{tool}/skills/{tool}/scripts/{PROBE}.py'
         self.write(module, content='print(1)\n')
         self.write(script, content='print(2)\n')
         failed = self.check('Composition.test_every_test_file_is_in_the_complete_run')
@@ -711,9 +695,23 @@ class Contributions(unittest.TestCase):
         self.program(*sorted(lines))
         self.assertEqual(self.check('Composition', 'Archives'), '')
 
+    def occupy(self):
+        """A new plugin with names that probes once had, one in another case and one where a directory was."""
+        name = f'pepper-{PROBE}-busy'
+        self.plugin(name)
+        skill = f'plugins/{name}/skills/{name}'
+        taken = [f'{skill}/scripts/{file}' for file in ('Helper.py', 'new_selftest.py', 'image tools')]
+        self.write(*taken)
+        (self.root / taken[-1]).chmod(0o755)
+        self.program(*taken)
+        suite = f'{skill}/evals/regression.json'
+        self.suite(suite, self.command(self.HARNESS, '--check-only', '--file', suite))
+        self.git('add', '-A')  # Git hides a case variant of a file that it tracks.
+        return skill
+
     def test_a_command_that_only_copies_a_suite_does_not_run_it(self):
         # RB-101: build tests copy every plugin, so they open a suite that nothing evaluates.
-        path = unused(f'{self.PROMPT}/evals/holdout.json', names_in_use())
+        path = f'{self.PROMPT}/evals/{PROBE}.json'
         other = 'python scripts/test-build-readonly.py'
         self.suite(path, other)
         self.write(path, content='{"evals": []}')
@@ -724,14 +722,8 @@ class Contributions(unittest.TestCase):
         self.assertEqual(self.check(test), '')
 
     def test_registered_files_may_have_the_names_of_the_probes(self):
-        # RB-99: these are the names that the sweeps start from.
-        suite = f'{self.PROMPT}/evals/regression.json'
-        modules = [self.MODULE, f'{self.SKILL}/scripts/new_selftest.py']
-        if {suite, *modules} & set(FILES):
-            self.skipTest('the repository has files of these names, so the sweeps meet them without this test')
-        self.suite(suite, self.command(self.HARNESS, '--check-only', '--file', suite))
-        self.write(*modules)
-        self.program(*modules)
+        # RB-99, F-7: the sweeps run over directories where such names are registered.
+        self.occupy()
         self.assertEqual(self.check('Composition.test_every_test_file_is_in_the_complete_run',
                                     'Composition.test_an_unknown_evaluation_suite_is_noticed',
                                     'Composition.test_an_unknown_file_is_noticed',
@@ -740,16 +732,18 @@ class Contributions(unittest.TestCase):
 
     def test_a_path_may_have_a_space(self):
         # RB-100: one line a path in PROGRAMS; a command of check.sh and a suite may have a space as well.
-        taken = names_in_use()
-        module = unused(f'{self.SKILL}/scripts/image tools/render.py', taken)
-        suite = unused(f'{self.PROMPT}/evals/held out.json', taken)
-        test = unused('scripts/test-two words.py', taken)
-        edge = unused(' edge.py', taken)  # Its space starts the line, here the first one of the list.
-        self.write(module, test, edge)
+        # F-6, F-7: a contribution beside registered files that have the names probes once had.
+        skill = self.occupy()
+        module = f'{skill}/{PROBE} tools/{PROBE}.py'
+        helper = f'{skill}/{PROBE}/{PROBE}.py'
+        suite = f'{self.PROMPT}/evals/{PROBE}/{PROBE} held out.json'
+        test = f'scripts/{PROBE}/{PROBE} two words.py'
+        edge = f' {PROBE}/{PROBE}.py'  # Its space starts the line, here the first one of the list.
+        self.write(module, helper, test, edge)
         failed = self.check('Composition.test_every_test_file_is_in_the_complete_run')
-        for path in (module, edge):
+        for path in (module, helper, edge):
             self.assertIn(f'add this line to PROGRAMS in {LISTS}:\n{path}\n', failed)
-        self.program(edge, '', module)  # An empty line is no path.
+        self.program(edge, '', module, helper)  # An empty line is no path.
         self.command(test)
         self.suite(suite, self.command(self.HARNESS, '--check-only', '--file', suite))
         self.assertEqual(self.check('Composition.test_full_run_is_complete',
