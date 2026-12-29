@@ -12,6 +12,7 @@ from access import common
 from windows import stand
 
 STREAM = Path(__file__).resolve().parents[1]
+PROGRAMS = os.environ.get("PVB_PROGRAMS")
 OPEN = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 
 
@@ -64,20 +65,39 @@ class RealFiles(unittest.TestCase):
         self.addCleanup(again.close)
         return again
 
+    def remove(self):
+        """Every removal needs a search. Here it only has to look at the directory of the test."""
+        if not PROGRAMS:
+            self.skipTest("needs the built programs")
+        again = self.reopen()
+        with patch.object(self.host, "volumes", lambda: [f"{self.base}\\"]):
+            problems = again.remove(PROGRAMS)
+        self.assertGreater(again.searched or 0, 0, problems)
+        return problems
+
     def test_everything_goes_after_the_program_was_started_again(self):
-        self.assertEqual(self.reopen().remove(), [])
+        self.assertEqual(self.remove(), [])
         self.assertEqual(sorted(path.name for path in self.base.iterdir()), ["outside"])
+
+    def test_a_journal_without_any_account_is_searched_for_as_well(self):
+        left = self.base / "left-abcdabcd.txt"
+        left.write_text("synthetic")
+        problems = self.remove()
+        self.assertTrue(any(str(left) in text for text in problems), problems)
+        self.assertTrue(left.is_file())
+        left.unlink()
+        self.assertEqual(self.remove(), [])
 
     def test_a_junction_is_named_and_not_entered(self):
         import _winapi
         link = self.root / "work" / "link"
         _winapi.CreateJunction(str(self.outside), str(link))
         self.assertEqual(self.host.look(str(link)).kind, "link")
-        problems = self.reopen().remove()
+        problems = self.remove()
         self.assertTrue(any(str(link) in text for text in problems), problems)
         self.assertEqual((self.outside / "papers.txt").read_text(), "papers")
         os.rmdir(link)
-        self.assertEqual(self.reopen().remove(), [])
+        self.assertEqual(self.remove(), [])
 
     @unittest.skipUnless(common.disposable(), "mounts a volume, only on a hosted runner")
     def test_another_volume_is_named_and_not_entered(self):
@@ -92,7 +112,7 @@ class RealFiles(unittest.TestCase):
         subprocess.run(["mountvol", str(place), volume], check=True)
         try:
             entries = sorted(os.listdir(other))
-            problems = self.reopen().remove()
+            problems = self.remove()
             self.assertTrue(any(str(place) in text for text in problems), problems)
             self.assertEqual(sorted(os.listdir(other)), entries)
         finally:
@@ -102,7 +122,7 @@ class RealFiles(unittest.TestCase):
         path = self.root / "work" / "own.txt"
         path.unlink()
         path.write_bytes(b"own")
-        problems = self.reopen().remove()
+        problems = self.remove()
         self.assertTrue(any("is not the file that the stand made" in text for text in problems))
         self.assertEqual(path.read_bytes(), b"own")
 
@@ -112,7 +132,7 @@ class RealFiles(unittest.TestCase):
         os.rename(place, self.base / "moved")
         place.mkdir()
         (place / "own.txt").write_bytes(b"papers")
-        problems = self.reopen().remove()
+        problems = self.remove()
         self.assertTrue(any("is not the directory that the stand made" in text
                             for text in problems), problems)
         self.assertEqual((place / "own.txt").read_bytes(), b"papers")
@@ -146,13 +166,13 @@ class RealFiles(unittest.TestCase):
             held.remove()
         self.assertTrue((self.outside / "papers.txt").is_file())
 
-    @unittest.skipUnless(os.environ.get("PVB_PROGRAMS"), "needs the built programs")
+    @unittest.skipUnless(PROGRAMS, "needs the built programs")
     def test_the_search_finds_names_and_owners_and_enters_no_link(self):
         import _winapi
         sid, mark = "S-1-5-21-1-2-3-4321", "abcdabcd"
         program = self.root / "bin" / "pvb-search.exe"
         program.parent.mkdir()
-        shutil.copyfile(Path(os.environ["PVB_PROGRAMS"], program.name), program)
+        shutil.copyfile(Path(PROGRAMS, program.name), program)
         place = self.base / "place"
         deep = place / "a" / "b"
         deep.mkdir(parents=True)

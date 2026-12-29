@@ -9,11 +9,14 @@ that plays the owner.
 
 The journal has a version and names every object before it is created, and once more when it is
 there. It only ever grows, and each line seals the ones before it. An object that was announced
-but never confirmed may be from somebody else, so it is only named. Removal deletes an object only
+but never confirmed may be from somebody else, so it is only named. After a creation that failed
+nobody looks what is there now: that would not show who made it. Removal deletes an object only
 with proof, which it checks on the open object itself:
 
 - a file or directory of the stand by the volume and the file number in the journal, a file also
   by the digest of its content,
+- the picture that Windows draws for an account by its file number as well. The stand takes that
+  name with a file of its own before Windows can,
 - what a program of the stand wrote, by the SID of its account. Only in directories of the stand
   and in the profile that Windows made for the account. Windows never gives a SID out again, and
   a SID that someone else holds now proves nothing,
@@ -21,8 +24,8 @@ with proof, which it checks on the open object itself:
 
 Links and junctions are never followed. Every removal searches the local volumes for these SIDs
 and for the mark before it deletes anything, also when an earlier one did so already. What is found
-elsewhere is only named. Whatever stays is reported with its full path, and then the accounts, the
-search program and the journal stay as well.
+elsewhere is only named. Whatever stays is reported with its full path, and then the journal stays
+as well. The last line of a report names what is still there of the stand.
 """
 import argparse
 import contextlib
@@ -36,7 +39,7 @@ import sys
 import time
 from typing import NamedTuple
 
-JOURNAL = 2  # The format. Another number for every change, removal must never guess a key.
+JOURNAL = 3  # The format. Another number for every change, removal must never guess a key.
 NAME = "journal.txt"
 PROGRAMS = ("service", "raise", "window", "client", "probe", "search")
 ADMINISTRATORS = "S-1-5-32-544"
@@ -45,6 +48,7 @@ CHANGE = "0x1301bf"  # Read, write, delete, but not the access list.
 MEDIUM, HIGH = 0x2000, 0x3000
 FAILED = 70  # Exit code of the stand itself.
 SEARCH = "pvb-search.exe"
+PEOPLE = "S-1-5-21-", "S-1-12-1-"  # Accounts of this computer, of a domain, of the cloud.
 PROBE = "PepperVaultStand-"  # How the access probe names what it puts outside its directory.
 UNCONFIRMED = ("The journal announced it, but does not show that the stand made it. It may be from "
                "somebody else, so it stays")
@@ -152,6 +156,7 @@ class Stand:
         self.state, self.tokens = {}, {}
         self.build = None  # Where else the search program is, if that of the stand is gone.
         self.problems = []  # What the installation could not undo.
+        self.searched = None  # How many objects this very removal has searched.
 
     def path(self, name):
         return ntpath.join(self.root, name.replace("/", "\\")) if name else self.root
@@ -238,8 +243,12 @@ class Stand:
         else:
             raise Failure(f"{self.root} exists already. Run remove first")
         mark, self.build = secrets.token_hex(4), Path(build)
-        self.host.make_directory(self.root, f"O:BAD:P{FULL}(A;;FRFX;;;AU)")
+        programs = {name: (self.build / f"pvb-{name}.exe").read_bytes() for name in PROGRAMS}
+        made = self.host.make_directory(self.root, f"O:BAD:P{FULL}(A;;FRFX;;;AU)")
         self.held = self.host.take(self.root)
+        if self.held.info != made:
+            self.close()
+            raise Failure(f"{self.root} is not the directory that was just made, it stays")
         try:
             file = self.host.make_file(self.path(NAME), f"O:BAD:P{FULL}(A;;FR;;;AU)")
         except BaseException:
@@ -259,15 +268,14 @@ class Stand:
             self.close()
             raise
         try:
-            self.build_up(self.build, person)
+            self.build_up(programs, person)
         except BaseException:
             self.problems = self.remove()
             for problem in self.problems:
                 print(f"Cleanup failed: {problem}", file=sys.stderr)
             raise
 
-    def build_up(self, build, person):
-        data = {name: (build / f"pvb-{name}.exe").read_bytes() for name in PROGRAMS}
+    def build_up(self, programs, person):
         for role in ("agent", "other") + (() if person else ("owner",)):
             self.account(role)
         if person:
@@ -278,7 +286,7 @@ class Stand:
         for name in ("bin", "service", "agent", "owner", "work"):
             self.directory(name, self.access(name, "closed"))
         for name in PROGRAMS:
-            self.file(f"bin/pvb-{name}.exe", data[name])
+            self.file(f"bin/pvb-{name}.exe", programs[name])
         for name in ("service/secret.bin", "service/service.key", "owner/note.bin"):
             self.file(name, b"synthetic " + secrets.token_hex(16).encode())
         self.witness()
@@ -333,11 +341,9 @@ class Stand:
         profile = role == "owner" and key is None  # Its registry belongs to the measurement.
         if profile:
             self.plan_profile(self.sid(role), name)
-        try:
-            token = self.tokens[key or role] = self.host.logon(name, password, profile)
-        finally:  # A sign-in that failed may have made one as well.
-            if profile:
-                self.list_profile(self.sid(role))
+        token = self.tokens[key or role] = self.host.logon(name, password, profile)
+        if profile:
+            self.list_profile(self.sid(role))
         return token
 
     def directory(self, name, access):
@@ -348,9 +354,13 @@ class Stand:
     def file(self, name, data, access="O:BA"):
         """The number is in the journal before the first byte is in the file."""
         self.note("files", name, digest=digest(data), number=None)
-        with self.host.make_file(self.path(name), access) as file:
+        self.write_new(self.path(name), access, data,
+                       lambda number: self.note("files", name, number=number))
+
+    def write_new(self, path, access, data, confirm):
+        with self.host.make_file(path, access) as file:  # Fails if anything is there.
             try:
-                self.note("files", name, number=file.info.number)
+                confirm(file.info.number)
                 file.write(data)
             except BaseException:
                 file.remove()  # Made just now by this very handle.
@@ -398,11 +408,10 @@ class Stand:
         if first:
             self.plan_profile(sid, name)
         with self.own_service("service") as service:
-            try:
-                return service.start()
-            finally:  # A start that failed may have made one as well.
-                if first:
-                    self.list_profile(sid)
+            pid = service.start()
+        if first:
+            self.list_profile(sid)
+        return pid
 
     def stop_service(self):
         with self.own_service("service") as service:
@@ -420,19 +429,28 @@ class Stand:
                 raise Failure(f"{place} exists already")
         if self.host.profile(sid) is not None or self.host.hive(sid):
             raise Failure(f"Windows has a profile for {sid} already")
-        self.note("profiles", sid, path=path, picture=picture, numbers=None)
+        self.note("profiles", sid, path=path, picture=picture, drawn=None, numbers=None,
+                  registered=False)
+        # Nothing about a picture tells who made it. So this file is there first, and Windows
+        # draws into it. If another file is there later, it is not known whose it is.
+        self.write_new(picture, "O:BA", b"synthetic",
+                       lambda number: self.note("profiles", sid, drawn=number))
 
     def list_profile(self, sid):
-        """Note what Windows has put there. Later only these objects and those of the account
-        itself count as made for the stand."""
-        path, picture = (self.part("profiles")[sid][key] for key in ("path", "picture"))
-        registered = self.host.profile(sid)
+        """Note what Windows has put there, right after it reported success.
+
+        Later only these objects and those of the account itself count as made for the stand. What
+        already belongs to another person is not from Windows.
+        """
+        path, registered = self.part("profiles")[sid]["path"], self.host.profile(sid)
+        # Windows makes the profile of a sign-in partly in the name of whoever asks for it.
+        makers = {sid, self.host.user} if self.hosted else {sid}
         if registered is None:
             self.note("profiles", sid, numbers=[])
             return
         if registered.casefold() != path.casefold():
             raise Failure(f"The profile is at {registered}, not at {path}")
-        numbers, waiting = [], [path, picture]
+        numbers, waiting = [], [path]
         while waiting:
             place = waiting.pop()
             try:
@@ -440,9 +458,10 @@ class Stand:
                 names = self.host.names(place) if info.kind == "directory" else ()
             except FileNotFoundError:
                 continue  # Windows is still busy with it, and this one has gone again.
-            numbers.append(info.number)
+            if info.owner in makers or not info.owner.startswith(PEOPLE):
+                numbers.append(info.number)
             waiting += [ntpath.join(place, name) for name in names]
-        self.note("profiles", sid, numbers=numbers)
+        self.note("profiles", sid, numbers=numbers, registered=True)
 
     def adopt(self, name):
         """Note what a program of the owner has just made on behalf of the stand.
@@ -518,10 +537,11 @@ class Stand:
     def remove(self, build=None):
         """Undo everything in the journal. Return the problems.
 
-        Nothing is deleted before the search is complete. After a problem the accounts, the
-        programs and the journal stay, so the command can be repeated. `build` has the search
-        program for the case that the one of the stand is gone.
+        No file and no account is deleted before the search is complete. After a problem the
+        journal stays, so the command can be repeated. `build` has the search program for the case
+        that the one of the stand is gone.
         """
+        self.searched = None
         self.build = Path(build) if build else self.build
         if self.journal is None:
             self.open()
@@ -556,10 +576,47 @@ class Stand:
         if not problems:
             attempt(self.root, self.remove_rest)
         if problems and self.journal:
-            problems.append(f"{self.root} with its journal stays until nothing else is left, and "
-                            "so do the accounts of the stand")
+            problems.append(self.remains())
         self.close()
         return problems
+
+    def remains(self):
+        """What there still is of the stand, by a look at it. Its journal is one of these things."""
+        found, unknown = [self.path(NAME)], []
+
+        def look(what, action):
+            try:
+                there = action()
+            except FileNotFoundError:
+                return
+            except OSError:
+                unknown.append(what)
+                return
+            if there:
+                found.append(what)
+        for part, what in (("accounts", "account"), ("services", "service")):
+            for known in self.part(part).values():
+                name = known["name"]
+                if part == "accounts":
+                    look(f"{what} {name}", lambda: self.host.account(name))
+                else:
+                    look(f"{what} {name}", lambda: self.there(name))
+        for sid, known in self.part("profiles").items():
+            look(known["path"], lambda: self.host.look(known["path"]))
+            look(known["picture"], lambda: self.host.look(known["picture"]))
+            look(f"entry {sid} in the list of profiles", lambda: self.host.profile(sid))
+        for part in ("directories", "files"):
+            for name in self.part(part):
+                if "/" not in name or name == f"bin/{SEARCH}":
+                    look(self.path(name), lambda: self.host.look(self.path(name)))
+        text = "Still there under a name of the stand: " + ", ".join(found)
+        return text + (f". Could not be looked at: {', '.join(unknown)}" if unknown else "")
+
+    def there(self, name):
+        service = self.host.service(name)
+        if service:
+            service.close()
+        return bool(service)
 
     def unconfirmed(self):
         """Name what the journal announced but never confirmed, before anything is deleted."""
@@ -573,9 +630,25 @@ class Stand:
         for role, known in self.part("accounts").items():
             if not known["sid"] and self.host.account(known["name"]):
                 problems.append(f"The account {known['name']} stays. {UNCONFIRMED}")
-        for sid, known in self.part("profiles").items():
-            if known["numbers"] is None:
-                problems += self.remove_profile(sid)  # Which only names it then.
+        for sid in self.part("profiles"):
+            problems += self.unconfirmed_profile(sid)
+        return problems
+
+    def unconfirmed_profile(self, sid):
+        """The three things that Windows makes for an account, as far as nothing proves it."""
+        known, problems = self.part("profiles")[sid], []
+        with contextlib.suppress(FileNotFoundError):
+            if known["numbers"] is None and self.host.look(known["path"]):
+                problems.append(f"{known['path']} stays. {UNCONFIRMED}")
+        with contextlib.suppress(FileNotFoundError):
+            number = self.host.look(known["picture"]).number
+            if known["drawn"] is None:
+                problems.append(f"{known['picture']} stays. {UNCONFIRMED}")
+            elif number != known["drawn"]:
+                problems.append(f"{known['picture']} is not the file that the stand put there, "
+                                "it stays")
+        if not known["registered"] and self.host.profile(sid) is not None:
+            problems.append(f"The entry {sid} in the list of profiles stays. {UNCONFIRMED}")
         return problems
 
     def remove_service(self, key):
@@ -692,14 +765,16 @@ class Stand:
             return self.path(name), owner
 
     def search(self):
-        """Look for what these accounts have left and for the mark. Outside, only name it."""
-        if not self.part("accounts"):
-            return []  # Nothing but the journal was there yet.
+        """Look for what these accounts have left and for the mark. Outside, only name it.
+
+        Also without any account: the journal cannot tell what else happened before it stopped.
+        """
         program, sids, (witness, holder) = self.search_program(), self.accounts(), self.witness()
         seen = self.host.search(program, self.mark, sorted(sids))
         if {path.casefold(): sid for path, sid in seen.found.items()}.get(
                 witness.casefold()) != holder:
             return ["it does not find the witness of the stand, so it proves nothing"]
+        self.searched = seen.count
         inside = [self.root, *(known[key] for known in self.part("profiles").values()
                                for key in ("path", "picture"))]
         problems = [f"{path} belongs to {sids[owner]} but is outside the stand, it stays"
@@ -719,22 +794,15 @@ class Stand:
     def remove_profile(self, sid):
         known = self.part("profiles")[sid]
         path, registered = known["path"], self.host.profile(sid)
-        if known["numbers"] is None:
-            problems = []
-            for place in (path, known["picture"]):
-                with contextlib.suppress(FileNotFoundError):
-                    self.host.look(place)
-                    problems.append(f"{place} stays. {UNCONFIRMED}")
-            if registered is not None:
-                problems.append(f"The entry {sid} in the list of profiles stays. {UNCONFIRMED}")
+        problems = self.unconfirmed_profile(sid)
+        if problems:
             return problems
         if registered is not None and registered.casefold() != path.casefold():
             return [f"it is registered at {registered}, not at {path}, both stay"]
         if self.host.hive(sid):
             return ["its registry is still loaded"]
-        numbers = set(known["numbers"])
-        problems = self.clear(path, {sid} & set(self.accounts()), numbers)
-        problems += self.clear(known["picture"], set(), numbers)
+        problems = self.clear(path, {sid} & set(self.accounts()), set(known["numbers"] or ()))
+        problems += self.clear(known["picture"], set(), {known["drawn"]})
         if not problems and registered is not None:
             self.host.forget_profile(sid)
         return problems
@@ -851,6 +919,19 @@ class Stand:
         return []
 
 
+def removed(stand, build):
+    """Remove the stand and say how it ended. Only a search in this very call allows success."""
+    problems = stand.remove(build)
+    if stand.searched is None:
+        problems.append("The volumes were not searched, so nothing shows what else is left")
+    for problem in problems:
+        print(f"Not removed: {problem}", file=sys.stderr)
+    if problems:
+        return 1
+    print(f"The volumes were searched, {stand.searched} objects, and the stand is removed")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     actions = parser.add_subparsers(dest="action", required=True)
@@ -874,12 +955,7 @@ def main():
             stand.install(options.build, host.person())
             print(f"Installed in {stand.root}")
             return 0
-        problems = stand.remove(options.build)
-        for problem in problems:
-            print(f"Not removed: {problem}", file=sys.stderr)
-        if not problems:
-            print("The volumes were searched and the stand is removed")
-        return 1 if problems else 0
+        return removed(stand, options.build)
     except (Failure, OSError) as error:
         print(error, file=sys.stderr)
         return FAILED

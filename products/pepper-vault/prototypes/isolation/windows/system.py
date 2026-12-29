@@ -16,7 +16,7 @@ import threading
 import time
 import winreg
 
-from windows.stand import PROBE, Info, Seen
+from windows.stand import PEOPLE, PROBE, Info, Seen
 
 P, D, B, S = ctypes.c_void_p, w.DWORD, w.BOOL, w.LPCWSTR
 INVALID = P(-1).value
@@ -526,6 +526,7 @@ class Host:
             "pagefile.sys", "swapfile.sys", "hiberfil.sys", "DumpStack.log.tmp")}
         self.manager = None
         self.stations = []
+        self.user = self.process_user(kernel32.GetCurrentProcess())  # Who runs the stand.
 
     def prepare(self):
         """Rights that an administrator has to switch on: any file, any process."""
@@ -972,7 +973,7 @@ class Host:
                          r"\FirewallPolicy\FirewallRules", 0),
                 ("HKU", "", 1)):
             self.registry(seen, hive, path, depth)
-        people = "HKU\\S-1-5-21-", "HKU\\S-1-12-1-"  # Local, of a domain, of the cloud.
+        people = tuple(f"HKU\\{start}" for start in PEOPLE)
         for key in [key for key in seen.found
                     if key.startswith(people) and not key.endswith("_Classes")]:
             sid = key.removeprefix("HKU\\")  # What the access probe leaves if it is interrupted.

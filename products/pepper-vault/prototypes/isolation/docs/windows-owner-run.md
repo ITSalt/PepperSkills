@@ -27,15 +27,17 @@ your password. It changes no firewall rule, no security policy and no setting of
 
 Removal runs as an administrator. It deletes an object only with proof that the stand made it, and
 checks that proof on the open object, not on its name. That the journal announced an object is no
-proof. The journal also has to confirm that the stand made it. If in doubt, the object stays and is
-named with its full path, and the command ends with a code other than 0.
+proof. The journal also has to confirm that the stand made it, and it does so only after the creation
+itself reported success. After one that failed, whatever is there stays. If in doubt, the object
+stays and is named with its full path, and the command ends with a code other than 0.
 
 | Object | Proof |
 | --- | --- |
 | Programs, settings, test data | Volume and file number in the journal, and the digest of the content |
 | Directories of the stand | Volume and file number in the journal |
 | Other files inside them | The owner is an account of the stand |
-| Profile and picture of the service | The file numbers noted right after Windows made them. In the profile also the account of the service as owner |
+| Profile of the service | The file numbers noted right after Windows reported that the service runs, without objects of other people. Or the account of the service as owner |
+| Picture of the service | The file number of a file that the stand put there itself before Windows could. Windows draws into it. Another file in its place stays |
 | Services | The journal confirms the creation. Title with the mark, command line and account |
 | Registry of the service in memory | The SID of its account, after the service and all its programs are gone. If Windows itself still has it open, it stays until you restart |
 | Accounts | SID in the journal, name, and comment with the mark |
@@ -50,9 +52,11 @@ only named. The search for names is complete. **The search for files of the acco
 the owner only of objects that changed since the day before the installation. A program that sets
 this time back on purpose would escape it.
 
-The accounts, the search program and the journal go last, and only if nothing else is left. So
-`remove` can be repeated until it has nothing more to say. Without its journal the stand proves
-nothing, deletes nothing and lists what it found.
+The accounts go after the files, then the programs with the search program, and the journal is the
+very last. A problem stops this order where it happens. The last line of the report looks again and
+names what is still there under a name of the stand. As long as the journal is there, `remove` can be
+repeated until it has nothing more to say. Without its journal the stand proves nothing, deletes
+nothing and lists what it found.
 
 ## Before the run
 
@@ -90,8 +94,10 @@ two minutes.
 3. Press nothing, lock the screen, wait five seconds and unlock it.
 4. Press nothing. The window closes by itself.
 
-Do not close the window yourself. The run then ends as it should, but the window did not report the
-decision or the lock, so that step is BLOCKED.
+Do not close the window yourself, and do nothing else in between. A step counts only if the window
+reported exactly this order: the request, then your decision or the lock, and nothing more. If the
+computer went to sleep or another user took over before you locked the screen, that already ended
+the request, and the step is BLOCKED. Repeat the run then.
 
 `runs.json` and `table.md` in the result directory hold no account names of yours. Read them
 before you share them. The output in Terminal can contain paths.
@@ -109,8 +115,8 @@ different answer of a probe is a finding, not an error.
 | FAIL | 1 | Something is left, or changed during the run. Terminal names it |
 
 - **Expect one restart.** Windows can keep the registry of the service account open after the service
-  is gone. Then `removal` is FAIL with `is still loaded`, and the accounts and files of the stand
-  stay. Restart the computer and run `remove`, see [below](#after-an-interrupted-run). Keep its last
+  is gone. Then `removal` is FAIL with `is still loaded`, and the last line names what is still
+  there. Restart the computer and run `remove`, see [below](#after-an-interrupted-run). Keep its last
   line together with the results: the record itself does not change any more.
 - A program that installs or updates itself during the run shows up as a difference too.
 
@@ -141,8 +147,9 @@ Remove-Item -Recurse $build
 python -B -m windows.stand remove
 ```
 
-It can be repeated, and it searches again every time. It is done when it says
-`The volumes were searched and the stand is removed`. Until then it lists what stays and why.
+It can be repeated. It is done when it says `The volumes were searched`, how many objects that were, and
+`the stand is removed`. It says so only after a complete search in this very call. Until then it
+lists what stays and why, and its last line names what is still there under a name of the stand.
 **Everything that it lists may be yours or that of another program.** Find out where it is from
 first, as described [below](#where-is-it-from).
 
@@ -150,7 +157,7 @@ first, as described [below](#where-is-it-from).
 | --- | --- |
 | `The stand is not installed` | Nothing. There is no directory of the stand |
 | `is not from the stand`, `is not the file`, `is not the directory`, `was changed` | Somebody else made or changed it. Move it out of the directory of the stand to a place of your own, and run `remove` again |
-| `The journal announced it, but does not show that the stand made it` | The installation stopped at this very object, or somebody else had it there before. Find out which |
+| `The journal announced it, but does not show that the stand made it` | The installation stopped at this very object, or somebody else had it there before. Find out which. An entry in the list of profiles is a key below `HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList`, and its value `ProfileImagePath` names the directory |
 | `but is outside the stand` | It belongs to an account of the stand, so a program of the stand probably wrote it. Look at the content |
 | `has the mark of the stand in its name` | The name proves nothing, and the message says whom it belongs to. If it is not from the stand, leave it where it is or give it another name |
 | `cannot be searched` | Something keeps this place closed. Close that program, or repair or unlock the volume, and run `remove` again |
@@ -158,7 +165,10 @@ first, as described [below](#where-is-it-from).
 | `Windows still has it` | Close the list of services and Task Manager, and run `remove` again |
 | `is still loaded` | Restart the computer and run `remove` again |
 | `Credential Manager of`, `is not loaded`, `Nothing shows that it is from the access probe`, `Its value is the one that the access probe wrote` | See [the access probe](#the-access-probe) |
-| `is missing or was changed, so nothing shows what is left` | The search program of the stand is gone. Build it again as in [Install and remove by hand](#install-and-remove-by-hand), then run `python -B -m windows.stand remove --build $build` |
+| `Still there under a name of the stand` | What this removal left, with the journal. Nothing to do for this line itself, the lines above say why |
+| `Could not be looked at` | Windows gave no answer about these, so they may be there or not. Run `remove` again |
+| `The volumes were not searched` | A problem in the lines above came first. Solve it and run `remove` again |
+| `is missing or was changed, so nothing shows what is left` | The search program of the stand is not there, or the installation stopped before it was. Build it again as in [Install and remove by hand](#install-and-remove-by-hand), then run `python -B -m windows.stand remove --build $build` |
 | `belongs to someone else now`, `is not the stand's own account` | Nothing was done to it. Find out who made that account, and leave it alone |
 | `from another version of the stand` | Nothing was changed. `git reflog` shows what was checked out when you installed. Check that version out, run `remove` there and return |
 | `was changed or damaged`, `has no complete line`, `No journal proves` | Nothing was done, and no command can do more. Find out where the listed objects are from |
@@ -177,8 +187,8 @@ A name, even one with the mark, proves nothing. An object is from the stand only
 4. **Nobody else.** No other program and no other user of this computer uses it.
 
 If all four fit, you can remove the object by hand and run `remove` again. **If one does not fit or
-you are not sure, keep the object** and report the message. The rest of the stand can wait: its
-accounts have passwords that nobody knows, and nothing of it starts by itself.
+you are not sure, keep the object** and report the message. The rest of the stand can wait: accounts
+that are still there have passwords that nobody knows, and nothing of it starts by itself.
 
 ### The access probe
 

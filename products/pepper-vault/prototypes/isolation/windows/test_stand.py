@@ -134,7 +134,7 @@ class FakeHost:
 
     def __init__(self):
         self.root, self.users, self.service_users = ROOT, USERS, SERVICES
-        self.pictures = PICTURES
+        self.pictures, self.user = PICTURES, "S-1-5-21-1-1-1-500"
         self.objects, self.handles, self.stations = {}, [], []
         for path in ("C:", r"C:\Program Files", USERS, r"C:\Windows", SERVICES,
                      PICTURES):
@@ -318,7 +318,7 @@ class FakeHost:
             self.registered[sid] = path
             self.put(path, "directory", ADMINISTRATORS)
             self.put(path + r"\NTUSER.DAT", "file", ADMINISTRATORS)
-            self.put(picture + ".dat", "file", ADMINISTRATORS)
+            self.objects[picture + ".dat"].data = b"drawn by Windows"  # The file is there already.
             self.put(path + r"\AppData", "directory", sid)
 
     def profile(self, sid):
@@ -679,8 +679,7 @@ class Proof(Case):
         self.host.users_found["newcomer"] = {"sid": sid, "comment": ""}
         self.host.running[70] = sid
         self.host.put(rf"{ROOT}\work\papers.txt", owner=sid)
-        problems = self.stays(rf"{ROOT}\work\papers.txt")
-        self.assertTrue(any("belongs to someone else now" in text for text in problems))
+        self.stays(rf"{ROOT}\work\papers.txt", text="belongs to someone else now")
         self.assertIn("newcomer", self.host.users_found)
         self.assertIn(70, self.host.running)
 
@@ -710,7 +709,7 @@ class Proof(Case):
         picture = made.part("profiles")[made.service_sid]["picture"]
         del self.host.objects[picture]
         self.host.put(picture, owner=PERSON, data=b"papers")
-        self.stays(picture, text="is not from the stand")
+        self.stays(picture, text="is not the file that the stand put there")
 
     def test_an_existing_profile_directory_stops_the_installation(self):
         made = stand.Stand(self.host)
@@ -806,16 +805,22 @@ class Taken(Case):
         self.assertGreater(calls, 20)
         kinds = set()
         for wanted in range(1, calls + 1):
-            for again in (False, True):
+            for again, person in itertools.product((False, True), (None, Person())):
                 host = FakeHost()
-                found, _ = self.intrude(host, wanted)
+                found, count = self.intrude(host, wanted)
                 made = stand.Stand(host)
                 errors = io.StringIO()
-                with self.assertRaises((OSError, Failure)), contextlib.redirect_stderr(errors):
-                    made.install(self.build)
+                with contextlib.redirect_stderr(errors):
+                    try:
+                        made.install(self.build, person)
+                    except (OSError, Failure):
+                        pass
+                    else:  # The one of a person needs fewer objects.
+                        self.assertTrue(person and next(count) <= wanted)
+                        continue
                 text = errors.getvalue()
                 item, (place, name) = found.pop("item"), next(iter(found.items()))
-                with self.subTest(wanted=wanted, name=name, again=again):
+                with self.subTest(wanted=wanted, name=name, again=again, person=person):
                     kinds.add(place)
                     self.assertIs(getattr(host, place)[name], item)
                     if name in (ROOT, rf"{ROOT}\journal.txt"):
@@ -867,10 +872,108 @@ class Taken(Case):
         self.assertTrue(any(foreign in text for text in self.remove()))
         self.assertIn(foreign, self.host.objects)
 
-    def test_a_service_that_does_not_start_leaves_no_profile(self):
-        self.host.refuse_start = True
-        with self.assertRaises(OSError):
+    def test_a_profile_after_a_failed_start_is_only_named(self):
+        """Windows made it, but the call did not say so. Nobody can tell it from a foreign one."""
+        for person in (None, Person()):
+            self.setUp()
+            self.host.refuse_start = True
+            made = stand.Stand(self.host)
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(OSError):
+                made.install(self.build, person)
+            path = made.part("profiles")[made.service_sid]["path"]
+            for text in (path + " stays", f"The entry {made.service_sid} "):
+                self.assertTrue(any(problem.startswith(text) for problem in made.problems), text)
+            self.host.restart()
+            self.stays(path, rf"{path}\NTUSER.DAT")
+            self.assertIn(made.service_sid, self.host.registered)
+
+    def test_a_profile_after_a_failed_sign_in_is_only_named(self):
+        original = self.host.make_profile
+
+        def make(sid, name):
+            original(sid, name)
+            raise OSError(1359, "it fails after the profile was made")
+        made = stand.Stand(self.host)
+        with patch.object(self.host, "make_profile", make), self.assertRaises(OSError), (
+                contextlib.redirect_stderr(io.StringIO())):
+            made.install(self.build)
+        path = made.part("profiles")[made.sid("owner")]["path"]
+        self.host.restart()
+        self.stays(path, rf"{path}\NTUSER.DAT", text=path)
+        self.assertIn(made.sid("owner"), self.host.registered)
+
+    def windows_meets(self, what, fails, service, person):
+        """An installation in which Windows finds an object of a person where it makes its own.
+
+        Return the path or SID of that object, and what the messages must name.
+        """
+        original, found = self.host.make_profile, []
+
+        def make(sid, name):
+            if sid in self.host.registered or sid.startswith("S-1-5-80-") != service:
+                return original(sid, name)
+            path = ntpath.join(SERVICES if service else USERS, name)
+            picture = PICTURES + ("\\NT SERVICE+" if service else "\\") + name + ".dat"
+            if what == "directory":
+                self.host.put(path, "directory", PERSON)
+                found.append(path)
+            elif what == "picture":  # Instead of the file that the stand has put there.
+                del self.host.objects[picture]
+                self.host.put(picture, owner=PERSON, data=b"personal")
+                found.append(picture)
+            elif what == "entry":
+                self.host.registered[sid] = rf"{USERS}\somebody"
+                found.append(sid)
+            original(sid, name)
+            if what == "inside":
+                self.host.put(rf"{path}\papers.txt", owner=PERSON, data=b"personal")
+                found.append(rf"{path}\papers.txt")
+            if fails:
+                raise FileExistsError(183, "exists", name)
+        errors, stopped = io.StringIO(), False
+        with patch.object(self.host, "make_profile", make), contextlib.redirect_stderr(errors):
+            try:
+                stand.Stand(self.host).install(self.build, person)
+            except (OSError, Failure):
+                stopped = True
+        self.assertEqual(stopped, fails or what in ("directory", "entry"))
+        # Nothing is known about a directory after a failure, so nobody looks into it.
+        named = ntpath.dirname(found[0]) if what == "inside" and fails else found[0]
+        self.assertEqual(named in errors.getvalue(), stopped)
+        return found[0], named
+
+    def test_everything_that_windows_makes_can_meet_something_else(self):
+        cases = itertools.product(("directory", "picture", "entry", "inside"), (True, False),
+                                  ((True, None), (False, None), (True, Person())))
+        for what, fails, (service, person) in cases:
+            with self.subTest(what=what, fails=fails, service=service, person=person):
+                self.setUp()
+                name, named = self.windows_meets(what, fails, service, person)
+                place = self.host.registered if what == "entry" else self.host.objects
+                item = place[name]
+                data = getattr(item, "data", None)
+                for _ in range(2):
+                    self.host.restart()
+                    problems = self.remove()
+                    self.assertTrue(any(named in problem for problem in problems[:-1]), problems)
+                    self.assertIs(place[name], item)
+                    self.assertEqual(getattr(item, "data", None), data)
+
+    def test_a_replaced_new_directory_stops_the_installation(self):
+        take = self.host.take
+
+        def swap(path, write=False):
+            if path == ROOT and self.host.objects[ROOT].owner != PERSON:
+                del self.host.objects[ROOT]
+                self.host.put(ROOT, "directory", PERSON)
+            return take(path, write)
+        with patch.object(self.host, "take", swap), self.assertRaisesRegex(Failure, "just made"):
             self.install()
+        self.assertEqual(self.host.objects[ROOT].owner, PERSON)
+
+    def test_missing_programs_stop_before_anything_is_made(self):
+        with self.assertRaises(FileNotFoundError):
+            stand.Stand(self.host).install(self.build / "missing")
         self.assert_clean()
 
     def test_an_account_that_another_one_replaced(self):
@@ -940,6 +1043,112 @@ class Again(Case):
             self.install()
         self.assertEqual(self.host.searches, 1)
         self.assert_clean()
+
+
+class Verdict(Case):
+    """What the command says at the end, and what is behind it."""
+
+    def command(self, host, build=None):
+        """Return the exit code, the text and how many searches there were in this call."""
+        before, output = host.searches, io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            try:
+                code = stand.removed(stand.Stand(host), build)
+            except Failure as error:  # As in `main`.
+                print(error)
+                code = stand.FAILED
+        return code, output.getvalue(), host.searches - before
+
+    def test_a_stop_after_every_journal_entry(self):
+        host = FakeHost()
+        self.install(host)
+        entries = [index for index, what in enumerate(host.steps, 1) if what == "write"]
+        succeeded = 0
+        for person in (None, Person()):
+            for number, at in enumerate(entries):
+                with self.subTest(at=at, person=person):
+                    host = FakeHost()
+                    host.plan(at, "after")
+                    try:
+                        self.install(host, person)
+                    except Killed:
+                        pass
+                    else:
+                        continue
+                    host.restart()
+                    host.gaps = {r"D:\closed": "Windows error 5"}
+                    code, text, searches = self.command(host, self.build)
+                    self.assertEqual(code, 1, text)
+                    self.assertNotIn("is removed", text)
+                    self.assertTrue(r"D:\closed cannot be searched" in text if searches else
+                                    "The volumes were not searched" in text, text)
+                    if number == 0:
+                        self.assertEqual(searches, 1)
+                    host.gaps = {}
+                    code, text, searches = self.command(host, self.build)
+                    self.assertEqual("is removed" in text, code == 0, text)
+                    self.assertEqual(searches, 1 if code == 0 else 0, text)
+                    succeeded += code == 0
+        self.assertGreater(succeeded, 30)
+
+    def test_only_the_journal_and_no_search_program(self):
+        self.host.plan(3, "after")
+        with self.assertRaises(Killed):
+            self.install()
+        self.assertEqual(self.host.steps, ["make directory", "make file", "write"])
+        self.host.restart()
+        code, text, searches = self.command(self.host)
+        self.assertEqual((code, searches), (1, 0))
+        for part in ("--build", "The volumes were not searched"):
+            self.assertIn(part, text)
+        self.assertEqual(self.command(self.host, self.build)[::2], (0, 1))
+        self.assert_clean()
+
+    def test_an_earlier_search_does_not_count(self):
+        made = self.installed()
+        with patch.object(made, "remove_directory", side_effect=Failure("busy")):
+            self.assertTrue(made.remove())
+        self.assertIsNotNone(made.searched)
+        with patch.object(made, "remove_service", side_effect=Failure("refused")):
+            self.assertTrue(made.remove())
+        self.assertIsNone(made.searched)
+
+    def test_a_removal_that_says_nothing_about_its_search(self):
+        """Even if nothing else is wrong."""
+        made = self.installed()
+        with patch.object(stand.Stand, "remove", lambda *_: []), contextlib.redirect_stderr(
+                io.StringIO()) as output:
+            self.assertEqual(stand.removed(made, None), 1)
+        self.assertIn("were not searched", output.getvalue())
+
+    def test_the_last_line_names_what_is_really_there(self):
+        busy = {rf"{ROOT}\work": True, rf"{ROOT}\bin\pvb-window.exe": False}
+        for path, accounts in busy.items():
+            with self.subTest(path=path):
+                self.setUp()
+                made = self.installed()
+                take = self.host.take
+
+                def refuse(wanted, write=False):
+                    if self.host.key(wanted) == path:
+                        raise PermissionError(13, "in use", wanted)
+                    return take(wanted, write)
+                with patch.object(self.host, "take", refuse):
+                    last = self.remove()[-1]
+                self.assertEqual(made.name("agent") in self.host.users_found, accounts)
+                for role in ("agent", "other", "owner"):
+                    self.assertEqual(f"account {made.name(role)}" in last, accounts, last)
+                self.assertNotIn("service pvb", last)
+                self.assertIn(rf"{ROOT}\journal.txt", last)
+                self.assertIn("pvb-search.exe", last)
+                self.assertEqual(self.remove(), [])
+                self.assert_clean()
+
+    def test_what_cannot_be_looked_at_is_said_as_well(self):
+        made = self.installed()
+        with patch.object(self.host, "account", side_effect=OSError(5, "refused")):
+            last = self.remove()[-1]
+        self.assertIn(f"Could not be looked at: account {made.name('agent')}", last)
 
 
 class Owner(Case):
