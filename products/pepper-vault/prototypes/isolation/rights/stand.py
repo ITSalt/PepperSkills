@@ -1131,10 +1131,12 @@ def protection(programs, tag, note):
 # Results that are findings of a system and not PASS. A run with another result fails.
 # A lookup that fails under a profile gets the answer that a name without an address gets, so
 # nothing tells a refusal from it. These rows show nothing, and the profiles stay off.
-LOOKUPS = {f"{component}-name-lookup": "BLOCKED"
-           for component in [*(f"core-{store}" for store in STORES),
-                             *(f"executor-{kind}" for kind in EXECUTORS)]}
-FOUND = {"macos": LOOKUPS, "windows": {}, "linux": {}}
+NETWORKED = [*(f"core-{store}" for store in STORES), *(f"executor-{kind}" for kind in EXECUTORS)]
+LOOKUPS = {f"{component}-name-lookup": "BLOCKED" for component in NETWORKED}
+# A Windows container may send a datagram to an address outside: no refusal, and no answer
+# comes back. Nobody watches the other end, so it is not shown that the datagram stayed.
+SILENT_OUTSIDE = {f"{component}-datagram-outside": "BLOCKED" for component in NETWORKED}
+FOUND = {"macos": LOOKUPS, "windows": {**LOOKUPS, **SILENT_OUTSIDE}, "linux": {}}
 FINDINGS = FOUND[common.SYSTEM]
 
 
