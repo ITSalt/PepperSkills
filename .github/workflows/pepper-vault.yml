@@ -25,6 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       jobs: ${{ steps.plan.outputs.jobs }}
+      core: ${{ steps.plan.outputs.core }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -37,7 +38,7 @@ jobs:
       - run: python docs/pepper-vault/examples/check_contracts.py
       - id: plan
         run: python products/pepper-vault/scripts/ci.py plan
-      - if: steps.plan.outputs.jobs != '[]'
+      - if: steps.plan.outputs.jobs != '[]' || steps.plan.outputs.core != '[]'
         run: python -m unittest discover -s products/pepper-vault/scripts -p 'test_*.py'
 
   prototype:
@@ -81,9 +82,35 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  core:
+    needs: contracts
+    if: needs.contracts.outputs.core != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.contracts.outputs.core) }}
+    runs-on: ${{ matrix.runner }}
+    outputs:
+      core_linux: ${{ steps.done.outputs.core_linux }}
+      core_macos: ${{ steps.done.outputs.core_macos }}
+      core_windows: ${{ steps.done.outputs.core_windows }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.12'
+      - id: done
+        shell: bash
+        working-directory: products/pepper-vault/core
+        run: |
+          PYTHON=python bash ci/${{ matrix.platform }}
+          echo "core_${{ matrix.platform }}=passed" >> "$GITHUB_OUTPUT"
+
   vault:
     if: always()
-    needs: [contracts, prototype]
+    needs: [contracts, prototype, core]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -94,6 +121,8 @@ jobs:
           CONTRACTS: ${{ needs.contracts.result }}
           RESULT: ${{ needs.prototype.result }}
           OUTPUTS: ${{ toJSON(needs.prototype.outputs) }}
+          CORE_RESULT: ${{ needs.core.result }}
+          CORE_OUTPUTS: ${{ toJSON(needs.core.outputs) }}
         run: |
           test "$CONTRACTS" = success
           python3 products/pepper-vault/scripts/ci.py verify
