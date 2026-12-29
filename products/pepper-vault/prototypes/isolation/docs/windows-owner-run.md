@@ -173,14 +173,23 @@ python -B -m windows.build $build
 if ($LASTEXITCODE -eq 0) {
     python -B -m windows.stand install --build $build
     python -B -m windows.stand remove
+    python -B -m windows.build --remove $build
 }
-python -B -m windows.build --remove $build
 ```
 
-The build makes its directory itself and fails if that name is taken. Then nothing is installed.
-The last line never deletes by name: the build leaves a note in its directory, and `--remove`
-deletes only the programs and the directory that this note proves. For a directory that was there
-before, it says `has no note of a build` and touches nothing in it.
+The build makes its directory itself and fails if that name is taken. Then it has changed nothing,
+and nothing is installed or removed: the lines in the braces run only after the build of this very
+block has succeeded. A build that fails later, for example in the compiler, removes what it made
+itself and says so.
+
+`--remove` never deletes by name: the build leaves a note in its directory, and `--remove` deletes
+only the programs and the directory that this note proves. The note proves that a build made the
+directory, not which one. **Do not run `--remove` after `exists already`**: what is under that
+name is not from this build, and it may be an earlier build that you still need. For a directory
+without a note it says `has no note of a build` and touches nothing in it.
+
+If you stopped the build yourself, its directory stays with a note. Then, and only then, run the
+last line of the braces by hand.
 
 ## After an interrupted run
 

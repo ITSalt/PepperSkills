@@ -1228,35 +1228,47 @@ class MacCase(StandCase):
         return subprocess.CompletedProcess(arguments, code or 0, *(
             stream.buffer.getvalue().decode() for stream in (output, errors)))
 
-    def by_hand(self, title, fails=False):
+    def by_hand(self, title, fails=False, stuck=False):
         """Interpret the lines of a section. An unknown one fails, so none is left out.
 
         A build that fails leaves its directory without a program, as a compiler error does.
+        With `stuck` the system makes no temporary directory, and `work` is empty then.
         """
-        values, answers, skipping = {}, {}, False
+        values, answers, skipped = {}, {}, []  # One entry for each `if` that is open.
         for line in self.blocks(title):
-            line, inside = line.strip(), line.startswith("    ")
-            if inside and skipping:
+            depth, line = (len(line) - len(line.lstrip())) // 4, line.strip()
+            if line == "fi":
+                skipped.pop()
+                continue
+            self.assertEqual(depth, len(skipped), line)
+            if any(skipped):
+                if line.startswith("if "):
+                    skipped.append(True)
                 continue
             words = shlex.split(line)
             words = [re.sub(r"\$(\w+)", lambda match: values[match[1]], word) for word in words]
-            if line == "fi":
-                skipping = False
-            elif line == "work=$(mktemp -d)":
-                values["work"] = str(self.work)
+            if line in ("work=$(mktemp -d)", "if work=$(mktemp -d); then"):
+                values["work"] = "" if stuck else str(self.work)
+                if line.startswith("if "):
+                    skipped.append(stuck)
             elif line in ('if bash macos/build "$work/build"; then',
                           'bash macos/build "$work/build"'):
+                self.assertTrue(values["work"], "the build would go to the root directory")
                 place = Path(values["work"]) / "build"
                 place.mkdir() if fails else shutil.copytree(self.build, place)
-                skipping = fails and line.startswith("if ")
+                if line.startswith("if "):
+                    skipped.append(fails)
             elif match := re.fullmatch(r"(\w+)=\$\(id -u (\w+)\)", line):
                 values[match[1]] = str(self.host.accounts("Users")[match[2]])
             elif words[:4] == ["sudo", "python3", "-B", "-m"]:
                 answers[" ".join(words[4:6])] = self.python(*words[4:])
-            elif words[:2] == ["rm", "-rf"] and words[2:] == [str(self.work)]:
+            elif words[:2] == ["rm", "-rf"]:
+                # Only the directory that `mktemp` of the same lines made, never another name.
+                self.assertEqual(words[2:], [str(self.work)], "a tree is deleted by name")
                 shutil.rmtree(self.work)
             else:
                 self.fail(f"unknown command in the document: {line}")
+        self.assertEqual(skipped, [])
         return answers
 
     def execute(self, root, expected, user, prefix, private, tools):
@@ -1371,6 +1383,14 @@ class ProcedureTests(MacCase):
         self.assertEqual(self.by_hand("Install and remove by hand", fails=True), {})
         self.assertFalse(self.work.exists())
         self.work.mkdir()
+        self.assert_clean()
+
+    def test_without_a_temporary_directory_nothing_runs(self):
+        """F-1 on this system: the deletion depends on `mktemp` of the same lines."""
+        (self.work / "papers.txt").write_bytes(b"of a person")
+        self.assertEqual(self.by_hand("Install and remove by hand", stuck=True), {})
+        self.assertEqual((self.work / "papers.txt").read_bytes(), b"of a person")
+        (self.work / "papers.txt").unlink()
         self.assert_clean()
 
     def test_after_an_interruption(self):

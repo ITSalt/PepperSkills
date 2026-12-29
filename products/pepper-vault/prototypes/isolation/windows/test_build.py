@@ -4,6 +4,7 @@ import io
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
@@ -36,7 +37,8 @@ class Case(unittest.TestCase):
 
     def main(self, *arguments, fails=False):
         text = io.StringIO()
-        with compiler(fails), contextlib.redirect_stderr(text):
+        with compiler(fails), contextlib.redirect_stderr(text), \
+                contextlib.redirect_stdout(io.StringIO()):
             return build.main([str(part) for part in arguments]), text.getvalue()
 
     def tree(self):
@@ -68,13 +70,106 @@ class BuildTests(Case):
         self.assertIn(f"{self.place} has no note of a build", text)
         self.assertEqual(self.tree(), before)
 
-    def test_a_failed_build_can_be_removed(self):
+    def test_a_failed_build_removes_what_it_made(self):
         code, text = self.main(self.place, fails=True)
         self.assertEqual(code, 1)
         self.assertIn("The build failed", text)
-        self.assertTrue((self.place / "target/release/deps/part.o").exists())
-        self.assertEqual(self.main("--remove", self.place), (0, ""))
+        self.assertIn(f"What it had made in {self.place} is removed", text)
         self.assertEqual(self.tree(), {})
+
+    def test_a_failed_build_leaves_what_it_did_not_make(self):
+        """It removes by what it made itself, not by the names in its directory."""
+        def run(command, **options):
+            target = Path(command[command.index("--target-dir") + 1])
+            (target / "part.o").write_bytes(b"object")
+            (self.place / "papers.txt").write_bytes(b"of a person")
+            (self.place / "pvb-service.exe").write_bytes(b"of a person")
+            raise subprocess.CalledProcessError(101, command)
+        text = io.StringIO()
+        with patch.object(build.subprocess, "run", run), contextlib.redirect_stderr(text):
+            self.assertEqual(build.main([str(self.place)]), 1)
+        for name in ("papers.txt", "pvb-service.exe"):
+            self.assertIn(f"Not removed: {self.place / name} is not from the build", text.getvalue())
+        self.assertNotIn("is removed", text.getvalue())
+        self.assertEqual(sorted(path.name for path in self.place.iterdir()),
+                         [build.NOTE, "papers.txt", "pvb-service.exe"])
+
+    def test_a_build_changes_nothing_in_a_directory_that_took_its_name(self):
+        """F-1. Every write and the removal after a failure need the directory of this call."""
+        aside = self.base / "aside"
+        for fails in (False, True):
+            with self.subTest(fails=fails):
+                def run(command, fails=fails, **options):
+                    target = Path(command[command.index("--target-dir") + 1])
+                    (target / "release").mkdir()
+                    for name in stand.PROGRAMS:
+                        (target / "release" / f"pvb-{name}.exe").write_bytes(b"program")
+                    self.place.rename(aside)
+                    self.place.mkdir()
+                    (self.place / "papers.txt").write_bytes(b"of a person")
+                    (self.place / "target").mkdir()
+                    (self.place / build.NOTE).write_bytes((aside / build.NOTE).read_bytes())
+                    if fails:
+                        raise subprocess.CalledProcessError(101, command)
+                before, text = None, io.StringIO()
+
+                def look(*arguments, real=run, **options):
+                    nonlocal before
+                    try:
+                        real(*arguments, **options)
+                    finally:
+                        before = {name: data for name, data in self.tree().items()
+                                  if name.startswith(self.place.name)}
+                with patch.object(build.subprocess, "run", look), \
+                        contextlib.redirect_stderr(text):
+                    self.assertEqual(build.main([str(self.place)]), 1)
+                self.assertIn("is not the directory that the build made any more", text.getvalue())
+                self.assertEqual({name: data for name, data in self.tree().items()
+                                  if name.startswith(self.place.name)}, before)
+                self.assertEqual(len(before), 4)
+                self.assertTrue((aside / "target/release/pvb-service.exe").exists())
+                # The directory that the build did make is still proven by its note.
+                self.assertEqual(self.main("--remove", aside), (0, ""))
+                shutil.rmtree(self.place)
+
+    def test_a_removal_stops_when_the_directory_is_replaced(self):
+        """F-1. Each deletion needs the directory of the note, not only the first look."""
+        self.main(self.place)
+        aside, real, done = self.base / "aside", Path.unlink, []
+
+        def unlink(path, *arguments, **options):
+            real(path, *arguments, **options)
+            if not done:
+                done.append(path)
+                self.place.rename(aside)
+                self.place.mkdir()
+                for other in aside.iterdir():  # The same names with the same content.
+                    (self.place / other.name).write_bytes(other.read_bytes())
+        with patch.object(Path, "unlink", unlink):
+            code, text = self.main("--remove", self.place)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{self.place} is not the directory of the build any more. Nothing more "
+                      "is deleted", text)
+        self.assertEqual(len(done), 1)
+        self.assertEqual(sorted(path.name for path in self.place.iterdir()),
+                         sorted(path.name for path in aside.iterdir()))
+        self.assertEqual(len(list(aside.iterdir())), len(stand.PROGRAMS))
+
+    def test_a_removal_that_cannot_look_deletes_nothing(self):
+        """An error other than absence is no sign that nothing is there."""
+        self.main(self.place)
+        before, real = self.tree(), os.lstat
+
+        def lstat(path, *arguments, **options):
+            if Path(path).name == build.NOTE:
+                raise PermissionError(13, "Access is denied", str(path))
+            return real(path, *arguments, **options)
+        with patch.object(build.os, "lstat", lstat):
+            code, text = self.main("--remove", self.place)
+        self.assertEqual(code, 1)
+        self.assertIn("Access is denied", text)
+        self.assertIn("Nothing more is deleted", text)
+        self.assertEqual(self.tree(), before)
 
     def test_what_somebody_else_put_there_stays(self):
         self.main(self.place)
@@ -170,7 +265,11 @@ class BuildTests(Case):
         self.assertGreater(steps, 3)
 
     def test_nothing_there(self):
-        self.assertEqual(self.main("--remove", self.place), (0, ""))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(build.main(["--remove", str(self.place)]), 0)
+        self.assertEqual(output.getvalue(),
+                         f"Nothing has the name {self.place}, so nothing was removed\n")
 
 
 class DocumentTests(Case):
@@ -211,12 +310,39 @@ class DocumentTests(Case):
         self.place.mkdir()
         (self.place / "papers.txt").write_bytes(b"of a person")
         before = self.tree()
-        self.assertEqual(self.play(), ["windows.build", "windows.build --remove"])
+        self.assertEqual(self.play(), ["windows.build"])
+        self.assertEqual(self.tree(), before)
+
+    def test_an_earlier_build_under_the_name_stays(self):
+        """F-1. Its note is valid, and it is not the build of these lines."""
+        self.assertEqual(self.main(self.place)[0], 0)
+        before = self.tree()
+        self.assertEqual(len(before), 2 + len(stand.PROGRAMS))  # With the directory and the note.
+        self.assertEqual(self.play(), ["windows.build"])
         self.assertEqual(self.tree(), before)
 
     def test_the_compiler_fails(self):
-        self.assertEqual(self.play(fails=True), ["windows.build", "windows.build --remove"])
+        self.assertEqual(self.play(fails=True), ["windows.build"])
         self.assertEqual(self.tree(), {})
+
+    def test_a_removal_follows_only_a_build_that_succeeded(self):
+        """In every block of both documents, not only in the one that is played here."""
+        gate, found = "if ($LASTEXITCODE -eq 0) {", 0
+        for name in ("windows-owner-run.md", "macos-owner-run.md", "component-rights.md"):
+            text = (DOCUMENTS / name).read_text(encoding="utf-8")
+            for block in re.findall(r"```\w*\n(.*?)```", text, re.S):
+                lines = block.splitlines()
+                for number, line in enumerate(lines):
+                    if "windows.build --remove" not in line:
+                        continue
+                    if line.split()[-1] != "$build":
+                        continue  # A directory that a person names after looking at it.
+                    found += 1
+                    self.assertTrue(line.startswith("    "), line)
+                    opened = max(index for index in range(number) if lines[index] == gate)
+                    self.assertNotIn("}", lines[opened:number])
+                    self.assertEqual(lines[opened - 1], "python -B -m windows.build $build")
+        self.assertEqual(found, 1)
 
     def test_no_document_deletes_a_tree_by_name(self):
         """The one exception is a directory that `mktemp -d` made in the same block."""
@@ -228,8 +354,9 @@ class DocumentTests(Case):
             for block in re.findall(r"```\w*\n(.*?)```", text, re.S):
                 for line in block.splitlines():
                     if deletes.search(line):
-                        found.append((name, line, "work=$(mktemp -d)" in block))
-        self.assertEqual(found, [("macos-owner-run.md", 'rm -rf "$work"', True)])
+                        found.append((name, line.strip(), block.splitlines()[0]))
+        self.assertEqual(found, [("macos-owner-run.md", 'rm -rf "$work"',
+                                  "if work=$(mktemp -d); then")])
 
 
 if __name__ == "__main__":
