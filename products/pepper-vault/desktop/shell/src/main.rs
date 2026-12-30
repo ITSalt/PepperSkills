@@ -92,9 +92,10 @@ impl Host for Desktop {
 /// of the window: opening and saving take seconds.
 #[tauri::command(async)]
 fn call(app: AppHandle, shared: State<'_, Shared>, request: Value) -> Value {
-    let language = shared.desk.language();
+    // To ask for the language waits for a save. Only this request changes it.
+    let renamed = request["op"] == "language";
     let answer = shared.desk.call(request, shared.now());
-    if shared.desk.language() != language {
+    if renamed {
         menu(&app, shared.desk.language());
     }
     answer
