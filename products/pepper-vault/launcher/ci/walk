@@ -97,7 +97,7 @@ git -C "$place/other" -c user.name=Owner -c user.email=owner@example.invalid \
     commit -q --allow-empty -m other
 git -C "$project" fetch -q "$place/other" HEAD
 git -C "$project" gc -q --prune=now
-[[ $(git -C "$project" show agent-demo:file) == changed ]] || fail 'the work did not stay'
+[[ $(git -C "$project" show agent-work:file) == changed ]] || fail 'the work did not stay'
 
 echo 'A directory inside a repository:'
 mkdir "$project/app"
