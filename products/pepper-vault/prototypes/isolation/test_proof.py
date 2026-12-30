@@ -775,9 +775,13 @@ class Way(unittest.TestCase):
 
     def test_a_file_of_another_process_goes_only_if_that_process_reported_it(self):
         made = os.open(self.path / "reported", os.O_WRONLY | os.O_CREAT | os.O_EXCL)
-        self.addCleanup(os.close, made)
+        try:
+            # What the child reads from the descriptor of its creation, and reports.
+            known = proof.mark(made)
+        finally:
+            os.close(made)  # Windows deletes no file that another descriptor holds open.
         (self.path / "unreported").write_bytes(b"made by a child process")
-        self.place.adopt("reported", proof.mark(made))
+        self.place.adopt("reported", known)
         self.assertEqual(self.place.clear(), [
             f"{self.path / 'unreported'} is not on the list of what the stand made here. "
             "It stays"])

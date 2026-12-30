@@ -1400,7 +1400,10 @@ class Directory(unittest.TestCase):
                     running = self.stand.launch("open", part, [["write", "write", made]])
                     facts = running.finish()
                     self.assertEqual(facts["write"], (GRANTED, "create a file: allowed"))
-                    self.assertEqual(running.made, {"write": proof.mark(proof.look(str(made)))})
+                    known = proof.mark(proof.look(str(made)))
+                    if proof.WINDOWS:  # A program reads shorter numbers there than Python.
+                        known = [number & short for number, short in zip(known, proof.SHORT)]
+                    self.assertEqual(running.made, {"write": known})
                     if not said:
                         running.made.clear()  # As if the line was lost or cut off.
                     self.stand.reported(running, "write", made)
