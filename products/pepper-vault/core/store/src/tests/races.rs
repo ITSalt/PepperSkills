@@ -433,48 +433,54 @@ fn a_version_in_the_place_of_a_temporary_file_is_kept() {
 }
 
 /// A program asks to open the displaced file while the store holds it, and has
-/// to wait. It gets the file afterwards, and writes to it.
+/// to wait. It gets the file afterwards, and writes to it. It asks at each
+/// request between the claim and the removal, these two included.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_writer_that_waits_for_the_claim_keeps_the_file() {
-    let mode = "undo theirs";
-    let all = requests(mode);
-    let mut rounds = 0;
-    for (index, request) in all.iter().enumerate() {
-        // While the claim is held and the file has its old name: before the
-        // rename.
-        if request.to_string() != "rename-new .pv-*-*.old" {
-            continue;
-        }
-        rounds += 1;
-        let scratch = prepared(mode);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let (file, mut count) = (scratch.file(), 0);
-        let hook = move |_: &Request| {
-            if count == index {
-                let place = temporary(&file).remove(0);
-                let sender = sender.clone();
-                std::thread::spawn(move || {
-                    let file = fs::File::options().write(true).open(place).unwrap();
-                    let mut old = Old(file);
-                    old.write();
-                    sender.send(()).unwrap();
-                });
-                // Until it waits in the system.
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            count += 1;
-            Reply::Go
+    for mode in ["save", "undo theirs"] {
+        let all = requests(mode);
+        let ours = |name: &str| {
+            let named = |request: &Request| request.to_string().starts_with(name);
+            all.iter().position(named).unwrap()
         };
-        let (_, result) = hooked(hook, || attempt(mode, &scratch));
-        assert!(result.unwrap(), "the file stays");
-        receiver.recv().unwrap();
-        let blocks = scratch.blocks();
-        assert!(matches!(&blocks[..], [Block::Conflict(_)]), "{blocks:?}");
-        assert!(scratch.has(&later()));
-        scratch.settle("waited");
+        let (claim, removal) = (ours("claim .pv-"), ours("remove .pv-"));
+        let last_look = ours("read .pv-*-*.old") + 1;
+        assert!(claim < last_look && last_look < removal);
+        in_lanes(removal - claim, |round| {
+            let index = claim + 1 + round;
+            let scratch = prepared(mode);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let (file, mut count) = (scratch.file(), 0);
+            let hook = move |_: &Request| {
+                if count == index {
+                    let place = temporary(&file).remove(0);
+                    let sender = sender.clone();
+                    std::thread::spawn(move || {
+                        let file = fs::File::options().write(true).open(place).unwrap();
+                        let mut old = Old(file);
+                        old.write();
+                        sender.send(()).unwrap();
+                    });
+                    // Until it waits in the system.
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                count += 1;
+                Reply::Go
+            };
+            let (_, result) = hooked(hook, || attempt(mode, &scratch));
+            let at = format!("{mode}, asked at {index} {}", all[index]);
+            assert!(result.unwrap(), "{at}: the file stays");
+            receiver.recv().unwrap();
+            let blocks = scratch.blocks();
+            assert!(
+                matches!(&blocks[..], [Block::Conflict(_)]),
+                "{at}: {blocks:?}"
+            );
+            assert!(scratch.has(&later()), "{at}");
+            scratch.settle(&at);
+        });
     }
-    assert!(rounds > 0);
 }
 
 /// A program maps the file, closes it and writes through the memory.

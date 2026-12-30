@@ -37,9 +37,8 @@ fn nothing_goes_without_a_sound_copy() {
             let mut halves = 0;
             let hook = move |request: &Request| {
                 let (text, place) = (request.to_string(), &request.path);
-                if text == "rename *.kdbx" {
-                    assert!(!place.exists(), "{mode}: over {place:?}");
-                }
+                // Only a record may replace another.
+                assert!(request.name != "rename" || !text.contains("kdbx"), "{text}");
                 if request.name == "remove" && name(place).starts_with(".pv-") {
                     let there = fs::read(place).unwrap();
                     let copy = copies.join(format!("{}.kdbx", id(&there)));
@@ -393,18 +392,245 @@ fn only_a_local_volume_can_tell() {
     scratch.assert_ready("local again");
 }
 
+/// The first answer about the writers is unclear and the second is not. The
+/// file has its old name then, which others know. So it stays for now.
+#[test]
+fn only_a_renamed_file_goes() {
+    use crate::os::Writers::{Nobody, Unknown};
+    for mode in ["save", "undo theirs"] {
+        let scratch = prepared(mode);
+        let displaced = scratch.live().unwrap();
+        let answers = [Unknown, Nobody, Nobody, Nobody];
+        let (vault, result) = system::answering(&answers, || attempt(mode, &scratch));
+        assert!(result.unwrap(), "{mode}: the file stays");
+        drop(vault);
+        let [file] = &temporary(&scratch.file())[..] else {
+            panic!("{mode}: it is gone");
+        };
+        assert_eq!(fs::read(file).unwrap(), displaced, "{mode}");
+        assert_eq!(name(file).matches('-').count(), 1, "{mode}: {file:?}");
+        scratch.assert_ready(mode);
+    }
+}
+
+/// Every whole version in the state directory, whatever its name is.
+fn somewhere(scratch: &Scratch, bytes: &[u8]) -> bool {
+    let files = files_below(&scratch.state());
+    files.iter().any(|(_, content)| content == bytes)
+}
+
+/// Do `action` once for each of its requests, which is answered with "not
+/// found" although the file is there.
+fn missing_once(
+    prepare: impl Fn() -> Scratch + Sync,
+    action: impl Fn(&Scratch) -> Result<(), Error> + Sync,
+    check: impl Fn(&Scratch, Result<(), Error>, &str) + Sync,
+) {
+    let run = |missing: usize| {
+        let scratch = prepare();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut count = 0;
+        let hook = move |request: &Request| {
+            sender.send(request.to_string()).unwrap();
+            count += 1;
+            match count - 1 == missing {
+                true => Reply::Refuse(ErrorKind::NotFound),
+                false => Reply::Go,
+            }
+        };
+        let result = hooked(hook, || action(&scratch));
+        (scratch, result, receiver.try_iter().collect::<Vec<_>>())
+    };
+    let requests = run(usize::MAX).2;
+    assert!(requests.len() > 9, "{requests:?}");
+    in_lanes(requests.len() + 1, |index| {
+        let (scratch, result, _) = run(index);
+        let request = requests.get(index).map_or("nothing", String::as_str);
+        let at = format!("not found at {index} {request}: {result:?}");
+        check(&scratch, result, &at);
+    });
+}
+
+/// A copy, a waiting copy, a conflict record and the name of the database are
+/// there, and one look says that they are not. Nothing takes their place.
+#[test]
+fn a_file_that_was_not_seen_is_not_replaced() {
+    // The copy of the accepted version holds another one.
+    missing_once(
+        || {
+            let scratch = Scratch::adopted();
+            fs::write(scratch.copy(&first()), later()).unwrap();
+            scratch
+        },
+        |scratch| scratch.decide(&take(&first())).map(|_| ()),
+        |scratch, result, at| {
+            assert!(somewhere(scratch, &later()), "{at}");
+            assert!(result.is_err() || scratch.has(&first()), "{at}");
+        },
+    );
+    // So does the waiting copy that the owner drops.
+    for held in [later(), foreign()] {
+        missing_once(
+            || {
+                let scratch = prepared("take theirs");
+                attempt("compare", &scratch).1.unwrap();
+                fs::write(scratch.waiting(&foreign()), &held).unwrap();
+                scratch
+            },
+            |scratch| scratch.try_open()?.forget(&id(&foreign())),
+            |scratch, result, at| {
+                assert!(held == foreign() || somewhere(scratch, &later()), "{at}");
+                let there = scratch.waiting(&foreign()).exists();
+                assert!(result.is_err() || !there, "{at}");
+            },
+        );
+    }
+    // A conflict that grows keeps the versions that it has.
+    missing_once(
+        || {
+            let scratch = Scratch::adopted();
+            let mut old = Old::new(&scratch);
+            hooked(silent, || scratch.save("two")).unwrap();
+            old.write();
+            hooked(silent, || scratch.blocks());
+            fs::write(&temporary(&scratch.file())[0], foreign()).unwrap();
+            scratch
+        },
+        |scratch| {
+            scratch.blocks();
+            Ok(())
+        },
+        |scratch, _, at| {
+            scratch.blocks();
+            let theirs = &scratch.conflicts()[0].theirs;
+            assert!(theirs.contains(&id(&later())), "{at}: {theirs:?}");
+            assert!(theirs.contains(&id(&foreign())), "{at}: {theirs:?}");
+        },
+    );
+    // The state directory of another database.
+    let other = |scratch: &Scratch| Place {
+        file: scratch.file().with_file_name("other.kdbx"),
+        state: scratch.state(),
+    };
+    missing_once(
+        || {
+            let scratch = Scratch::adopted();
+            fs::write(other(&scratch).file, second()).unwrap();
+            scratch
+        },
+        |scratch| Vault::open(other(scratch), Toy::default()).map(|_| ()),
+        |scratch, result, at| {
+            assert!(result.is_err(), "{at}");
+            assert_eq!(scratch.blocks(), [], "{at}");
+        },
+    );
+}
+
+/// The owner drops a waiting copy that cannot be read. Its place is free then,
+/// and what is in it only loses its name.
+#[test]
+fn an_unreadable_waiting_copy_can_be_dropped() {
+    for harm in ["refused", "a directory", "stuck"] {
+        let scratch = prepared("take theirs");
+        attempt("compare", &scratch).1.unwrap();
+        let (theirs, copy) = (id(&foreign()), scratch.waiting(&foreign()));
+        if harm == "a directory" {
+            fs::remove_file(&copy).unwrap();
+            fs::create_dir(&copy).unwrap();
+            fs::write(copy.join("inside"), later()).unwrap();
+        }
+        let hook = move |request: &Request| {
+            let place = request.path.parent();
+            if !place.is_some_and(|place| place.ends_with("waiting")) {
+                return Reply::Go;
+            }
+            match request.name {
+                "open" => Reply::Refuse(ErrorKind::PermissionDenied),
+                "rename-new" if harm == "stuck" => Reply::Refuse(ErrorKind::PermissionDenied),
+                _ => Reply::Go,
+            }
+        };
+        let mut vault = scratch.open();
+        let result = hooked(hook, || vault.forget(&theirs));
+        if harm == "stuck" {
+            let text = result.unwrap_err().to_string();
+            let expected = format!("{theirs}.kdbx cannot be moved aside: permission denied");
+            assert!(text.contains(&expected), "{text}");
+            assert!(copy.exists());
+        } else {
+            result.unwrap();
+            assert_eq!(vault.status().waiting, [], "{harm}");
+            assert!(!copy.exists(), "{harm}");
+            let inside = if harm == "refused" {
+                foreign()
+            } else {
+                later()
+            };
+            assert!(somewhere(&scratch, &inside), "{harm}");
+        }
+    }
+}
+
+/// ReplaceFile writes over a file with the name of its backup, so each try
+/// needs an answer that nothing is there. The call is invented, and so is the
+/// scanner that holds the file for a while.
+#[test]
+fn a_replacement_is_not_tried_over_a_backup() {
+    use crate::os::replace_with_backup;
+    let scratch = Scratch::new();
+    let backup = scratch.root.join("backup");
+    let held = || io::Error::other("a sharing violation");
+    // `appears`: the try during which the other file arrives.
+    let run = |backup: &Path, appears: usize, succeeds: usize| {
+        let mut tries = 0;
+        let replace = || {
+            assert!(!backup.exists(), "try {tries}");
+            tries += 1;
+            if tries == appears {
+                fs::write(backup, later()).unwrap();
+            }
+            match tries == succeeds {
+                true => Ok(()),
+                false => Err(held()),
+            }
+        };
+        let result = replace_with_backup(backup, replace, |error| error.kind() == ErrorKind::Other);
+        (result.map_err(|error| error.kind()), tries)
+    };
+    assert_eq!(run(&backup, 0, 1), (Ok(()), 1));
+    assert_eq!(run(&backup, 0, 3), (Ok(()), 3));
+    // All tries, and then the error of the last one.
+    assert_eq!(run(&backup, 0, 0), (Err(ErrorKind::Other), 21));
+    for appears in [1, 2, 20] {
+        let expected = (Err(ErrorKind::AlreadyExists), appears);
+        assert_eq!(run(&backup, appears, 0), expected);
+        assert_eq!(fs::read(&backup).unwrap(), later());
+        fs::remove_file(&backup).unwrap();
+    }
+    // No answer is not the answer that nothing is there.
+    let nameless = scratch.root.join("back\0up");
+    assert_eq!(run(&nameless, 0, 1), (Err(ErrorKind::InvalidInput), 0));
+}
+
 /// Nothing keeps a program from opening the displaced file by its new name.
 /// The second question finds it, or the look after that what it has written.
+/// The removal asks once more, and sees that the file has changed.
 #[test]
 #[cfg(target_os = "macos")]
 fn a_writer_of_the_renamed_file_is_found() {
-    for closes in [false, true] {
+    for (moment, closes) in [
+        ("claim .pv-*-*.old", false),
+        ("claim .pv-*-*.old", true),
+        ("remove .pv-*-*.old", false),
+        ("remove .pv-*-*.old", true),
+    ] {
+        let at = format!("{moment}, closes: {closes}");
         let scratch = Scratch::adopted();
         let (sender, receiver) = std::sync::mpsc::channel();
-        let (file, mut questions) = (scratch.file(), 0);
+        let (file, mut done) = (scratch.file(), false);
         let hook = move |request: &Request| {
-            questions += usize::from(request.name == "claim");
-            if request.name == "claim" && questions == 2 {
+            if request.to_string() == moment && !done {
+                done = true;
                 let place = temporary(&file).remove(0);
                 let file = fs::File::options().write(true).open(place).unwrap();
                 let mut old = Old(file);
@@ -416,13 +642,18 @@ fn a_writer_of_the_renamed_file_is_found() {
             Reply::Go
         };
         let (_, result) = hooked(hook, || attempt("save", &scratch));
-        if closes {
-            assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
+        if closes && moment.starts_with("claim") {
+            assert!(
+                matches!(result, Err(Error::Conflict(_))),
+                "{at}: {result:?}"
+            );
         } else {
-            assert!(result.unwrap(), "the file stays");
+            assert!(result.unwrap(), "{at}: the file stays");
+        }
+        if !closes {
             let mut old = receiver.recv().unwrap();
             let status = scratch.open().status();
-            assert!(matches!(&status.resting[..], [file] if file.open));
+            assert!(matches!(&status.resting[..], [file] if file.open), "{at}");
             old.write();
         }
         let blocks = scratch.blocks();
@@ -431,8 +662,8 @@ fn a_writer_of_the_renamed_file_is_found() {
             Block::Conflict(found) => found.theirs == [id(&later())],
             _ => false,
         };
-        assert!(blocks.iter().any(found), "{blocks:?}");
-        assert!(scratch.has(&later()));
-        scratch.settle("renamed and opened");
+        assert!(blocks.iter().any(found), "{at}: {blocks:?}");
+        assert!(scratch.has(&later()), "{at}");
+        scratch.settle(&at);
     }
 }

@@ -327,7 +327,7 @@ fn every_flush_is_requested_in_its_place() {
     let published = |draft: &str, name: &str| {
         [
             format!("flush-file {draft}"),
-            format!("rename {name}"),
+            format!("rename-new {name}"),
             format!("flush-entry {name}"),
         ]
     };

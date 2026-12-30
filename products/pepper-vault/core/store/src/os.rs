@@ -40,6 +40,25 @@ pub enum Writers {
     Unknown,
 }
 
+impl std::fmt::Display for Writers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Nobody => "nobody has it open",
+            Self::Somebody => "another program has it open",
+            Self::Unknown => "nobody can tell who has it open",
+        })
+    }
+}
+
+/// A test can invent an answer.
+#[cfg(not(test))]
+fn told(writers: Writers) -> Writers {
+    writers
+}
+
+#[cfg(test)]
+use crate::tests::system::told;
+
 /// The answer about one file, and what the system gave to hold it. Where it
 /// can, it keeps new writers away until this is dropped.
 pub struct Claim {
@@ -112,11 +131,11 @@ pub fn spelled(path: &Path) -> io::Result<OsString> {
 }
 
 pub fn exists(path: &Path) -> io::Result<bool> {
-    call("look", path, || match fs::symlink_metadata(path) {
+    match call("look", path, || fs::symlink_metadata(path)) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
-    })
+    }
 }
 
 /// The names in a directory, in order.
@@ -188,8 +207,8 @@ pub fn flush_removal(directory: &Path) -> io::Result<()> {
     call("flush-removal", directory, || sync_removal(directory))
 }
 
-/// Rename within a private directory. Replaces what has the name: only records,
-/// each by one that says more. A copy never has the name of another file.
+/// Rename within a private directory. Replaces what has the name: only a record,
+/// by one that says more.
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     call("rename", to, || fs::rename(from, to))
 }
@@ -203,6 +222,30 @@ pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 /// `stage` and on Windows at `displaced`.
 pub fn exchange(target: &Path, stage: &Path, displaced: &Path) -> io::Result<()> {
     call("exchange", target, || swap(target, stage, displaced))
+}
+
+/// Try `replace` until it fails for another reason than one that passes. It
+/// would write over a file with the name `backup`. So right before each try
+/// the answer about that name has to be that nothing is there.
+#[cfg(any(windows, test))]
+pub fn replace_with_backup(
+    backup: &Path,
+    mut replace: impl FnMut() -> io::Result<()>,
+    passes: impl Fn(&io::Error) -> bool,
+) -> io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match fs::symlink_metadata(backup) {
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+            Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
+        }
+        match replace() {
+            Err(error) if tries < 20 && passes(&error) => tries += 1,
+            result => return result,
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 /// Between two questions about a file that a program has open. The tests have
@@ -219,6 +262,7 @@ pub fn claim(path: &Path) -> Claim {
             claim = hold(path)?;
             tries += 1;
         }
+        claim.writers = told(claim.writers);
         Ok(claim)
     });
     claim.unwrap_or(Claim {
@@ -235,18 +279,25 @@ impl Claim {
             Some(hold) => hold.writers(path),
             None => Ok(self.writers),
         });
-        answer.unwrap_or(Writers::Unknown)
+        answer.map_or(Writers::Unknown, told)
     }
 
-    /// Remove the claimed file if it still has the name `path`. The caller has
-    /// read all of it again from its copy.
-    pub fn remove(&self, path: &Path) -> io::Result<()> {
+    /// Remove the claimed file if it still has the name `path` and still
+    /// nobody can write to it. This asks in full right before the removal, so
+    /// no caller has to. The owner may answer if the system cannot. The caller
+    /// has read all of it again from its copy.
+    pub fn remove(&self, path: &Path, owner: bool) -> io::Result<()> {
         call("remove", path, || match &self.hold {
-            Some(hold) => hold.remove(path),
-            // The owner answers for one that could not be claimed.
-            None => Hold::open(path)?.remove(path),
+            Some(hold) => hold.remove(path, owner),
+            None if owner => Hold::open(path)?.remove(path, owner),
+            None => Err(stays(self.writers)),
         })
     }
+}
+
+/// Why a removal does not happen.
+fn stays(writers: Writers) -> io::Error {
+    io::Error::new(ErrorKind::PermissionDenied, writers.to_string())
 }
 
 /// Another file has the name of the claimed one.
@@ -442,12 +493,13 @@ mod system {
     }
 
     impl Hold {
-        pub(super) fn open(path: &Path) -> io::Result<Self> {
-            Ok(Self(File::open(path)?))
-        }
-
-        pub(super) fn remove(&self, path: &Path) -> io::Result<()> {
-            match is_at(&self.0, path)? {
+        pub(super) fn remove(&self, path: &Path, owner: bool) -> io::Result<()> {
+            match self.last_answer(path)? {
+                Writers::Nobody => (),
+                Writers::Unknown if owner => (),
+                writers => return Err(stays(writers)),
+            }
+            match is_at(&self.file, path)? {
                 true => fs::remove_file(path),
                 false => Err(moved()),
             }
@@ -517,17 +569,33 @@ mod system {
 
         /// A file with a read lease. The system grants it only if nobody has
         /// the file open or mapped for writing, and makes a new writer wait.
-        pub struct Hold(pub(super) File);
+        pub struct Hold {
+            pub(super) file: File,
+            leased: bool,
+        }
 
         impl Hold {
+            /// Without a lease nobody can tell.
+            pub fn open(path: &Path) -> io::Result<Self> {
+                let file = File::open(path)?;
+                Ok(Self {
+                    file,
+                    leased: false,
+                })
+            }
+
+            pub fn last_answer(&self, path: &Path) -> io::Result<Writers> {
+                self.writers(path)
+            }
+
             /// A writer that waits in `open` has broken the lease. It gets
             /// this very file as soon as the lease ends.
             pub fn writers(&self, path: &Path) -> io::Result<Writers> {
-                if !is_at(&self.0, path)? {
+                if !self.leased || !is_at(&self.file, path)? {
                     return Ok(Writers::Unknown);
                 }
                 // SAFETY: the descriptor is open, and no argument is needed.
-                match unsafe { fcntl(self.0.as_raw_fd(), F_GETLEASE) } {
+                match unsafe { fcntl(self.file.as_raw_fd(), F_GETLEASE) } {
                     F_RDLCK => Ok(Writers::Nobody),
                     _ => Ok(Writers::Somebody),
                 }
@@ -562,7 +630,7 @@ mod system {
             if result == 0 {
                 return Ok(Claim {
                     writers: Writers::Nobody,
-                    hold: Some(Hold(file)),
+                    hold: Some(Hold { file, leased: true }),
                 });
             }
             match io::Error::last_os_error() {
@@ -596,6 +664,7 @@ mod system {
     #[cfg(target_os = "macos")]
     mod macos {
         use super::*;
+        use std::cell::Cell;
         use std::ffi::{OsStr, c_char, c_int, c_void};
         use std::os::fd::AsRawFd;
         use std::os::macos::fs::MetadataExt as _;
@@ -799,17 +868,51 @@ mod system {
 
         /// macOS has no lease and no way to share a file without writing. It
         /// tells which files a process has open or mapped.
-        pub struct Hold(pub(super) File);
+        pub struct Hold {
+            pub(super) file: File,
+            /// The state of the file when the last question began.
+            asked: Cell<Option<[i64; 5]>>,
+        }
 
         impl Hold {
+            pub fn open(path: &Path) -> io::Result<Self> {
+                Ok(Self {
+                    file: File::open(path)?,
+                    asked: Cell::new(None),
+                })
+            }
+
+            fn state(&self) -> io::Result<[i64; 5]> {
+                let meta = self.file.metadata()?;
+                Ok([
+                    meta.size() as i64,
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                ])
+            }
+
+            /// Nothing keeps a program from opening the file, writing and
+            /// closing it since the question before. The file shows it.
+            pub fn last_answer(&self, path: &Path) -> io::Result<Writers> {
+                let before = self.asked.get();
+                let answer = self.writers(path)?;
+                match before.is_some_and(|before| Some(before) != self.state().ok()) {
+                    true => Ok(Writers::Somebody),
+                    false => Ok(answer),
+                }
+            }
+
             /// Ask every process of this account, this one included. Processes
             /// of others count only if the rights of the file let them in, and
             /// the system account does not count.
             pub fn writers(&self, path: &Path) -> io::Result<Writers> {
-                if !is_at(&self.0, path)? || admits_others(path)?.is_some() {
+                self.asked.set(Some(self.state()?));
+                if !is_at(&self.file, path)? || admits_others(path)?.is_some() {
                     return Ok(Writers::Unknown);
                 }
-                let meta = self.0.metadata()?;
+                let meta = self.file.metadata()?;
                 let file = (meta.dev() as u32, meta.ino());
                 // SAFETY: the call has no arguments and cannot fail.
                 let me = unsafe { geteuid() };
@@ -944,7 +1047,7 @@ mod system {
             if !fs::symlink_metadata(path)?.is_file() || volume.f_flags & MNT_LOCAL == 0 || !known {
                 return Err(ErrorKind::Unsupported.into());
             }
-            let hold = Hold(File::open(path)?);
+            let hold = Hold::open(path)?;
             Ok(Claim {
                 writers: hold.writers(path)?,
                 hold: Some(hold),
@@ -1278,7 +1381,10 @@ mod system {
         /// way fails while a program has the file mapped, and leaves no mark
         /// then. After it, the new way takes the name at once, also while a
         /// scanner reads the file. Not every volume knows that one.
-        pub(super) fn remove(&self, path: &Path) -> io::Result<()> {
+        ///
+        /// The owner has nothing to answer here: the handle keeps writers
+        /// away, and the mark finds mapped memory.
+        pub(super) fn remove(&self, path: &Path, _owner: bool) -> io::Result<()> {
             if !self.is_at(path)? {
                 return Err(moved());
             }
@@ -1404,30 +1510,16 @@ mod system {
     /// Scanners and synchronization clients open new files for a moment. Wait
     /// for them only in the states where no name has changed yet.
     pub(super) fn swap(target: &Path, stage: &Path, displaced: &Path) -> io::Result<()> {
-        // ReplaceFile would write over it.
-        if fs::symlink_metadata(displaced).is_ok() {
-            return Err(ErrorKind::AlreadyExists.into());
-        }
-        for _ in 0..20 {
-            match replace_file(target, stage, displaced) {
-                Err(error)
-                    if matches!(
-                        error.raw_os_error().map(|code| code as u32),
-                        Some(
-                            ERROR_ACCESS_DENIED
-                                | ERROR_SHARING_VIOLATION
-                                | ERROR_UNABLE_TO_REMOVE_REPLACED
-                        )
-                    ) && fs::symlink_metadata(target).is_ok()
-                        && fs::symlink_metadata(stage).is_ok()
-                        && fs::symlink_metadata(displaced).is_err() =>
-                {
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                result => return result,
-            }
-        }
-        replace_file(target, stage, displaced)
+        let again = |error: &io::Error| {
+            matches!(
+                error.raw_os_error().map(|code| code as u32),
+                Some(
+                    ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_UNABLE_TO_REMOVE_REPLACED
+                )
+            ) && fs::symlink_metadata(target).is_ok()
+                && fs::symlink_metadata(stage).is_ok()
+        };
+        replace_with_backup(displaced, || replace_file(target, stage, displaced), again)
     }
 
     pub(super) fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {

@@ -29,7 +29,7 @@ fn who_can_write() {
     // On Windows only the removal finds memory that is mapped, and fails.
     let assert_held = |claim: &Claim, path: &Path, at: &str| {
         if cfg!(windows) && at.contains("map") {
-            claim.remove(path).unwrap_err();
+            claim.remove(path, false).unwrap_err();
             assert_eq!(fs::read(path).unwrap(), first(), "{at}");
         } else {
             assert_eq!(claim.writers, Writers::Somebody, "{at}");
@@ -86,10 +86,11 @@ fn who_can_write() {
     fs::rename(&file, &moved).unwrap();
     fs::write(&file, later()).unwrap();
     assert_ne!(claimed.ask(&file), Writers::Nobody);
-    claimed.remove(&file).unwrap_err();
+    claimed.remove(&file, false).unwrap_err();
+    claimed.remove(&file, true).unwrap_err();
     assert_eq!(fs::read(&file).unwrap(), later());
     assert_eq!(claimed.ask(&moved), Writers::Nobody);
-    claimed.remove(&moved).unwrap();
+    claimed.remove(&moved, false).unwrap();
     drop(claimed);
     assert!(!moved.exists());
 

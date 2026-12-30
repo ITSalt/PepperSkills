@@ -29,7 +29,7 @@ then looks at the disk anew.
 | `save` | Edits of the accepted revision, accepted as the next one |
 | `compare` | The differences between two versions. Works while blocked |
 | `decide` | The owner's decision. It also restores the accepted revision |
-| `forget` | Drops a foreign version that waits |
+| `forget` | Drops a foreign version that waits. A file that cannot be read as this version is only moved aside |
 | `discard` | Drops a displaced file that is left, by its whole fingerprint |
 | `verify` | Reads every copy and names the damaged and the missing ones |
 
@@ -86,8 +86,14 @@ accepted with it.
 | --- | --- |
 | `registry.sqlite` | The accepted revision, the earlier ones, their fingerprints |
 | `store/` | A lock, the name of the file, markers of unfinished replacements, records of cleanups and of conflicts |
-| `copies/` | Accepted and displaced versions. Nothing removes one yet. A damaged copy that is made again stays as `*.damaged` |
+| `copies/` | Accepted and displaced versions. Nothing removes one yet |
 | `waiting/` | Up to four foreign versions that wait for a decision |
+
+A new copy, and a new record, never takes the place of another file. If the name of a copy is
+taken by a file that is damaged, or that was not seen a moment before, that file is moved
+aside and stays as `*.damaged`. The same happens to a waiting version that cannot be
+read when it is dropped. Only a record of fingerprints is written over, by one that
+holds more.
 
 Only the owner can open what is made here: mode 0600 and 0700 on Linux and
 macOS, there without an inherited access list, and one entry for the owner on
@@ -134,22 +140,25 @@ Saves, decisions, recovery, `discard` and every later look use one way for all f
 whose name begins with `.pv-<number>`, drafts included:
 
 1. Claim the file, as in the table below.
-2. Give it a new random name. Nobody reaches it by the old one any more, and what
-   somebody has put in its place is moved, not removed.
+2. If nobody can write to it, give it a new random name. Nobody reaches it by the old
+   one any more, and what somebody has put in its place is moved, not removed. Without
+   its new name the file stays, whatever a later answer is.
 3. Read it and keep it: the copy is read back and compared with its fingerprint. A
    version that is not known yet is a conflict.
 4. Ask again and in full who can write to it. This also finds a program that asked for
    the old name just before, or opened the new one.
 5. Read the file again. If it is not what was kept, go back to 3.
-6. Compare the volume and the number of the claimed file with those of the name, and
-   remove it. Windows removes it through the handle that was compared.
+6. Remove it. The removal itself asks once more and in full who can write, and compares
+   the volume and the number of the claimed file with those of the name. On macOS it also
+   sees whether the file has changed since 4. Windows removes the file through the
+   handle that was compared.
 
 A step that fails leaves the file where it is. The cleanup goes on with the others, and
 a conflict that it has found counts whatever fails later.
 
 | System | How the store knows that nobody can write |
 | --- | --- |
-| Linux | A read lease. The system grants it only if nobody has the file open or mapped for writing. A program that waits in `open` breaks it |
+| Linux | A read lease. The system grants it only if nobody has the file open or mapped for writing. A program that waits in `open` breaks it, also right before the removal |
 | Windows | A handle that shares no writing. If a program still has the file mapped, step 6 fails and the file stays |
 | macOS | Every process of this account is asked for its open files and its mapped memory. One that does not answer counts as a writer |
 
@@ -183,12 +192,13 @@ before it goes, without a conflict.
 
 **What remains, and is accepted:**
 
-- between the last look (5, 6) and the removal another program can open or replace the
+- between the last look in 6 and the removal another program can open or replace the
   file, but only under the random name that it got a moment ago;
 - on macOS the store does not see a file that the system account has open, nor one that
   is on its way from one process to another at that moment;
-- `ReplaceFile` on Windows writes over a file that has the name `.pv-<number>.old`. The
-  store looks for one right before the call, and the number is a moment old.
+- `ReplaceFile` on Windows writes over a file that has the name `.pv-<number>.old`.
+  Right before each call, repeated ones included, the store needs the answer that nothing
+  has this name. The instant between that answer and the call remains.
 
 ## Decisions
 
@@ -231,6 +241,15 @@ While there is one, `read`, `save` and `verify` are refused.
 
 An interrupted save looks like `ExternalChange` if it stopped after the
 exchange: the file is written, but it was never accepted.
+
+## Time
+
+Each operation reads and checks the whole history of the registry, so it takes longer
+with every accepted revision. On Linux, with the stand-in and a tiny file, the
+median of a save without a disk was 4 ms after 10 saves, 8 ms after 100, 26 ms after 500 and
+**56 ms after 1000**. On a disk with real flushes these took about 0.2 s of each save
+and hid the growth: 227 ms after 10 saves and 243 ms after 1000. `status` alone went from
+1 ms to about 50 ms.
 
 ## How it is tested
 

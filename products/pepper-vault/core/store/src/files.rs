@@ -250,10 +250,12 @@ fn write_draft(draft: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Write a file of a private directory under a draft name, then give it its
-/// own. Only the holder of the lock changes anything there.
-fn publish(draft: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+/// own. Only the holder of the lock changes anything there. A `new` file never
+/// replaces another: that nobody saw one is no proof that there is none.
+fn publish(draft: &Path, path: &Path, bytes: &[u8], new: bool) -> Result<()> {
+    let rename = if new { os::rename_new } else { os::rename };
     let result = write_draft(draft, bytes)
-        .and_then(|()| Ok(os::rename(draft, path)?))
+        .and_then(|()| Ok(rename(draft, path)?))
         .and_then(|()| Ok(os::flush_entry(path)?));
     if result.is_err() {
         // Report the first failure. The next operation removes leftovers.
@@ -262,9 +264,9 @@ fn publish(draft: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
     result
 }
 
-fn publish_in(directory: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+fn publish_in(directory: &Path, name: &str, bytes: &[u8], new: bool) -> Result<()> {
     let draft = directory.join(format!("{name}.tmp"));
-    publish(&draft, &directory.join(name), bytes)
+    publish(&draft, &directory.join(name), bytes, new)
 }
 
 /// Remove drafts of a killed or failed `publish_in`. The lock is held, so
@@ -311,18 +313,34 @@ impl Copies {
             Err(Error::Damaged(_)) => self.put_aside(&version.id)?,
             Err(error) => return Err(error),
         }
-        publish_in(&self.0, &format!("{}.kdbx", version.id), &version.bytes)?;
+        let publish = || {
+            let name = format!("{}.kdbx", version.id);
+            publish_in(&self.0, &name, &version.bytes, true)
+        };
+        match publish() {
+            // It was there, and the look above missed it.
+            Err(Error::Io(error)) if error.kind() == ErrorKind::AlreadyExists => {
+                self.put_aside(&version.id)?;
+                publish()?;
+            }
+            published => published?,
+        }
         match self.get(&version.id)? {
             Some(_) => Ok(()),
             None => Err(ErrorKind::NotFound.into()),
         }
     }
 
-    /// Nobody knows what a damaged copy holds. So it only loses its name.
+    /// Nobody knows what a copy holds that is damaged or cannot be read. So it
+    /// only loses its name.
     fn put_aside(&self, id: &Digest) -> Result<()> {
         let number = hex(&os::random()?);
         let place = self.0.join(format!("{id}-{number}.damaged"));
-        Ok(os::rename(&self.path(id), &place)?)
+        let moved = os::patient(|| os::rename_new(&self.path(id), &place));
+        Ok(moved.map_err(|error| {
+            let text = format!("{id}.kdbx cannot be moved aside: {error}");
+            io::Error::new(error.kind(), text)
+        })?)
     }
 
     pub fn list(&self) -> Result<Vec<Digest>> {
@@ -332,12 +350,12 @@ impl Copies {
     }
 
     /// Remove a version that has a sound copy elsewhere, or that the owner
-    /// has rejected.
+    /// has rejected. A file that was not read as this version only loses its
+    /// name.
     pub fn remove(&self, id: &Digest) -> Result<()> {
         match self.get(id) {
-            Ok(_) => os::remove(&self.path(id))?,
-            Err(Error::Damaged(_)) => self.put_aside(id)?,
-            Err(error) => return Err(error),
+            Ok(Some(_)) => os::remove(&self.path(id))?,
+            _ => self.put_aside(id)?,
         }
         Ok(os::flush_removal(&self.0)?)
     }
@@ -512,7 +530,7 @@ impl Files {
             Some(_) => Err(Error::OtherFile),
             None => {
                 remove_drafts(&self.private)?;
-                publish_in(&self.private, "target", expected)
+                publish_in(&self.private, "target", expected, true)
             }
         }
     }
@@ -657,7 +675,7 @@ impl Files {
         // The marker names the slots, so recovery touches only our own files
         // in a directory shared with other programs.
         let known: Vec<_> = save.base.into_iter().chain([save.ours]).collect();
-        self.write_record(&format!("save-{}", save.id), &known)?;
+        self.write_record(&format!("save-{}", save.id), &known, true)?;
         let slots = self.slots(&save.id);
         // Neither name is ours alone: never write over what has it, and leave
         // a failed draft to the cleanup.
@@ -854,7 +872,7 @@ impl Files {
     fn begin_cleanup(&self, id: &str, known: &[Digest], marked: usize) -> Result<()> {
         let marker = format!("save-{id}");
         if known.len() > marked {
-            self.write_record(&marker, known)?;
+            self.write_record(&marker, known, false)?;
         }
         let record = self.private.join(format!("rest-{id}"));
         os::rename(&self.private.join(marker), &record)?;
@@ -946,19 +964,24 @@ impl Files {
         let claim = os::claim(path);
         let mut writers = claim.writers;
         let mut place = path.to_owned();
-        let mut stays = None;
         let holds = |id: &Digest| listed(path).is_ok_and(|version| version.id == *id);
         let drops = writers == Writers::Unknown && cleanup.dropped.is_some_and(holds);
-        if writers == Writers::Nobody || drops {
+        // Without its new name it stays, whatever the second answer would be.
+        let stays = if writers == Writers::Nobody || drops {
             let moved = self.aside(cleanup.id, path).and_then(|new| {
                 os::patient(|| os::rename_new(path, &new))?;
                 Ok(new)
             });
             match moved {
-                Ok(new) => place = new,
-                Err(error) => stays = Some(error.to_string()),
+                Ok(new) => {
+                    place = new;
+                    None
+                }
+                Err(error) => Some(error.to_string()),
             }
-        }
+        } else {
+            Some(writers.to_string())
+        };
         let mut kept = None;
         let reason = loop {
             let version = match listed(&place) {
@@ -969,8 +992,9 @@ impl Files {
                 }
             };
             if kept == Some(version.id) {
-                // The same as in the copy, and nobody writes.
-                match claim.remove(&place) {
+                // The same as in the copy, and nobody writes. The removal asks
+                // that again by itself.
+                match claim.remove(&place, cleanup.dropped == Some(&version.id)) {
                     Ok(()) => {
                         cleared.removed.push(version.id);
                         return None;
@@ -987,20 +1011,17 @@ impl Files {
             }
             // Once more and in full: somebody may have asked for the old name
             // just before, or found the new one.
-            if writers != Writers::Somebody {
-                writers = claim.ask(&place);
-            }
+            writers = claim.ask(&place);
             match writers {
                 Writers::Nobody => (),
                 Writers::Unknown if cleanup.dropped == Some(&version.id) => (),
-                Writers::Unknown => break "nobody can tell who has it open".to_owned(),
-                Writers::Somebody => break "another program has it open".to_owned(),
+                _ => break writers.to_string(),
             }
         };
         Some(Resting {
             name: named(&place),
             id: kept,
-            open: writers == Writers::Somebody,
+            open: reason == Writers::Somebody.to_string(),
             reason,
         })
     }
@@ -1040,7 +1061,7 @@ impl Files {
             .and_then(|conflict| {
                 cleared.conflict = Some(conflict);
                 cleanup.known.push(version.id);
-                self.write_record(&format!("rest-{}", cleanup.id), &cleanup.known)
+                self.write_record(&format!("rest-{}", cleanup.id), &cleanup.known, false)
             });
         recorded.map_err(|error| {
             let reason = format!("a new version, and no record of it: {error}");
@@ -1086,12 +1107,13 @@ impl Files {
             return Err(ErrorKind::InvalidData.into());
         };
         let name = format!("conflict-{id}");
-        if os::exists(&self.private.join(&name))? {
+        let known = os::exists(&self.private.join(&name))?;
+        if known {
             theirs.extend(self.record(&name)?.into_iter().skip(2));
         }
         theirs.sort_unstable();
         theirs.dedup();
-        self.write_record(&name, &[&[base, ours], &theirs[..]].concat())?;
+        self.write_record(&name, &[&[base, ours], &theirs[..]].concat(), !known)?;
         Ok(Conflict {
             id: id.to_owned(),
             base,
@@ -1100,9 +1122,9 @@ impl Files {
         })
     }
 
-    fn write_record(&self, name: &str, digests: &[Digest]) -> Result<()> {
+    fn write_record(&self, name: &str, digests: &[Digest], new: bool) -> Result<()> {
         let bytes: Vec<u8> = digests.iter().flat_map(|id| id.0).collect();
-        publish_in(&self.private, name, &bytes)
+        publish_in(&self.private, name, &bytes, new)
     }
 
     fn directory(&self) -> &Path {

@@ -2,6 +2,7 @@
 //! own requests, and a wrapper around the file layer of SQLite reports those
 //! of the registry. A hook sees each request before it is carried out and
 //! can refuse it, stop there or do something in between.
+use crate::os::Writers;
 use rusqlite::ffi::*;
 use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -157,6 +158,25 @@ pub fn asking_everybody<T>(action: impl FnOnce() -> T) -> T {
 #[cfg(target_os = "macos")]
 pub fn is_asked(pid: u32) -> bool {
     pid == std::process::id() || EVERYBODY.load(Ordering::SeqCst) > 0
+}
+
+thread_local! {
+    static ANSWERS: Cell<Vec<Writers>> = const { Cell::new(Vec::new()) };
+}
+
+/// Run `action` with these answers to the first questions about writers.
+pub fn answering<T>(answers: &[Writers], action: impl FnOnce() -> T) -> T {
+    ANSWERS.set(answers.iter().rev().copied().collect());
+    let result = action();
+    ANSWERS.take();
+    result
+}
+
+pub fn told(writers: Writers) -> Writers {
+    let mut answers = ANSWERS.take();
+    let answer = answers.pop().unwrap_or(writers);
+    ANSWERS.set(answers);
+    answer
 }
 
 #[cfg(target_os = "linux")]
