@@ -1,0 +1,11 @@
+[package]
+name = "pepper-vault-import"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+# For `Secret` only: no features here. tests/boundaries.rs checks it.
+pepper-vault-codec = { path = "../codec", default-features = false }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
