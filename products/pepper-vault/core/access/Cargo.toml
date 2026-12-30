@@ -1,0 +1,20 @@
+[package]
+name = "pepper-vault-access"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[[bin]]
+name = "pepper-vault"
+path = "src/main.rs"
+
+[dependencies]
+# For `Secret` and `Uuid` only: no features here.
+pepper-vault-codec = { path = "../codec", default-features = false }
+rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["event", "process"] }
