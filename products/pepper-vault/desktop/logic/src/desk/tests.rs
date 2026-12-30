@@ -3,6 +3,7 @@ use crate::{Kdbx, Standin};
 use pepper_vault_codec::Codec;
 use std::sync::atomic::AtomicUsize;
 
+mod choosing;
 mod importing;
 
 const PHRASE: &str = "invented phrase 7319";
@@ -139,6 +140,22 @@ impl<E: Engine + Default> Trial<E> {
     fn session(&mut self) -> String {
         let state = self.ok(json!({ "op": "state" }));
         state["session"].as_str().unwrap().into()
+    }
+
+    /// The versions that can be taken whole: the two that are compared, or those
+    /// of the list.
+    #[track_caller]
+    fn versions(&mut self) -> Vec<Value> {
+        let answer = self.ok(json!({ "op": "versions" }));
+        if let Some(rows) = answer["rows"].as_array().filter(|rows| !rows.is_empty()) {
+            return rows.clone();
+        }
+        let sides = answer["choice"]["sides"].as_array().unwrap().iter();
+        let row = |(at, side): (usize, &Value)| {
+            let accepted = side["kind"] == "accepted" || side["kind"] == "both";
+            json!({ "id": side["id"], "on_disk": at == 0, "accepted": accepted })
+        };
+        sides.enumerate().map(row).collect()
     }
 
     /// Another program changes the only entry.
@@ -326,10 +343,8 @@ fn a_real_database_keeps_everything_and_shows_nothing_in_its_file() {
     trial.foreign("from another program");
     let answer = trial.change(&id, "own value");
     assert_eq!(answer["failure"]["code"], "changed_elsewhere");
-    let versions = trial.ok(json!({ "op": "versions" }));
-    let mut versions = versions.as_array().unwrap().iter();
-    let theirs = versions.find(|row| row["on_disk"] == true).unwrap();
-    assert_eq!(theirs["changed"], 1);
+    let versions = trial.versions();
+    let theirs = versions.iter().find(|row| row["on_disk"] == true).unwrap();
     trial.ok(json!({ "op": "decide", "version": theirs["id"] }));
     let entry = trial.ok(json!({ "op": "entry", "id": id }));
     assert_eq!(entry["fields"][4]["value"], "from another program");
@@ -439,15 +454,10 @@ fn a_change_by_another_program_is_not_written_over() {
         trial.ok(json!({ "op": "unlock", "phrase": PHRASE }));
         assert_eq!(trial.session(), "blocked");
         trial.refused(json!({ "op": "entry", "id": id }), "changed_elsewhere");
-        let versions = trial.ok(json!({ "op": "versions" }));
-        let versions = versions.as_array().unwrap().clone();
+        let versions = trial.versions();
         assert_eq!(versions.len(), 2);
         let theirs = versions.iter().find(|row| row["on_disk"] == true).unwrap();
         let ours = versions.iter().find(|row| row["accepted"] == true).unwrap();
-        assert_eq!(
-            (&theirs["changed"], &theirs["added"]),
-            (&json!(1), &json!(0))
-        );
         let version = if take_theirs { theirs } else { ours };
         let state = trial.ok(json!({ "op": "decide", "version": version["id"] }));
         assert_eq!(state["session"], "open");
@@ -470,7 +480,7 @@ fn a_file_that_is_gone_comes_back_from_the_copy() {
     trial.ok(json!({ "op": "unlock", "phrase": "another phrase" }));
     trial.refused(json!({ "op": "versions" }), "wrong_phrase");
     trial.ok(json!({ "op": "unlock", "phrase": PHRASE }));
-    let versions = trial.ok(json!({ "op": "versions" }));
+    let versions = trial.versions();
     trial.ok(json!({ "op": "decide", "version": versions[0]["id"] }));
     assert_eq!(trial.titles(None, ""), ["Mail"]);
 }
@@ -579,7 +589,7 @@ fn values_and_the_phrase_stay_out_of_answers_failures_and_settings() {
     );
     trial.foreign("from another program");
     trial.change(&id, MARKER);
-    trial.ok(json!({ "op": "versions" }));
+    trial.versions();
     trial.ok(json!({ "op": "lock" }));
     trial.ok(json!({ "op": "unlock", "phrase": MARKER }));
     trial.refused(json!({ "op": "versions" }), "wrong_phrase");
@@ -770,7 +780,7 @@ fn a_version_is_not_restored_over_a_change_by_another_program() {
     assert_eq!(trial.session(), "blocked");
     assert_eq!(fs::read(trial.file()).unwrap(), theirs);
     // The list finds such a change as well.
-    let versions = trial.ok(json!({ "op": "versions" }));
+    let versions = trial.versions();
     trial.ok(json!({ "op": "decide", "version": versions[1]["id"] }));
     trial.foreign("once more");
     trial.refused(json!({ "op": "history" }), "changed_elsewhere");
@@ -812,8 +822,7 @@ fn broken_file<E: Engine + Default>() {
             None => fs::remove_file(trial.file()).unwrap(),
         }
         assert_eq!(unlock(&mut trial)["session"], "blocked");
-        let versions = trial.ok(json!({ "op": "versions" }));
-        let versions = versions.as_array().unwrap();
+        let versions = trial.versions();
         let on_disk = versions.iter().find(|row| row["on_disk"] == true);
         assert_eq!(on_disk.is_some(), broken.is_some());
         assert!(on_disk.is_none_or(|row| row["opens"] == false));
@@ -868,8 +877,8 @@ fn without_the_copy_of_the_last_version_the_one_before_it_is_offered() {
         trial.ok(json!({ "op": "unlock", "phrase": "another phrase" }));
         trial.refused(json!({ "op": "versions" }), "wrong_phrase");
         unlock(&mut trial);
-        let versions = trial.ok(json!({ "op": "versions" }));
-        let mut good = versions.as_array().unwrap().iter();
+        let versions = trial.versions();
+        let mut good = versions.iter();
         let good = good.find(|row| row["opens"] == true).unwrap();
         assert_eq!(good["id"], rows[1]["id"]);
         trial.ok(json!({ "op": "decide", "version": good["id"] }));
@@ -900,7 +909,7 @@ fn a_request_from_before_an_event_opens_nothing() {
     let theirs = fs::read(trial.file()).unwrap();
     trial.ok(json!({ "op": "lock" }));
     assert_eq!(unlock(&mut trial)["session"], "blocked");
-    let versions = trial.ok(json!({ "op": "versions" }));
+    let versions = trial.versions();
     let choice = json!({ "op": "decide", "version": versions[1]["id"] });
     sent(&mut trial, choice);
     assert_eq!(trial.session(), "locked");

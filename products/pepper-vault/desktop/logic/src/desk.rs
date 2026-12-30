@@ -1,10 +1,12 @@
 //! The state of the window and the requests of the page.
 use crate::Engine;
+use crate::choosing::Choosing;
 use crate::clip::{Clip, Clipboard};
 use crate::dates::Dates;
-use crate::failure::{Code, Failure, Result, Saved, decidable};
+use crate::failure::{Code, Failure, Result, Saved, choosable};
 use crate::generator::{Recipe, generate};
 use crate::importing::{self, Correction, Importing, Kinds, Letters, Reply, Trying};
+use crate::pending::Pending;
 use crate::settings::{Language, Settings};
 use pepper_vault_codec::{
     Change, Difference, Edit, EntryInfo, FieldInfo, GroupInfo, Key, Outline, Place as Changed,
@@ -175,8 +177,30 @@ enum Request {
         name: Entered,
     },
     Versions,
+    /// Take one of the versions whole. `drops`: the owner knows that
+    /// attachments of the other one are not in it.
     Decide {
         version: String,
+        #[serde(default)]
+        drops: bool,
+        locks: u64,
+    },
+    /// A value of one of the two versions that are compared.
+    ChoiceReveal {
+        side: usize,
+        id: String,
+        field: String,
+    },
+    /// What would come of these answers. Nothing is written.
+    ChoicePlan {
+        foundation: usize,
+        answers: Vec<Option<usize>>,
+    },
+    /// Write what this plan has shown. `drops` are the attachments that the
+    /// owner agrees to leave out.
+    ChoiceWrite {
+        plan: u64,
+        drops: Vec<usize>,
         locks: u64,
     },
     /// The versions that are kept of an open database.
@@ -227,6 +251,8 @@ struct Blocked<E: Engine> {
     key: Key,
     /// What the owner was shown. The decision counts for exactly this.
     seen: Option<Seen>,
+    /// The two versions that are compared by their fields.
+    choosing: Option<Choosing<E>>,
     /// It waits for the choice.
     importing: Option<Importing>,
 }
@@ -291,7 +317,7 @@ impl Drop for Work<'_> {
     }
 }
 
-fn hex(id: Uuid) -> String {
+pub(crate) fn hex(id: Uuid) -> String {
     id.0.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -588,6 +614,8 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 | Request::RenameGroup { .. }
                 | Request::Versions
                 | Request::Decide { .. }
+                | Request::ChoicePlan { .. }
+                | Request::ChoiceWrite { .. }
                 | Request::History
                 | Request::Compare { .. }
                 | Request::Restore { .. }
@@ -608,7 +636,8 @@ impl<E: Engine, H: Host> Desk<E, H> {
         // here, such an event finds the work under way and locks after it.
         if let Request::Create { locks, .. }
         | Request::Unlock { locks, .. }
-        | Request::Decide { locks, .. } = &request
+        | Request::Decide { locks, .. }
+        | Request::ChoiceWrite { locks, .. } = &request
             && *locks != self.locks.load(Ordering::SeqCst)
         {
             return Err(Code::Interrupted.into());
@@ -666,7 +695,9 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 return self.copy(&value, now);
             }
             Request::CopyShown { text } => {
-                opened(inner)?;
+                if chosen(inner).is_err() {
+                    opened(inner)?;
+                }
                 return self.copy(&text.0, now);
             }
             Request::Generate(recipe) => {
@@ -764,8 +795,18 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 let (group, name) = (known.id, name.0);
                 self.save(inner, &[Edit::RenameGroup { group, name }], now)?;
             }
-            Request::Versions => return self.versions(inner),
-            Request::Decide { version, .. } => self.decide(inner, &version, now)?,
+            Request::Versions => return self.versions(inner, now),
+            Request::Decide { version, drops, .. } => self.decide(inner, &version, drops, now)?,
+            Request::ChoiceReveal { side, id, field } => {
+                return chosen(inner)?.reveal(side, uuid(&id)?, &field);
+            }
+            Request::ChoicePlan {
+                foundation,
+                answers,
+            } => return chosen(inner)?.plan(foundation, &answers, now.unix()),
+            Request::ChoiceWrite { plan, drops, .. } => {
+                self.write_choice(inner, plan, &drops, now)?;
+            }
             Request::History => return self.history(inner),
             Request::Compare { version } => return compare(opened(inner)?, &version),
             Request::Restore { version } => self.restore(inner, &version, now)?,
@@ -942,6 +983,10 @@ impl<E: Engine, H: Host> Desk<E, H> {
 
     fn opened(&self, inner: &mut Inner<E>, file: PathBuf, open: Box<Open<E>>, now: Moment) {
         self.note(&file, &open.accepted.id, now);
+        // Nothing waits any more, or it would not be open.
+        if let Some(pending) = self.pending(&file) {
+            let _ = pending.settle(&pending.read());
+        }
         inner.settings.remember(&file);
         self.keep_settings(inner);
         inner.session = Session::Open { file, open };
@@ -951,6 +996,11 @@ impl<E: Engine, H: Host> Desk<E, H> {
     fn dates(&self, file: &Path) -> Option<Dates> {
         let state = self.place(file).ok()?.state;
         Some(Dates(state.with_extension("dates")))
+    }
+
+    fn pending(&self, file: &Path) -> Option<Pending> {
+        let state = self.place(file).ok()?.state;
+        Some(Pending(state.with_extension("choice")))
     }
 
     fn note(&self, file: &Path, id: &Digest, now: Moment) {
@@ -974,20 +1024,29 @@ impl<E: Engine, H: Host> Desk<E, H> {
         };
         let first = |blocks: &[Block]| matches!(blocks, [Block::NotSetUp]);
         let (vault, opened) = match Vault::open(place.clone(), self.engine.clone()) {
-            Ok(mut vault) => match vault.read(&key) {
-                Ok(opened) => (vault, opened),
-                Err(Error::Blocked(blocks)) if blocks.iter().all(decidable) => {
+            Ok(mut vault) => {
+                let opened = match vault.read(&key) {
+                    // Another version was not decided about when it closed.
+                    Ok(opened) => {
+                        let waits = self.waits(&file, &mut vault, &opened.accepted.id);
+                        (!waits).then_some(opened)
+                    }
+                    Err(Error::Blocked(blocks)) if blocks.iter().all(choosable) => None,
+                    Err(error) => return Err(error.into()),
+                };
+                let Some(opened) = opened else {
                     let blocked = Box::new(Blocked {
                         vault,
                         key,
                         seen: None,
+                        choosing: None,
                         importing: None,
                     });
                     inner.session = Session::Blocked { file, blocked };
                     return Ok(());
-                }
-                Err(error) => return Err(error.into()),
-            },
+                };
+                (vault, opened)
+            }
             Err(Error::Blocked(blocks)) if first(&blocks) => {
                 Vault::set_up(place, self.engine.clone(), &key)?
             }
@@ -1224,7 +1283,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
                     self.note_current(inner, now);
                 }
             }
-            Err(Error::Blocked(blocks)) if blocks.iter().all(decidable) => block(inner),
+            Err(Error::Blocked(blocks)) if blocks.iter().all(choosable) => block(inner),
             // Still the last known version. The next save meets it again.
             Err(_) => (),
         }
@@ -1236,7 +1295,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
     fn history(&self, inner: &mut Inner<E>) -> Result<Value> {
         let status = opened(inner)?.vault.status();
         if !status.blocks.is_empty() {
-            if status.blocks.iter().all(decidable) {
+            if status.blocks.iter().all(choosable) {
                 block(inner);
             }
             return Err(Error::Blocked(status.blocks).into());
@@ -1245,7 +1304,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
             return Err(Code::NotOpen.into());
         };
         let current = open.accepted.id;
-        let rows = self.dated(file, status.copies);
+        let rows = self.dated(file, self.settled(file, &status));
         let (first, rest): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(id, _)| *id == current);
         let rows = first.into_iter().chain(rest).map(
             |(id, saved)| json!({ "id": id.to_string(), "saved": saved, "current": id == current }),
@@ -1295,158 +1354,6 @@ impl<E: Engine, H: Host> Desk<E, H> {
             }
         }
     }
-
-    /// The versions that the owner can choose from, each against the accepted
-    /// one.
-    fn versions(&self, inner: &mut Inner<E>) -> Result<Value> {
-        let Session::Blocked { file, blocked } = &mut inner.session else {
-            return Err(Code::NotOpen.into());
-        };
-        blocked.seen = None;
-        let status = blocked.vault.status();
-        if let Some(block) = status.blocks.iter().find(|block| !decidable(block)) {
-            return Err(Error::Blocked(vec![block.clone()]).into());
-        }
-        let on_disk = status.file.ok_or(Code::FileUnreadable)?;
-        let accepted = status.accepted.map(|accepted| accepted.id);
-        let mut conflicts = Vec::new();
-        let mut ids = Vec::new();
-        if let Disk::Version(id) = on_disk {
-            ids.push(id);
-        }
-        ids.extend(accepted);
-        for block in &status.blocks {
-            if let Block::Conflict(conflict) = block {
-                ids.push(conflict.ours);
-                ids.extend(&conflict.theirs);
-                conflicts.push(conflict.clone());
-            }
-        }
-        let dated = self.dated(file, status.copies);
-        let mut choices: Vec<Digest> = Vec::new();
-        let mut rows = Vec::new();
-        let look = |blocked: &mut Blocked<E>, id: Digest| -> Result<Option<Value>> {
-            let key = &blocked.key;
-            let mut compared = None;
-            // Without the accepted version there is nothing to compare with.
-            for base in [accepted.unwrap_or(id), id] {
-                let side = |id| Side {
-                    choice: Choice::Known(id),
-                    key,
-                };
-                match blocked.vault.compare(side(base), side(id)) {
-                    Ok(found) => {
-                        compared = Some((base, found));
-                        break;
-                    }
-                    // Another version may still be good.
-                    Err(Error::UnknownVersion(_) | Error::DamagedCopy { .. }) => (),
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            let Some((base, compared)) = compared else {
-                return Ok(None);
-            };
-            let refusal = compared.second.refusal;
-            let mut row = json!({
-                "id": id.to_string(),
-                "on_disk": on_disk == Disk::Version(id),
-                "accepted": accepted == Some(id),
-                "opens": refusal.is_none(),
-                "damaged": refusal.is_some_and(|refusal| refusal.reason == Reason::Damaged),
-                "saved": dated.iter().find(|(known, _)| *known == id).and_then(|(_, saved)| *saved),
-            });
-            if accepted == Some(base)
-                && let Ok(differences) = &compared.differences
-            {
-                count(differences, &mut row);
-            }
-            Ok(Some(row))
-        };
-        for id in ids {
-            if choices.contains(&id) {
-                continue;
-            }
-            if let Some(row) = look(blocked, id)? {
-                choices.push(id);
-                rows.push(row);
-            }
-        }
-        // The file is of no use, and neither is the copy of the accepted
-        // version: offer the latest one that can be read.
-        let known = |rows: &[Value]| {
-            let good = |row: &Value| row["opens"] == true || row["accepted"] == true;
-            rows.iter().any(good)
-        };
-        if !known(&rows) {
-            for (id, _) in &dated {
-                if choices.contains(id) {
-                    continue;
-                }
-                if let Some(row) = look(blocked, *id)? {
-                    choices.push(*id);
-                    rows.push(row);
-                    break;
-                }
-            }
-        }
-        // With a wrong phrase no version opens: ask for it again.
-        if !rows.is_empty() && rows.iter().all(|row| row["opens"] == false) {
-            let file = file.clone();
-            inner.session = Session::Chosen { file, new: false };
-            return Err(Code::WrongPhrase.into());
-        }
-        blocked.seen = Some(Seen {
-            file: on_disk,
-            conflicts,
-            new_registry: status.blocks.contains(&Block::RegistryMissing),
-            choices,
-        });
-        Ok(json!(rows))
-    }
-
-    fn decide(&self, inner: &mut Inner<E>, version: &str, now: Moment) -> Result<()> {
-        let Session::Blocked { file, blocked } = &mut inner.session else {
-            return Err(Code::NotOpen.into());
-        };
-        // Whatever comes of it, the owner looks again before the next choice.
-        let seen = blocked.seen.take().ok_or(Code::Internal)?;
-        let accept = Digest::parse(version).ok_or(Code::Internal)?;
-        if !seen.choices.contains(&accept) {
-            return Err(Code::Internal.into());
-        }
-        let decision = Decision {
-            accept,
-            replacing: Some(seen.file),
-            conflicts: seen.conflicts,
-            new_registry: seen.new_registry,
-        };
-        let opened = blocked.vault.decide(&blocked.key, &decision)?;
-        let file = file.clone();
-        // What this program saved has its date. The others are new to it.
-        for id in seen.choices.iter().filter(|id| **id != accept) {
-            self.note(&file, id, now);
-        }
-        let Session::Blocked { blocked, .. } =
-            std::mem::replace(&mut inner.session, Session::Start)
-        else {
-            return Err(Code::Internal.into());
-        };
-        let Blocked {
-            vault,
-            key,
-            importing,
-            ..
-        } = *blocked;
-        let mut open = Box::new(Open::new(&self.engine, vault, key, opened)?);
-        open.importing = importing;
-        // The chosen version can be the one with the import in it.
-        if holds_import(&open) {
-            open.importing = None;
-        }
-        self.opened(inner, file, open, now);
-        Ok(())
-    }
 }
 
 /// Forget the key, the content and the lock of the file. The file stays
@@ -1466,6 +1373,7 @@ fn block<E: Engine>(inner: &mut Inner<E>) {
                 vault: open.vault,
                 key: open.key,
                 seen: None,
+                choosing: None,
                 importing: open.importing,
             });
             Session::Blocked { file, blocked }
@@ -1532,6 +1440,14 @@ fn opened<E: Engine>(inner: &mut Inner<E>) -> Result<&mut Open<E>> {
     }
 }
 
+/// The versions that the owner is comparing.
+fn chosen<E: Engine>(inner: &mut Inner<E>) -> Result<&mut Choosing<E>> {
+    match &mut inner.session {
+        Session::Blocked { blocked, .. } => blocked.choosing.as_mut().ok_or(Code::NotOpen.into()),
+        _ => Err(Code::NotOpen.into()),
+    }
+}
+
 fn imported<E: Engine>(open: &mut Open<E>) -> Result<&mut Importing> {
     open.importing.as_mut().ok_or(Code::Internal.into())
 }
@@ -1592,6 +1508,8 @@ fn list<E: Engine>(open: &Open<E>, group: Option<String>, query: &str) -> Result
         .collect();
     Ok(json!({ "total": found.len(), "rows": rows }))
 }
+
+mod versions;
 
 #[cfg(test)]
 mod tests;
