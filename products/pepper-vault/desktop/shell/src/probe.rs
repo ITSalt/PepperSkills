@@ -96,10 +96,13 @@ fn encrypted(file: &Path) -> Result<(), &'static str> {
             .windows(text.len())
             .any(|part| part == text.as_bytes())
     };
-    match ["demo-user", "synthetic-first", "second line"]
-        .into_iter()
-        .any(open)
-    {
+    let texts = [
+        "demo-user",
+        "synthetic-first",
+        "second line",
+        "Synthetic bank",
+    ];
+    match texts.into_iter().any(open) {
         true => Err("a value is in the open in the file"),
         false => Ok(()),
     }

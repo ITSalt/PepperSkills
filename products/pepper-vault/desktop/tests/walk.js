@@ -4,6 +4,7 @@
 async function walk(event) {
   const PHRASE = 'invented phrase 7319';
   const FIRST = 'synthetic-first-7319';
+  const GROUP = 'Synthetic bank cards';
   const report = { page: location.href, title: document.title, language: document.documentElement.lang, steps: [], milliseconds: {} };
   const screen = document.getElementById('screen');
   const get = (selector) => document.querySelector(selector);
@@ -35,6 +36,7 @@ async function walk(event) {
   const at = (session) => screen.className === session && idle();
   const status = () => document.getElementById('status').textContent;
   const card = () => document.getElementById('card')?.textContent ?? '';
+  const groups = () => document.getElementById('groups')?.textContent ?? '';
   const unlock = async (phrase) => {
     type('#phrase', phrase);
     press('form [type=submit]');
@@ -91,7 +93,7 @@ async function walk(event) {
     await until('the generated password again', () => card().includes(generated));
 
     const none = (when) => {
-      for (const value of [FIRST, generated, 'demo-user', 'second line', 'third line']) {
+      for (const value of [FIRST, generated, 'demo-user', 'second line', 'third line', GROUP]) {
         if (document.documentElement.outerHTML.includes(value)) throw new Error(`a value stays after ${when}`);
       }
     };
@@ -144,9 +146,58 @@ async function walk(event) {
       press('#entries li button');
       await until(`the entry: ${text}`, () => card().includes(text));
     }
-    press('#remove');
-    press('#remove-yes');
-    await until('the entry in the recycle bin', () => idle() && get('#entries p') && !get('#entries li'));
+
+    // A group, its new name, and the entry in it.
+    press('#add-group');
+    type('#group-name', 'Cards');
+    press('#save');
+    await until('the new group', () => idle() && groups().includes('Cards'));
+    press('#edit-group');
+    type('#group-name', GROUP);
+    press('#save');
+    await until('the renamed group', () => idle() && groups().includes(GROUP) && !groups().includes('Cards'));
+    press('#groups li button');
+    await until('all entries', () => get('#entries li button'));
+    press('#entries li button');
+    await until('the entry before the move', () => get('#move'));
+    press('#move');
+    press('#move-yes');
+    await until('the entry in the group', () => idle() && get('#entry-group').textContent.includes(GROUP));
+    press('#lock');
+    await until('locked with a group', () => at('locked'));
+    none('locking with a group');
+    await unlock(PHRASE);
+    await until('the group after locking', () => at('open') && groups().includes(GROUP) && get('#entries li button'));
+    press('#entries li button');
+    await until('the entry still in the group', () => get('#entry-group')?.textContent.includes(GROUP) && card().includes('third line'));
+
+    // Into the recycle bin and back, then there again and gone for good.
+    const recycle = async (time) => {
+      press('#remove');
+      press('#remove-yes');
+      await until(`the entry in the recycle bin, ${time}`, () => idle() && get('#entries p') && !get('#entries li'));
+      press('#groups li:last-child button');
+      await until(`the recycle bin, ${time}`, () => get('#entries li button'));
+      press('#entries li button');
+      await until(`the entry of the bin, ${time}`, () => get('#purge'));
+    };
+    await recycle('first');
+    press('#return');
+    if (get('#target').selectedOptions[0].textContent !== GROUP) throw new Error('the former group is not offered');
+    press('#return-yes');
+    await until('the returned entry', () => idle() && get('#entry-group').textContent.includes(GROUP) && card().includes('third line'));
+    press('#groups li button');
+    await until('all entries again', () => get('#entries li button') && !get('#entry-group'));
+    press('#entries li button');
+    await until('the entry before the end', () => get('#remove'));
+    await recycle('second');
+    press('#purge');
+    press('#ask-cancel');
+    if (!get('#entries li button') || !get('#purge')) throw new Error('a refused deletion has changed something');
+    press('#purge');
+    press('#purge-yes');
+    await until('the entry gone for good', () => idle() && get('#entries p') && !get('#entries li'));
+    report.purged = status();
     press('#lock');
     await until('the end', () => at('locked'));
     report.failed = null;
