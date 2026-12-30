@@ -4,9 +4,10 @@
 //! ever has the rights, the environment or the terminal of the owner.
 use crate::wire::{self, Request};
 use crate::{During, Result};
-use pepper_vault_launcher::{ACCOUNT, BASE, Installation};
+use pepper_vault_launcher::{ACCOUNT, BASE, Installation, TASK};
 use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd};
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+use rustix::process::{Pid, Signal};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use std::fs::{self, File};
 use std::io::{self, IoSlice, Read, Write};
@@ -89,6 +90,9 @@ fn serve(control: &mut UnixStream) -> Result<()> {
     if wire::usable(&request.term) {
         command.env("TERM", &request.term);
     }
+    // Not secrets: a request names both, and the application knows them from the owner.
+    command.env("PEPPER_VAULT_ATTEMPT", &request.attempt);
+    command.env("PEPPER_VAULT_TASK", TASK);
     let copy = || inner.try_clone().during("a terminal");
     command.stdin(copy()?).stdout(copy()?).stderr(copy()?);
     drop(inner);
@@ -186,7 +190,7 @@ fn copy(from: &mut impl Read, request: &Request, home: &Path, to: &Path) -> Resu
 
 /// Proof that this process runs under the account of the agent and no other.
 #[derive(Clone, Copy)]
-struct Me(());
+struct Me(u32);
 
 impl Me {
     fn new(installation: &Installation) -> Result<Self> {
@@ -195,20 +199,51 @@ impl Me {
         if !cfg!(target_os = "macos") || !same || own != installation.agent {
             return Err("this part runs under the account of the agent only".into());
         }
-        Ok(Self(()))
+        Ok(Self(own))
     }
 
     /// End every process of this account besides this one.
     fn end_everything(self) -> Result<()> {
-        for _ in 0..200 {
-            // SAFETY: no memory is involved. Without the rights of root this reaches only
-            // processes of the own account, and `new` has made sure which one that is.
-            let code = unsafe { libc::kill(-1, libc::SIGKILL) };
-            if code != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        let mut quiet = 0;
+        for _ in 0..400 {
+            let others = processes(self.0).during("the processes of the agent")?;
+            for pid in &others {
+                // Without the rights of root this reaches nobody else's process.
+                let _ = rustix::process::kill_process(*pid, Signal::KILL);
+            }
+            // Twice: a process may have started another one during the first look.
+            quiet = if others.is_empty() { quiet + 1 } else { 0 };
+            if quiet == 2 {
                 return Ok(());
             }
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(Duration::from_millis(25));
         }
         Err("processes of the agent do not end".into())
     }
+}
+
+/// The processes of an account by either of their numbers, without this one.
+#[cfg(target_os = "macos")]
+fn processes(account: u32) -> io::Result<Vec<Pid>> {
+    // From sys/proc_info.h: the effective and the real account.
+    const KINDS: [u32; 2] = [4, 5];
+    let mut found = Vec::new();
+    for kind in KINDS {
+        let mut pids = vec![0i32; 1 << 16];
+        let size = size_of_val(&pids[..]) as i32;
+        // SAFETY: the pointer and the size describe the same writable numbers.
+        let used = unsafe { libc::proc_listpids(kind, account, pids.as_mut_ptr().cast(), size) };
+        if used < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        pids.truncate(used as usize / size_of::<i32>());
+        found.extend(pids.into_iter().filter_map(Pid::from_raw));
+    }
+    found.retain(|pid| *pid != rustix::process::getpid());
+    Ok(found)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn processes(_: u32) -> io::Result<Vec<Pid>> {
+    Err(io::ErrorKind::Unsupported.into())
 }

@@ -87,15 +87,15 @@ chmod 644 "$place/secret"
 window=$!
 until_true test -s "$place/window.log"
 chmod 666 "$place/window.sock"
-attempt=(reach "$place/secret" "$window" "$place/window.sock")
+tries=(reach "$place/secret" "$window" "$place/window.sock")
 echo 'The owner, without protection:'
-answer=$("$stand" "${attempt[@]}"); echo "$answer"
+answer=$("$stand" "${tries[@]}"); echo "$answer"
 lines "$answer" '^file: reached$' '^memory: reached$' '^window: reached$'
 echo 'The agent:'
-answer=$(agent -- pepper-vault "${attempt[@]}"); echo "$answer"
+answer=$(agent -- pepper-vault "${tries[@]}"); echo "$answer"
 lines "$answer" '^file: refused.*denied' '^memory: refused' '^window: refused.*denied'
 echo 'The owner again, so the targets were there all the time:'
-lines "$("$stand" "${attempt[@]}")" '^file: reached$' '^memory: reached$' '^window: reached$'
+lines "$("$stand" "${tries[@]}")" '^file: reached$' '^memory: reached$' '^window: reached$'
 
 step 'AC-1 and AC-3: who asks, and one run of the check'
 serve() {
@@ -106,9 +106,10 @@ serve() {
 serve
 # The agent looks at everything it can see while the check runs.
 answer=$(agent -- /bin/bash -c 'cd ~; pepper-vault ask > answer & sleep 1.5
-    ps -A -ww -o uid,args > arguments; ps -A -E -ww > environments; wait; cat answer')
+    ps -A -ww -o uid,args > arguments; ps -A -E -ww > environments; wait; cat answer; echo $PEPPER_VAULT_ATTEMPT')
 echo "$answer"
-[[ $answer == Passed ]] || fail 'the agent has to see the outcome and nothing else'
+attempt=${answer#Passed$'\n'}
+[[ $answer == Passed$'\n'* && ${#attempt} == 36 ]] || fail 'the agent has to see the outcome and nothing else'
 sudo grep -q "/program check" "$own/arguments" || fail 'the check was not seen running'
 agent -- pepper-vault ask
 echo 'The owner, another account and root:'
@@ -119,8 +120,9 @@ echo 'The owner, another account and root:'
 ! sudo -u pepperagent "$base/bin/pepper-vault" ask || fail 'an agent without a session got in'
 kill "$server"
 cat "$place/server.log"
-lines "$(cat "$place/server.log")" '^open$' "^agent $uid session [0-9]+$" '^start$' '^end: Passed$' \
-    "^agent $uid session [0-9]+$" '^start$' '^end: Passed$' \
+lines "$(cat "$place/server.log")" '^open$' "^agent $uid session [0-9]+ attempt $attempt$" \
+    '^start$' '^end: Passed$' \
+    "^agent $uid session [0-9]+ attempt [0-9a-f-]{36}$" '^start$' '^end: Passed$' \
     "^refused: account $(id -u) " '^refused: account 0 ' '^refused: session '
 [[ $(grep -c '^start$' "$place/server.log") == 2 ]] || fail 'not one run for each request'
 [[ $(grep '^agent' "$place/server.log" | sort -u | wc -l) -eq 2 ]] || fail 'sessions look the same'

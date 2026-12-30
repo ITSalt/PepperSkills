@@ -10,4 +10,7 @@ mod peer;
 
 pub use executor::{Delivery, Outcome, Profile, Refused, digest, run};
 pub use installation::{ACCOUNT, BASE, Installation, LABEL};
-pub use peer::{Door, Peer, Stranger, identify};
+pub use peer::{Door, Peer, Process, Stranger, identify, open_session};
+
+/// The task of every session until the Orchestrator names one.
+pub const TASK: &str = "LOCAL-01";

@@ -25,7 +25,17 @@ pub fn open(project: Option<&Path>, command: &[&str]) -> Result<u8> {
         return Err("only the person who installed the environment can open a session".into());
     }
     let mut lock = lock()?;
+    let attempt = Command::new("/usr/bin/uuidgen")
+        .output()
+        .during("uuidgen")?;
+    let attempt = String::from_utf8_lossy(&attempt.stdout)
+        .trim()
+        .to_lowercase();
+    if attempt.is_empty() {
+        return Err("uuidgen gave no number for this session".into());
+    }
     let mut request = Request {
+        attempt,
         command: command.iter().map(|word| word.to_string()).collect(),
         term: std::env::var("TERM").unwrap_or_default(),
         ..Request::default()
@@ -106,7 +116,7 @@ fn talk(
         return Err("another account answered in place of the agent".into());
     }
     lock.rewind().during("the session")?;
-    write!(lock, "{}", peer.session).during("the session")?;
+    write!(lock, "{} {}", peer.session, request.attempt).during("the session")?;
 
     let screen = io::stdin();
     let size = || tcgetwinsize(io::stdin()).ok();

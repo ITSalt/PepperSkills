@@ -24,12 +24,13 @@ pub struct Request {
     /// The length of the Git bundle to make the copy from. Zero: the copy exists.
     pub bundle: u64,
     pub term: String,
+    pub attempt: String,
 }
 
 impl Request {
     pub fn write(&self, to: &mut impl Write) -> io::Result<()> {
         let bundle = self.bundle.to_string();
-        let fields = [&self.project, &bundle, &self.term]
+        let fields = [&self.project, &bundle, &self.term, &self.attempt]
             .into_iter()
             .chain(&self.command);
         let mut bytes = Vec::new();
@@ -58,6 +59,7 @@ impl Request {
             project: next()?,
             bundle: next()?.parse().map_err(|_| bad())?,
             term: next()?,
+            attempt: next()?,
             command: fields.collect(),
         })
     }
@@ -93,6 +95,7 @@ mod tests {
             project: "demo".into(),
             bundle: 7,
             term: "xterm".into(),
+            attempt: "a-1".into(),
         };
         for request in [full, Request::default()] {
             let mut bytes = Vec::new();

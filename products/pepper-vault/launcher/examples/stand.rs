@@ -5,7 +5,7 @@
 //!   check                                   be the program of the check
 //!   hold SOCKET                             be the window: keep a secret and a socket of its own
 //!   reach FILE PID SOCKET                   try to read the file and to reach that window
-use pepper_vault_launcher::{Delivery, Door, Installation, Profile, digest, run};
+use pepper_vault_launcher::{Delivery, Door, Installation, Process, Profile, digest, run};
 use std::error::Error;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -36,7 +36,8 @@ fn serve(program: &str, secret: &str, pinned: &str) -> Result<()> {
         match peer {
             Err(stranger) => println!("refused: {stranger}"),
             Ok(peer) => {
-                println!("agent {} session {}", peer.account, peer.session);
+                let Process { account, session } = peer.process;
+                println!("agent {account} session {session} attempt {}", peer.attempt);
                 stream.read_exact(&mut [0])?;
                 let value = std::fs::read(secret)?;
                 println!("start");

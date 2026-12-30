@@ -9,9 +9,18 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 
+/// The agent in its open session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Peer {
+    pub process: Process,
+    /// The attempt that the command of the owner began with this session, a UUID. The agent
+    /// finds the same one in `PEPPER_VAULT_ATTEMPT`.
+    pub attempt: String,
+}
+
 /// The process at the other end of a connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Peer {
+pub struct Process {
     pub account: u32,
     /// The audit session. The system gives each session of the agent a number of its own, and
     /// a process without the rights of root cannot take another one.
@@ -41,7 +50,7 @@ impl fmt::Display for Stranger {
 
 /// The account and the session of the process that used the other end last.
 #[cfg(target_os = "macos")]
-pub fn identify(stream: &UnixStream) -> io::Result<Peer> {
+pub fn identify(stream: &UnixStream) -> io::Result<Process> {
     use std::os::fd::AsRawFd;
 
     #[repr(C)]
@@ -73,7 +82,7 @@ pub fn identify(stream: &UnixStream) -> io::Result<Peer> {
     }
     // SAFETY: both only read the value that they are given.
     Ok(unsafe {
-        Peer {
+        Process {
             account: audit_token_to_euid(token),
             session: audit_token_to_asid(token),
         }
@@ -82,7 +91,7 @@ pub fn identify(stream: &UnixStream) -> io::Result<Peer> {
 
 /// Only macOS has the environment of the agent so far.
 #[cfg(not(target_os = "macos"))]
-pub fn identify(_: &UnixStream) -> io::Result<Peer> {
+pub fn identify(_: &UnixStream) -> io::Result<Process> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -103,11 +112,16 @@ fn connected(_: &UnixStream) -> io::Result<u32> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-/// The number of the open session. None if the command of the owner does not hold it open.
-fn open_session() -> io::Result<Option<i32>> {
+/// The number and the attempt of the open session. None if the command of the owner does not
+/// hold one open.
+pub fn open_session() -> io::Result<Option<(i32, String)>> {
     let file = File::open(Installation::session())?;
     match flock(&file, FlockOperation::NonBlockingLockShared) {
-        Err(rustix::io::Errno::WOULDBLOCK) => Ok(io::read_to_string(file)?.trim().parse().ok()),
+        Err(rustix::io::Errno::WOULDBLOCK) => {
+            let text = io::read_to_string(file)?;
+            let parts = text.split_once(' ');
+            Ok(parts.and_then(|(number, attempt)| Some((number.parse().ok()?, attempt.into()))))
+        }
         answer => Ok(answer.map(|()| None)?),
     }
 }
@@ -148,15 +162,15 @@ impl Door {
     /// For a server that accepts connections itself. Ask again before each request.
     pub fn admit(&self, stream: &UnixStream) -> Result<Peer, Stranger> {
         let account = connected(stream).map_err(Stranger::Unknown)?;
-        let peer = identify(stream).map_err(Stranger::Unknown)?;
-        for account in [account, peer.account] {
+        let process = identify(stream).map_err(Stranger::Unknown)?;
+        for account in [account, process.account] {
             if account != self.agent {
                 return Err(Stranger::Account(account));
             }
         }
         match open_session().map_err(Stranger::Unknown)? {
-            Some(open) if open == peer.session => Ok(peer),
-            _ => Err(Stranger::Session(peer.session)),
+            Some((open, attempt)) if open == process.session => Ok(Peer { process, attempt }),
+            _ => Err(Stranger::Session(process.session)),
         }
     }
 
