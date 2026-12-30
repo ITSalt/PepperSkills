@@ -23,6 +23,9 @@ struct Touch {
     whole: bool,
     /// Its former state went into its history, and its times were set.
     kept: bool,
+    /// It was moved into the recycle bin: the time of its last move and
+    /// the group that it came from, as they were before.
+    moved: Option<(i64, Option<model::Uuid>)>,
     fields: HashSet<String>,
     attachments: HashSet<String>,
 }
@@ -159,7 +162,13 @@ fn changed<'a>(
     if !touch.new && !touch.kept {
         touch.kept = true;
         let history = std::mem::take(&mut entry.history);
-        let former = entry.clone();
+        let mut former = entry.clone();
+        // The state before the call: a move into the recycle bin by this
+        // call is no part of it.
+        if let Some((time, from)) = touch.moved {
+            former.times.location_changed = time;
+            former.previous_parent_group = from;
+        }
         entry.history = history;
         entry.history.push(former);
         if let Ok(most) = usize::try_from(items) {
@@ -222,6 +231,11 @@ fn remove(
     let bin = bin.filter(|_| keeps);
     match bin.and_then(|bin| group_mut(&mut library.root, bin)) {
         Some(bin) => {
+            let touch = touched.entries.entry(identity).or_default();
+            touch.moved = Some((
+                removed.times.location_changed,
+                removed.previous_parent_group,
+            ));
             removed.times.location_changed = now;
             removed.previous_parent_group = Some(from);
             bin.entries.push(removed);
@@ -835,6 +849,45 @@ mod tests {
         assert!(!versions(&former, &swapped, free, &[]));
     }
 
+    fn add(entry: Uuid, group: [u8; 16]) -> Edit {
+        let empty = || Secret::from(String::new());
+        Edit::AddEntry {
+            entry,
+            group: Uuid(group),
+            title: empty(),
+            username: empty(),
+            password: empty(),
+            url: empty(),
+            notes: empty(),
+        }
+    }
+
+    #[test]
+    fn the_state_before_the_call_is_kept_in_any_order_of_the_edits() {
+        let (root, entry) = ([1; 16], Uuid([3; 16]));
+        let mut before = fresh("synthetic", 0, root, [2; 16]).unwrap();
+        apply(&mut before, &[add(entry, root)], 5).unwrap();
+        let rename = || Edit::SetField {
+            entry,
+            name: "Title".into(),
+            value: Secret::from(String::from("synthetic")),
+            protected: false,
+        };
+        let recycle = || Edit::RemoveEntry { entry };
+        // Changed and then moved into the recycle bin, or the other way
+        // round: the earlier version is the entry as it was before both.
+        for edits in [[rename(), recycle()], [recycle(), rename()]] {
+            let mut after = before.clone();
+            apply(&mut after, &edits, 9).unwrap();
+            let moved = &after.root.groups[0].entries[0];
+            assert_eq!(moved.times.location_changed, 9);
+            assert_eq!(moved.history.len(), 1);
+            assert_eq!(moved.history[0].times, before.root.entries[0].times);
+            assert_eq!(moved.history[0].previous_parent_group, None);
+            assert!(held(&before, &after, &edits, 9));
+        }
+    }
+
     #[test]
     fn content_that_a_call_brought_in_and_nothing_names_any_more_is_dropped() {
         let (root, entry) = ([1; 16], Uuid([3; 16]));
@@ -844,22 +897,13 @@ mod tests {
             data: b"synthetic-unnamed".to_vec().into(),
             protected: false,
         });
-        let empty = || Secret::from(String::new());
         let attach = |name: &str, content: &str| Edit::SetAttachment {
             entry,
             name: name.into(),
             content: Secret::from(content.to_owned()),
         };
         let edits = [
-            Edit::AddEntry {
-                entry,
-                group: Uuid(root),
-                title: empty(),
-                username: empty(),
-                password: empty(),
-                url: empty(),
-                notes: empty(),
-            },
+            add(entry, root),
             attach("a", "first"),
             attach("b", "second"),
             attach("c", "third"),
