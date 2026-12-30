@@ -72,24 +72,30 @@ and gives either a new snapshot or a refusal:
 2. The edits are made in order on a copy of the model that the library
    writes ([edit.rs](./src/kdbx/edit.rs)). The first edit that cannot be made
    refuses the whole list.
-3. The library writes the changed model into a file in memory, as it writes
+3. The first guard: the changed model is judged for what it became. The
+   model before and the edits say what each entry that an edit names, the
+   settings, the deletion marks and the attachments have to be, and anything
+   else refuses the edit as `edit-mismatch`.
+4. The library writes the changed model into a file in memory, as it writes
    any file but under a key that is drawn for this one file and at the least
    cost of the key derivation. The own reader reads that file. The owner's
    key is not needed, and no second is spent on its derivation.
-4. The own reading must hold what the changed model holds, by the same
+5. The own reading must hold what the changed model holds, by the same
    agreement of the two readings that `open` requires.
-5. The guard: `compare` between the snapshot before and the own reading may
-   list only places that the edits changed. Anything else, in another entry,
-   in a group, in the settings, or in the edited entry at a field or an
-   attachment that no edit named, refuses the edit as `edit-mismatch`.
+6. The second guard: `compare` between the snapshot before and the own
+   reading may list only places that the edits changed. Anything else, in
+   another entry, in a group, in the settings, or in the edited entry at a
+   field or an attachment that no edit named, refuses the edit as
+   `edit-mismatch`. Both guards are described below.
 
 `Kdbx.encode(snapshot, key)` saves the model through the library in the
 profile, Argon2id with 64 MiB, 3 passes and 4 lanes, with a new salt, and
 gives the file out only if all of this holds for what the own reader reads in
 it under the owner's key: it is a whole KDBX 4.1 file within the limits and
 the profile, its salt, seed, IV and inner key are not those of the file that
-the database was opened from, and `compare` finds no difference between the
-snapshot and the file. So every file that leaves the codec has been read by
+the database was opened from, `compare` finds no difference between the
+snapshot and the file, and the attachments of the file are those of the
+snapshot one by one. So every file that leaves the codec has been read by
 the own reader and held to the snapshot, and the snapshot of an edit has been
 held to the snapshot before it.
 
@@ -103,7 +109,9 @@ What an edit changes besides the place that it names:
 - The first edit of an entry in one call keeps the state that the entry had
   before the call as its latest earlier version and sets the times of its
   last change and last access. More edits of the same entry in the same call
-  add no further version. An entry that the same call added keeps none.
+  add no further version. An entry that the same call added keeps none. A
+  call that moves an entry into the recycle bin and changes it keeps the
+  state before both, in either order.
 - The limits of the settings, `HistoryMaxItems` and `HistoryMaxSize`, are
   held for the edited entry alone, the oldest versions first. An entry that
   no edit names keeps every earlier version that it has, more than the limit
@@ -117,7 +125,9 @@ What an edit changes besides the place that it names:
   no edit names.
 - A new attachment gets the flag for memory protection, as KeePassXC writes
   it. Content that the database holds already is named again and not stored
-  twice.
+  twice. Content that a call brings in and that nothing names when the call
+  ends, an attachment that was set and then set again or removed, is not
+  stored.
 - A value has to be text in UTF-8, and a name must not be empty. An edit
   whose result does not read back as it was entered is refused as
   `edit-lost`: a control character in a value that is not protected, which
@@ -125,61 +135,90 @@ What an edit changes besides the place that it names:
   characters outside ASCII come back as they were entered, and so does any
   text in a protected value ([save.rs](./tests/save.rs)).
 
-Known and left as it is: an attachment that no entry names. The library
-writes it back, `compare` leaves it out, and a save keeps it
-([save.rs](./tests/save.rs)). Removing it would be a change that no edit
-asked for. Replacing or removing an attachment whose earlier versions fall
-to the history limit can leave such content behind.
+Known and left as it is: an attachment that no entry names and that the
+database held before the call. The library writes it back, `compare` leaves
+it out, and a save keeps it ([save.rs](./tests/save.rs)): `edit` refuses a
+result without it, and `encode` gives out no file whose attachments are not
+those of the snapshot one by one, in number, in content and in whether each is
+protected. Removing it would be a change that no edit asked for. Replacing or
+removing an attachment whose earlier versions fall to the history limit can
+leave such content behind. `check` goes by `compare` and does not see an
+attachment that no entry names.
 
-The guard is tested with saves that go wrong, in
-[mod.rs](./src/kdbx/mod.rs): the result of an edit is damaged in 17 ways
-outside what the edit named, and each is refused by `edit`. A file that
-differs from its snapshot in any of these or in 3 more ways inside the edited
-entry is refused by `encode`, and so is a file with a salt, a seed, an IV or
-an inner key that was used before.
+### What holds an edit to what was asked
+
+Two guards stand between an edit and a snapshot, and both take what the
+result has to be from the snapshot before and from the edits, never from the
+code that made the change:
+
+1. A judgment of what each place became, `held` in
+   [edit.rs](./src/kdbx/edit.rs). An entry that an edit names has the fields
+   and attachments that the edits say, with the last value said, and every
+   other one as it was. Its earlier versions are those before and the state
+   before the call as the latest, less the oldest that the limits of the
+   settings take away and not one more. Of the rest of it only the times of
+   the last change and access change, and for a recycled entry the time and
+   the group that it came from. It lies in the group that the edits say. No
+   setting changes. The deletion marks are those before and one for each
+   entry that was removed for good, with its identity and the time of the
+   call. The attachments before the call stay, and each new one is named.
+2. A comparison of the two readings by place: the changed model is read
+   back through a file by the own reader, and it may differ from the
+   snapshot before only at the places of the edits. Where an entry was
+   removed for good, the rest of the file may differ by its deletion marks
+   and by nothing else.
+
+Both refuse as `edit-mismatch`. They are tested with saves that go wrong, in
+[mod.rs](./src/kdbx/mod.rs): the result of an edit is damaged in 18 ways
+outside what the edit named and in 11 ways inside it, a lost or changed
+earlier version and another value, protection or time among them, and the
+result of a removal for good in 7 ways in the settings and the deletion marks.
+Each is refused by `edit`. A file that differs from its snapshot in any of
+the first 29 is refused by `encode`, and so is a file with a salt, a seed, an
+IV or an inner key that was used before.
 
 ### The trial save
 
 Whether a database may be saved is settled while it opens, by saving it once
-and reading the result. That save goes the way of step 3: under a key of its
+and reading the result. That save goes the way of step 4: under a key of its
 own and at the least cost. It shows that a save keeps the content. It does
 not show that a file for the owner has a new salt and opens with the owner's
 key: `encode` shows that of every file that it gives out.
 
 ### Key derivations and time
 
-One save through the store, `open`, `edit`, `encode`, `check` and the check of
-the file that was reread from disk, derives the key eight times at the cost
-of the file: two in `open`, none in `edit`, two in `encode`, the write and
-the own reading of it, and two in each check. With the trial save under the
-owner's key it was ten.
+One save through the store derives the key ten times at the cost of the
+file: two in `open`, none in `edit`, two in `encode`, the write and the own
+reading of it, and two in each of the three checks that the store makes: of
+the file as `encode` gave it, of the draft that was written to disk and read
+again, and of the file in its place. With the trial save under the owner's
+key it was twelve.
 
 Measured in release on Linux x86-64 by `one_save_takes_this_long` in
 [tests/scale.rs](./tests/scale.rs), for one changed field in a database of 50
 entries, 85 797 bytes, and in the database of 2000 entries of the section on
-memory and time. The host was busy with other work, at a load of 20 on 16
-cores, so the table gives the least and the most of four runs:
+memory and time. The host was busy with other work, at a load of 18 to 21 on
+16 cores, so the table gives the two runs that were made:
 
 | Step | 50 entries | 2000 entries |
 | --- | --- | --- |
-| `open` | 1.0 to 1.4 s | 6.0 to 8.7 s |
-| `edit` | 0.06 to 0.09 s | 3.1 to 4.2 s |
-| `encode` | 0.7 to 1.3 s | 4.2 to 5.0 s |
-| `check` | 0.9 to 1.5 s | 4.6 to 5.8 s |
-| `check` of the reread file | 0.9 to 1.2 s | 4.3 to 5.2 s |
-| One save | 3.6 to 5.3 s | 22.6 to 28.5 s |
+| `open` | 1.0 and 1.1 s | 6.4 and 6.7 s |
+| `edit` | 0.06 and 0.07 s | 3.1 and 3.2 s |
+| `encode` | 0.9 and 1.1 s | 3.7 and 4.1 s |
+| `check` | 1.0 and 1.0 s | 4.3 and 4.4 s |
+| `check` of the draft | 0.9 and 1.1 s | 3.9 and 4.5 s |
+| `check` of the file in place | 1.0 and 1.0 s | 4.2 and 4.4 s |
+| One save | 4.8 and 5.4 s | 26.4 and 26.4 s |
 
-One run with the trial save under the owner's key, at a quieter moment, gave
-1.57 s for `open` and 3.94 s for one save of the small database, and 6.47 s
-and 19.10 s of the large one. So for the large database the runs differ by
-more than the two derivations save, and the gain is stated by their count
-alone. A small database spends its time in the key derivation, 0.35 to 0.4 s
-each on a quiet host. Fewer of them need a new mechanism: one derivation that
-the own reader and the library share inside a call, which the library does not
-offer, since it takes a passphrase and never a derived key. A large database
-spends its time reading and writing: one save reads the content six times
-with the own reader and three times with the library, and writes it three
-times.
+The gain of the trial save under a key of its own, two derivations of twelve,
+is stated by their count alone: four earlier runs of one and the same code on
+this host differed by more than two derivations take. A small database spends
+its time in the key derivation, 0.35 to 0.4 s each on a quiet host. Fewer of
+them need a new mechanism: one derivation that the own reader and the library
+share inside a call, which the library does not offer, since it takes a
+passphrase and never a derived key. A large database spends its time reading
+and writing: one save reads the content seven times with the own reader and
+four times with the library, and writes it three times.
 
 ## Limits
 
