@@ -8,7 +8,7 @@
 use crate::Engine;
 use crate::failure::{Code, Failure, Result};
 use pepper_vault_codec::{
-    Change, Difference, Edit, EntryInfo, GroupInfo, Outline, Place, Secret, Uuid,
+    Change, Difference, Edit, EntryInfo, FormerGroup, GroupInfo, Outline, Place, Secret, Uuid,
 };
 use pepper_vault_store::Digest;
 use serde_json::{Value, json};
@@ -177,20 +177,9 @@ impl Apart {
         }
     }
 
-    /// Of two versions that can both be the common one, the owner is told what
-    /// has changed since either: a difference is then rather open than taken
-    /// for the change of one side.
-    pub fn join(&mut self, more: Self) {
-        for part in more.parts {
-            if !self.parts.contains(&part) {
-                self.parts.push(part);
-            }
-        }
-    }
-
     /// Whether the two differ in this part. A part of an entry or a group that
     /// only one of them has differs as well.
-    fn has(&self, part: &What) -> bool {
+    pub fn has(&self, part: &What) -> bool {
         let whole = match part {
             What::Field(id, _) | What::Place(id) | What::Attachment(id, _) => What::Entry(*id),
             What::GroupPlace(id) | What::GroupName(id) => What::Group(*id),
@@ -200,134 +189,119 @@ impl Apart {
     }
 }
 
-/// Another version that was looked at on the way to the common one.
-pub struct Kept {
-    /// What each side has different from it.
-    pub since: [Apart; 2],
-    /// It is later than the common one.
-    pub newer: bool,
-}
-
-/// The entry or group is in the version of another program as in `base`, or as
-/// one change of an entry in `base` leaves it. Its earlier versions tell: whoever
-/// had a later version and has put a value back has that later one among them.
-fn traced<E: Engine>(
+/// The parts for which this version of another program proves that it was made
+/// on top of `base`, with one change of an entry at most: that one has put the
+/// state of `base`, and no other, behind the earlier values. A move proves it by
+/// the group that the entry came from, which a file tells for the recycle bin
+/// alone. A deletion, a name and a missing history prove nothing.
+fn proven<E: Engine>(
     engine: &E,
     base: &Version<E::Snapshot>,
-    found: &[Difference],
     version: &Version<E::Snapshot>,
-    part: &What,
-) -> bool {
-    let differs = |found: &[Difference], id: Uuid, whole: bool| {
-        found.iter().any(|one| match &one.place {
-            Place::History { entry } => *entry == id,
-            Place::Metadata(item) => whole && *item == id,
-            _ => false,
-        })
+    parts: &[What],
+) -> Result<HashSet<What>> {
+    let (old, new) = (&base.outline, &version.outline);
+    let found = engine.compare(&base.snapshot, &version.snapshot)?;
+    let rest = |id: Uuid| {
+        let mut found = found.iter();
+        found.any(|one| matches!(&one.place, Place::Metadata(item) if *item == id))
     };
-    let (id, whole) = match part {
-        What::Field(id, _) | What::Attachment(id, _) | What::Entry(id) => (*id, false),
-        What::Place(id) => (*id, true),
-        What::Group(id) => {
-            return !differs(found, *id, true) && !deleted(engine, version, *id);
+    let both = |id: Uuid| Some((entry(old, id)?, entry(new, id)?));
+    let mut changed = HashSet::new();
+    for one in &found {
+        if let Place::Field { entry, .. }
+        | Place::Protection { entry, .. }
+        | Place::Attachment { entry, .. }
+        | Place::History { entry } = &one.place
+        {
+            changed.insert(*entry);
         }
-        What::GroupPlace(id) | What::GroupName(id) => return !differs(found, *id, true),
-        // `doubt` does not ask for these.
-        What::Rest(_) | What::Database => return true,
-    };
-    let (old, new) = match (entry(&base.outline, id), entry(&version.outline, id)) {
-        (Some(old), Some(new)) => (old, new),
-        // `plausible` has looked for the mark of an entry that is gone.
-        (None, None) => return true,
-        _ => return false,
-    };
-    if old.modified == new.modified && !differs(found, id, whole) {
-        return true;
     }
-    let mut edits = Vec::new();
-    for field in &new.fields {
-        let Ok(value) = engine.read(&version.snapshot, id, &field.name) else {
-            return false;
-        };
-        edits.push(Edit::SetField {
-            entry: id,
-            name: field.name.clone(),
-            value,
-            protected: field.protected,
-        });
-    }
-    for field in &old.fields {
-        if !new.fields.iter().any(|one| one.name == field.name) {
-            edits.push(Edit::RemoveField {
-                entry: id,
-                name: field.name.clone(),
+    let later = old.entries.iter().filter(|one| {
+        let new = entry(new, one.id);
+        new.is_some_and(|new| new.modified != one.modified)
+    });
+    changed.extend(later.map(|one| one.id));
+    changed.retain(|id| both(*id).is_some());
+    // Any change does: only what it leaves in the history counts.
+    let touch = |id: &Uuid| Edit::SetField {
+        entry: *id,
+        name: "Title".into(),
+        value: String::new().into(),
+        protected: false,
+    };
+    let edits: Vec<_> = changed.iter().map(touch).collect();
+    if !edits.is_empty() {
+        let once = engine.edit(&base.snapshot, &edits, 1_000_000_000);
+        if let Ok(found) = once.and_then(|once| engine.compare(&once, &version.snapshot)) {
+            changed.retain(|id| {
+                let mut found = found.iter();
+                found.any(|one| matches!(&one.place, Place::History { entry } if entry == id))
             });
         }
     }
-    let once = engine.edit(&base.snapshot, &edits, new.modified);
-    let found = once.and_then(|once| engine.compare(&once, &version.snapshot));
-    found.is_ok_and(|found| !differs(&found, id, whole))
+    let unmarked = |id| !deleted(engine, base, id) && !deleted(engine, version, id);
+    let came = engine.former_groups(&version.snapshot)?;
+    let holds = |part: &&What| match part {
+        What::Field(id, _) | What::Attachment(id, _) => {
+            both(*id).is_some() && !changed.contains(id)
+        }
+        What::Place(id) => both(*id).is_some_and(|(old, new)| {
+            let from = |one: &FormerGroup| one.entry == *id && one.group == old.group;
+            let stayed = old.group == new.group && !rest(*id);
+            !changed.contains(id) && (stayed || came.iter().any(from))
+        }),
+        What::Entry(id) => match (entry(old, *id), entry(new, *id)) {
+            (Some(_), Some(_)) => !changed.contains(id),
+            (Some(_), None) => false,
+            (None, _) => unmarked(*id),
+        },
+        What::Group(id) if group(old, *id).is_none() => unmarked(*id),
+        What::Group(id) | What::GroupPlace(id) | What::GroupName(id) => {
+            group(new, *id).is_some() && !rest(*id)
+        }
+        What::Rest(_) | What::Database => true,
+    };
+    Ok(parts.iter().filter(holds).cloned().collect())
 }
 
-/// Where only one side seems to have changed something, look for a sign that the
-/// other one has changed it too, and count it for both then. `strangers` are the
-/// sides that another program can have written. Tells whether there was a sign.
-pub fn doubt<E: Engine>(
+/// The differences that are for the owner to decide: both sides have changed them
+/// since `base`, or there is no proof that only one has. `strangers` are the sides
+/// that another program can have written: they have to prove that they come from
+/// `base`. This program has no need to, but must not have had another value since.
+/// A kept version with the value of the other program leaves a doubt as well.
+/// `kept` tells what each side has different from each of them, `later` of those
+/// that are later than `base`.
+#[allow(clippy::too_many_arguments)]
+pub fn open<E: Engine>(
     engine: &E,
     sides: &[Version<E::Snapshot>; 2],
     apart: &Apart,
-    since: &mut [Apart; 2],
-    bases: &[Version<E::Snapshot>],
-    kept: &[Kept],
+    since: &[Apart; 2],
+    base: &Version<E::Snapshot>,
+    kept: &[[Apart; 2]],
+    later: &[[Apart; 2]],
     strangers: [bool; 2],
-) -> Result<bool> {
-    let mut signs: [Vec<What>; 2] = Default::default();
-    // By the side, and by the base.
-    let mut found = [Vec::new(), Vec::new()];
-    for side in [0, 1].into_iter().filter(|side| strangers[*side]) {
-        for base in bases {
-            found[side].push(engine.compare(&base.snapshot, &sides[side].snapshot)?);
-        }
+) -> Result<HashSet<What>> {
+    let mut proofs = Vec::new();
+    for side in (0..2).filter(|side| strangers[*side]) {
+        proofs.push(proven(engine, base, &sides[side], &apart.parts)?);
     }
-    // The owner is not asked about the rest.
-    let asked = |part: &&What| !matches!(part, What::Rest(_) | What::Database);
-    for part in apart.parts.iter().filter(asked) {
-        let Some(side) = (0..2).find(|side| since[*side].has(part) && !since[1 - side].has(part))
-        else {
-            continue;
-        };
-        let other = 1 - side;
-        // An earlier version has the same: the side can come from there, and
-        // then the other one has changed it since. What was deleted for good has
-        // its mark, and is no version from before it was there.
-        let gone = match part {
-            What::Entry(id) => entry(&sides[side].outline, *id).is_none(),
-            What::Group(id) => group(&sides[side].outline, *id).is_none(),
+    let decided = |part: &What| {
+        let told = |side: usize| match (since[side].has(part), strangers[side]) {
+            (true, true) => kept.iter().any(|since| !since[side].has(part)),
+            (false, false) => later.iter().any(|since| since[side].has(part)),
             _ => false,
         };
-        let marked = |id: &Uuid| gone && deleted(engine, &sides[side], *id);
-        let before = strangers[side]
-            && kept.iter().any(|one| !one.since[side].has(part))
-            && !matches!(part, What::Entry(id) | What::Group(id) if marked(id));
-        // The other side can have had the change and have put it back.
-        let back = match strangers[other] {
-            true => {
-                let mut bases = bases.iter().zip(&found[other]);
-                !bases.any(|(base, found)| traced(engine, base, found, &sides[other], part))
-            }
-            false => kept
-                .iter()
-                .any(|one| one.newer && one.since[other].has(part)),
-        };
-        if before || back {
-            signs[other].push(part.clone());
-        }
-    }
-    let any = signs.iter().any(|signs| !signs.is_empty());
-    for (since, signs) in since.iter_mut().zip(signs) {
-        since.parts.extend(signs);
-    }
-    Ok(any)
+        // Nobody is asked about the rest.
+        matches!(part, What::Rest(_) | What::Database)
+            || since[0].has(part) != since[1].has(part)
+                && proofs.iter().all(|proof| proof.contains(part))
+                && !told(0)
+                && !told(1)
+    };
+    let parts = apart.parts.iter().filter(|part| !decided(part));
+    Ok(parts.cloned().collect())
 }
 
 /// One difference that the owner is asked about.
@@ -376,15 +350,17 @@ fn other(side: usize) -> usize {
 
 impl<E: Engine> Choosing<E> {
     /// `since` tells what each side has changed since the common version, if
-    /// there is one.
+    /// there is one, and `open` which differences are for the owner all the same.
     pub fn new(
         engine: E,
         sides: [Version<E::Snapshot>; 2],
         apart: Apart,
         since: Option<[Apart; 2]>,
+        open: &HashSet<What>,
     ) -> Self {
         let changed = since
             .as_ref()
+            .filter(|_| open.is_empty())
             .map(|since| since.each_ref().map(|one| !one.parts.is_empty()));
         let since = since.map(|since| since.map(|one| HashSet::from_iter(one.parts)));
         let mut choosing = Self {
@@ -402,6 +378,16 @@ impl<E: Engine> Choosing<E> {
         let items = choosing.apart.iter();
         choosing.items = items
             .filter_map(|what| choosing.item(what, since.as_ref()))
+            .map(
+                |item| match item.offer.is_some() && open.contains(&item.what) {
+                    true => Item {
+                        changed: None,
+                        offer: None,
+                        ..item
+                    },
+                    false => item,
+                },
+            )
             .collect();
         // Each difference is a change of side 0 alone, and no attachment is only
         // in side 1, whoever has removed it.

@@ -1,8 +1,9 @@
 //! The choice between versions: the file is not what this computer accepted
 //! last, or a synchronization has put a copy next to it.
 use super::*;
-use crate::choosing::{Apart, Kept, Version, doubt, plausible};
+use crate::choosing::{Apart, Version, What, open, plausible};
 use pepper_vault_store::{Comparison, Conflict, Status};
+use std::collections::HashSet;
 
 /// So many earlier versions are looked through for the one that both come
 /// from. Each of them takes a key derivation.
@@ -31,9 +32,11 @@ struct Pair<S> {
 
 /// What both versions have changed since the one that they come from.
 struct Common {
-    /// Nothing if more than one version can be the common one.
+    /// Nothing if it is not proved for each difference.
     id: Option<Digest>,
     since: [Apart; 2],
+    /// The differences that are for the owner to decide.
+    open: HashSet<What>,
 }
 
 fn conflicts(status: &Status) -> Vec<Conflict> {
@@ -294,8 +297,9 @@ impl<E: Engine, H: Host> Desk<E, H> {
             let side = ids.iter().position(|id| Some(*id) == common.id);
             json!({ "saved": common.id.and_then(|id| saved(&id)), "side": side })
         });
-        let since = common.map(|common| common.since);
-        let choosing = Choosing::new(self.engine.clone(), pair.sides, pair.apart, since);
+        let (since, open) = common.map(|common| (common.since, common.open)).unzip();
+        let open = open.unwrap_or_default();
+        let choosing = Choosing::new(self.engine.clone(), pair.sides, pair.apart, since, &open);
         let mut look = choosing.look()?;
         // If the other version is old, there is nothing to forget: the store
         // tells of the accepted one as long as nothing is decided.
@@ -320,11 +324,10 @@ impl<E: Engine, H: Host> Desk<E, H> {
     /// the file was changed, it is the accepted version, unless another program
     /// has worked on an earlier one: then the file is closer to that. For a copy
     /// next to the database only an earlier version is taken for it. If several
-    /// are equally close, what one side has changed last was changed by the other
-    /// one too, or that one began later: nobody can tell, so all of them count.
-    /// The entries that were deleted for good tell more than the distance does.
-    /// In the end `doubt` takes back what only seems to be the change of one side.
-    /// Without a common version the owner decides each difference.
+    /// are equally close, it is the one that proves most. The entries that were
+    /// deleted for good tell more than the distance does. None of this is a proof:
+    /// `open` looks for one, and without it the owner decides, as each difference
+    /// if there is no common version.
     fn common(
         &self,
         file: &Path,
@@ -337,12 +340,6 @@ impl<E: Engine, H: Host> Desk<E, H> {
             let one = Apart::of(&self.engine, base, &sides[0])?;
             Ok::<_, Failure>([one, Apart::of(&self.engine, base, &sides[1])?])
         };
-        let side = |side: usize| {
-            let mut since = [Apart::default(), Apart::default()];
-            since[1 - side] = pair.apart.clone();
-            let id = Some(sides[side].id);
-            Some(Common { id, since })
-        };
         let accepted = status.accepted.map(|accepted| accepted.id);
         let ours = conflicts(status);
         // What this program has written, or the owner has accepted here.
@@ -353,20 +350,14 @@ impl<E: Engine, H: Host> Desk<E, H> {
         let strangers = [!own(0), !own(1)];
         // The version that comes from elsewhere.
         let foreign = usize::from(strangers[1] || !strangers[0]);
-        // The versions that count as the common one, apart from the sides.
-        let mut bases = Vec::new();
-        let (mut best, mut closest);
+        // The closest versions besides side 1, each with the number of later ones.
+        let (mut bases, mut itself, mut closest) = (Vec::new(), false, pair.apart.distance);
         if let Some(id) = pair.common {
             let Some(base) = self.opened_versions(file, blocked, &[id])?.pop() else {
                 return Ok(None);
             };
-            let since = since(&base)?;
-            closest = since[foreign].distance;
-            best = Some(Common {
-                id: Some(id),
-                since,
-            });
-            bases.push(base);
+            closest = since(&base)?[foreign].distance;
+            bases.push((base, 0));
         } else {
             if accepted.is_none() {
                 return Ok(None);
@@ -374,13 +365,13 @@ impl<E: Engine, H: Host> Desk<E, H> {
             // The store has had it before, and not only since it waits.
             let id = sides[foreign].id;
             if status.copies.contains(&id) && !self.undecided(file).contains(&id) {
-                return Ok(side(foreign));
+                return Ok(Some(Common {
+                    id: Some(id),
+                    since: since(&sides[foreign])?,
+                    open: HashSet::new(),
+                }));
             }
-            closest = pair.apart.distance;
-            best = match foreign {
-                0 => side(1),
-                _ => None,
-            };
+            itself = foreign == 0;
         }
         let earlier = self.dated(file, status.copies.clone()).into_iter();
         let earlier = earlier.map(|(id, _)| id);
@@ -395,47 +386,50 @@ impl<E: Engine, H: Host> Desk<E, H> {
             for version in self.opened_versions(file, blocked, ids)? {
                 farther += 1;
                 let since = since(&version)?;
-                kept.push(Kept {
-                    since: since.clone(),
-                    newer: false,
-                });
-                if !plausible(&self.engine, &version, sides) {
-                    continue;
-                }
                 let distance = since[foreign].distance;
-                if distance <= closest {
-                    farther = 0;
-                }
-                if distance < closest {
-                    closest = distance;
-                    best = Some(Common {
-                        id: Some(version.id),
-                        since,
-                    });
-                    bases.clear();
-                } else if distance == closest
-                    && let Some(best) = &mut best
-                {
-                    let mut more = since.into_iter();
-                    best.since.iter_mut().for_each(|one| {
-                        one.join(more.next().unwrap_or_default());
-                    });
-                    best.id = None;
-                } else {
+                kept.push(since);
+                if distance > closest || !plausible(&self.engine, &version, sides) {
                     continue;
                 }
-                // The latest come first.
-                bases.push(version);
-                let before = kept.len() - 1;
-                kept[..before].iter_mut().for_each(|one| one.newer = true);
+                farther = 0;
+                let closer = distance < closest;
+                if closer {
+                    (closest, itself) = (distance, false);
+                    bases.clear();
+                }
+                // The latest come first. If a copy is as close to the present
+                // version as to this one, that tells nothing.
+                if closer || itself || !bases.is_empty() {
+                    bases.push((version, kept.len() - 1));
+                }
             }
         }
         // Without the end of the search nobody knows what is before it.
-        let mut best = best.filter(|_| farther >= BEYOND || earlier.len() <= EARLIER);
-        if let Some(best) = &mut best {
-            let (engine, since) = (&self.engine, &mut best.since);
-            if doubt(engine, sides, &pair.apart, since, &bases, &kept, strangers)? {
-                best.id = None;
+        if farther < BEYOND && earlier.len() > EARLIER {
+            return Ok(None);
+        }
+        let mut best: Option<Common> = None;
+        let itself = sides[1..].iter().filter(|_| itself).map(|side| (side, 0));
+        for (base, later) in itself.chain(bases.iter().map(|(base, later)| (base, *later))) {
+            let (engine, since) = (&self.engine, since(base)?);
+            let later = &kept[..later];
+            let open = open(
+                engine,
+                sides,
+                &pair.apart,
+                &since,
+                base,
+                &kept,
+                later,
+                strangers,
+            )?;
+            if best
+                .as_ref()
+                .is_none_or(|best| open.len() < best.open.len())
+            {
+                let both = |part: &What| since.iter().all(|since| since.has(part));
+                let id = open.iter().all(both).then_some(base.id);
+                best = Some(Common { id, since, open });
             }
         }
         Ok(best)

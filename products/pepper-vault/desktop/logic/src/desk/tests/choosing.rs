@@ -437,10 +437,10 @@ fn both_changed<E: Engine + Default>(ways: &[(bool, bool)], all: &[[usize; 2]]) 
     }
 }
 
-/// The phone has changed the field that this computer changed last. Whether it
-/// knew that change nobody can tell, so it is not taken for a change of one side.
+/// The phone has changed the field that this computer changed last. The history of
+/// the entry tells whether it knew that change.
 #[test]
-fn a_field_that_was_changed_last_here_too_is_open() {
+fn a_field_that_was_changed_last_here_too_is_open_unless_the_phone_had_it() {
     for knew in [true, false] {
         let mut trial = Trial::<Standin>::created();
         let id = trial.add("Mail");
@@ -456,14 +456,13 @@ fn a_field_that_was_changed_last_here_too_is_open() {
             ]
         });
         let choice = trial.reopened();
-        assert_eq!(
-            (&choice["only"], &choice["common"]["side"]),
-            (&Value::Null, &Value::Null)
-        );
+        let password = if knew { json!(0) } else { Value::Null };
+        let only = if knew { json!(0) } else { Value::Null };
+        assert_eq!(choice["only"], only, "{choice}");
         assert_eq!(
             items(&choice),
             [
-                item("field", "Mail", "Password", Value::Null),
+                item("field", "Mail", "Password", password),
                 item("field", "Mail", "URL", json!(0)),
             ]
         );
@@ -498,11 +497,16 @@ fn put_back<E: Engine + Default>(clears: bool, more: bool, next: bool) {
     let choice = trial.reopened();
     let phone = usize::from(next);
     let mut expected = vec![item("field", "Mail", name, Value::Null)];
-    expected.extend(more.then(|| item("field", "Mail", "URL", json!(phone))));
+    // The history of the phone holds more than the version that is the closest.
+    expected.extend(more.then(|| item("field", "Mail", "URL", Value::Null)));
     assert_eq!(items(&choice), expected.tap_sort(), "{choice}");
     let rows = choice["items"].as_array().unwrap();
     let row = rows.iter().find(|row| row["name"] == name).unwrap();
-    assert_eq!(row["changed"], json!([true, true]));
+    assert_eq!(
+        row["changed"],
+        Value::Null,
+        "nobody is said to be the only one"
+    );
     assert_eq!(choice["only"], Value::Null);
     // The proposals alone are no answer.
     let plan = json!({ "op": "choice_plan", "foundation": 0, "answers": offers(&choice) });
@@ -547,6 +551,252 @@ fn a_value_that_was_put_back_is_open_in_every_form() {
     for form in 0..8 {
         put_back::<Standin>(form & 1 > 0, form & 2 > 0, form & 4 > 0);
     }
+}
+
+/// What a device has done with a field of the shared entry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Did {
+    Nothing,
+    New,
+    Clear,
+    /// The value from before the shared version.
+    Back,
+}
+
+/// What a device has made of the shared entry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Made {
+    /// Its password and its notes.
+    Fields([Did; 2]),
+    Recycled,
+    Purged,
+}
+
+const NAMES: [&str; 2] = ["Password", "Notes"];
+
+impl Made {
+    fn all() -> Vec<Self> {
+        let ways = [Did::Nothing, Did::New, Did::Clear, Did::Back];
+        let two = ways.map(|one| ways.map(|two| Self::Fields([one, two])));
+        let mut all = two.concat();
+        all.extend([Self::Recycled, Self::Purged]);
+        all
+    }
+
+    fn did(self, field: usize) -> Did {
+        match self {
+            Self::Fields(did) => did[field],
+            _ => Did::Nothing,
+        }
+    }
+
+    fn gone(self) -> bool {
+        matches!(self, Self::Recycled | Self::Purged)
+    }
+
+    /// The fields that it has changed, with their new values.
+    fn values(self, device: &str, earlier: &[String; 2]) -> Vec<(&'static str, String)> {
+        let value = |field: usize| match self.did(field) {
+            Did::Nothing => None,
+            Did::New => Some(format!("{device} {field}")),
+            Did::Clear => Some(String::new()),
+            Did::Back => Some(earlier[field].clone()),
+        };
+        let values = (0..2).filter_map(|field| Some((NAMES[field], value(field)?)));
+        values.collect()
+    }
+}
+
+/// Both devices have one shared entry and change it without each other. `next`
+/// puts the file of the phone next to the one of the computer, not in its place.
+/// `apart` lets the computer save each field on its own. Tells what is proposed.
+fn meet<E: Engine + Default>(made: [Made; 2], next: bool, apart: bool) -> usize {
+    let case = format!("{made:?} next {next} apart {apart}");
+    let [computer, phone] = made;
+    let mut trial = Trial::<E>::created();
+    let id = trial.add("Mail");
+    let entries = read::<E>(&trial.file());
+    let earlier = NAMES.map(|name| named(&entries, "Mail").value(name).to_owned());
+    let change = |trial: &mut Trial<E>, values: &[(&str, String)]| {
+        let row = |(name, value): &(&str, String)| json!({ "name": name, "value": value });
+        let fields: Vec<_> = values.iter().map(row).collect();
+        trial.ok(json!({ "op": "change", "id": id, "fields": fields }));
+    };
+    let shared = NAMES.map(|name| (name, format!("shared {name}")));
+    change(&mut trial, &shared);
+    let known = fs::read(trial.file()).unwrap();
+
+    let values = computer.values("computer", &earlier);
+    for values in values.chunks(if apart { 1 } else { 2 }) {
+        change(&mut trial, values);
+    }
+    if computer.gone() {
+        trial.ok(json!({ "op": "remove", "id": id }));
+    }
+    if computer == Made::Purged {
+        trial.ok(json!({ "op": "purge", "id": id }));
+    }
+    let to = if next { trial.copy() } else { trial.file() };
+    if phone == Made::Fields([Did::Nothing; 2]) {
+        fs::write(&to, &known).unwrap();
+    } else {
+        trial.elsewhere(&known, &to, |outline| {
+            let mail = find(outline, "Mail");
+            let values = phone.values("phone", &earlier);
+            let mut edits: Vec<_> = values.iter().map(|(n, v)| set(mail, n, v)).collect();
+            let times = [phone.gone(), phone == Made::Purged];
+            let times = times.into_iter().filter(|one| *one);
+            edits.extend(times.map(|_| Edit::RemoveEntry { entry: mail }));
+            edits
+        });
+    }
+
+    trial.ok(json!({ "op": "lock" }));
+    let ends = |field: usize| {
+        let end = |made: Made, device| {
+            let values = made.values(device, &earlier);
+            values.into_iter().find(|one| one.0 == NAMES[field])
+        };
+        [end(computer, "computer"), end(phone, "phone")]
+    };
+    let changed = |made: Made| (0..2).any(|field| made.did(field) != Did::Nothing);
+    let disputed = |field: usize| match ends(field) {
+        [Some(one), Some(two)] => one != two,
+        _ => false,
+    };
+    let torn = computer.gone() && changed(phone) || phone.gone() && changed(computer);
+    let dispute = torn || disputed(0) || disputed(1);
+    if unlock(&mut trial)["session"] == "open" {
+        assert!(!dispute, "{case}: nobody was asked");
+        return 0;
+    }
+    let mut answer = trial.ok(json!({ "op": "versions" }));
+    let choice = answer["choice"].take();
+    if choice.is_null() {
+        assert!(!dispute, "{case}: nobody was asked");
+        return 0;
+    }
+    // The side of the phone.
+    let theirs = usize::from(next);
+    let mut open = 0;
+    for row in choice["items"].as_array().unwrap() {
+        let field = NAMES.iter().position(|name| row["name"] == **name);
+        let (contested, did) = match field {
+            Some(field) => (
+                disputed(field),
+                made.map(|made| made.did(field) != Did::Nothing),
+            ),
+            None => (torn, made.map(Made::gone)),
+        };
+        let offer = &row["offer"];
+        if contested {
+            assert_eq!(*offer, Value::Null, "{case}: {choice}");
+            open += 1;
+        }
+        // Whatever is proposed is the change of that side, and of no other.
+        let both_gone = made.iter().all(|made| made.gone());
+        if let Some(side) = offer.as_u64().filter(|_| !both_gone) {
+            let phone = side as usize == theirs;
+            assert_eq!(did, [!phone, phone], "{case}: {choice}");
+        }
+    }
+    let plan = json!({ "op": "choice_plan", "foundation": 0, "answers": offers(&choice) });
+    if dispute {
+        assert!(open > 0, "{case}: {choice}");
+        assert_eq!(choice["only"], Value::Null, "{case}");
+        trial.refused(plan, "choice_open");
+    }
+    let offers = offers(&choice);
+    offers.iter().filter(|offer| offer.is_number()).count()
+}
+
+/// AC-3. Two devices and one shared entry, in every small form. Whenever both have
+/// changed a field to different ends, or one has deleted what the other one has
+/// changed, the owner is asked, and the proposals alone are no answer.
+#[test]
+fn what_two_devices_do_with_one_entry_is_never_decided_unasked() {
+    let mut cases = Vec::new();
+    for computer in Made::all() {
+        for phone in Made::all() {
+            for next in [false, true] {
+                cases.push(([computer, phone], next, false));
+                let both = |made: Made| (0..2).all(|field| made.did(field) != Did::Nothing);
+                if both(computer) && both(phone) {
+                    cases.push(([computer, phone], next, true));
+                }
+            }
+        }
+    }
+    assert_eq!(cases.len(), 18 * 18 * 2 + 9 * 9 * 2);
+    let proposed: usize = std::thread::scope(|scope| {
+        let part = |cases: Vec<([Made; 2], bool, bool)>| {
+            let meet = |(made, next, apart)| meet::<Standin>(made, next, apart);
+            scope.spawn(move || cases.into_iter().map(meet).sum::<usize>())
+        };
+        // They mostly wait for the disk.
+        let parts = cases.chunks(cases.len().div_ceil(16));
+        let parts: Vec<_> = parts.map(|cases| part(cases.to_vec())).collect();
+        parts.into_iter().map(|part| part.join().unwrap()).sum()
+    });
+    assert!(proposed > 100, "{proposed}: what is proved is proposed");
+}
+
+/// AC-1. The computer saves, and the phone changes that entry once: one answer.
+#[test]
+fn one_save_of_the_phone_stays_a_proposal() {
+    let nothing = Made::Fields([Did::Nothing; 2]);
+    for did in [
+        [Did::New, Did::Nothing],
+        [Did::New, Did::New],
+        [Did::Clear, Did::New],
+    ] {
+        let changed = did.iter().filter(|did| **did != Did::Nothing).count();
+        let proposed = meet::<Standin>([nothing, Made::Fields(did)], false, false);
+        assert_eq!(proposed, changed, "{did:?}");
+    }
+    assert_eq!(meet::<Standin>([nothing, Made::Recycled], false, false), 1);
+}
+
+/// AC-3. The phone has deleted the entry for good. Its file does not tell which
+/// state of it that was, so the owner is asked.
+#[test]
+fn a_deletion_for_good_by_the_phone_is_open() {
+    let mut trial = Trial::<Standin>::created();
+    trial.add("Mail");
+    trial.foreign_edits(|outline| {
+        let entry = find(outline, "Mail");
+        vec![Edit::RemoveEntry { entry }, Edit::RemoveEntry { entry }]
+    });
+    let choice = trial.reopened();
+    assert_eq!(items(&choice), [item("entry", "Mail", "", Value::Null)]);
+    assert_eq!(choice["only"], Value::Null, "{choice}");
+}
+
+/// AC-3. This computer has changed the password and has put it back, and the phone
+/// has another one: both have changed it.
+#[test]
+fn a_password_that_was_put_back_here_is_open() {
+    let mut trial = Trial::<Standin>::created();
+    let id = trial.add("Mail");
+    let known = fs::read(trial.file()).unwrap();
+    trial.edit(&id, "Password", "computer");
+    trial.edit(&id, "Password", MARKER);
+    trial.elsewhere(&known, &trial.file(), |outline| {
+        vec![set(find(outline, "Mail"), "Password", "phone")]
+    });
+    let choice = trial.reopened();
+    assert_eq!(
+        items(&choice),
+        [item("field", "Mail", "Password", Value::Null)]
+    );
+}
+
+/// AC-3. Both devices have given the shared entry a password of their own and have
+/// cleared the same note, so the version of this program is the closest one (F-6).
+#[test]
+fn two_passwords_and_one_cleared_note_are_no_change_of_the_phone_alone() {
+    let made = Made::Fields([Did::New, Did::Clear]);
+    assert_eq!(meet::<Kdbx>([made; 2], false, false), 0);
 }
 
 /// AC-3. The version of this program is the closest one, as it has changed more
@@ -952,16 +1202,19 @@ fn a_change_by_another_program_during_the_choice_is_compared_again() {
         assert!(copies(&trial).contains(&versions[1]));
 
         // The next choice has all three. The phone has saved the entry twice since
-        // the common version, so it can have had the notes in between: they are for
-        // the owner. After a conflict its first save is the common version.
+        // the common version, which proves nothing about it: it is for the owner.
+        // After a conflict its first save is the common version.
         let choice = trial.choice();
         let open = items(&choice).into_iter().filter(|item| item.3.is_null());
         let open: Vec<_> = open.map(|item| item.2).collect();
-        let expected: &[&str] = if during { &[] } else { &["Notes"] };
+        let expected: &[&str] = match during {
+            true => &[],
+            false => &["Notes", "Password", "URL"],
+        };
         assert_eq!(open, expected, "{choice}");
-        let answers = offers(&choice).into_iter();
-        let answers: Vec<_> = answers
-            .map(|offer| if offer.is_null() { json!(1) } else { offer })
+        let rows = choice["items"].as_array().unwrap().iter();
+        let answers: Vec<_> = rows
+            .map(|row| json!(usize::from(row["name"] == "Notes")))
             .collect();
         let plan = trial.plan(0, &answers);
         assert!(trial.write(&plan, &[])["ok"].is_object());
@@ -1260,11 +1513,21 @@ fn groups_and_moves<E: Engine + Default>(takes: &[bool]) {
         let (mut trial, choice, _) = make();
         assert_eq!(items(&choice).len(), 5, "{choice}");
         let rows = choice["items"].as_array().unwrap();
+        // A file does not tell of a new name or of a move outside the recycle bin
+        // what was there before: no proof, no proposal.
+        let open = rows.iter().filter(|row| row["offer"].is_null());
+        let open: Vec<_> = open.map(|row| row["kind"].as_str().unwrap()).collect();
+        assert_eq!(open.len(), 2, "{choice}");
+        assert!(
+            open.contains(&"place") && open.contains(&"group_name"),
+            "{open:?}"
+        );
         let given: Vec<_> = rows
             .iter()
-            .map(|row| match row["kind"] == "group" {
-                true => json!(usize::from(take)),
-                false => row["offer"].clone(),
+            .map(|row| match &row["offer"] {
+                _ if row["kind"] == "group" => json!(usize::from(take)),
+                Value::Null => json!(1),
+                offer => offer.clone(),
             })
             .collect();
         let plan = trial.plan(0, &given);
@@ -1298,6 +1561,7 @@ fn groups_and_moves<E: Engine + Default>(takes: &[bool]) {
                 assert_eq!(row["fixed"], json!([false, true]));
                 json!(0)
             }
+            false if row["offer"].is_null() => json!(1),
             false => row["offer"].clone(),
         })
         .collect();

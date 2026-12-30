@@ -2382,7 +2382,8 @@ test('a value that the phone has put back is not taken for a change of this comp
     const item = await at('Mail', 'Password');
     assert.equal(await taken(item), null, 'a version is chosen unasked');
     const text = await page.text(`[data-item="${item}"]`);
-    assert.match(text, /Changed in both versions/);
+    assert.doesNotMatch(text, /Changed here/);
+    assert.match(await page.text('#common'), /Where it is unclear which side has changed something, the program proposes nothing/);
     await page.press('#choice-sum');
     await page.until(`document.querySelector('#failure p') !== null`);
     assert.match(await page.text('#failure'), /Still to choose: 1\. Nothing was written/);

@@ -110,17 +110,19 @@ in [versions.rs](./logic/src/desk/versions.rs) and the screen in
   program accepted last, unless an earlier one is closer to the file. For a copy next to
   the database it is an earlier version that is closer to the copy than the present one.
   An entry that both sides have or have deleted for good rules out versions from before
-  it. If several are equally close, the changes since any of them count. No time tells
-  which change is the later one. Up to 24 versions are tried, the latest first.
-- **Doubt about it.** A closer version can also mean that a device has put an earlier value
-  back. So what seems to be changed on one side alone is open if an earlier version has the
-  same value as the other program, or if the earlier values in its file do not show
-  that it has changed the entry at most once since the common version. A device that saved
-  an entry twice therefore leads to a question about what was changed here in that entry.
-  A program that writes no earlier values can hide that it has put one back only if it
-  leaves the time of the entry as it was too.
-- A difference that one side has changed is proposed. One that both have, a deletion
-  against a change and everything without a common version is open, and nothing is
+  it. If several are equally close, the one that proves most counts. No time tells which
+  change is the later one. Up to 24 versions are tried, the latest first.
+- **A proposal needs a proof.** The closest version is only a guess. The file of the other
+  program has to prove that it was made on top of it: among the earlier values of an entry
+  the state of that version is the last one, so the entry was changed once since, or it was
+  not changed at all. An entry in the recycle bin proves it by the group that it came from,
+  and a new entry or group if neither version has a deletion mark for it. Then a difference
+  that one side has changed is proposed.
+- **Without a proof it is a question.** So these are open: an entry that the other program
+  has saved twice, deleted for good or moved outside the recycle bin, a group that it has
+  renamed, and all that it has changed if it writes no earlier values. Open are also what
+  both have changed, a deletion against a change, a value that this program has had before
+  and that the other one has put back, and everything without a common version. Nothing is
   written before the owner has answered.
 - No edit brings over an attachment, the earlier values of an entry, its icon and tags,
   and none removes or moves a group. They stay as they are in the foundation, which the
