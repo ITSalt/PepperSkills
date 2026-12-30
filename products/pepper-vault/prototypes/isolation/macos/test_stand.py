@@ -1600,6 +1600,25 @@ class HostTests(unittest.TestCase):
             self.host(1, "other", "x 700").guid("Users", "x")
 
 
+class GuideTests(unittest.TestCase):
+    """What the guide tells the owner to do with the lines of `remove`."""
+
+    def test_the_recovery_tables_know_the_messages(self):
+        text = (Path(__file__).parents[1] / "docs/macos-owner-run.md").read_text("utf-8")
+        text = text.partition("## After an interrupted run")[2].partition("\n## ")[0]
+        code = "".join(Path(module.__file__).read_text("utf-8") for module in (stand, proof))
+        code = "".join(code.split('"\n'))
+        code = " ".join(code.replace(' f"', "").replace(' "', "").split()).replace(" ", "")
+        rows = [line.split("|") for line in text.splitlines() if line.startswith("| `")]
+        self.assertGreater(len(rows), 14)
+        for row in rows:
+            for message in row[1].split("`")[1::2]:
+                self.assertIn(message.replace(" ", ""), code, message)
+        # The line that sends the owner to this table is the one that `remove` prints.
+        self.assertIn("Send these lines", stand.SEND)
+        self.assertIn("`Send these lines`", text)
+
+
 class MacCase(StandCase):
     """The modules as programs and the documented procedure, on the imaginary Mac."""
     TEXT = (Path(__file__).parents[1] / "docs/macos-owner-run.md").read_text(encoding="utf-8")

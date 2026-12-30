@@ -290,7 +290,7 @@ volume and number can be noted at its creation. There are no others.
 | A file that a child process makes for the stand | That file, by the numbers the child reported | The component of the rights stand, the first stand and its probe read the volume and number from the descriptor of their exclusive creation and say them on their own pipe, or in the list of the directory that they made. Without that report the file stays and is named. Nobody looks for it in the directory |
 | What an account of the stand left | An object whose owner is an account that this stand created | The system writes the creating account into every object, and only programs that the stand starts run under these accounts. The account is the one that the installation noted, by its identifier and not by its name, and it is checked again right before. The account of a person is never one of them. A link is deleted and not followed, and what another account owns stays and is named. Windows reads the owner on the handle that deletes, and applies this only in directories that the stand noted and in the profiles of these accounts. macOS looks and deletes through one open directory and compares the number again. There it also applies where programs of the agent write outside the stand: in the temporary directory that macOS makes for the account and in the shared ones, on the same volume, only in places that were searched before the installation, and to nothing older than the stand. Open: somebody who hands a foreign object in one of these places to such an account while the stand is installed, as an administrator can with `chown` or by taking ownership |
 | Windows: what Windows put into a new profile | The objects noted right after Windows reported the profile | See [the Windows guide](docs/windows-owner-run.md). Each object needs a proof of its origin there |
-| What the owner deletes by hand | Nothing, by the stand | The recovery tables of the guides name `sudo rm -rf` and `sudo rmdir` for what the stand left because nothing proves whose it is. A person looks first |
+| What the owner deletes by hand | Nothing, by the stand | No guide tells the owner to delete a directory with what is in it, or to decide whose a file is: `remove` deletes what was noted, lists the rest, and the owner sends that list. The steps that are left are about one path each, and the guide says what has to be seen first. An empty file that a killed command made before it could note it (`sudo rm` after `ls -l` shows the size 0, on Windows `Remove-Item` without `-Recurse`). An empty directory, with `sudo rmdir`, which refuses every other. The snapshot of a killed run, which the search wrote as root for root alone |
 
 **Programs that take names.** A compiler, `cargo`, `codesign`, `icacls`, the validator and
 the first stand are other programs: they can only be told a path. The compiler, `cp` and
@@ -341,7 +341,7 @@ with its reason. It knows these forms and no others:
   `Remove-Item`, `Move-Item`, `Copy-Item`, `Rename-Item`, `Set-Content`, `Add-Content`,
   `Out-File` and `New-Item`. A redirection into a file with `>` or `>>`. In a document the
   code blocks are read, and each piece of code in a line that is more than one word, like
-  `sudo rm -rf` in a table.
+  `sudo rmdir` in a table.
 - **C.** `unlink`, `unlinkat`, `rename`, `renameat`, `remove`, `rmdir`, `mkdir`, `mkdirat`,
   `creat`, `truncate`, `chmod`, `chown`, `symlink`, `link`, `mkstemp`, `mkdtemp` and
   `tmpfile`. `open` with a flag that writes. `fopen` and `freopen` unless the mode is a fixed

@@ -491,8 +491,8 @@ a look that cannot find what is there could not say later that it is gone.
 `--forget` removes each name that has `made` and no `gone`, looks again, and says `Removed and
 seen gone` only after that look. A name that the journal only announced is **never removed**. The
 command looks whether anything is registered under it. If so, it names what it found, says
-that the note does not show who made it, and ends with an error. Then look yourself, with the
-SID that the command names: the key
+that the note does not show who made it, and ends with an error. Remove nothing by its name
+then. Whoever follows it up finds it by the SID that the command names: the key
 `HKEY_CURRENT_USER\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings\SID`
 and the directory `Packages\NAME` in the local application data of the account. If Windows
 refused the registration because the name was taken, it is the container of another program.

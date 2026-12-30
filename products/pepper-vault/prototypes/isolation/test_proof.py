@@ -131,16 +131,19 @@ EXCEPTIONS = (
      "open from the creation on, which keeps its name on Windows, and looks at all of them "
      "right before (`Stand.intact`). The entry names a container that only this run has.",
      [("rights/dispatcher.py", "Container.prepare", "tool icacls")]),
-    ("What a person is told to delete by hand after looking at it. The stand left it because "
-     "nothing proves that the stand made it, so no command of the stand may take it either. "
-     "The guide says for each of them what it is and to look first, and gives no path that a "
-     "command could be run with as it stands, except the directory of the stand itself, "
-     "which `rmdir` takes only if it is empty.",
-     [("docs/macos-owner-run.md", "sudo rm -rf"),
+    ("The steps of a person after a kill. Nothing proves to the stand that it made these "
+     "objects, so no command of the stand may take them. Each step is about one path, and the "
+     "guide says what has to be seen first: a file of the size 0 that a killed command made "
+     "before it could note it, the snapshot that the search wrote as root, or a directory "
+     "that `rmdir` takes only if it is empty. None deletes a directory with what is in it, "
+     "and none asks whose a file is.",
+     [("docs/macos-owner-run.md", "sudo rm /Library/PvBoundaryStand/journal.new"),
+      ("docs/macos-owner-run.md", "sudo rm"),
       ("docs/macos-owner-run.md", "sudo rmdir"),
       ("docs/macos-owner-run.md", "sudo rmdir /Library/PvBoundaryStand"),
-      # The guide names the two commands where it lists the exceptions.
-      ("README.md", "sudo rm -rf"), ("README.md", "sudo rmdir")]),
+      ("docs/windows-owner-run.md", "Remove-Item PATH"),
+      # The guide names the commands where it lists the exceptions.
+      ("README.md", "sudo rm"), ("README.md", "sudo rmdir")]),
     ("It makes the directory of the owner for results if it is missing, and changes nothing "
      "that is there.",
      [("docs/macos-owner-run.md", "mkdir -p ~/vault-mac-results")]),

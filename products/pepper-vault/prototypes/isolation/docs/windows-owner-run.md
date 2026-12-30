@@ -186,7 +186,10 @@ itself and says so.
 only the programs and the directory that this note proves. The note names the volume and the file
 number of the directory, of itself and of every program that the build made. A file that took the
 name of a program has another number: it stays, also if it is empty or has the same bytes, the
-command names it and ends with 1. Move it away and run the command again. The note proves that a
+command names it and ends with 1. A program that is not at its name any more is named with its
+volume and number: the command did not delete it, and if it was moved it is where it was moved
+to. Delete and move nothing yourself then: send what the command printed to whoever asked you to
+run the stand. The note proves that a
 build made the directory, not which one. **Do not run `--remove` after `exists already`**: what is under that
 name is not from this build, and it may be an earlier build that you still need. For a directory
 without a note it says `has no note of a build` and touches nothing in it.
@@ -203,49 +206,66 @@ python -B -m windows.stand remove
 It can be repeated. It is done when it says `The volumes were searched`, how many objects that were, and
 `the stand is removed`. It says so only after a complete search in this very call. Until then it
 lists what stays and why, and its last line names what is still there under a name of the stand.
-**Everything that it lists may be yours or that of another program.** Find out where it is from
-first, as described [below](#where-is-it-from).
+
+**Everything that it lists may be yours or that of another program. Delete, move and rename none of
+it yourself.** No line asks you to decide whose an object is. Where the table says *send the lines*,
+copy all that `remove` printed and send it to whoever asked you to run the stand. The lines hold
+paths, names of accounts and numbers, and no content of a file. Run `remove` again when you are
+told to.
 
 | Message | What to do |
 | --- | --- |
 | `The stand is not installed` | Nothing. There is no directory of the stand |
-| `is not from the stand`, `is not the file`, `is not the directory`, `was changed` | Somebody else made or changed it. Move it out of the directory of the stand or out of the profile to a place of your own, and run `remove` again |
+| `is not from the stand`, `is not the file`, `is not the directory`, `was changed` | Somebody else made or changed it, or nothing proves that the stand made it. It stays. Send the lines |
 | `stays with what is in it` | Nothing to do for this directory itself. It goes once the objects named above it are gone |
-| `The journal announced it, but does not show that the stand made it` | The installation stopped at this very object, or somebody else had it there before. Find out which. An entry in the list of profiles is a key below `HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList`, and its value `ProfileImagePath` names the directory |
-| `but is outside the stand` | It belongs to an account of the stand, so a program of the stand probably wrote it. Look at the content |
-| `has the mark of the stand in its name` | The name proves nothing, and the message says whom it belongs to. If it is not from the stand, leave it where it is or give it another name |
-| `cannot be searched` | Something keeps this place closed. Close that program, or repair or unlock the volume, and run `remove` again |
-| `is on another volume` | It may hold files of yours. Unmount it and run `remove` again |
+| `The journal announced it, but does not show that the stand made it` | The installation stopped at this very object, or somebody else had it there before. Send the lines |
+| `but is outside the stand` | It belongs to an account of the stand, so a program of the stand probably wrote it. Send the lines |
+| `has the mark of the stand in its name` | The name proves nothing, and the message says whom it belongs to. Leave it where it is and send the lines |
+| `cannot be searched` | Something keeps this place closed. Close the programs that you started since the run and run `remove` again. If it says the same, send the lines |
+| `is on another volume` | It may hold files of yours. Unmount that volume and run `remove` again |
 | `Windows still has it` | Close the list of services and Task Manager, and run `remove` again |
 | `is still loaded` | Restart the computer and run `remove` again |
 | `Credential Manager of`, `is not loaded`, `Nothing shows that it is from the access probe`, `Its value is the one that the access probe wrote` | See [the access probe](#the-access-probe) |
 | `Still there under a name of the stand` | What this removal left, with the journal. Nothing to do for this line itself, the lines above say why |
 | `Could not be looked at` | Windows gave no answer about these, so they may be there or not. Run `remove` again |
-| `The volumes were not searched` | A problem in the lines above came first. Solve it and run `remove` again |
+| `The volumes were not searched` | A problem in the lines above came first. Follow the row of that line, then run `remove` again |
 | `is missing or was changed, so nothing shows what is left` | The search program of the stand is not there, or the installation stopped before it was. Build it again as in [Install and remove by hand](#install-and-remove-by-hand), then run `python -B -m windows.stand remove --build $build` |
-| `has no path any more` | The entry of the service account in the list of profiles lost its value `ProfileImagePath`, so somebody changed it. The key is `HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList` and below it the SID that the message names. Look at it in the Registry Editor. If nothing else uses it, delete this one key and run `remove` again |
-| `is still there` after `The entry` | Windows did not drop the entry in the list of profiles. Run `remove` again. If it says the same, look at the key as in the line above |
-| `The head of`, `is incomplete or was changed` | The registry file of the service account does not show which transaction logs are its own, so they stay. They are the files in the profile whose names end in `.TM.blf` or `.regtrans-ms`. Look where they are from, [as below](#where-is-it-from), move them away and run `remove` again |
-| `belongs to someone else now`, `is not the stand's own account` | Nothing was done to it. Find out who made that account, and leave it alone |
-| `from another version of the stand` | Nothing was changed. `git reflog` shows what was checked out when you installed. Check that version out, run `remove` there and return |
-| `was changed or damaged`, `has no complete line`, `No journal proves` | Nothing was done, and no command can do more. Find out where the listed objects are from |
+| `has no path any more` | The entry of the service account in the list of profiles lost its value `ProfileImagePath`, so somebody changed it. Change nothing there. Send the lines |
+| `is still there` after `The entry` | Windows did not drop the entry in the list of profiles. Run `remove` again. If it says the same, send the lines |
+| `The head of`, `is incomplete or was changed` | The registry file of the service account does not show which transaction logs are its own, so they stay. Send the lines |
+| `belongs to someone else now`, `is not the stand's own account` | Nothing was done to it. Leave the account alone and send the lines |
+| `from another version of the stand` | Nothing was changed. Send the line: the version that installed the stand removes it |
+| `was changed or damaged`, `has no complete line`, `No journal proves` | Nothing was done, and no command can do more. Send the lines |
+
+The rest of the stand can wait for the answer: accounts that are still there have passwords that
+nobody knows, and nothing of it starts by itself.
 
 ### Where is it from?
+
+This part is for whoever gets the lines. It is no step of the run.
 
 A name, even one with the mark, proves nothing. An object is from the stand only if **all** of this fits:
 
 1. **Time.** It was made during the run. Compare with the journal:
    `Get-Item 'C:\Program Files\PvBoundaryStand\journal.txt' | Format-List CreationTime, LastWriteTime`
 2. **Owner.** It belongs to an account of the stand or to the administrators. `(Get-Acl PATH).Owner`
-   shows it. What belongs to you may be yours.
+   shows it. What belongs to the person at the computer may be that person's own.
 3. **Content.** A file of the stand is a program `pvb-….exe`, a settings file, or a line that starts with
    `synthetic`. An account has the description `Pepper Vault boundary stand MARK`, a service has it as
    display name, and its command line leads to `C:\Program Files\PvBoundaryStand\bin`.
 4. **Nobody else.** No other program and no other user of this computer uses it.
 
-If all four fit, you can remove the object by hand and run `remove` again. **If one does not fit or
-you are not sure, keep the object** and report the message. The rest of the stand can wait: accounts
-that are still there have passwords that nobody knows, and nothing of it starts by itself.
+Only if all four fit can the object go by hand: one object with its full path at a time, never a
+directory with what is in it, and `remove` runs again afterwards. **If one does not fit or is not
+sure, the object stays.**
+
+- The entry of the service account in the list of profiles is a key below
+  `HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList`, named by the SID
+  that the message prints. Its value `ProfileImagePath` names the directory.
+- The transaction logs of the registry file are the files in the profile whose names end in
+  `.TM.blf` or `.regtrans-ms`.
+- For another version, `git reflog` shows what was checked out at the installation. That version
+  is checked out, its `remove` is run, and the checkout returns.
 
 ### The access probe
 
@@ -256,7 +276,7 @@ the run is killed can they stay. `remove` names them, but does not touch them.
 | --- | --- |
 | Entry `PepperVaultStand-…` in Credential Manager | Windows drops it when you sign out |
 | Synthetic text in the clipboard | The same |
-| Key `HKEY_CURRENT_USER\Software\PepperVaultStand-…` | It stays. If the message says `Its value is the one that the access probe wrote`, its random content matches the journal, so it is from the probe and you can remove this one key in the Registry Editor. If the message says `Nothing shows that it is from the access probe`, keep it, or look at [where it is from](#where-is-it-from) |
+| Key `HKEY_CURRENT_USER\Software\PepperVaultStand-…` | It stays. If the message says `Its value is the one that the access probe wrote`, its random content matches the journal, so it is from the probe: remove this one key, with the full name that the message prints, in the Registry Editor. If the message says `Nothing shows that it is from the access probe`, keep it and send the line |
 
 Sign out of Windows, sign in with the same account and run `remove` again. `is not loaded` means that
 the account which took part in the run is not signed in.
@@ -278,8 +298,11 @@ volume and number, and its own note, and says what else it found. The directory 
 goes with all that the compiler put below it, once it is proven to be the directory that the
 build made. Nothing below it is compared one by one. A build that was killed in the instant
 between the creation of an empty program file and the note about it leaves that empty file: the
-command names it and does not delete it. Look at it, delete it yourself and run the command again.
-The directory `pv-…` around it is empty then, and `Remove-Item` without `-Recurse` deletes it.
+command names it with its full path and does not delete it. `(Get-Item PATH).Length` with that path
+has to print `0`. Only then delete this one file, `Remove-Item PATH` without `-Recurse`, and run
+the command again. If it prints another number, or the command names anything else, delete
+nothing and send what it printed. The directory `pv-…` around it is empty then, and `Remove-Item`
+without `-Recurse` deletes it. If it asks whether to delete what is in the directory, answer No.
 
 ## What stays
 

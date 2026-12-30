@@ -595,6 +595,35 @@ class DocumentTests(Case):
                         found.append((name, line.strip(), block.splitlines()[0]))
         self.assertEqual(found, [])
 
+    def test_no_guide_tells_the_owner_to_delete_a_tree_or_to_judge(self):
+        """The owner is no programmer. A step is a command of the stand, a list to send, or
+        about one path, with what has to be seen first.
+
+        The table of the Mac told the owner to delete the data of an interrupted measurement
+        with a recursive command and a path of their choice, and several rows of both tables
+        asked whose a file is.
+        """
+        mac = (DOCUMENTS / "macos-owner-run.md").read_text(encoding="utf-8")
+        self.assertNotRegex(mac, r"\brm\s+-\w*[rR]")
+        judging = re.compile(r"(?i)decide yourself|look at (it|both|the content)|find out|"
+                             r"if it is (not )?yours|delete it yourself|yours to delete|"
+                             r"move it (away|out)")
+        for name in ("windows-owner-run.md", "macos-owner-run.md"):
+            text = (DOCUMENTS / name).read_text(encoding="utf-8")
+            part = text.partition("## After an interrupted run")[2].partition("\n## ")[0]
+            self.assertGreater(len(part), 2000)
+            self.assertIn("send", part)
+            for line in part.splitlines():
+                self.assertNotRegex(line, judging, name)
+        # The manual steps of the Mac that are left: one exact path each, or the one path
+        # that the line of `remove` begins with.
+        steps = [line for line in mac.splitlines() if re.search(r"`sudo r(m|mdir)\b", line)]
+        self.assertTrue(steps)
+        for line in steps:
+            self.assertRegex(line, r"`sudo rm /Library/PvBoundaryStand/journal\.new`|"
+                                   r"`sudo rmdir /Library/PvBoundaryStand`|"
+                                   r"`sudo rm(dir)?` with (that|its|that one) path")
+
 
 if __name__ == "__main__":
     unittest.main()

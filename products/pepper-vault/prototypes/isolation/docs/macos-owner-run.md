@@ -30,12 +30,13 @@ doubt, the object stays, `remove` prints its full path and ends with code 1.
 
 | Object | Proof |
 | --- | --- |
-| Programs, settings, launchd file | The digest in the journal of the stand. A changed file stays |
+| Programs, settings, launchd file | The volume and the file number that the stand noted in its journal when it made the file, and the digest. A changed file stays, and so does another file under the name, a copy with the same bytes as well |
+| The journal | It names the volume and the number of its own file. A copy of it proves nothing, and `remove` then does nothing at all |
 | Directories of the stand, `/Library/PvBoundaryStand` itself included | The volume and the file number that the directory had right after the stand made it. `remove` compares them on the open directory. Another directory under the same name stays as it is, with its rights, its owner and what is in it |
 | Accounts | The GUID and the number that the stand gave them |
 | Processes and files of the agent | Its account number, if the account still has it and no other account does. The stand takes only numbers that own nothing in the cleaned directories before the installation. A directory that could not be searched then, another volume and a file older than the stand are not cleaned |
-| Jobs of launchd | The file that defines the job, with its digest in the journal. Another job with the same label keeps running |
-| Data of an interrupted measurement | None is needed, `remove` only names it |
+| Jobs of launchd | The file that defines the job, with its volume, number and digest in the journal. Another job with the same label keeps running |
+| Data of an interrupted measurement | The volume and the number of its directory and of the list in it, which the measurement told the journal right after it made them. `remove` deletes what that list names. Whatever else is in the directory stays with it, and each is named |
 | Anything else in these places | None, it stays |
 
 **`remove` also changes rights, and only of directories that passed this check.**
@@ -150,8 +151,9 @@ nothing below it runs, whatever `work` was before.
 `new` makes the working directory of the build and prints its path. The last name of that path
 ends with the volume and the number of the directory. `discard` deletes it with all that is in
 it, but only while the path still leads to that very directory. Only the build is ever put
-there. If another directory has its name by then, the line deletes nothing, says so and ends
-with an error: look at both before you delete anything by hand.
+there. If another directory has its name by then, or nothing has, the line deletes nothing,
+says so and ends with an error. Delete nothing by hand then: send what the line printed to
+whoever asked you to run the stand.
 
 `place` makes the directory of the snapshot, with its volume and number in its name as well.
 Nothing in it is deleted because it lies there. `take` opens that very directory before its
@@ -159,7 +161,7 @@ search, makes the snapshot in it and prints the volume and the number of the fil
 --made` reads only that very file, and `--delete` deletes it afterwards. `leave` deletes the
 directory if it is empty then. If another file has the name of the snapshot by then, or
 anything else lies in the directory, all of it stays, the line names it and ends with an
-error: look at it before you delete anything by hand.
+error. Delete nothing by hand then either: send what the line printed.
 
 `exec` runs a command as the agent while the protected stand is installed. `compare` ends with
 0 if nothing is left, with 1 if something is, and with 3 if the search was incomplete.
@@ -170,28 +172,62 @@ error: look at it before you delete anything by hand.
 sudo python3 -B -m macos.stand remove
 ```
 
-It can be repeated. What to do depends on what it says:
+It can be repeated. It deletes what the stand noted when it made it, and nothing else: also the
+data of a measurement that was killed, by the list that the measurement kept. Whatever it
+cannot prove stays, and it prints one line for each such object, with the full path.
 
-| Message | What to do |
+| It prints | What to do |
 | --- | --- |
-| A file of yours | Move it away and run `remove` again |
-| `data of an interrupted measurement` | Look into the directory that it names. It holds synthetic data, some of it under the agent account. Delete it with `sudo rm -rf` and its full path, then run `remove` again |
-| `has the number`, `no longer the only account` | The files may be of another account. Find out whose they are. Once they are gone or have another owner, and the account has its number for itself again, run `remove` again |
-| `another volume` | It may hold files of yours. Eject it, or quit the program that macOS started from it, and run `remove` again |
-| `was not searched before the installation`, `is older than the stand` | It has the number of the agent, but may be of an account that you once removed. Look at it, move it away or delete it, then run `remove` again |
-| `from another version of the stand`, `from an early version` | Nothing was changed. `git reflog` shows what was checked out when you installed. Check for other volumes [as before a run](#before-the-run), because earlier versions do not. Then check that version out, run `remove` there and return |
-| `is not the job of this stand` | Something else uses this label. Find out what it is before you stop it |
-| `is not the directory that the stand made` | Somebody put another directory or a link where the stand had its own. Nothing in it was changed. Every command says this, not only `remove`: `exec` writes and deletes nothing there either. Find the directory of the stand and put it back under this name, or move the other one away, then run the command again. If that message is about `/Library/PvBoundaryStand` itself, `remove` did nothing at all |
-| `The journal announced it, but does not show that the stand made it` | The installation was killed while it made this directory, or somebody else made it. Look at it. If it is empty and yours to delete, `sudo rmdir` with its full path, then run `remove` again |
-| `is not what the stand made any more. The job wrote nothing` | `exec` found another directory under the name `io`, or another file under the name of an output file, when the command was about to start. The command did not run, and nothing was written. Look at `/Library/PvBoundaryStand/io` as for the row above |
-| `was replaced while the stand looked at it`, `was replaced while the stand made it`, `is not the directory that was emptied`, `is not the journal of this stand` | The name led to another object than the one that the stand had just read or made. What is under the name now stays as it is. Look at it, move it away if it is yours, then run the command again |
-| `was changed`, `incomplete` | An interrupted installation can leave a part of a file. Delete it if it is not yours, then run `remove` again |
-| `no journal` | Look at what it lists and decide yourself. An empty `/Library/PvBoundaryStand` can go with `sudo rmdir /Library/PvBoundaryStand` |
+| Nothing, or `The stand is not installed` | Nothing of the stand is left. Go on with [Restore the Mac](#restore-the-mac) |
+| Lines that begin with `Not removed:` | Look for the line in the second table. If it is not there: **delete, move and rename nothing yourself.** Copy all that `remove` printed and send it to whoever asked you to run the stand. Run `remove` again when you are told to |
+| One line that ends with `Nothing was done, everything stays` or `stays` | The same: nothing was changed, send the line |
 
-Two things are left that a killed run cannot delete itself. The working directory that it named
-after `Building in`: `python3 -B -m proof discard` with that path deletes it, if the path still
-leads to that very directory. And `before.json` in the result directory, which lists the
-accounts of this computer: look at it, and delete it yourself.
+None of these lines asks you to decide whose a file is. They hold paths and numbers, and no
+content of a file.
+
+Only these lines have a step of your own. Each step is about one path, and says what you have
+to see before it:
+
+| Line | What you have to see first | Step |
+| --- | --- | --- |
+| `is incomplete or not from the stand, it stays` or `no journal proves that it is from the stand`, about **/Library/PvBoundaryStand/journal.new** | `sudo ls -l /Library/PvBoundaryStand/journal.new` shows the size `0`. A command of the stand was killed right after it made this file and before it wrote the first byte | `sudo rm /Library/PvBoundaryStand/journal.new`, then `remove` again. With any other size send the lines |
+| `no journal proves that it is from the stand`, about **/Library/PvBoundaryStand** and as the only line | Nothing: the step deletes an empty directory only and refuses every other | `sudo rmdir /Library/PvBoundaryStand`, then `remove` again. If `rmdir` refuses, send the lines and its answer |
+| `The journal announced it, but does not show that the stand made it` | `sudo ls -ld` with the path that stands right before `stays. The journal announced it`. The installation was killed while it made this object. Either the answer begins with `d`, or it shows the size `0` | For `d`: `sudo rmdir` with that path, which deletes an empty directory only. For the size `0`: `sudo rm` with that path. Then `remove` again. In every other case, and if `rmdir` refuses, send the lines |
+| `is on another volume, it stays` | `mount` shows a volume at the path that the line names | Eject that volume in Finder, or quit the program that macOS started from it. Then `remove` again |
+| `Another command of the agent is running`, `launchd still has`, `do not end`, `launchd did not tell` | Nothing | Wait a minute, then `remove` again. Send the lines if it says the same the third time |
+
+What the other lines mean, for whoever gets them:
+
+| Line | Meaning |
+| --- | --- |
+| `Send these lines` | Data of a measurement that was killed. `remove` deleted what the measurement had noted. What the line names is not on that list, or the directory is not the one that was noted |
+| `is not at its name any more` | The stand made this object, and its volume and number are in the line. Nothing has its name now, and this command did not delete it. If it was moved, it is where it was moved to |
+| `has the number`, `no longer the only account` | A file with the number of a stand account that the rule for accounts does not cover, or another account with that number |
+| `was not searched before the installation`, `is older than the stand` | It has the number of the agent, but may be of an account that was removed once |
+| `from another version of the stand`, `from an early version` | Nothing was changed. The version that installed the stand removes it. Earlier versions do not check for other volumes, see [before the run](#before-the-run) |
+| `is not the file that the stand wrote: it names the volume and number of another file` | A copy of the journal has its name. Nothing was changed |
+| `is not the job of this stand` | Something else uses this label. It keeps running |
+| `is not the directory that the stand made` | Another directory or a link is where the stand had its own. Nothing in it was changed. Every command says this, not only `remove`: `exec` writes and deletes nothing there either. If the line is about `/Library/PvBoundaryStand` itself, `remove` did nothing at all |
+| `is not the file that the stand made`, `is not from the stand` | Another file has a name of the stand, a copy with the same bytes too. It stays |
+| `is not what the stand made any more. The job wrote nothing` | `exec` found another directory under the name `io`, or another file under the name of an output file, when the command was about to start. The command did not run, and nothing was written |
+| `was replaced while the stand looked at it`, `was replaced while the stand made it`, `is not the directory that was emptied`, `is not the journal of this stand` | The name led to another object than the one that the stand had just read or made. What is under the name now stays as it is |
+| `was changed` | A file of the stand has other bytes than the stand wrote. It stays |
+
+Two things are left that a killed run cannot delete itself.
+
+- The working directory that it named after `Building in`. `python3 -B -m proof discard` with
+  that path deletes it, if the path still leads to that very directory. Otherwise it deletes
+  nothing and says why: send that line.
+- `before.json` in the result directory that you named for this run. It lists the accounts of
+  this computer. `sudo ls -l` with its path has to show `-rw-------` and the owner `root`:
+  the search wrote it so, and nothing else in your result directory looks like that. Then
+  `sudo rm` with that one path. If the answer differs, leave the file and send the answer.
+
+**What the stand does not guard against.** Every directory that the stand makes for its own
+work is private and has a random name. Someone who is the owner or an administrator can still
+exchange such a directory for another one on purpose while the stand works in it. An ordinary,
+repeated, simultaneous or interrupted run never does that, and neither does a failure of the
+system. The stand notices most of it and stops, but it does not promise to.
 
 ## Restore the Mac
 
