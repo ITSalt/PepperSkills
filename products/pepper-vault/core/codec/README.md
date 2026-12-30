@@ -142,8 +142,9 @@ result without it, and `encode` gives out no file whose attachments are not
 those of the snapshot one by one, in number, in content and in whether each is
 protected. Removing it would be a change that no edit asked for. Replacing or
 removing an attachment whose earlier versions fall to the history limit can
-leave such content behind. `check` goes by `compare` and does not see an
-attachment that no entry names.
+leave such content behind. So can a removal for good: the attachment of an
+entry that is removed for good stays in the encrypted file for now. `check`
+goes by `compare` and does not see an attachment that no entry names.
 
 ### What holds an edit to what was asked
 
@@ -154,7 +155,11 @@ code that made the change:
 1. A judgment of what each place became, `held` in
    [edit.rs](./src/kdbx/edit.rs). An entry that an edit names has the fields
    and attachments that the edits say, with the last value said, and every
-   other one as it was. Its earlier versions are those before and the state
+   other one as it was. They stand in the order that follows from the entry
+   before and the edits in theirs: one that is set keeps its place, a new
+   one stands at the end, a removed one is gone. Where a name stands more
+   than once among the attachments, a set changes the first and a removal
+   takes all. Its earlier versions are those before and the state
    before the call as the latest, less the oldest that the limits of the
    settings take away and not one more. Of the rest of it only the times of
    the last change and access change, and for a recycled entry the time and
@@ -170,11 +175,12 @@ code that made the change:
 
 Both refuse as `edit-mismatch`. They are tested with saves that go wrong, in
 [mod.rs](./src/kdbx/mod.rs): the result of an edit is damaged in 18 ways
-outside what the edit named and in 11 ways inside it, a lost or changed
-earlier version and another value, protection or time among them, and the
+outside what the edit named and in 12 ways inside it, a lost or changed
+earlier version and another value, protection, place or time of the edited
+field among them, and the
 result of a removal for good in 7 ways in the settings and the deletion marks.
 Each is refused by `edit`. A file that differs from its snapshot in any of
-the first 29 is refused by `encode`, and so is a file with a salt, a seed, an
+the first 30 is refused by `encode`, and so is a file with a salt, a seed, an
 IV or an inner key that was used before.
 
 ### The trial save
