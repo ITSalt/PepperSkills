@@ -1105,6 +1105,52 @@ fn an_old_copy_with_an_attachment_of_its_own_is_not_settled_unasked() {
     assert_eq!(choice["loses"][0][0]["name"], "scan.pdf");
 }
 
+/// AC-6. A field was protected when the owner began to edit it. It is saved with
+/// its protection, also on a version that has none for it or lacks the field.
+#[test]
+fn a_draft_keeps_the_protection_that_it_had() {
+    for removed in [false, true] {
+        let mut trial = Trial::<Kdbx>::created();
+        let id = trial.add("Mail");
+        let guard = |protected| {
+            move |outline: &Outline| {
+                vec![Edit::SetField {
+                    entry: find(outline, "Mail"),
+                    name: "UserName".into(),
+                    value: "demo-user".to_owned().into(),
+                    protected,
+                }]
+            }
+        };
+        trial.foreign_edits(guard(true));
+        let choice = trial.reopened();
+        trial.ok(json!({ "op": "decide", "version": choice["sides"][0]["id"] }));
+        let entry = trial.ok(json!({ "op": "entry", "id": id }));
+        assert_eq!(entry["fields"][1]["protected"], true);
+        match removed {
+            false => trial.foreign_edits(guard(false)),
+            true => trial.foreign_edits(|outline| {
+                vec![Edit::RemoveField {
+                    entry: find(outline, "Mail"),
+                    name: "UserName".into(),
+                }]
+            }),
+        }
+        let choice = trial.reopened();
+        trial.ok(json!({ "op": "decide", "version": choice["sides"][0]["id"] }));
+        let fields = json!([{ "name": "UserName", "value": "draft-user", "protected": true }]);
+        trial.ok(json!({ "op": "change", "id": id, "fields": fields }));
+        let entries = read::<Kdbx>(&trial.file());
+        let fields = &named(&entries, "Mail").fields;
+        let field = fields.iter().find(|field| field.0 == "UserName");
+        assert_eq!(field, Some(&("UserName".into(), "draft-user".into(), true)));
+        let entry = trial.ok(json!({ "op": "entry", "id": id })).to_string();
+        let list = trial.ok(json!({ "op": "list", "group": null, "query": "" }));
+        assert!(!entry.contains("draft-user"), "{entry}");
+        assert!(!list.to_string().contains("draft-user"), "{list}");
+    }
+}
+
 /// AC-5. An attachment that only one version has stays in the new version, or
 /// the owner has said that it need not.
 #[test]

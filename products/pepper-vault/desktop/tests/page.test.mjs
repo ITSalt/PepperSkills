@@ -2353,8 +2353,13 @@ test('a secret in the form stays hidden after a choice of version (RB-172)', asy
     assert.match(await page.text('#editor'), /Changed both by you and in the chosen version: User name/);
     await page.press('#show-UserName');
     assert.equal(await page.value('#UserName'), `${MARKER}-draft`);
+    await page.press('#show-UserName');
     await page.saved();
-    assert.ok(readFileSync(file, 'utf8').includes(`${MARKER}-draft`));
+    // It is saved with its protection, and neither the card nor the list shows it.
+    const saved = JSON.parse(readFileSync(file, 'utf8')).database.entries[0].fields.find((one) => one.name === 'UserName');
+    assert.deepEqual([saved.value, saved.protected], [`${MARKER}-draft`, true]);
+    await page.until(`document.querySelector('#card h2') !== null && document.querySelector('#editor') === null`);
+    assert.ok(!(await page.run('document.documentElement.outerHTML')).includes(MARKER), 'the saved draft is shown');
   } finally {
     await page.close();
   }

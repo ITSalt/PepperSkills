@@ -93,6 +93,10 @@ impl<'de> Deserialize<'de> for Entered {
 struct FieldChange {
     name: String,
     value: Entered,
+    /// The field was protected when the owner began to edit it. It stays so,
+    /// also if the version that was chosen since has no protection for it.
+    #[serde(default)]
+    protected: bool,
 }
 
 #[derive(Deserialize)]
@@ -727,14 +731,16 @@ impl<E: Engine, H: Host> Desk<E, H> {
             Request::Change { id, fields } => {
                 let entry = opened(inner)?.entry(&id)?;
                 let mut edits = Vec::new();
-                for FieldChange { name, value } in fields {
+                for change in fields {
+                    let FieldChange { name, value, .. } = change;
                     if !EDITABLE.contains(&name.as_str()) {
                         return Err(Code::InvalidEdit.into());
                     }
                     let known = entry.fields.iter().find(|field| field.name == name);
                     edits.push(Edit::SetField {
                         entry: entry.id,
-                        protected: known.map_or(name == "Password", |field| field.protected),
+                        protected: change.protected
+                            || known.map_or(name == "Password", |field| field.protected),
                         name,
                         value: value.0,
                     });
@@ -1087,6 +1093,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
             fields.push(json!({
                 "name": field.name,
                 "secret": secret,
+                "protected": field.protected,
                 "value": (!secret).then(|| shown(&value)),
                 "mark": secret.then(|| self.mark(&value)),
             }));

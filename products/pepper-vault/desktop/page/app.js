@@ -751,12 +751,13 @@ function formValues(entry) {
   return {
     values: Object.fromEntries(FIELDS.map((name) => [name, find(name) ? find(name).value : ''])),
     marks: Object.fromEntries(FIELDS.map((name) => [name, find(name)?.mark ?? null])),
+    guarded: new Set(FIELDS.filter((name) => find(name)?.protected)),
   };
 }
 
 function startEditing() {
-  const { values, marks } = formValues(view.entry);
-  view.editor = { id: view.entry.id, values, before: { ...values }, marks, covered: new Set(), clear: false, shown: false, open: new Set() };
+  const { values, marks, guarded } = formValues(view.entry);
+  view.editor = { id: view.entry.id, values, before: { ...values }, marks, guarded, covered: new Set(), clear: false, shown: false, open: new Set() };
   drawCard();
   byId('Title').focus();
 }
@@ -789,16 +790,18 @@ async function rebase() {
     draft.notes = [t('rebased_gone')];
     return;
   }
-  const { values, marks } = formValues(entry);
+  const { values, marks, guarded } = formValues(entry);
   const both = own.filter((name) => marks[name] !== draft.marks[name]
     || (marks[name] === null && lines(values[name]) !== lines(draft.before[name]) && lines(values[name]) !== lines(draft.values[name])));
   // What was a secret in the form stays one, also if the chosen version does not
   // protect the field: the text of the owner is still the hidden one.
   const covered = new Set([...draft.covered].filter((name) => own.includes(name)));
   for (const name of own) if (draft.marks[name]) covered.add(name);
+  // The program saves it with the protection that it had in the form.
+  for (const name of own) if (draft.guarded.has(name)) guarded.add(name);
   draft.before = { ...values };
   for (const name of own) values[name] = draft.values[name];
-  Object.assign(draft, { values, marks, covered, open: new Set(), shown: false });
+  Object.assign(draft, { values, marks, guarded, covered, open: new Set(), shown: false });
   draft.notes = [t('rebased')];
   if (both.length) draft.notes.push(t('rebased_both', { fields: both.map(fieldName).join(', ') }));
 }
@@ -951,7 +954,7 @@ function save(event) {
     const { values } = draft;
     const value = (name) => values[name] ?? '';
     const id = draft.id
-      ? await edit('change', { id: draft.id, fields: names.map((name) => ({ name, value: value(name) })) })
+      ? await edit('change', { id: draft.id, fields: names.map((name) => ({ name, value: value(name), protected: draft.guarded.has(name) })) })
       : await edit('add', {
         group: takingGroup(draft.group),
         title: value('Title'), username: value('UserName'), password: value('Password'),
