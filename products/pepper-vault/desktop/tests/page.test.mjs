@@ -1334,6 +1334,43 @@ test('no other question is answered by the gesture that asked it (F-1)', async (
   }
 });
 
+test('right after an event no name of a group is left in the document (F-2)', async () => {
+  const page = await open('en');
+  const left = () => page.run(`window.pepperVaultSecured(); document.documentElement.outerHTML`);
+  try {
+    await page.create();
+    const { status, add, enter } = grouped(page);
+    await page.add('Mail');
+    await add('Synthetic bank');
+    await page.press('#groups li button');
+    await page.until(`document.querySelector('#entries [data-id]') !== null`);
+    await enter('Mail');
+    await page.press('#move');
+    await page.press('#move-yes');
+    await status('The entry was moved. Group: Synthetic bank');
+    await page.ask('/test/event');
+    assert.doesNotMatch(await left(), /Synthetic bank|Mail/);
+    await page.at('locked');
+    await status('The database is locked');
+
+    // The end of a save that the event cut short is told all the same.
+    const { event, locked, again } = await between(page);
+    await again();
+    await enter('Mail');
+    await event('after', 'move', async () => {
+      await page.press('#move');
+      await page.press('#move-yes');
+    });
+    await locked();
+    await status('The change was saved. The database is locked');
+    // A second event, such as sleep after the locked screen, does not take it away.
+    await left();
+    await status('The change was saved. The database is locked');
+  } finally {
+    await page.close();
+  }
+});
+
 test('a new group, a move and the way back need no mouse', async () => {
   const page = await open('en');
   const at = (id) => page.until(`document.activeElement.id === '${id}' && !document.body.classList.contains('working')`);

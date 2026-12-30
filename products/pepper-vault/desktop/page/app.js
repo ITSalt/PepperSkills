@@ -1131,6 +1131,9 @@ function forget() {
   drawn = null;
   screen.replaceChildren();
   clearFailure();
+  // It can name a group or a field. That something works stays there: its end
+  // says what became of it.
+  if (!byId('status').dataset.lasting) say('');
 }
 
 function lock() {
