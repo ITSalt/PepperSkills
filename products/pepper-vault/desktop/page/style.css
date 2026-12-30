@@ -47,7 +47,7 @@ button {
 }
 button:hover { border-color: var(--soft); }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
-button[data-waiting] { opacity: .55; }
+button[data-waiting], button[aria-disabled=true], .places[aria-busy=true] dd { opacity: .55; }
 button.quiet { background: none; border-color: transparent; color: var(--soft); }
 button.quiet:hover { color: var(--ink); text-decoration: underline; }
 input:not([type=checkbox]), textarea {

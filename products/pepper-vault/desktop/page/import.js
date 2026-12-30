@@ -19,9 +19,10 @@ const FORESEEN = ['lines', 'labels', 'value', 'repeated'];
 /** Questions about what lines are. */
 const READING = ['lines', 'labels'];
 
-/** `open` holds the places that are shown now. It is emptied with the rest. */
+/** `open` holds the places that are shown now. It is emptied with the rest.
+ *  `seen` is the answer whose outcome is on the screen: only that one counts. */
 function show(look, more = {}) {
-  view.importing = { look, open: new Set(), rows: ROWS, editing: null, form: !look.table, done: null, ...more };
+  view.importing = { look, open: new Set(), seen: null, rows: ROWS, editing: null, form: !look.table, done: null, ...more };
   render();
   foresee();
 }
@@ -287,6 +288,11 @@ function questionPanel(table) {
       say(t('import_none_chosen'));
       return;
     }
+    // Only what the owner sees on the screen is applied.
+    if (FORESEEN.includes(ask) && view.importing.seen !== JSON.stringify(values)) {
+      say(byId('import-sight').firstChild?.textContent ?? '');
+      return;
+    }
     if (ask === 'untitled') values.titles = values.items.map((item) => screen.querySelector(`[data-title="${item}"]`).value);
     next('import_reply', values);
   };
@@ -300,6 +306,7 @@ function questionPanel(table) {
     places,
     ask === 'environments' ? null : h('dl', { class: 'places' }, items.map((item, at) => itemRow(question, item, at, several))),
     ask === 'environments' ? null : h('p', { id: 'import-scope', role: 'status' }, scope(items, items.map((_, at) => at))),
+    h('div', { id: 'import-sight' }),
     h('div', { class: 'actions' }, answerButton(t(several ? 'import_apply_all' : 'import_apply'), apply, { id: 'apply-yes' })));
 }
 
@@ -361,6 +368,20 @@ function readings({ places }) {
 
 let looks = 0;
 
+/** Whether the outcome of the present answer is on the screen, and if not, why.
+ *  Without it the answer cannot be applied. The button keeps the focus. */
+function sight(why, ...more) {
+  const box = byId('import-sight');
+  const apply = byId('apply-yes');
+  if (box.contains(document.activeElement)) apply.focus();
+  // It was said to who pressed too early, and holds no more.
+  if (box.firstChild && byId('status').textContent === box.firstChild.textContent) say('');
+  box.replaceChildren(...(why ? [h('p', { class: 'muted' }, t(why)), ...more] : []));
+  if (why) apply.setAttribute('aria-disabled', 'true');
+  else apply.removeAttribute('aria-disabled');
+  screen.querySelector('.places').setAttribute('aria-busy', String(why === 'import_wait'));
+}
+
 /** What the answer on the screen would do. The program tries it out and tells
  *  each place its title and its parts. Nothing is decided by that. */
 async function foresee() {
@@ -371,17 +392,22 @@ async function foresee() {
   const values = given(look.table);
   byId('import-scope').textContent = scope(question.items, values.items);
   if (!FORESEEN.includes(question.ask)) return;
+  view.importing.seen = null;
+  sight('import_wait');
   let places = {};
   let refused = false;
   try {
     if (values.items.length) places = await call('import_preview', { ...values, shown: [...open].filter((at) => values.items.includes(at)) });
   } catch (error) {
     if (!(error instanceof Refused)) return;
-    if (error.failure.code !== 'import_answer') return act(() => { throw error; });
+    if (error.failure.code !== 'import_answer') {
+      if (own === looks && view.importing?.look === look) sight('import_unseen', button(t('import_retry'), foresee, { id: 'import-retry' }));
+      return act(() => { throw error; });
+    }
     refused = true;
   }
   // Another choice was made meanwhile, or another table is on the screen.
-  if (own !== looks || view.importing?.look !== look) return;
+  if (own !== looks || view.importing?.look !== look || !byId('import-sight')) return;
   question.items.forEach((item, at) => {
     const place = places[at];
     const title = screen.querySelector(`[data-name-of="${at}"]`);
@@ -389,14 +415,16 @@ async function foresee() {
     title.textContent = (place ? place.title : item.title) || t('untitled');
     const missing = t(refused && values.items.includes(at) ? 'import_impossible' : 'import_later');
     screen.querySelector(`[data-place="${at}"]`).replaceChildren(...(place
-      ? place.parts.length ? place.parts.map((part) => partLine(part, open.has(at), title.textContent))
-        : [h('div', { 'data-becomes': 'Title' }, `${t('part_title')}: `, h('span', { class: 'value' }, title.textContent))]
+      ? place.parts.length ? [...place.parts.map((part) => partLine(part, open.has(at), title.textContent)),
+        place.left.length ? h('div', { class: 'muted' }, t('import_left_out', { signs: place.left.join(' ') })) : ''] : [h('div', { 'data-becomes': 'Title' }, `${t('part_title')}: `, h('span', { class: 'value' }, title.textContent))]
       : [h('div', { class: 'muted' }, missing)]));
     const toggle = screen.querySelector(`[data-show="item-${at}"]`);
     toggle.hidden = !place?.parts.some(({ name }) => !SHOWN[name]);
     toggle.textContent = t(open.has(at) ? 'hide' : 'show');
     toggle.setAttribute('aria-label', t('of_field', { action: toggle.textContent, field: title.textContent }));
   });
+  sight(refused ? 'import_impossible' : null);
+  if (!refused) view.importing.seen = JSON.stringify(values);
 }
 
 /** The fields that an entry shows without being asked. */

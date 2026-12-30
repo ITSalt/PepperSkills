@@ -87,8 +87,8 @@ async function open(language = 'ru', codec = ['standin']) {
     assert.fail(`${expression}: ${await page.run('document.body.innerText')}`);
   };
   page.press = async (selector) => {
-    // A question takes no answer in its first moment.
-    if (selector.endsWith('-yes')) await page.until(`!document.querySelector('${selector}').dataset.waiting`);
+    // A question takes no answer in its first moment, and none before its outcome is shown.
+    if (selector.endsWith('-yes')) await page.until(`!document.querySelector('${selector}').matches('[data-waiting], [aria-disabled=true]')`);
     await page.run(`document.querySelector(${JSON.stringify(selector)}).click()`);
   };
   /** Real clicks at one place, each with its number in a multiple click. */
@@ -1423,7 +1423,7 @@ test('a new group, a move and the way back need no mouse', async () => {
     await enter();
     await at('target');
     await tab('move-yes');
-    await page.until(`!document.activeElement.dataset.waiting`);
+    await page.until(`!document.activeElement.matches("[data-waiting], [aria-disabled=true]")`);
     await enter();
     await page.until(`document.querySelector('#entry-group')?.textContent === 'Group: Banks'`);
     await at('entry-title');
@@ -1734,6 +1734,93 @@ test('an import that cannot be saved says so and is not lost', async () => {
   }
 });
 
+test('an answer waits until what it does is on the screen', async () => {
+  const page = await open('en');
+  answering(page);
+  const choose = (id, value) => page.run(`{ const one = document.getElementById('${id}'); one.value = '${value}';
+    one.dispatchEvent(new Event('change', { bubbles: true })); }`);
+  const blocked = () => page.run(`document.querySelector('#apply-yes').getAttribute('aria-disabled') === 'true'`);
+  /** Press it as it is, and see that nothing was applied. */
+  const nothing = async (why) => {
+    assert.equal(await blocked(), true, why);
+    await page.run(`document.querySelector('#apply-yes').focus()`);
+    await page.run(`document.querySelector('#apply-yes').click()`);
+    await page.key('Enter', 'Enter');
+    assert.equal(await page.run(`document.activeElement.id`), 'apply-yes', 'the focus stays');
+    assert.equal(await page.run('window.replies'), 0, why);
+  };
+  /** Let the preview number `at` of those that wait come back. */
+  const release = async (at) => {
+    await page.until(`window.held.length > ${at}`);
+    await page.run(`window.held[${at}]()`);
+  };
+  try {
+    await page.create();
+    // The replies of the previews wait here. They can also fail.
+    await page.run(`{ const invoke = window.__TAURI__.core.invoke; window.held = []; window.replies = 0; window.broken = false;
+      window.__TAURI__.core.invoke = async (command, values) => {
+        if (values.request.op === 'import_reply') window.replies += 1;
+        if (values.request.op !== 'import_preview') return invoke(command, values);
+        const answer = window.broken ? { failure: { code: 'internal', saved: 'no', detail: '' } } : await invoke(command, values);
+        await new Promise((resolve) => window.held.push(resolve));
+        return answer;
+      }; }`);
+    await page.import('list.txt', 'A: ivan / Q1\nB: petr / Q2\nC: olga / Q3\n');
+    await page.until(`!document.querySelector('#apply-yes').dataset.waiting`);
+    await nothing('no preview yet');
+    assert.match(await page.text('#import-sight'), /^Preparing what this answer would do/);
+    await release(0);
+    await foreseen(page, 0, ['A', 'Login: ivan', 'Password: ••••••••']);
+    assert.equal(await blocked(), false);
+    assert.equal(await page.text('#import-sight') + await page.text('#status'), '');
+
+    // A choice and a tick take it back, and a late reply for a former choice does not count.
+    await choose('place-0', 'note');
+    await nothing('another reading');
+    await page.press('[data-item="2"]');
+    await nothing('another tick');
+    await release(1);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await nothing('the reply for a former choice');
+    await foreseen(page, 0, ['A', 'Login: ivan', 'Password: ••••••••']);
+    await release(2);
+    await foreseen(page, 0, ['Untitled', 'Notes: ••••••••']);
+    assert.equal(await blocked(), false);
+
+    // It cannot be made: the window says so and offers to try again.
+    await page.run('window.broken = true');
+    await choose('place-0', 'three');
+    await release(3);
+    await page.until(`document.querySelector('#import-retry') !== null`);
+    assert.match(await page.text('#import-sight'), /^What this answer would do cannot be shown/);
+    assert.notEqual(await page.text('#failure'), '');
+    await nothing('no preview at all');
+    await page.run('window.broken = false');
+    await page.run(`document.querySelector('#import-retry').focus()`);
+    await page.press('#import-retry');
+    assert.equal(await page.run(`document.activeElement.id`), 'apply-yes', 'the focus has a place');
+    await release(4);
+    await foreseen(page, 0, ['A', 'Login: ivan', 'Password: ••••••••']);
+    await page.answered(() => page.press('#apply-yes'));
+    assert.equal(await page.run('window.replies'), 1);
+    assert.equal(await page.run(`document.querySelectorAll('.draft').length`), 2);
+  } finally {
+    await page.close();
+  }
+});
+
+test('a sign that is in no value is named before the answer', async () => {
+  const page = await open('en');
+  answering(page);
+  try {
+    await page.create();
+    await page.import('list.txt', 'password: Qw(1), login: ivan\n');
+    await foreseen(page, 0, ['Untitled', 'Password: ••••••••', 'Login: ivan', 'Goes into no value: ,']);
+  } finally {
+    await page.close();
+  }
+});
+
 test('after the import the list has nothing of what was open before', async () => {
   const page = await open('en');
   answering(page);
@@ -1862,7 +1949,7 @@ test('an import needs no mouse', async () => {
   const enter = () => page.key('Enter', 'Enter');
   const answer = async (id) => {
     await tab(id);
-    await page.until(`!document.activeElement.dataset.waiting`);
+    await page.until(`!document.activeElement.matches("[data-waiting], [aria-disabled=true]")`);
     await enter();
   };
   try {

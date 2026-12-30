@@ -13,9 +13,9 @@ async function walk(event) {
     if (!button) throw new Error(`no ${selector}`);
     button.click();
   };
-  /** A question takes no answer in its first moment. */
+  /** A question takes no answer in its first moment, and none before its outcome is shown. */
   const answer = async (selector) => {
-    while (get(selector)?.dataset.waiting) await new Promise((resolve) => setTimeout(resolve, 50));
+    while (get(selector)?.matches('[data-waiting], [aria-disabled=true]')) await new Promise((resolve) => setTimeout(resolve, 50));
     press(selector);
   };
   const type = (selector, text) => {

@@ -73,7 +73,12 @@ only, not signed.** Instructions for trying a build are in
   names of fields and numbers of lines, and a line or a value only after Show.
 - Before an answer, each place of a question shows its title and what becomes of its
   parts. The title, the login and the address are in the open, as in the entry later,
-  so a password that is offered as one of them is seen before it is applied.
+  so a password that is offered as one of them is seen before it is applied. An answer
+  can be applied only while the result of exactly this answer is on the screen.
+- A line with several names is divided only at blanks, at a sign that stands alone and
+  at a comma or a semicolon before a blank. A sign that touched a value and is left out
+  is named before the answer. If a name stands in brackets or touches the text before
+  it, the line is not divided and is offered as a note.
 - An address with a login or a password in it, and a login or an address from the file
   that cannot be one, go to a protected field: `URL (hidden)` or `UserName (hidden)`.
   This holds for offers, for the removal of quotes and for corrections.
