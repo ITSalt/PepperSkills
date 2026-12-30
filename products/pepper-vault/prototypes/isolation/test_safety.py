@@ -426,6 +426,32 @@ class ForeignFileTests(StandCase):
             files.finish()
             self.assertEqual(self.remaining(), left)
 
+    def test_a_number_that_the_system_does_not_tell_at_once(self):
+        """A new object is recorded although the first reading of its number failed.
+
+        Without the number the object was not recorded, and what is not recorded stays
+        without a word.
+        """
+        def once(real):
+            failed = []
+
+            def fstat(descriptor):
+                if not failed:
+                    failed.append(descriptor)
+                    raise OSError(5, "synthetic error of the system")
+                return real(descriptor)
+            return fstat
+        for make in (lambda files: files.directory("made"),
+                     lambda files: files.file("made", b"complete")):
+            self.root.mkdir(exist_ok=True)
+            files = owned.Owned(self.root)
+            with patch.object(owned, "os", Interference(fstat=once(os.fstat))):
+                make(files)
+            self.assertEqual(self.remaining(), {"made"})
+            files.remove("made")
+            files.finish()
+            self.assertEqual(self.remaining(), set())
+
     def test_event_never_reaches_a_foreign_file(self):  # F-6
         controller = self.controller()
         controller.write_files()

@@ -42,6 +42,20 @@ def identity(state):
     return state.st_dev, state.st_ino, stat.S_IFMT(state.st_mode)
 
 
+def made(descriptor):
+    """The identity of an object that was just created, read once through its descriptor.
+
+    An error of the system may pass: without the identity the object could not be recorded,
+    and what is not recorded is never removed.
+    """
+    for last in (False, False, True):
+        try:
+            return identity(os.fstat(descriptor))
+        except OSError:
+            if last:
+                raise
+
+
 def new_name():
     """A name that nobody else can expect, short because socket paths are limited."""
     return secrets.token_hex(4)
@@ -138,7 +152,7 @@ class Owned:
         os.mkdir(draft, dir_fd=at)
         descriptor = self.open_directory(draft, at)
         try:
-            entry = Entry(identity(os.fstat(descriptor)), descriptor)
+            entry = Entry(made(descriptor), descriptor)
             if not entry.is_directory:
                 raise NotOurs("replaced while it was created")
             if mode is not None and not native:
@@ -163,7 +177,7 @@ class Owned:
         at, last = self.at(name)
         writer = os.open(last, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_APPEND | BINARY, 0o666,
                          dir_fd=at)
-        entry = self.entries[name] = Entry(identity(os.fstat(writer)), writer, bytearray())
+        entry = self.entries[name] = Entry(made(writer), writer, bytearray())
         self.write(entry, data)
         if mode is not None and not native:
             os.fchmod(writer, mode)
