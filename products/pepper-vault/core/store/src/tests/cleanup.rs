@@ -419,8 +419,13 @@ fn coarse_times_prove_nothing() {
         let place = temporary(&scratch.file()).remove(0);
         assert_eq!(first().len(), later().len());
         fs::write(&place, later()).unwrap();
+        // The look before it keeps the new version, and the old one is gone.
         match vault.discard(&id(&first())) {
-            Err(Error::Conflict(found)) => assert_eq!(found.theirs, [id(&later())]),
+            Err(Error::UnknownVersion(_)) => (),
+            other => panic!("{other:?}"),
+        }
+        match &vault.status().blocks[..] {
+            [Block::Conflict(found)] => assert_eq!(found.theirs, [id(&later())]),
             other => panic!("{other:?}"),
         }
         assert!(scratch.has(&later()));
