@@ -922,7 +922,7 @@ struct Building<'a, E: Engine> {
     choosing: &'a Choosing<E>,
     foundation: usize,
     taken: &'a [usize],
-    /// Give what is added a new identity.
+    /// Give what the foundation has deleted for good a new identity.
     fresh: bool,
     edits: Vec<Edit>,
     /// The identity in the new version of what was added, by its own one.
@@ -953,7 +953,8 @@ impl<'a, E: Engine> Building<'a, E> {
     }
 
     fn identity(&mut self, id: Uuid, fresh: bool) -> Result<Uuid> {
-        let new = match fresh || self.fresh {
+        let into = &self.choosing.sides[self.foundation];
+        let new = match fresh || self.fresh && deleted(&self.choosing.engine, into, id) {
             true => super::desk::random()?,
             false => id,
         };

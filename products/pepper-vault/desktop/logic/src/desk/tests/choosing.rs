@@ -1316,6 +1316,7 @@ fn an_entry_that_was_deleted_for_good_can_be_kept() {
     let id = trial.add("Mail");
     trial.add("Shop");
     let common = fs::read(trial.file()).unwrap();
+    let mail = find(&Kdbx.outline(&trial.on_disk()).unwrap(), "Mail");
     trial.ok(json!({ "op": "remove", "id": id }));
     trial.ok(json!({ "op": "purge", "id": id }));
     trial.elsewhere(&common, &trial.copy(), |outline| {
@@ -1326,21 +1327,32 @@ fn an_entry_that_was_deleted_for_good_can_be_kept() {
                 entry: mail,
                 name: "URL".into(),
             },
+            new_entry(Uuid([0x52; 16]), outline.root, "Taxi"),
         ]
     });
     let choice = trial.reopened();
     fs::remove_file(trial.copy()).unwrap();
-    assert_eq!(items(&choice), [item("entry", "Mail", "", Value::Null)]);
-    let plan = trial.plan(0, &[json!(1)]);
+    assert_eq!(
+        items(&choice),
+        [
+            item("entry", "Mail", "", Value::Null),
+            item("entry", "Taxi", "", json!(1)),
+        ]
+    );
+    let plan = trial.plan(0, &[json!(1), json!(1)]);
     assert_eq!(plan["copied"], true);
     trial.write(&plan, &[]);
     let entries = read::<Kdbx>(&trial.file());
-    let mail = named(&entries, "Mail");
+    let kept = named(&entries, "Mail");
     assert_eq!(
-        (mail.value("Password"), mail.fields.len(), mail.bin),
+        (kept.value("Password"), kept.fields.len(), kept.bin),
         ("phone password", 4, false)
     );
-    assert_eq!(entries.len(), 2);
+    assert_eq!(entries.len(), 3);
+    // Only that one has a new identity.
+    let outline = Kdbx.outline(&trial.on_disk()).unwrap();
+    assert_ne!(find(&outline, "Mail"), mail);
+    assert_eq!(find(&outline, "Taxi"), Uuid([0x52; 16]));
 }
 
 /// AC-6. Every way to lock drops both versions, and no answer has told a value
