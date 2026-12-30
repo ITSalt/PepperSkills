@@ -64,7 +64,10 @@ RULES = {
                          "as protected", "format/KdbxXmlWriter.cpp writeEntry"),
     "legacy-quality-check": ("change", "KnownBad true or false in the custom data of an entry becomes QualityCheck",
                              "format/KdbxXmlReader.cpp parseEntry"),
-    "boolean-case": ("change", "Booleans are read in any case. EnableAutoType and EnableSearching are written in "
+    "unknown-boolean": ("loss", "A boolean that is not an element of its text alone, one of True, False, true, "
+                        "false (or null where there are three values), comes back in another form or not at all",
+                        "format/KdbxXmlReader.cpp readBool, format/KdbxXmlWriter.cpp writeBool, writeTriState"),
+    "boolean-case": ("change", "True and False in the two cases above. EnableAutoType and EnableSearching are written in "
                      "lower case, all others as True or False",
                      "format/KdbxXmlReader.cpp readBool, parseGroup, format/KdbxXmlWriter.cpp writeBool, writeTriState"),
     "default-dropped": ("change", "QualityCheck True and empty group tags equal their absence",
@@ -76,6 +79,15 @@ RULES = {
                         "core/CustomData.cpp updateLastModified, core/Database.cpp saveAs"),
 }
 LOSSES = frozenset(name for name, (kind, *_) in RULES.items() if kind == "loss")
+# A merge is not a save: see merged. Database custom data of the target that a
+# newer source does not have is deleted. S2 asks for metadata to stay.
+MERGE_LOSS = "merge-removed-data"
+# KeePassXC never deletes these (core/CustomData.cpp isProtected).
+MERGE_KEEPS = ("_CREATED_", "FDO_SECRETS_EXPOSED_GROUP", "KPXC_REMOTE_SYNC_SETTINGS")
+# The clock that reads may be behind the one that wrote. A time this far ahead
+# still counts as written by KeePassXC, one further ahead as foreign.
+CLOCK_SKEW = 5 * 60
+KNOWN_BOOLEANS = ("True", "False", "true", "false")
 
 # Stand-ins for values that only the actual file can supply. settle checks them.
 NOW, SPOKEN, SLUG = "\0now", "\0spoken", "\0slug"
@@ -120,10 +132,11 @@ def own(name, item, timed=False):
     """Whether KeePassXC could have written this custom data item under its own name.
 
     Exactly the forms that its source writes. In doubt the item is foreign.
-    A clock counts from 1970, and nothing was written in the future.
+    A clock counts from 1970, and nothing was written further in the future
+    than CLOCK_SKEW.
     """
     def past(seconds):
-        return seconds is not None and 0 <= seconds <= clock()
+        return seconds is not None and 0 <= seconds <= clock() + CLOCK_SKEW
 
     text = item.get("Value", {}).get("text", "")
     rest = dict(item)
@@ -156,18 +169,28 @@ def rewritten(snapshot):
     meta = document["Meta"]
 
     def booleans(node, names, words=("True", "False")):
-        """Read like KeePassXC: any case, no spaces, empty is False. It refuses other text."""
+        """Qt is not modelled. Known is an element with nothing but its text, exactly
+        True, False, true or false, and null where there are three values. KeePassXC
+        may read more, such as other cases; anything else is a named loss."""
         for name in names:
             if name not in node:
                 continue
-            text = node[name].get("text", "")
-            if not text and "null" not in words:
-                node[name]["text"] = "False"
+            item = node[name]
+            text = item.get("text", "")
+            empty = not text and "null" not in words
+            if empty:
                 used.add("empty-boolean")
-            for word in words:
-                if text != word and text.isascii() and text.lower() == word.lower():
-                    node[name]["text"] = word
-                    used.add("boolean-case")
+            known = text in KNOWN_BOOLEANS or text == "null" and "null" in words
+            if item.keys() - {"text"} or not (known or empty):
+                used.add("unknown-boolean")
+            # What KeePassXC writes back, for the text it is sure to read.
+            word = "False" if empty else next(
+                (word for word in words if text.isascii() and text.lower() == word.lower()), None)
+            if word is None:
+                continue
+            if known and text != word:
+                used.add("boolean-case")
+            node[name] = {"text": word}
 
     booleans(meta, ["RecycleBinEnabled"])
     booleans(meta.get("MemoryProtection", {}), ["Protect" + name for name in STANDARD])
@@ -180,7 +203,7 @@ def rewritten(snapshot):
                 node[name] = deepcopy(value)
                 used.add("default-added")
 
-    def custom_data(node, timed=False, entry=False):
+    def custom_data(node, timed=False, entry=False, sure=True):
         data = node.get("CustomData", {})
         items = children(data, "Item")
         if not items:
@@ -193,19 +216,20 @@ def rewritten(snapshot):
             if not timed and item.pop("LastModificationTime", None) is not None:
                 used.add("custom-data-time")
         if entry:
-            quality_check(node, data)
+            quality_check(node, data, sure)
         if children(data, "Item"):
             data["Item[_LAST_MODIFIED]"] = {"Key": {"text": "_LAST_MODIFIED"}, "Value": {"text": SPOKEN}}
         else:
             del node["CustomData"]
 
-    def quality_check(node, data):
+    def quality_check(node, data, sure):
         old = data.pop("Item[KnownBad]", None)
         if old is None:
             return
         excluded = {"text": "False"}
         bad = old.get("Value", {}).get("text") == "true"
-        agrees = "QualityCheck" not in node or (node["QualityCheck"] == excluded) == bad
+        # An unsure QualityCheck cannot be shown to agree.
+        agrees = "QualityCheck" not in node or sure and (node["QualityCheck"] == excluded) == bad
         used.add("legacy-quality-check" if own("KnownBad", old) and agrees else "foreign-custom-data")
         # The later element wins. The snapshot keeps the order of the file.
         order = list(node)
@@ -214,7 +238,7 @@ def rewritten(snapshot):
             if bad:
                 node["QualityCheck"] = excluded
 
-    def common(node, defaults):
+    def common(node, defaults, sure=True):
         for name in UNKNOWN:
             if node.pop(name, None) is not None:
                 used.add("unknown-element")
@@ -223,12 +247,14 @@ def rewritten(snapshot):
         if node.get("CustomIconUUID", {}).get("text", NIL_UUID) != NIL_UUID and node["IconID"] != {"text": "0"}:
             node["IconID"] = {"text": "0"}
             used.add("icon-number")
-        custom_data(node, entry=defaults is ENTRY)
+        custom_data(node, entry=defaults is ENTRY, sure=sure)
 
     def entry(node, live):
+        check = node.get("QualityCheck")
+        sure = check is None or check.keys() == {"text"} and check["text"] in KNOWN_BOOLEANS
         booleans(node, ["QualityCheck"])
         booleans(node.get("AutoType", {}), ["Enabled"])
-        common(node, ENTRY)
+        common(node, ENTRY, sure)
         raw = node["Tags"].get("text", "")
         tags = [tag.strip() for tag in re.split("[,;\t]", raw) if tag]
         order = sorted(set(tags), key=code_units)
@@ -373,6 +399,33 @@ def ours(snapshot, uuid, changes):
     result, lost = edited(expected_save(snapshot), uuid, changes)
     assert not lost
     return result
+
+
+def merged(expected, source):
+    """The database custom data after KeePassXC merged a source that is newer.
+
+    expected is the target as rewritten, source what KeePassXC reads from the
+    source. Merger.cpp mergeMetadata: keys of the target that the source does
+    not have are removed, other keys of the source are copied, except the two
+    that KeePassXC makes itself. A source that is not newer brings nothing.
+    Returns the result and the removed keys, which are the loss MERGE_LOSS.
+    """
+    def items(snapshot):
+        data = snapshot["KeePassFile"]["Meta"].get("CustomData", {})
+        return {item["Key"]["text"]: item for item in children(data, "Item")}
+
+    result = deepcopy(expected)
+    theirs = items(source)
+    data = result["KeePassFile"]["Meta"].get("CustomData", {})
+    removed = {key for key in items(expected)
+               if key not in theirs and key not in MERGE_KEEPS and not key.startswith("KPXC_BROWSER_")}
+    for key in removed:
+        del data[f"Item[{key}]"]
+    for key, item in theirs.items():
+        old = data.get(f"Item[{key}]", {}).get("Value", {})
+        if key not in ("_LAST_MODIFIED", "KPXC_RANDOM_SLUG") and old != item.get("Value", {}):
+            data[f"Item[{key}]"] = {**deepcopy(item), "LastModificationTime": {"text": NOW}}
+    return result, removed
 
 
 def settle(expected, actual, begin, end):

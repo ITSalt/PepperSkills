@@ -14,7 +14,7 @@ the comparison.
 from base64 import b64encode
 from concurrent.futures import ProcessPoolExecutor
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import lru_cache
 import gzip
 from hashlib import sha256
@@ -25,7 +25,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from time import time
+import threading
+from time import sleep, time
 from xml.etree import ElementTree as ET
 
 HERE = Path(__file__).resolve().parent
@@ -62,6 +63,8 @@ LOST |= {"keepassxc": set(), "rich": COMMON | {"unknown-element"},
 # Every edit of the exchange, and the step that must stop when it does nothing.
 STEPS = ("our URL", "our attachment", "first edit", "our Notes", "second edit", "their attachment")
 MERGE_STEPS = ("add", "merge", "our Password")
+# Database custom data of the reference that a merge of a newer source deletes.
+REMOVED = {"marker-meta-key", "marker-meta-second-key"}
 
 
 def check(condition, message):
@@ -230,6 +233,39 @@ class Bench:
         return [line for line in lines if line.startswith("difference ")]
 
 
+def merge_newer(bench, source, password):
+    """keepassxc-cli merge with a source that is read in a later second than the target.
+
+    KeePassXC stamps each database with the time of reading, and the newer one
+    decides about the database custom data. It reads the target first and asks
+    for the password of the source after that, so a pause before the second
+    password makes the source newer on every machine.
+    """
+    if bench.skipped():
+        return
+    environment = {k: v for k, v in os.environ.items() if k not in ("LANG", "LC_ALL")}
+    environment |= {"HOME": str(bench.root), "QT_QPA_PLATFORM": "offscreen"}
+    with tempfile.TemporaryFile() as output, subprocess.Popen(
+            [os.environ["KEEPASSXC_CLI"], "merge", str(bench.file), str(source.file)], stdin=subprocess.PIPE,
+            stdout=output, stderr=subprocess.PIPE, env=environment) as process:
+        watchdog = threading.Timer(300, process.kill)
+        watchdog.start()
+        try:
+            process.stdin.write(bench.password + b"\n")
+            process.stdin.flush()
+            prompts = b""
+            # The second prompt names the source.
+            while source.file.name.encode() not in prompts:
+                chunk = os.read(process.stderr.fileno(), 4096)
+                check(chunk, f"KeePassXC merge asked for no second password: {prompts[-300:]!r}")
+                prompts += chunk
+            sleep(1.5)
+            _, errors = process.communicate(password + b"\n")
+        finally:
+            watchdog.cancel()
+        check(process.returncode == 0, f"KeePassXC merge: {errors.decode(errors='replace')[-300:]}")
+
+
 def verdict(data, password, keyfile=None):
     """The word of the guard about a file: writable, read-only CODE or refused CODE."""
     guard = Adapter("openvireo")
@@ -382,17 +418,21 @@ def merge(root, skip=None):
     same(wanted, found[0], MERGE_STEPS[0])
 
     expected, _ = client.rewritten(target.before())
+    # The source is newer: see merge_newer. What it lacks goes from the target.
+    expected, removed = client.merged(expected, source.seen())
+    check(removed == REMOVED, f"{client.MERGE_LOSS}: {sorted(removed)}")
     root_group, = client.children(expected["KeePassFile"]["Root"], "Group")
     root_group[f"Entry[{uuid}]"] = wanted
     target.edits = source.edits
     target.saves(MERGE_STEPS[1], client.saved(expected)[0],
-                 lambda: target.does("merge", target.file, source.file, rest=password + b"\n"))
+                 lambda: merge_newer(target, source, password))
     shown = target.accept()
     check(verdict(target.file.read_bytes(), target.password) == "writable", "merge")
     target.sets(MERGE_STEPS[2], "Password", VALUE, uuid, True)
     target.client_reads("reads the merged entry")
     check(target.does("show", "-s", "-a", "Password", target.file, "marker-new").decode().strip() == VALUE, "merged")
-    return "\n  ".join([f"merge of db-create into keepassxc: writable, {len(shown)} differences", *shown])
+    return "\n  ".join([f"merge of db-create into keepassxc: writable, {client.MERGE_LOSS} "
+                        f"{' '.join(sorted(removed))}, {len(shown)} differences", *shown])
 
 
 def variant(change=lambda xml: xml, records=lambda items: items, header=lambda raw: raw):
@@ -446,8 +486,11 @@ def every_check(xml):
 
 
 def every_boolean(xml):
-    """Every place of a boolean that the reference holds, in another case."""
-    for name, old, new in (("RecycleBinEnabled", "True", "TRUE"), ("ProtectUserName", "False", "tRUE"),
+    """Every place of a boolean that the reference holds, in another spelling.
+
+    No value changes: see TRAITS "protection setting changed" for one that does.
+    """
+    for name, old, new in (("RecycleBinEnabled", "True", "TRUE"), ("ProtectUserName", "False", "fALSE"),
                            ("ProtectNotes", "False", "false"), ("IsExpanded", "True", "true"),
                            ("Expires", "True", "true"), ("Enabled", "True", "TRUE"), ("QualityCheck", "False", "false"),
                            ("EnableAutoType", "True", "TRUE"), ("EnableSearching", "False", "FALSE")):
@@ -490,8 +533,11 @@ TRAITS = {
     "random slug of 1024 digits": (foreign("meta", SLUG, "a1" * 512), FOREIGN, "writable", "writable"),
     "KnownBad true": (alone("KnownBad", "true"), {"legacy-quality-check"}, "writable", "writable"),
     "KnownBad with other text": (alone("KnownBad", "marker-foreign"), FOREIGN, "writable", "writable"),
-    "KnownBad and QualityCheck": ((every_check,), FOREIGN | {"legacy-quality-check"}, "read-only loss", "writable"),
-    "booleans in other case": ((every_boolean,), {"protection-changed"}, "read-only loss", "writable"),
+    "KnownBad and QualityCheck": ((every_check,), FOREIGN | {"legacy-quality-check", "unknown-boolean"},
+                                  "read-only loss", "writable"),
+    "booleans in other case": ((every_boolean,), {"unknown-boolean", "boolean-case"}, "read-only loss", "writable"),
+    "protection setting changed": ((swap("<ProtectUserName>False<", "<ProtectUserName>tRUE<"),),
+                                   {"unknown-boolean", "protection-changed"}, "read-only loss", "writable"),
     "empty booleans": ((swap("<IsExpanded>True<", "<IsExpanded><"),), {"empty-boolean"}, "read-only loss", "writable"),
 }
 
@@ -551,6 +597,7 @@ DAMAGE = {
     "protection-added": ("none", (*DISCARDED, "String[URL]", "Value", "@Protected"), "True"),
     "legacy-quality-check": ("KnownBad true", (*DISCARDED, "QualityCheck", "text"), "True"),
     "boolean-case": ("none", (*TOP, "EnableSearching", "text"), "true"),
+    "unknown-boolean": ("booleans in other case", (*TOP, "EnableSearching", "text"), "true"),
     "default-dropped": ("none", (*LIVE, "QualityCheck"), None),
     "default-added": ("none", (*BIN, "IconID", "text"), "49"),
     "own-custom-data": ("none", (*LIVE, "CustomData", "Item[_LAST_MODIFIED]", "Value", "text"), WRONG),
@@ -617,6 +664,13 @@ def conditions(root):
         "Wed Dec 31 23:59:59 1969 GMT", "Fri Feb 30 09:02:26 2024 GMT", "Sun Feb 29 09:02:26 2026 GMT",
         "Tue Dec 1 24:02:26 2026 GMT", "Tue Dec 1 09:02:60 2026 GMT", "2026-12-01T09:02:26Z", kdbx_time(1))]
     cases += [(LAST, good, kdbx_time(1), False)]
+    # The clock that reads may be a little behind: five minutes are allowed.
+    def ahead(seconds):
+        moment = datetime.fromtimestamp(int(time()) + seconds, timezone.utc)
+        return f"{moment:%a %b} {moment.day} {moment:%H:%M:%S} {moment.year:04} GMT"
+
+    cases += [(LAST, ahead(client.CLOCK_SKEW - 60), None, True), (LAST, ahead(client.CLOCK_SKEW + 60), None, False),
+              (LAST, ahead(10 * 365 * 86400), None, False)]
     cases += [("KnownBad", text, None, text in ("true", "false"))
               for text in ("true", "false", "True", "FALSE", "", "1", "true ")]
     usual = comparison_snapshot(read(*corpus.fixture("v41")[:2]))
@@ -625,7 +679,8 @@ def conditions(root):
         snapshot = deepcopy(usual)
         change(snapshot["KeePassFile"])
         expected, used = client.rewritten(snapshot)
-        return (used | client.saved(expected)[1]) & (FOREIGN | {"legacy-quality-check", "empty-boolean"})
+        return (used | client.saved(expected)[1]) & (
+            FOREIGN | {"legacy-quality-check", "empty-boolean", "unknown-boolean"})
 
     for name, text, moment, own in cases:
         def put(document):
@@ -648,8 +703,10 @@ def conditions(root):
         return losses(put)
 
     for spelling, bad, first in CHECKS:
-        agrees = (spelling.lower() == "false") == (bad == "true")
-        check(checked(spelling, bad, first) == ({"legacy-quality-check"} if agrees else FOREIGN),
+        known = spelling in client.KNOWN_BOOLEANS
+        agrees = known and (spelling.lower() == "false") == (bad == "true")
+        expected = {"legacy-quality-check"} if agrees else FOREIGN
+        check(checked(spelling, bad, first) == expected | (set() if known else {"unknown-boolean"}),
               f"QualityCheck {spelling}, KnownBad {bad}, {first}")
     check("empty-boolean" in checked("", "true", True), "empty QualityCheck")
     return f"{len(cases)} old values and {len(CHECKS)} pairs of QualityCheck and KnownBad are judged as the source says"
