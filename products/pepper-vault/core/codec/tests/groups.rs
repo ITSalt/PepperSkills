@@ -794,8 +794,9 @@ fn a_group_or_a_move_that_cannot_be_made_says_what_to_do() {
         let found = listed.groups.iter().find(|group| group.id == GROUP);
         assert_eq!(text(&found.unwrap().name), name);
     }
-    // The XML cannot hold a control character, and the name of a group is
-    // not encrypted: such a name is refused, and nothing is changed.
+    // The XML cannot hold a control character, and the name of a group
+    // stands in it as plain text: such a name is refused, and nothing is
+    // changed.
     for name in ["a\u{1}control", "a\u{0}zero", "\u{ffff}"] {
         let lost = (Reason::InvalidEdit, "edit-lost");
         assert_eq!(

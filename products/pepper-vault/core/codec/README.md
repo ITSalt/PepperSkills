@@ -162,10 +162,10 @@ What an edit changes besides the place that it names:
   group alone. The recycle bin stays the bin under any name, since the
   settings name it by its identity.
 - The name of a group is text in UTF-8 and not empty (`value-text`,
-  `edit-name`). It stands in the file as text that is not encrypted, so a
-  control character in it is refused as `edit-lost`. Spaces at its ends and
-  characters outside ASCII come back as they were entered
-  ([groups.rs](./tests/groups.rs)).
+  `edit-name`). It stands in the XML as plain text, like a value that is
+  not protected, so a control character in it is refused as `edit-lost`.
+  Spaces at its ends and characters outside ASCII come back as they were
+  entered ([groups.rs](./tests/groups.rs)).
 - Not among the edits: removing or moving a group, and its notes, icon and
   other settings.
 - A new attachment gets the flag for memory protection, as KeePassXC writes
