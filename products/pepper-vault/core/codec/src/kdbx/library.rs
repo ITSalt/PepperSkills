@@ -130,11 +130,22 @@ fn labels(parent: &Element, value: &[String]) -> Verdict {
 struct Agreement(bool);
 
 impl Agreement {
+    #[track_caller]
     fn hold(&mut self, verdict: Verdict) {
-        self.0 &= verdict != Some(false);
+        self.keep(verdict != Some(false));
     }
 
+    #[track_caller]
     fn must(&mut self, condition: bool) {
+        self.keep(condition);
+    }
+
+    /// In a test, one check can be switched off by the line it stands in, to
+    /// show that an altered value then gets through: see the tests below.
+    #[track_caller]
+    fn keep(&mut self, condition: bool) {
+        #[cfg(test)]
+        let condition = condition || tests::off(std::panic::Location::caller().line());
         self.0 &= condition;
     }
 
@@ -309,7 +320,6 @@ impl Agreement {
     /// are what `read` and `compare` release, so each of them must be there
     /// in exactly one way and must be the same in both readings.
     fn entry(&mut self, entry: &Element, value: &model::Entry) {
-        self.hold(reference(entry, "UUID", Some(value.uuid)));
         self.hold(number(entry, "IconID", value.icon_id));
         self.hold(reference(entry, "CustomIconUUID", value.custom_icon));
         self.hold(text(entry, "ForegroundColor", &value.foreground_color));
@@ -380,6 +390,8 @@ impl Agreement {
             .collect();
         self.must(history.len() == value.history.len());
         for (old, value) in history.into_iter().zip(&value.history) {
+            // An earlier version may stand without an identity.
+            self.hold(reference(old, "UUID", Some(value.uuid)));
             self.entry(old, value);
         }
     }
@@ -489,5 +501,426 @@ pub(super) fn trial(
     match compare::kept_by_save(document, &saved).map_err(Trial::ReadOnly)? {
         true => Ok(()),
         false => Err(Trial::ReadOnly("loss")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The agreement of the two readings, tested with a library that reads
+    //! wrongly. The reference file holds every kind of data that the library
+    //! keeps under a name. The model that the library made of it is altered,
+    //! one value at a time, and each time the agreement must fail. Then every
+    //! check of the agreement is switched off in turn, and each time one of
+    //! the altered values must get through: no check stands there unused, and
+    //! none can be taken out without this test failing.
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeSet;
+
+    thread_local! {
+        static OFF: Cell<u32> = const { Cell::new(0) };
+        static SEEN: RefCell<BTreeSet<u32>> = const { RefCell::new(BTreeSet::new()) };
+    }
+
+    /// Whether the check in this line is switched off. Notes the line.
+    pub(super) fn off(line: u32) -> bool {
+        SEEN.with(|seen| seen.borrow_mut().insert(line));
+        OFF.get() == line
+    }
+
+    const FILE: &[u8] = include_bytes!("../../tests/corpus/ref-keepassxc.kdbx");
+    const PASSPHRASE: &str = "synthetic-marker-passphrase-keepassxc";
+
+    fn other() -> Option<model::Uuid> {
+        Some(model::Uuid::from_bytes([0xA5; 16]))
+    }
+
+    fn later(time: &mut Option<i64>) {
+        *time = Some(time.expect("the reference holds this time") + 1);
+    }
+
+    /// One item less. The reference holds at least one of each.
+    fn less<T>(list: &mut Vec<T>) {
+        list.pop().expect("the reference holds one");
+    }
+
+    fn entry(library: &mut Database) -> &mut model::Entry {
+        &mut library.root.entries[0]
+    }
+
+    fn earlier(library: &mut Database) -> &mut model::Entry {
+        &mut library.root.entries[0].history[0]
+    }
+
+    fn inner(library: &mut Database) -> &mut model::Group {
+        &mut library.root.groups[0]
+    }
+
+    fn automatic(library: &mut Database) -> &mut model::AutoType {
+        entry(library).auto_type.as_mut().expect("auto-type")
+    }
+
+    type Library = fn(&mut Database);
+
+    /// One altered value for each kind of data that the library holds.
+    const LIBRARY: &[(&str, Library)] = &[
+        ("the version of the format", |l| l.header.version.minor ^= 1),
+        ("the number of attachments", |l| less(&mut l.binaries)),
+        ("the content of an attachment", |l| {
+            l.binaries[0].data[0] ^= 1
+        }),
+        ("the flag of an attachment", |l| {
+            l.binaries[0].protected ^= true
+        }),
+        ("the number of deletion marks", |l| {
+            less(&mut l.deleted_objects)
+        }),
+        ("the identity of a deletion mark", |l| {
+            l.deleted_objects[0].uuid = other().unwrap()
+        }),
+        ("the time of a deletion mark", |l| {
+            l.deleted_objects[0].deletion_time += 1
+        }),
+        ("the generator", |l| l.meta.generator.push('x')),
+        ("the name of the database", |l| {
+            l.meta.database_name.push('x')
+        }),
+        ("the time of the name", |l| {
+            later(&mut l.meta.database_name_changed)
+        }),
+        ("the description", |l| l.meta.database_description.push('x')),
+        ("the time of the description", |l| {
+            later(&mut l.meta.database_description_changed)
+        }),
+        ("the default user name", |l| {
+            l.meta.default_user_name.push('x')
+        }),
+        ("the time of the default user name", |l| {
+            later(&mut l.meta.default_user_name_changed)
+        }),
+        ("the days of maintenance history", |l| {
+            l.meta.maintenance_history_days += 1
+        }),
+        ("the colour of the database", |l| l.meta.color.push('0')),
+        ("the time of the master key", |l| {
+            later(&mut l.meta.master_key_changed)
+        }),
+        ("the recommended change of the key", |l| {
+            l.meta.master_key_change_rec += 1
+        }),
+        ("the forced change of the key", |l| {
+            l.meta.master_key_change_force += 1
+        }),
+        ("the protection of titles", |l| {
+            l.meta.memory_protection.title ^= true
+        }),
+        ("the protection of user names", |l| {
+            l.meta.memory_protection.user_name ^= true
+        }),
+        ("the protection of passwords", |l| {
+            l.meta.memory_protection.password ^= true
+        }),
+        ("the protection of addresses", |l| {
+            l.meta.memory_protection.url ^= true
+        }),
+        ("the protection of notes", |l| {
+            l.meta.memory_protection.notes ^= true
+        }),
+        ("the number of icons", |l| less(&mut l.meta.custom_icons)),
+        ("the identity of an icon", |l| {
+            l.meta.custom_icons[0].uuid = other().unwrap()
+        }),
+        ("the picture of an icon", |l| {
+            l.meta.custom_icons[0].data[0] ^= 1
+        }),
+        ("the name of an icon", |l| {
+            l.meta.custom_icons[0].name.as_mut().unwrap().push('x')
+        }),
+        ("an icon without its name", |l| {
+            l.meta.custom_icons[0].name = None
+        }),
+        ("the time of an icon", |l| {
+            later(&mut l.meta.custom_icons[0].last_modification)
+        }),
+        ("the recycle bin switched", |l| {
+            l.meta.recycle_bin_enabled ^= true
+        }),
+        ("the recycle bin", |l| l.meta.recycle_bin_uuid = other()),
+        ("the time of the recycle bin", |l| {
+            later(&mut l.meta.recycle_bin_changed)
+        }),
+        ("the group of templates", |l| {
+            l.meta.entry_templates_group = other()
+        }),
+        ("the time of the group of templates", |l| {
+            later(&mut l.meta.entry_templates_group_changed)
+        }),
+        ("the group selected last", |l| {
+            l.meta.last_selected_group = other()
+        }),
+        ("the group shown at the top", |l| {
+            l.meta.last_top_visible_group = other()
+        }),
+        ("the versions kept of an entry", |l| {
+            l.meta.history_max_items += 1
+        }),
+        ("the size kept of earlier versions", |l| {
+            l.meta.history_max_size += 1
+        }),
+        ("the time of the settings", |l| {
+            later(&mut l.meta.settings_changed)
+        }),
+        ("the number of custom data of the database", |l| {
+            less(&mut l.meta.custom_data)
+        }),
+        ("the key of custom data of the database", |l| {
+            l.meta.custom_data[0].key.push('x')
+        }),
+        ("the value of custom data of the database", |l| {
+            l.meta.custom_data[0].value.push('x')
+        }),
+        ("the time of custom data of the database", |l| {
+            later(&mut l.meta.custom_data[0].last_modification)
+        }),
+        ("the identity of a group", |l| {
+            l.root.uuid = other().unwrap()
+        }),
+        ("the name of a group", |l| l.root.name.push('x')),
+        ("the notes of a group", |l| l.root.notes.push('x')),
+        ("the icon of a group", |l| l.root.icon_id += 1),
+        ("the custom icon of a group", |l| {
+            l.root.custom_icon = other()
+        }),
+        ("the creation of a group", |l| l.root.times.creation += 1),
+        ("the last change of a group", |l| {
+            l.root.times.last_modification += 1
+        }),
+        ("the last access of a group", |l| {
+            l.root.times.last_access += 1
+        }),
+        ("the expiry of a group", |l| l.root.times.expiry += 1),
+        ("whether a group expires", |l| l.root.times.expires ^= true),
+        ("the uses of a group", |l| l.root.times.usage_count += 1),
+        ("the move of a group", |l| {
+            l.root.times.location_changed += 1
+        }),
+        ("whether a group is unfolded", |l| {
+            l.root.is_expanded ^= true
+        }),
+        ("the typing sequence of a group", |l| {
+            l.root.default_auto_type_sequence.push('x')
+        }),
+        ("the typing switch of a group", |l| {
+            l.root.enable_auto_type = Some(false)
+        }),
+        ("the search switch of a group", |l| {
+            l.root.enable_searching = None
+        }),
+        ("the entry at the top of a group", |l| {
+            l.root.last_top_visible_entry = other()
+        }),
+        ("the labels of a group", |l| l.root.tags.push("x".into())),
+        ("the earlier parent of a group", |l| {
+            inner(l).previous_parent_group = other()
+        }),
+        ("the number of custom data of a group", |l| {
+            less(&mut l.root.custom_data)
+        }),
+        ("the value of custom data of a group", |l| {
+            l.root.custom_data[0].value.push('x')
+        }),
+        ("the number of entries of a group", |l| {
+            less(&mut inner(l).entries)
+        }),
+        ("the number of groups of a group", |l| {
+            less(&mut l.root.groups)
+        }),
+        ("the name of an inner group", |l| inner(l).name.push('x')),
+        ("the identity of an entry", |l| {
+            entry(l).uuid = other().unwrap()
+        }),
+        ("the icon of an entry", |l| entry(l).icon_id += 1),
+        ("the custom icon of an entry", |l| {
+            entry(l).custom_icon = other()
+        }),
+        ("the foreground of an entry", |l| {
+            entry(l).foreground_color.push('0')
+        }),
+        ("the background of an entry", |l| {
+            entry(l).background_color.push('0')
+        }),
+        ("the override address of an entry", |l| {
+            entry(l).override_url.push('x')
+        }),
+        ("the labels of an entry", |l| less(&mut entry(l).tags)),
+        ("the creation of an entry", |l| entry(l).times.creation += 1),
+        ("the expiry of an entry", |l| entry(l).times.expiry += 1),
+        ("the quality check of an entry", |l| {
+            entry(l).quality_check = Some(true)
+        }),
+        ("the earlier parent of an entry", |l| {
+            entry(l).previous_parent_group = other()
+        }),
+        ("the key of custom data of an entry", |l| {
+            entry(l).custom_data[0].key.push('x')
+        }),
+        ("the number of fields", |l| less(&mut entry(l).strings)),
+        ("one more field", |l| {
+            entry(l)
+                .strings
+                .push(model::StringField::new("More", "x", false))
+        }),
+        ("the name of a field", |l| entry(l).strings[0].key.push('x')),
+        ("the value of a field", |l| {
+            entry(l).strings[0].value.push('x')
+        }),
+        ("the value of a protected field", |l| {
+            let fields = &mut entry(l).strings;
+            let secret = fields.iter_mut().find(|field| field.key == "Password");
+            secret.expect("password").value.push('x')
+        }),
+        ("the protection of a field", |l| {
+            entry(l).strings[0].protected ^= true
+        }),
+        ("two fields exchanged", |l| entry(l).strings.swap(0, 1)),
+        ("the number of attachments of an entry", |l| {
+            less(&mut entry(l).binaries)
+        }),
+        ("the name of an attachment", |l| {
+            entry(l).binaries[0].name.push('x')
+        }),
+        ("the content that an attachment points to", |l| {
+            entry(l).binaries[0].index += 1
+        }),
+        ("an entry without its typing", |l| entry(l).auto_type = None),
+        ("the typing switch of an entry", |l| {
+            automatic(l).enabled ^= true
+        }),
+        ("the obfuscation of the typing", |l| {
+            automatic(l).data_transfer_obfuscation += 1
+        }),
+        ("the typing sequence of an entry", |l| {
+            automatic(l).default_sequence.push('x')
+        }),
+        ("the number of windows", |l| {
+            less(&mut automatic(l).associations)
+        }),
+        ("the title of a window", |l| {
+            automatic(l).associations[0].window.push('x')
+        }),
+        ("the sequence of a window", |l| {
+            automatic(l).associations[0].keystroke_sequence.push('x')
+        }),
+        ("the number of earlier versions", |l| {
+            less(&mut entry(l).history)
+        }),
+        ("the identity of an earlier version", |l| {
+            earlier(l).uuid = other().unwrap()
+        }),
+        ("the value of a field of an earlier version", |l| {
+            earlier(l).strings[0].value.push('x')
+        }),
+        ("the protection of a field of an earlier version", |l| {
+            earlier(l).strings[0].protected ^= true
+        }),
+        ("the attachment of an earlier version", |l| {
+            earlier(l).binaries[0].name.push('x')
+        }),
+        ("the last change of an earlier version", |l| {
+            earlier(l).times.last_modification += 1
+        }),
+        ("the labels of an earlier version", |l| {
+            earlier(l).tags.push("x".into())
+        }),
+    ];
+
+    fn part<'a>(element: &'a mut Element, path: &[&str]) -> &'a mut Element {
+        path.iter().fold(element, |element, name| {
+            let mut children = element.children.iter_mut();
+            children.find(|child| child.name == **name).expect(name)
+        })
+    }
+
+    type Own = fn(&mut Document);
+
+    /// What the library holds where the document has no one key or value:
+    /// the check that stands for that case is reached only this way.
+    const DOCUMENT: &[(&str, Own)] = &[
+        ("a field without a key", |d| {
+            let field = part(&mut d.root, &["Root", "Group", "Entry", "String"]);
+            field.children.retain(|child| child.name != "Key")
+        }),
+        ("an attachment without a value", |d| {
+            let binary = part(&mut d.root, &["Root", "Group", "Entry", "Binary"]);
+            binary.children.retain(|child| child.name != "Value")
+        }),
+    ];
+
+    /// The lines of this file in which a check of the agreement stands.
+    fn written() -> BTreeSet<u32> {
+        let source = include_str!("library.rs");
+        let own = source.split("mod tests {").next().unwrap();
+        let lines = (1..).zip(own.lines());
+        let checks = lines.filter(|(_, line)| line.contains(".hold(") || line.contains(".must("));
+        checks.map(|(number, _)| number).collect()
+    }
+
+    #[test]
+    fn every_kind_of_data_is_held_to_the_own_reading_and_no_check_is_idle() {
+        let document = read(FILE, PASSPHRASE.as_bytes(), None).ok().unwrap();
+        let library = open(FILE, &Key::new(PASSPHRASE, None)).unwrap();
+        assert!(agree(&document, &library));
+
+        let mut altered = Vec::new();
+        for (name, alter) in LIBRARY {
+            let mut library = library.clone();
+            alter(&mut library);
+            altered.push((*name, document.clone(), library));
+        }
+        for (name, alter) in DOCUMENT {
+            let mut document = document.clone();
+            alter(&mut document);
+            altered.push((*name, document, library.clone()));
+        }
+        let mut names = BTreeSet::new();
+        for (name, document, library) in &altered {
+            assert!(names.insert(*name), "{name} stands twice");
+            assert!(!agree(document, library), "not noticed: {name}");
+        }
+
+        // Every check that is written was reached, and no other line.
+        let reached = SEEN.take();
+        assert_eq!(reached, written());
+
+        // Without any one of them an altered value gets through.
+        for line in reached {
+            OFF.set(line);
+            let through =
+                |(_, document, library): &(&str, Document, Database)| agree(document, library);
+            assert!(
+                altered.iter().any(through),
+                "the check in line {line} can be taken out and this test still passes"
+            );
+            assert!(agree(&document, &library));
+        }
+        OFF.set(0);
+    }
+
+    #[test]
+    fn a_value_that_the_document_does_not_say_plainly_holds_the_library_to_nothing() {
+        let child = Element {
+            name: "Name".into(),
+            text: String::from("one").into(),
+            ..Element::default()
+        };
+        let mut parent = Element {
+            children: vec![child.clone()],
+            ..Element::default()
+        };
+        assert_eq!(text(&parent, "Name", "one"), Some(true));
+        assert_eq!(text(&parent, "Name", "two"), Some(false));
+        assert_eq!(text(&parent, "Other", "one"), None);
+        parent.children.push(child);
+        assert_eq!(text(&parent, "Name", "two"), None);
     }
 }

@@ -322,6 +322,14 @@ code of the reader itself. [tests/independence.rs](./tests/independence.rs)
 checks this in the dependency tree. The key file must be an XML key file whose
 version is exactly `2.0`, without attributes and without space around it.
 
+The comparison of step 6 is tested with a library that reads wrongly. The
+test in [library.rs](./src/kdbx/library.rs) takes the model that the library
+made of the reference written by KeePassXC, which has every kind of data, and
+alters one value at a time: 106 values, and each must be refused. Then it
+switches off each of the 92 checks in turn and requires that one of the
+altered values gets through. So every check is reached, none repeats another,
+and none can be taken out without the test failing.
+
 ## The second judge
 
 [tests/judge/judge.py](./tests/judge/judge.py) asks the Python guard of the
