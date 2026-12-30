@@ -649,9 +649,12 @@ class Measurement:
                 found = ended == 0 and results.is_file()
                 if found:
                     with proof.Directory.recorded(results.parent) as listed:
-                        self.stand.adopt(f"{base}/shared/results", listed.mark)
-                        for name, known in sorted(listed.files.items()):
-                            self.stand.adopt(f"{base}/shared/results/{name}", known)
+                        made, files = listed.mark, dict(listed.files)
+                    # Only now: the stand opens each with the right to delete, which Windows
+                    # refuses while the directory is held. It compares the numbers itself.
+                    self.stand.adopt(f"{base}/shared/results", made)
+                    for name, known in sorted(files.items()):
+                        self.stand.adopt(f"{base}/shared/results/{name}", known)
                     copied.copy("runs.json", results)
             probes.search(place, text.encode(), root / "results" if found else None)
         print(text)
