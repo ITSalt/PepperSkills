@@ -25,7 +25,7 @@ import proof
 from access import common, probe
 from access.common import DENIED, GRANTED, INCONCLUSIVE
 from windows import stand as stands
-from windows.build import build
+from windows.build import build, remove
 
 VERSION = "windows-boundary-1"
 LOCKED = "1"  # The reason that the window reports for a locked screen.
@@ -885,7 +885,13 @@ def built(hosted):
     # its name still leads to it.
     with proof.temporary("pv-") as place:
         build(place.path / "build", hosted)
-        yield place.path / "build"
+        try:
+            yield place.path / "build"
+        finally:
+            # The build goes by its own note, which names every file that it made. What that
+            # leaves is named here, and the directory around it stays then.
+            for reason in remove(place.path / "build") or ():
+                print(f"Not removed: {reason}", flush=True)
 
 
 def main():

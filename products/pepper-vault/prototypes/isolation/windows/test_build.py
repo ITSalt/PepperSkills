@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -43,10 +44,14 @@ def after_first(action):
     return patch.object(proof, "remove", remove), done
 
 
+TARGETS = []  # The working directories that the builds of a test gave their compiler.
+
+
 def compiler(fails=False):
     """Stand in for cargo: it fills the directory that the build gave it."""
     def run(command, **options):
         target = Path(command[command.index("--target-dir") + 1])
+        TARGETS.append(target)
         (target / "release" / "deps").mkdir(parents=True)
         (target / "release" / "deps" / "part.o").write_bytes(b"object")
         if fails:
@@ -62,6 +67,14 @@ class Case(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name).resolve()
         self.place = self.base / "pv-build-1"
+        TARGETS.clear()
+        # Where the builds of this test make the working directory of their compiler.
+        works = TemporaryDirectory()
+        self.addCleanup(works.cleanup)
+        self.works = Path(works.name).resolve()
+        patched = patch.object(tempfile, "tempdir", str(self.works))
+        patched.start()
+        self.addCleanup(patched.stop)
 
     def main(self, *arguments, fails=False):
         text = io.StringIO()
@@ -79,6 +92,81 @@ class BuildTests(Case):
         self.assertEqual(self.main(self.place)[0], 0)
         self.assertEqual(sorted(path.name for path in self.place.iterdir()),
                          sorted([build.NOTE, *(f"pvb-{name}.exe" for name in stand.PROGRAMS)]))
+        # The compiler worked in a directory of its own, which went with the build.
+        self.assertEqual([target.parent for target in TARGETS], [self.works])
+        self.assertEqual(os.listdir(self.works), [])
+        self.assertEqual(self.main("--remove", self.place), (0, ""))
+        self.assertEqual(self.tree(), {})
+
+    def replaced(self, name, data):
+        """Another file under the name of a program, and the program of the build beside it."""
+        (self.place / name).rename(self.base / name)
+        (self.place / name).write_bytes(data)
+
+    def test_a_file_that_took_the_name_of_a_program_stays(self):
+        """F-9: a later removal took every name in the directory for a program of the build.
+
+        The note held digests only. An empty file was never compared, and a copy with the
+        same bytes has the same digest: both went. Only the number tells them apart.
+        """
+        name = "pvb-service.exe"
+        for data in (b"", b"program service", b"of a person"):
+            with self.subTest(data=data):
+                self.setUp()
+                self.assertEqual(self.main(self.place)[0], 0)
+                self.replaced(name, data)
+                code, text = self.main("--remove", self.place)
+                self.assertEqual(code, 1)
+                self.assertIn(f"Not removed: {self.place / name} is not the file that the build "
+                              "made, it stays", text)
+                self.assertIn(f"{self.place} stays with what is in it", text)
+                self.assertEqual((self.place / name).read_bytes(), data)
+                self.assertEqual((self.base / name).read_bytes(), b"program service")
+                # The note stays, so the rest can go once a person has taken the file away.
+                self.assertEqual(sorted(os.listdir(self.place)), [build.NOTE, name])
+                (self.place / name).unlink()
+                self.assertEqual(self.main("--remove", self.place), (0, ""))
+                self.assertEqual(self.tree(), {name: b"program service"})
+                self.doCleanups()
+
+    def test_a_copy_of_the_note_is_no_note(self):
+        """A note names the volume and number of its own file."""
+        self.assertEqual(self.main(self.place)[0], 0)
+        note = self.place / build.NOTE
+        data = note.read_bytes()
+        note.rename(self.base / "note-of-the-build.json")
+        note.write_bytes(data)
+        before = self.tree()
+        code, text = self.main("--remove", self.place)
+        self.assertEqual(code, 1)
+        self.assertIn(f"{self.place} is not the directory that its note is about, or the note "
+                      "cannot be read", text)
+        self.assertEqual(self.tree(), before)
+
+    def test_a_program_that_no_note_names_stays(self):
+        """Killed between the creation of an empty program file and the note about it.
+
+        The file is on no list, so it stays and is named. Everything else of the build goes
+        after a person took it away.
+        """
+        real, calls = build.note, []
+
+        def note(place, made):
+            calls.append(len(made["made"]))
+            if calls[-1] == 1:
+                raise KeyboardInterrupt
+            return real(place, made)
+        with compiler(), patch.object(build, "note", note), self.assertRaises(KeyboardInterrupt):
+            build.build(self.place)
+        first = self.place / f"pvb-{next(iter(stand.PROGRAMS))}.exe"
+        self.assertEqual(first.read_bytes(), b"")
+        code, text = self.main("--remove", self.place)
+        self.assertEqual(code, 1)
+        self.assertIn(f"Not removed: {first} is not from the build, it stays", text)
+        self.assertEqual(sorted(os.listdir(self.place)), sorted([build.NOTE, first.name]))
+        # The working directory of the compiler was the build's own, and it is gone.
+        self.assertEqual(os.listdir(self.works), [])
+        first.unlink()
         self.assertEqual(self.main("--remove", self.place), (0, ""))
         self.assertEqual(self.tree(), {})
 
@@ -166,7 +254,8 @@ class BuildTests(Case):
                 self.assertEqual({name: data for name, data in self.tree().items()
                                   if name.startswith(self.place.name)}, before)
                 self.assertEqual(len(before), 4)
-                self.assertTrue((aside / "target/release/pvb-service.exe").exists())
+                # The working directory of the compiler was the build's own, and it is gone.
+                self.assertEqual(os.listdir(self.works), [])
                 # The directory that the build did make is still proven by its note.
                 self.assertEqual(self.main("--remove", aside), (0, ""))
                 shutil.rmtree(self.place)
@@ -199,8 +288,8 @@ class BuildTests(Case):
                 if not fails:
                     self.assertIn(f"In {self.place}: {build.NOTE} is not the file that the "
                                   "stand wrote before. It stays as it is", text.getvalue())
-                self.assertIn(f"Not removed: {note} is not from the build, it stays",
-                              text.getvalue())
+                self.assertIn(f"Not removed: {note} is not the note of the build any more, it "
+                              "stays", text.getvalue())
                 self.assertNotIn("is removed", text.getvalue())
                 # No program went into the directory, and no draft of a note stays.
                 self.assertEqual(os.listdir(self.place), [build.NOTE])
@@ -225,12 +314,12 @@ class BuildTests(Case):
         with proof.Directory.known(self.place, proof.mark(os.lstat(self.place))) as place, \
                 patch.object(proof, "replace", replace):
             noted = build.read(place, build.NOTE)
-            place.files[build.NOTE] = noted[1]
+            place.files[build.NOTE] = noted["note"]
             with self.assertRaisesRegex(build.Replaced, "is not the draft that the stand wrote"):
-                build.note(place, noted[0])
+                build.note(place, noted)
         self.assertEqual((self.place / build.DRAFT).read_bytes(), b"of a person")
         self.assertEqual(build.read(proof.Directory.known(
-            self.place, proof.mark(os.lstat(self.place))), build.NOTE)[0], noted[0])
+            self.place, proof.mark(os.lstat(self.place))), build.NOTE), noted)
 
     def test_a_removal_stops_when_the_directory_is_replaced(self):
         """F-1. Each deletion needs the directory of the note, not only the first look."""
@@ -264,15 +353,17 @@ class BuildTests(Case):
         note = self.place / build.NOTE
 
         def replace():  # After the first program went.
-            note.unlink()
+            note.rename(self.base / "note-of-the-build.json")
             note.write_bytes(b"of a person")
         patched, _ = after_first(replace)
         with patched:
             code, text = self.main("--remove", self.place)
         self.assertEqual(code, 1)
         self.assertIn(f"{note} is not the note of the build any more, it stays", text)
-        self.assertEqual(self.tree(), {self.place.name: None,
-                                       str(Path(self.place.name) / build.NOTE): b"of a person"})
+        self.assertEqual({name: data for name, data in self.tree().items()
+                          if name.startswith(self.place.name)},
+                         {self.place.name: None,
+                          str(Path(self.place.name) / build.NOTE): b"of a person"})
 
     def test_a_removal_that_cannot_look_deletes_nothing(self):
         """An error other than absence is no sign that nothing is there."""
@@ -379,6 +470,7 @@ class BuildTests(Case):
                 steps += 1
                 self.assertEqual(self.main("--remove", self.place), (0, ""), step)
                 self.assertEqual(self.tree(), {})
+                self.assertEqual(os.listdir(self.works), [], step)
             else:
                 break
         self.assertGreater(steps, 3)
