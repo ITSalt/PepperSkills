@@ -89,11 +89,13 @@ accepted with it.
 | `copies/` | Accepted and displaced versions. Nothing removes one yet |
 | `waiting/` | Up to four foreign versions that wait for a decision |
 
-A new copy, and a new record, never takes the place of another file. If the name of a copy is
-taken by a file that is damaged, or that was not seen a moment before, that file is moved
-aside and stays as `*.damaged`. The same happens to a waiting version that cannot be
-read when it is dropped. Only a record of fingerprints is written over, by one that
-holds more.
+A new copy, and a new record, never takes the place of another file. If the name of a
+copy is taken after all, the file there is read again. A sound copy stays and is used:
+it never loses its name, so a crash cannot hide a version. Only a copy that was read and
+is damaged is moved aside, and stays as `*.damaged`. After any other answer the operation
+fails and the file keeps its name. A waiting version that cannot be read is moved aside
+when it is dropped, or when `copies/` holds it as well. Only a record of fingerprints is
+written over, by one that holds more.
 
 Only the owner can open what is made here: mode 0600 and 0700 on Linux and
 macOS, there without an inherited access list, and one entry for the owner on
@@ -148,10 +150,11 @@ whose name begins with `.pv-<number>`, drafts included:
 4. Ask again and in full who can write to it. This also finds a program that asked for
    the old name just before, or opened the new one.
 5. Read the file again. If it is not what was kept, go back to 3.
-6. Remove it. The removal itself asks once more and in full who can write, and compares
-   the volume and the number of the claimed file with those of the name. On macOS it also
-   sees whether the file has changed since 4. Windows removes the file through the
-   handle that was compared.
+6. Remove it. The removal itself asks once more and in full who can write. It compares
+   the volume and the number of the file that was read in 5, which is still open, with
+   those of the claimed file and of the name. On macOS it also sees by the times of the
+   file whether it has changed since 4. Windows removes the file through the handle that
+   was compared.
 
 A step that fails leaves the file where it is. The cleanup goes on with the others, and
 a conflict that it has found counts whatever fails later.
@@ -167,8 +170,10 @@ a conflict that it has found counts whatever fails later.
 - on Linux on volumes that others can write to unseen, such as network ones and
   those of a program or of the host of a virtual machine, and for a file of another
   user. Only the local file systems listed in `os` count;
-- on macOS on every volume other than a local APFS or HFS+ one, for a file that other
-  accounts can write to, and if a process of the account cannot be asked;
+- on macOS on every volume other than a local APFS one, for a file that other accounts
+  can write to, and if a process of the account cannot be asked. **HFS+ does not count:**
+  it keeps times in whole seconds, so a file does not show that a program has just
+  written to it and closed it. The reason says so;
 - everywhere while a program has the file open, and if the file cannot be read, moved,
   copied or removed.
 
@@ -178,8 +183,10 @@ nothing. Every operation reads it again: a new version in it is kept and is a co
 It goes as soon as there is a proof. On a volume that never gives one, **each save
 leaves one more file**, and every operation reads all of them. The owner can `discard`
 one by its whole fingerprint. This takes the place of the proof about writers, not of
-the copy: what a program writes to it later is lost. A file that a program is known to
-have open is not dropped.
+the copy, nor of the proof which file it is: another file that has taken the name stays.
+What a program writes to the dropped file later is lost. A file that a program is known
+to have open is not dropped. `open` says that, also if the reason why the file stays is
+another one.
 
 A file that **cannot be read** has no fingerprint: its rights are gone, its content is in
 the cloud, or a link is in its place. It is named with the reason, it does not stop the

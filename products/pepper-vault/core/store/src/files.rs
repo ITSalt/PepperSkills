@@ -217,11 +217,14 @@ pub fn existing(path: &Path) -> Result<Option<Version>> {
 
 /// The version in a temporary file that was just listed. That it is gone now
 /// is a failure, not an answer. On Windows a scanner may hold it for a moment.
-fn listed(path: &Path) -> Result<Version> {
-    os::patient(|| match read(path) {
+/// The file stays open, so that a removal can tell whether it is still this
+/// one.
+fn listed(path: &Path) -> Result<(Version, File)> {
+    let (bytes, file) = os::patient(|| match os::read_open(path) {
         Err(Error::Io(error)) => Err(error),
         found => Ok(found),
-    })?
+    })??;
+    Ok((Version::new(bytes), file))
 }
 
 fn named(path: &Path) -> String {
@@ -306,12 +309,8 @@ impl Copies {
     /// Keep a version, or make a missing or damaged copy good again. `Ok`
     /// means that the whole version was read again from its copy just now.
     pub fn keep(&self, version: &Version) -> Result<()> {
-        match self.get(&version.id) {
-            // An interrupted earlier attempt may not have flushed it.
-            Ok(Some(_)) => return Ok(os::flush_again(&self.path(&version.id))?),
-            Ok(None) => (),
-            Err(Error::Damaged(_)) => self.put_aside(&version.id)?,
-            Err(error) => return Err(error),
+        if self.sound(&version.id)? {
+            return Ok(());
         }
         let publish = || {
             let name = format!("{}.kdbx", version.id);
@@ -320,7 +319,9 @@ impl Copies {
         match publish() {
             // It was there, and the look above missed it.
             Err(Error::Io(error)) if error.kind() == ErrorKind::AlreadyExists => {
-                self.put_aside(&version.id)?;
+                if self.sound(&version.id)? {
+                    return Ok(());
+                }
                 publish()?;
             }
             published => published?,
@@ -328,6 +329,25 @@ impl Copies {
         match self.get(&version.id)? {
             Some(_) => Ok(()),
             None => Err(ErrorKind::NotFound.into()),
+        }
+    }
+
+    /// Whether there is a sound copy, which is flushed then. Only one that was
+    /// read and is damaged makes room. Any other answer leaves the name alone:
+    /// a sound copy never loses it, or a crash would hide the version.
+    fn sound(&self, id: &Digest) -> Result<bool> {
+        match self.get(id) {
+            Ok(Some(_)) => {
+                // An interrupted earlier attempt may not have done that.
+                os::flush_again(&self.path(id))?;
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(Error::Damaged(_)) => {
+                self.put_aside(id)?;
+                Ok(false)
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -896,7 +916,7 @@ impl Files {
         let mut paths = self.temporary(id)?;
         paths.retain(|path| !is_draft(path));
         let read = |path: PathBuf| {
-            let version = listed(&path);
+            let version = listed(&path).map(|(version, _)| version);
             (path, version)
         };
         Ok(paths.into_iter().map(read).collect())
@@ -961,13 +981,12 @@ impl Files {
         cleanup: &mut Cleanup,
         cleared: &mut Cleared,
     ) -> Option<Resting> {
-        let claim = os::claim(path);
-        let mut writers = claim.writers;
+        let mut claim = os::claim(path);
         let mut place = path.to_owned();
-        let holds = |id: &Digest| listed(path).is_ok_and(|version| version.id == *id);
-        let drops = writers == Writers::Unknown && cleanup.dropped.is_some_and(holds);
+        let holds = |id: &Digest| listed(path).is_ok_and(|(version, _)| version.id == *id);
+        let drops = claim.writers == Writers::Unknown && cleanup.dropped.is_some_and(holds);
         // Without its new name it stays, whatever the second answer would be.
-        let stays = if writers == Writers::Nobody || drops {
+        let stays = if claim.writers == Writers::Nobody || drops {
             let moved = self.aside(cleanup.id, path).and_then(|new| {
                 os::patient(|| os::rename_new(path, &new))?;
                 Ok(new)
@@ -980,12 +999,12 @@ impl Files {
                 Err(error) => Some(error.to_string()),
             }
         } else {
-            Some(writers.to_string())
+            Some(claim.reason().to_owned())
         };
         let mut kept = None;
         let reason = loop {
-            let version = match listed(&place) {
-                Ok(version) => version,
+            let (version, file) = match listed(&place) {
+                Ok(found) => found,
                 Err(error) => {
                     kept = None;
                     break error.to_string();
@@ -993,8 +1012,8 @@ impl Files {
             };
             if kept == Some(version.id) {
                 // The same as in the copy, and nobody writes. The removal asks
-                // that again by itself.
-                match claim.remove(&place, cleanup.dropped == Some(&version.id)) {
+                // that again by itself, and whether it is still this file.
+                match claim.remove(&place, file, cleanup.dropped == Some(&version.id)) {
                     Ok(()) => {
                         cleared.removed.push(version.id);
                         return None;
@@ -1011,17 +1030,17 @@ impl Files {
             }
             // Once more and in full: somebody may have asked for the old name
             // just before, or found the new one.
-            writers = claim.ask(&place);
-            match writers {
+            match claim.ask(&place) {
                 Writers::Nobody => (),
                 Writers::Unknown if cleanup.dropped == Some(&version.id) => (),
-                _ => break writers.to_string(),
+                _ => break claim.reason().to_owned(),
             }
         };
         Some(Resting {
             name: named(&place),
             id: kept,
-            open: reason == Writers::Somebody.to_string(),
+            // The last answer, also if something else is the reason.
+            open: claim.writers == Writers::Somebody,
             reason,
         })
     }

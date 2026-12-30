@@ -40,16 +40,6 @@ pub enum Writers {
     Unknown,
 }
 
-impl std::fmt::Display for Writers {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Nobody => "nobody has it open",
-            Self::Somebody => "another program has it open",
-            Self::Unknown => "nobody can tell who has it open",
-        })
-    }
-}
-
 /// A test can invent an answer.
 #[cfg(not(test))]
 fn told(writers: Writers) -> Writers {
@@ -62,8 +52,11 @@ use crate::tests::system::told;
 /// The answer about one file, and what the system gave to hold it. Where it
 /// can, it keeps new writers away until this is dropped.
 pub struct Claim {
+    /// The last answer.
     pub writers: Writers,
     hold: Option<Hold>,
+    /// Why nobody can tell, if there is more to say about it.
+    unknown: Option<&'static str>,
 }
 
 /// What the directory says about a file, without opening it.
@@ -152,6 +145,12 @@ pub fn list(directory: &Path) -> io::Result<Vec<String>> {
 
 /// Read a local regular file. Never triggers a download from the cloud.
 pub fn read(path: &Path) -> Result<Vec<u8>, Error> {
+    Ok(read_open(path)?.0)
+}
+
+/// The same with the file that was read. While it is open, no other file gets
+/// its number.
+pub fn read_open(path: &Path) -> Result<(Vec<u8>, File), Error> {
     let _guard = call("no-download", path, NoDownload::new)?;
     let state = call("inspect", path, || inspect(path)).map_err(evicted_or)?;
     if state.evicted {
@@ -166,14 +165,14 @@ pub fn read(path: &Path) -> Result<Vec<u8>, Error> {
     }
     let bytes = call("read", path, || {
         let mut bytes = Vec::new();
-        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        (&file).take(LIMIT + 1).read_to_end(&mut bytes)?;
         Ok(bytes)
     })
     .map_err(evicted_or)?;
     if bytes.len() as u64 > LIMIT {
         return Err(Error::TooLarge);
     }
-    Ok(bytes)
+    Ok((bytes, file))
 }
 
 /// Make a new file that only the owner can open, before its first byte.
@@ -268,36 +267,55 @@ pub fn claim(path: &Path) -> Claim {
     claim.unwrap_or(Claim {
         writers: Writers::Unknown,
         hold: None,
+        unknown: None,
     })
 }
 
 impl Claim {
     /// Ask again and in full about the same file, which has the name `path`
     /// now.
-    pub fn ask(&self, path: &Path) -> Writers {
+    pub fn ask(&mut self, path: &Path) -> Writers {
         let answer = call("claim", path, || match &self.hold {
             Some(hold) => hold.writers(path),
             None => Ok(self.writers),
         });
-        answer.map_or(Writers::Unknown, told)
+        self.writers = answer.map_or(Writers::Unknown, told);
+        self.writers
     }
 
-    /// Remove the claimed file if it still has the name `path` and still
-    /// nobody can write to it. This asks in full right before the removal, so
-    /// no caller has to. The owner may answer if the system cannot. The caller
-    /// has read all of it again from its copy.
-    pub fn remove(&self, path: &Path, owner: bool) -> io::Result<()> {
-        call("remove", path, || match &self.hold {
-            Some(hold) => hold.remove(path, owner),
-            None if owner => Hold::open(path)?.remove(path, owner),
-            None => Err(stays(self.writers)),
+    /// What the last answer means for the file.
+    pub fn reason(&self) -> &'static str {
+        match self.writers {
+            Writers::Nobody => "nobody has it open",
+            Writers::Somebody => "another program has it open",
+            Writers::Unknown => self.unknown.unwrap_or("nobody can tell who has it open"),
+        }
+    }
+
+    /// Remove the file that was `read` if it still has the name `path` and
+    /// still nobody can write to it. This asks in full right before the
+    /// removal, so no caller has to. The owner may answer if the system cannot
+    /// tell who writes. Which file it is, the owner does not answer: another
+    /// one stays. The caller has read all of it again from its copy.
+    pub fn remove(&mut self, path: &Path, read: File, owner: bool) -> io::Result<()> {
+        call("remove", path, || {
+            if self.hold.is_none() && owner {
+                self.hold = Some(Hold::open(path)?);
+            }
+            if let Some(hold) = &self.hold {
+                if !hold.is(&read)? {
+                    return Err(moved());
+                }
+                // From here on the held one keeps the number.
+                drop(read);
+                self.writers = hold.last_answer(path)?;
+                if self.writers == Writers::Nobody || self.writers == Writers::Unknown && owner {
+                    return hold.remove(path);
+                }
+            }
+            Err(io::Error::new(ErrorKind::PermissionDenied, self.reason()))
         })
     }
-}
-
-/// Why a removal does not happen.
-fn stays(writers: Writers) -> io::Error {
-    io::Error::new(ErrorKind::PermissionDenied, writers.to_string())
 }
 
 /// Another file has the name of the claimed one.
@@ -486,19 +504,23 @@ mod system {
         }
     }
 
-    /// The file with this name, by its volume and number.
+    /// The same volume and number.
+    fn same(one: &fs::Metadata, other: &fs::Metadata) -> bool {
+        (one.dev(), one.ino()) == (other.dev(), other.ino())
+    }
+
+    /// Whether the file has this name.
     fn is_at(file: &File, path: &Path) -> io::Result<bool> {
-        let (held, named) = (file.metadata()?, fs::symlink_metadata(path)?);
-        Ok((held.dev(), held.ino()) == (named.dev(), named.ino()))
+        Ok(same(&file.metadata()?, &fs::symlink_metadata(path)?))
     }
 
     impl Hold {
-        pub(super) fn remove(&self, path: &Path, owner: bool) -> io::Result<()> {
-            match self.last_answer(path)? {
-                Writers::Nobody => (),
-                Writers::Unknown if owner => (),
-                writers => return Err(stays(writers)),
-            }
+        pub(super) fn is(&self, other: &File) -> io::Result<bool> {
+            Ok(same(&self.file.metadata()?, &other.metadata()?))
+        }
+
+        /// The caller has just asked who writes to it.
+        pub(super) fn remove(&self, path: &Path) -> io::Result<()> {
             match is_at(&self.file, path)? {
                 true => fs::remove_file(path),
                 false => Err(moved()),
@@ -631,12 +653,14 @@ mod system {
                 return Ok(Claim {
                     writers: Writers::Nobody,
                     hold: Some(Hold { file, leased: true }),
+                    unknown: None,
                 });
             }
             match io::Error::last_os_error() {
                 error if error.raw_os_error() == Some(EAGAIN) => Ok(Claim {
                     writers: Writers::Somebody,
                     hold: None,
+                    unknown: None,
                 }),
                 error => Err(error),
             }
@@ -866,6 +890,25 @@ mod system {
         #[cfg(test)]
         use crate::tests::system::is_asked;
 
+        fn kind_of_volume(path: &Path) -> io::Result<String> {
+            if let Some(kind) = invented_volume() {
+                return Ok(kind.to_owned());
+            }
+            let name = rustix::fs::statfs(path)?.f_fstypename;
+            let name = name.iter().map(|letter| *letter as u8);
+            let name = name.take_while(|letter| *letter != 0).collect();
+            Ok(String::from_utf8(name).unwrap_or_default())
+        }
+
+        #[cfg(not(test))]
+        fn invented_volume() -> Option<&'static str> {
+            None
+        }
+
+        /// A test can invent a volume.
+        #[cfg(test)]
+        use crate::tests::system::invented_volume;
+
         /// macOS has no lease and no way to share a file without writing. It
         /// tells which files a process has open or mapped.
         pub struct Hold {
@@ -1039,18 +1082,31 @@ mod system {
         }
 
         pub fn hold(path: &Path) -> io::Result<Claim> {
-            let volume = rustix::fs::statfs(path)?;
-            let kind = volume.f_fstypename.map(|letter| letter as u8);
-            let known = [&b"apfs\0"[..], b"hfs\0"]
-                .iter()
-                .any(|name| kind.starts_with(name));
-            if !fs::symlink_metadata(path)?.is_file() || volume.f_flags & MNT_LOCAL == 0 || !known {
+            let local = rustix::fs::statfs(path)?.f_flags & MNT_LOCAL != 0;
+            let kind = kind_of_volume(path)?;
+            if !fs::symlink_metadata(path)?.is_file() || !local {
                 return Err(ErrorKind::Unsupported.into());
+            }
+            match kind.as_str() {
+                "apfs" => (),
+                // `last_answer` relies on the times of a file.
+                "hfs" => {
+                    return Ok(Claim {
+                        writers: Writers::Unknown,
+                        hold: None,
+                        unknown: Some(
+                            "this volume keeps times in whole seconds, so nobody can tell \
+                             whether a program has changed it",
+                        ),
+                    });
+                }
+                _ => return Err(ErrorKind::Unsupported.into()),
             }
             let hold = Hold::open(path)?;
             Ok(Claim {
                 writers: hold.writers(path)?,
                 hold: Some(hold),
+                unknown: None,
             })
         }
 
@@ -1368,6 +1424,16 @@ mod system {
             })
         }
 
+        /// The handle has kept writers away since. Only the removal finds
+        /// mapped memory.
+        pub(super) fn last_answer(&self, _: &Path) -> io::Result<Writers> {
+            Ok(Writers::Nobody)
+        }
+
+        pub(super) fn is(&self, other: &File) -> io::Result<bool> {
+            Ok(identity(&self.0)? == identity(other)?)
+        }
+
         fn is_at(&self, path: &Path) -> io::Result<bool> {
             // Without rights, so that it is in nobody's way.
             let named = File::options()
@@ -1382,9 +1448,7 @@ mod system {
         /// then. After it, the new way takes the name at once, also while a
         /// scanner reads the file. Not every volume knows that one.
         ///
-        /// The owner has nothing to answer here: the handle keeps writers
-        /// away, and the mark finds mapped memory.
-        pub(super) fn remove(&self, path: &Path, _owner: bool) -> io::Result<()> {
+        pub(super) fn remove(&self, path: &Path) -> io::Result<()> {
             if !self.is_at(path)? {
                 return Err(moved());
             }
@@ -1447,11 +1511,13 @@ mod system {
             Ok(hold) => Ok(Claim {
                 writers: hold.writers(path)?,
                 hold: Some(hold),
+                unknown: None,
             }),
             Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
                 Ok(Claim {
                     writers: Writers::Somebody,
                     hold: None,
+                    unknown: None,
                 })
             }
             Err(error) => Err(error),

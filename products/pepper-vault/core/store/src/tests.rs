@@ -689,11 +689,17 @@ struct Running(Child, BufReader<std::process::ChildStdout>);
 
 impl Running {
     fn new(mode: &str, scratch: &Scratch, step: usize) -> Self {
+        Self::missing(mode, scratch, step, 0)
+    }
+
+    /// The request with the number `missing` is answered with "not found".
+    fn missing(mode: &str, scratch: &Scratch, step: usize, missing: usize) -> Self {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "tests::child", "--ignored", "--nocapture"])
             .env("STORE_CHILD", mode)
             .env("STORE_DIR", &scratch.root)
             .env("STORE_STEP", step.to_string())
+            .env("STORE_MISSING", missing.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
@@ -742,7 +748,8 @@ fn child() {
         root: std::env::var_os("STORE_DIR").unwrap().into(),
         name: "vault.kdbx".into(),
     });
-    let last: usize = std::env::var("STORE_STEP").unwrap().parse().unwrap();
+    let number = |name| std::env::var(name).map_or(0, |text| text.parse().unwrap());
+    let (last, missing): (usize, usize) = (number("STORE_STEP"), number("STORE_MISSING"));
     if mode == "hold" {
         let _vault = scratch.open();
         say("HELD");
@@ -770,6 +777,9 @@ fn child() {
             loop {
                 std::thread::park();
             }
+        }
+        if count == missing {
+            return Reply::Refuse(ErrorKind::NotFound);
         }
         Reply::Go
     };

@@ -179,14 +179,20 @@ pub fn told(writers: Writers) -> Writers {
     answer
 }
 
+/// The number of a file system on Linux, its name on macOS.
 #[cfg(target_os = "linux")]
+pub type Kind = u64;
+#[cfg(target_os = "macos")]
+pub type Kind = &'static str;
+
+#[cfg(unix)]
 thread_local! {
-    static VOLUME: Cell<Option<u64>> = const { Cell::new(None) };
+    static VOLUME: Cell<Option<Kind>> = const { Cell::new(None) };
 }
 
 /// Run `action` as if every file lay on a volume of this kind.
-#[cfg(target_os = "linux")]
-pub fn on_volume<T>(kind: u64, action: impl FnOnce() -> T) -> T {
+#[cfg(unix)]
+pub fn on_volume<T>(kind: Kind, action: impl FnOnce() -> T) -> T {
     VOLUME.set(Some(kind));
     let result = action();
     VOLUME.set(None);
@@ -199,6 +205,11 @@ pub fn kind_of_volume(path: &Path) -> io::Result<u64> {
         Some(kind) => Ok(kind),
         None => Ok(rustix::fs::statfs(path)?.f_type as u64),
     }
+}
+
+#[cfg(target_os = "macos")]
+pub fn invented_volume() -> Option<Kind> {
+    VOLUME.get()
 }
 
 pub fn sync(file: &std::fs::File) -> io::Result<()> {

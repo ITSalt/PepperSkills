@@ -7,6 +7,10 @@ fn writing(path: &Path) -> fs::File {
     fs::File::options().write(true).open(path).unwrap()
 }
 
+fn open(path: &Path) -> fs::File {
+    fs::File::open(path).unwrap()
+}
+
 /// The child of the tests below: has the file open or mapped until it ends.
 pub fn holder(mode: &str, scratch: &Scratch) {
     let _mapping = (mode == "map").then(|| Mapping::new(&scratch.file()));
@@ -27,9 +31,9 @@ fn who_can_write() {
     let file = scratch.file();
     let renamed = file.with_file_name("renamed");
     // On Windows only the removal finds memory that is mapped, and fails.
-    let assert_held = |claim: &Claim, path: &Path, at: &str| {
+    let assert_held = |claim: &mut Claim, path: &Path, at: &str| {
         if cfg!(windows) && at.contains("map") {
-            claim.remove(path, false).unwrap_err();
+            claim.remove(path, open(path), false).unwrap_err();
             assert_eq!(fs::read(path).unwrap(), first(), "{at}");
         } else {
             assert_eq!(claim.writers, Writers::Somebody, "{at}");
@@ -38,9 +42,9 @@ fn who_can_write() {
     let both = |held: bool, at: &str| {
         for path in [&renamed, &file] {
             let old = if path == &renamed { &file } else { &renamed };
-            let now = claim(old);
+            let mut now = claim(old);
             match held {
-                true => assert_held(&now, old, at),
+                true => assert_held(&mut now, old, at),
                 false => assert_eq!(now.writers, Writers::Nobody, "{at}"),
             }
             if path == &renamed {
@@ -81,16 +85,19 @@ fn who_can_write() {
     let elsewhere = scratch.root.join("elsewhere");
     fs::create_dir(&elsewhere).unwrap();
     let moved = elsewhere.join(file.file_name().unwrap());
-    let claimed = claim(&file);
+    let mut claimed = claim(&file);
     assert_eq!(claimed.writers, Writers::Nobody);
     fs::rename(&file, &moved).unwrap();
     fs::write(&file, later()).unwrap();
     assert_ne!(claimed.ask(&file), Writers::Nobody);
-    claimed.remove(&file, false).unwrap_err();
-    claimed.remove(&file, true).unwrap_err();
+    claimed.remove(&file, open(&file), false).unwrap_err();
+    claimed.remove(&file, open(&file), true).unwrap_err();
+    // The one that was claimed, but another one was read.
+    let read = open(&file);
+    claimed.remove(&moved, read, true).unwrap_err();
     assert_eq!(fs::read(&file).unwrap(), later());
     assert_eq!(claimed.ask(&moved), Writers::Nobody);
-    claimed.remove(&moved, false).unwrap();
+    claimed.remove(&moved, open(&moved), false).unwrap();
     drop(claimed);
     assert!(!moved.exists());
 
@@ -156,7 +163,7 @@ fn a_writer_that_comes_after_the_claim_is_found() {
     let scratch = Scratch::new();
     let file = scratch.file();
     let renamed = file.with_file_name("renamed");
-    let claimed = claim(&file);
+    let mut claimed = claim(&file);
     let writer = writing(&file);
     fs::rename(&file, &renamed).unwrap();
     assert_eq!(claimed.ask(&renamed), Writers::Somebody);

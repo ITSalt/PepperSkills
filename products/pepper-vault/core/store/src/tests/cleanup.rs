@@ -392,6 +392,45 @@ fn only_a_local_volume_can_tell() {
     scratch.assert_ready("local again");
 }
 
+/// HFS+ keeps times in whole seconds. So a file does not show that a program
+/// has just changed it, and stays until the owner drops it.
+#[test]
+#[cfg(target_os = "macos")]
+fn coarse_times_prove_nothing() {
+    use crate::os::{Writers, claim};
+    let scratch = Scratch::adopted();
+    let file = scratch.file();
+    assert_eq!(claim(&file).writers, Writers::Nobody);
+    system::on_volume("msdos", || {
+        assert_eq!(claim(&file).writers, Writers::Unknown);
+    });
+    let mut vault = scratch.open();
+    system::on_volume("hfs", || {
+        let edits = [set(ENTRY, "two".into())];
+        let base = accepted(1, &first());
+        vault.save(&key(), &base, &edits, NOW).unwrap();
+        let status = vault.status();
+        let [file] = &status.resting[..] else {
+            panic!("{status:?}");
+        };
+        assert_eq!((status.blocks.len(), file.open), (0, false));
+        assert!(file.reason.contains("whole seconds"), "{file}");
+        // The same length within the same second.
+        let place = temporary(&scratch.file()).remove(0);
+        assert_eq!(first().len(), later().len());
+        fs::write(&place, later()).unwrap();
+        match vault.discard(&id(&first())) {
+            Err(Error::Conflict(found)) => assert_eq!(found.theirs, [id(&later())]),
+            other => panic!("{other:?}"),
+        }
+        assert!(scratch.has(&later()));
+        vault.discard(&id(&later())).unwrap();
+        assert_eq!(temporary(&scratch.file()), [] as [PathBuf; 0]);
+    });
+    drop(vault);
+    scratch.settle("coarse times");
+}
+
 /// The first answer about the writers is unclear and the second is not. The
 /// file has its old name then, which others know. So it stays for now.
 #[test]
@@ -666,4 +705,175 @@ fn a_writer_of_the_renamed_file_is_found() {
         assert!(scratch.has(&later()), "{at}");
         scratch.settle(&at);
     }
+}
+
+/// A program has the resting file open, and the file cannot be read for the
+/// status or its copy cannot be made. Both are said.
+#[test]
+fn a_writer_is_named_whatever_else_fails() {
+    for (refused, kind) in [
+        ("open", ErrorKind::PermissionDenied),
+        ("write", ErrorKind::StorageFull),
+    ] {
+        let scratch = Scratch::adopted();
+        let old = Old::new(&scratch);
+        scratch.save("two").unwrap();
+        fs::remove_file(scratch.copy(&first())).unwrap();
+        let hook = move |request: &Request| {
+            let name = name(&request.path);
+            let refused = match refused {
+                "open" => request.name == "open" && name.starts_with(".pv-"),
+                _ => request.name == "write" && name.ends_with(".kdbx.tmp"),
+            };
+            match refused {
+                true => Reply::Refuse(kind),
+                false => Reply::Go,
+            }
+        };
+        let status = hooked(hook, || scratch.open().status());
+        assert_eq!(status.blocks, [], "{refused}");
+        let [file] = &status.resting[..] else {
+            panic!("{refused}: {status:?}");
+        };
+        assert!(file.open, "{refused}: {file:?}");
+        assert!(file.reason.contains(&kind.to_string()), "{file}");
+        drop(old);
+        scratch.assert_ready(refused);
+    }
+}
+
+/// The owner drops a file by its fingerprint where nobody can tell who writes
+/// to it. At each request another whole version takes its name, by a rename or
+/// as a new file that may get the same number. That one stays.
+#[test]
+fn only_the_file_that_was_read_is_dropped() {
+    let prepare = || {
+        let scratch = Scratch::adopted();
+        let vault = hooked(silent, || {
+            scratch.save("two").unwrap();
+            scratch.open()
+        });
+        (vault, scratch)
+    };
+    let dropped = |vault: &mut Vault<Toy>| vault.discard(&id(&first()));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let (mut vault, scratch) = prepare();
+    let file = scratch.file();
+    let note = move |request: &Request| {
+        let there = !temporary(&file).is_empty();
+        sender.send((request.to_string(), there)).unwrap();
+        silent(request)
+    };
+    hooked(note, || dropped(&mut vault)).unwrap();
+    let steps: Vec<_> = receiver.try_iter().collect();
+    let last = steps
+        .iter()
+        .rposition(|(step, _)| step.starts_with("read .pv-"));
+    assert!(steps[last.unwrap()].1, "{steps:?}");
+    in_lanes(steps.len() * 2, |round| {
+        let (index, renamed) = (round / 2, round % 2 == 0);
+        let (step, there) = &steps[index];
+        if !there {
+            return;
+        }
+        let (mut vault, scratch) = prepare();
+        let (file, mut count) = (scratch.file(), 0);
+        let hook = move |request: &Request| {
+            if count == index {
+                let place = temporary(&file).remove(0);
+                if !renamed {
+                    fs::remove_file(&place).unwrap();
+                }
+                replace_by_rename(&place, &later());
+            }
+            count += 1;
+            silent(request)
+        };
+        let result = hooked(hook, || dropped(&mut vault));
+        let at = format!("at {index} {step}, renamed {renamed}: {result:?}");
+        drop(vault);
+        let blocks = scratch.blocks();
+        let found = |block: &Block| match block {
+            Block::Conflict(found) => found.theirs == [id(&later())],
+            _ => false,
+        };
+        assert!(blocks.iter().any(found), "{at}: {blocks:?}");
+        assert!(scratch.has(&later()), "{at}");
+        scratch.settle(&at);
+    });
+}
+
+/// The copy of the accepted version is there, and one look says that it is
+/// not. It keeps its name: neither a kill at a later step nor a full disk
+/// hides the version, and the owner can still restore it.
+#[test]
+fn a_copy_that_was_not_seen_keeps_its_name() {
+    let text = format!("{}.kdbx", id(&first()));
+    let of_it = move |request: &Request| request.name == "open" && name(&request.path) == text;
+    let all = requests("save");
+    let looks: Vec<_> = (0..all.len()).filter(|index| of_it(&all[*index])).collect();
+    assert!(looks.len() > 1, "{all:?}");
+    let restored = |scratch: &Scratch, at: &str| {
+        assert_eq!(fs::read(scratch.copy(&first())).unwrap(), first(), "{at}");
+        scratch.deliver(&foreign());
+        let decided = scratch.decide(&put(&first(), holding(&foreign())));
+        assert_eq!(
+            decided.unwrap_or_else(|e| panic!("{at}: {e}")).id,
+            id(&first())
+        );
+        scratch.assert_ready(at);
+    };
+    // The disk is full as soon as another draft would be made for it.
+    for look in &looks {
+        let scratch = Scratch::adopted();
+        let (look, mut count, draft) = (*look, 0, format!("{}.kdbx.tmp", id(&first())));
+        let mut tried = false;
+        let hook = move |request: &Request| {
+            count += 1;
+            tried |= request.name == "rename-new" && request.path.ends_with(&draft[..68 + 1]);
+            match () {
+                () if count == look + 1 => Reply::Refuse(ErrorKind::NotFound),
+                () if tried && request.path.ends_with(&draft) => {
+                    Reply::Refuse(ErrorKind::StorageFull)
+                }
+                () => Reply::Go,
+            }
+        };
+        let (vault, result) = hooked(hook, || attempt("save", &scratch));
+        drop(vault);
+        restored(&scratch, &format!("full, not seen at {look}: {result:?}"));
+    }
+    // The second look is the one before the exchange.
+    let look = looks[1];
+    let scratch = Scratch::adopted();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut count = 0;
+    let hook = move |request: &Request| {
+        count += 1;
+        sender.send(request.clone()).unwrap();
+        match count == look + 1 {
+            true => Reply::Refuse(ErrorKind::NotFound),
+            false => Reply::Go,
+        }
+    };
+    hooked(hook, || attempt("save", &scratch)).1.unwrap();
+    let steps: Vec<_> = receiver.try_iter().collect();
+    let stops: Vec<_> = (look + 1..steps.len())
+        .filter(|index| !steps[*index].only_looks())
+        .collect();
+    in_lanes(stops.len(), |round| {
+        let scratch = Scratch::adopted();
+        let stop = stops[round];
+        let mut running = Running::missing("save", &scratch, stop + 1, look + 1);
+        let request = running.wait("AT");
+        assert_eq!(request, steps[stop].to_string());
+        running.kill();
+        restored(&scratch, &format!("killed at {request}"));
+    });
+    report(&format!(
+        "a copy that was not seen: killed before each of {} later changes, and {} times \
+         on a full disk: always restored",
+        stops.len(),
+        looks.len()
+    ));
 }
