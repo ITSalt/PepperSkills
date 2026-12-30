@@ -1793,7 +1793,7 @@ test('an answer waits until what it does is on the screen', async () => {
     await release(3);
     await page.until(`document.querySelector('#import-retry') !== null`);
     assert.match(await page.text('#import-sight'), /^What this answer would do cannot be shown/);
-    assert.notEqual(await page.text('#failure'), '');
+    await page.until(`document.querySelector('#failure').textContent !== ''`);
     await nothing('no preview at all');
     await page.run('window.broken = false');
     await page.run(`document.querySelector('#import-retry').focus()`);
