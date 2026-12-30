@@ -246,6 +246,30 @@ class StandCase(unittest.TestCase):
     def assert_clean(self):
         self.assertEqual(self.host.state(), self.before)
 
+    def draft(self, **other):
+        """A draft of the journal as a killed process leaves it.
+
+        Complete, and with the volume and number of the file that holds it, as the stand
+        writes every version of its journal.
+        """
+        path = self.host.root / "journal.new"
+        path.touch()
+        path.write_bytes(stand.sealed({**self.stand.journal, **other,
+                                       "self": proof.mark(os.lstat(path))}))
+        return path
+
+    @staticmethod
+    def copied(path):
+        """Move a file aside and put a copy with the same bytes under its name.
+
+        Another file with another number. Moved and not deleted: Linux would give the number
+        of a deleted file to the next one. Return where the file of the stand is now.
+        """
+        aside = path.with_name(path.name + ".aside")
+        path.rename(aside)
+        shutil.copy2(aside, path)
+        return aside
+
 
 class InstallTests(StandCase):
     def test_install_and_remove(self):
@@ -493,7 +517,8 @@ class RemovalTests(StandCase):
                 place = self.host.shared[0] / "pv-measurement"
                 if announced:
                     self.stand.expect([place])
-                    self.assertEqual(stand.Stand(self.host).load()["expected"], [str(place)])
+                    self.assertEqual(stand.Stand(self.host).load()["expected"],
+                                     {str(place): None})
                 result = place / "shared/results/runs.json"
                 result.parent.mkdir(parents=True)
                 result.write_bytes(b"synthetic")
@@ -501,13 +526,144 @@ class RemovalTests(StandCase):
                 self.host.owners[result.parent] = self.accounts()[stand.AGENT_USER]["number"]
                 problems = self.remove()
                 self.assertIn(str(result), " ".join(problems))
-                self.assertEqual(announced, f"data of an interrupted measurement: {place}, it "
-                                 "stays" in problems)
+                self.assertEqual(announced, "data of an interrupted measurement: "
+                                 f"{place}, it stays. {stand.SEND}" in problems)
                 self.assertTrue(self.stand.journal_path.exists())
                 self.assertIn(stand.AGENT_USER, self.host.records["Users"])
                 shutil.rmtree(place)
                 self.assertEqual(self.remove(), [])
                 self.assert_clean()
+
+    def test_removal_clears_an_interrupted_measurement_by_its_list(self):
+        """What the measurement noted goes. The rest is named for the owner to send on."""
+        self.install()
+        place = self.host.shared[0] / "pv-measurement"
+        self.stand.expect([place])
+        with self.assertRaisesRegex(stand.Failure, "was announced before"):
+            self.stand.expect([place])
+        with self.assertRaisesRegex(stand.Failure, "was not announced"):
+            self.stand.expect([place.with_name("pv-other")], [[1, 2], [1, 3]])
+        with proof.Directory.new(place) as made:
+            made.listed()
+            known = [made.mark, made.files[proof.LIST]]
+            self.stand.expect([place], known)
+            with self.assertRaisesRegex(stand.Failure, "noted already"):
+                self.stand.expect([place], known)
+            made.create("output.txt", b"synthetic")
+            with made.directory("shared"):
+                pass
+        self.host.owners[place] = OWNER
+        # The probe was still running when the run was killed: nobody noted its results.
+        result = place / "shared/results/runs.json"
+        result.parent.mkdir()
+        result.write_bytes(b"synthetic")
+        problems = self.remove()
+        self.assertIn(f"data of an interrupted measurement: {result.parent} is not on the list "
+                      f"of what the stand made here. It stays. {stand.SEND}", problems)
+        self.assertEqual(sorted(path.relative_to(place).as_posix() for path in place.rglob("*")),
+                         [proof.LIST, "shared", "shared/results", "shared/results/runs.json"])
+        self.assertTrue(self.stand.journal_path.exists())
+        # Another directory under the name, with a list of its own that is whole: not this one.
+        aside = place.with_name("pv-aside")
+        place.rename(aside)
+        with proof.Directory.new(place) as other:
+            other.listed().create("papers.txt", b"of a person")
+        self.host.owners[place] = OWNER
+        problems = " ".join(self.remove())
+        self.assertIn(f"{place} is not the directory that was reported", problems)
+        self.assertEqual((place / "papers.txt").read_bytes(), b"of a person")
+        shutil.rmtree(place)
+        aside.rename(place)
+        shutil.rmtree(result.parent)
+        self.assertEqual(self.remove(), [])
+        self.assertFalse(place.exists())
+        self.assert_clean()
+
+    def test_a_copy_of_a_file_of_the_stand_is_not_the_file_of_the_stand(self):
+        """F-10. The same bytes under the name, in another file, before removal starts.
+
+        The journal has the volume and number of every file from its creation. What the
+        stand made is where it was moved to, and the copy stays.
+        """
+        for name in ("owner/note.bin", "config.plist", "bin/client"):
+            with self.subTest(name=name):
+                self.setUp()
+                self.install()
+                path = self.host.root / name
+                aside = self.copied(path)
+                self.host.owners[path] = self.host.owner(aside)
+                problems = " ".join(self.remove())
+                self.assertIn(f"{path} is not the file that the stand made, it stays", problems)
+                self.assertEqual(path.read_bytes(), aside.read_bytes())
+                self.assertTrue(self.stand.journal_path.exists())
+                # The person puts the file of the stand back. Then nothing is left.
+                aside.replace(path)
+                self.assertEqual(self.remove(), [])
+                self.assert_clean()
+
+    def test_a_copy_of_a_job_definition_is_not_the_one_of_the_stand(self):
+        """F-10. The definition of the service, and that of a command of the agent."""
+        self.install()
+        aside = self.copied(self.stand.daemon)
+        problems = self.remove()
+        # A job with a definition that the stand did not write is not the job of the stand.
+        self.assertIn(f"service: system/{stand.SERVICE_LABEL} is not the job of this stand, it "
+                      f"keeps running. Its definition stays: {self.stand.daemon}", problems)
+        self.assertEqual(self.stand.daemon.read_bytes(), aside.read_bytes())
+        self.host.jobs.clear()  # Somebody stops it. The file is still not the stand's own.
+        self.assertIn(f"{self.stand.daemon}: not the file that the stand made, it stays",
+                      self.remove())
+        self.assertEqual(self.stand.daemon.read_bytes(), aside.read_bytes())
+        aside.replace(self.stand.daemon)
+        self.assertEqual(self.remove(), [])
+        self.assert_clean()
+        self.setUp()
+        self.install()
+        with patch.object(self.host, "load", side_effect=KeyboardInterrupt), \
+                patch.object(stand.Stand, "discard"), self.assertRaises(KeyboardInterrupt):
+            self.stand.execute(["true"], "/", 1)
+        plist = self.host.root / "agent.plist"
+        aside = self.copied(plist)
+        with self.assertRaisesRegex(stand.Failure, "is not the file that the stand made"):
+            stand.Stand(self.host).execute(["true"], "/", 1)  # No command replaces it.
+        self.assertIn(f"{plist} is not the file that the stand made, it stays",
+                      " ".join(self.remove()))
+        self.assertEqual(plist.read_bytes(), aside.read_bytes())
+
+    def test_a_copy_of_the_journal_proves_nothing(self):
+        """F-10. Every version of the journal names its own volume and number."""
+        self.install()
+        path = self.stand.journal_path
+        aside = self.copied(path)
+        before = self.host.state()
+        for action in (self.remove, lambda: stand.Stand(self.host).confirm(),
+                       lambda: stand.Stand(self.host).expect(["/x"]),
+                       lambda: stand.Stand(self.host).execute(["true"], "/", 1)):
+            with self.assertRaisesRegex(stand.Failure, "is a copy and proves nothing. Nothing "
+                                                       "was done"):
+                action()
+        # Nor does the process that wrote the journal replace the copy with a new version.
+        with self.assertRaisesRegex(stand.Failure, "is not the journal of this stand. It "
+                                                   "stays as it is"):
+            self.stand.save()
+        self.assertEqual(self.host.state(), before)
+        self.assertEqual(path.read_bytes(), aside.read_bytes())
+        aside.replace(path)
+        self.assertEqual(self.remove(), [])
+        self.assert_clean()
+
+    def test_a_file_that_was_announced_but_not_noted_stays(self):
+        """F-10. A kill between the creation of a file and the note of its number."""
+        self.install()
+        journal = stand.unsealed(self.stand.journal_path.read_bytes())
+        journal["files"]["owner/note.bin"]["mark"] = journal["daemon"]["mark"] = None
+        self.stand.journal_path.write_bytes(stand.sealed(journal))
+        self.host.jobs.clear()  # The service was never started either.
+        problems = " ".join(self.remove())
+        # Each line names the path of its object right before these words, for the guide.
+        for path in (self.host.root / "owner/note.bin", self.stand.daemon):
+            self.assertIn(f"{path} stays. The journal announced it", problems)
+            self.assertTrue(path.exists())
 
     def test_foreign_files_stay_and_removal_can_be_repeated(self):
         for name, mode in (("owner/letter.txt", "closed"), ("bin/letter.txt", "open"),
@@ -582,8 +738,7 @@ class RemovalTests(StandCase):
     def test_a_draft_that_is_replaced_during_the_look_stays(self):
         self.install()
         self.stand.load()
-        draft = self.host.root / "journal.new"
-        draft.write_bytes(stand.sealed(self.stand.journal))
+        draft = self.draft()
         unsealed, done = stand.unsealed, []
 
         def look(data):
@@ -614,13 +769,15 @@ class RemovalTests(StandCase):
                 self.assertEqual(journal.read_bytes(), data)
                 self.assertFalse((self.host.root / "journal.new").exists())
         # The same bytes in another file: taken over while the new journal was written.
-        journal.unlink()
-        journal.write_bytes(kept)
-        create = self.stand.create
+        self.setUp()
+        self.install()
+        self.stand.load()
+        journal = self.stand.journal_path
+        kept, create = journal.read_bytes(), self.stand.create
 
         def written(path, *arguments, **options):
             made = create(path, *arguments, **options)
-            journal.unlink()
+            journal.rename(journal.with_name("aside.json"))
             journal.write_bytes(kept)
             return made
         with patch.object(self.stand, "create", written), \
@@ -919,7 +1076,9 @@ class RemovalTests(StandCase):
         root, aside = self.host.root, self.host.root.parent / "aside"
         root.rename(aside)
         root.mkdir()
-        shutil.copyfile(aside / "journal.json", root / "journal.json")
+        # The very file that the stand wrote, moved into another directory.
+        (aside / "journal.json").rename(root / "journal.json")
+        shutil.copyfile(root / "journal.json", aside / "journal.json")
         (root / "owner").mkdir()
         (root / "owner/letter.txt").write_bytes(b"of a person")
         before = sorted(str(path) for path in root.rglob("*"))
@@ -982,7 +1141,7 @@ class RemovalTests(StandCase):
             self.stand.execute(["true"], "/", 1)
         names = ["agent.plist", *stand.OUTPUT]
         self.assertTrue(all((self.host.root / name).exists() for name in names))
-        shutil.copy(self.stand.journal_path, self.host.root / "journal.new")
+        self.draft()
         self.assertEqual(self.remove(), [])
         self.assert_clean()
 
@@ -1567,7 +1726,7 @@ class MacCase(StandCase):
         self.assertEqual(skipped, [])
         return answers
 
-    def execute(self, root, shared, expected, user, prefix, private, tools):
+    def execute(self, root, shared, expected, user, prefix, private, tools, made):
         """Leave what the access stand and the access probe leave while they work."""
         place, root = root, root.path
         owner = self.host.accounts("Users")[stand.AGENT_USER] if prefix else OWNER
@@ -1584,12 +1743,17 @@ class MacCase(StandCase):
         with proof.Directory.new(shared.path / "results") as results:
             self.host.owners[results.path] = owner
             results.listed().create("runs.json", b"synthetic")
+            # What the probe says first on its own output, and the driver reads there.
+            if self.reports:
+                made.update(results=results.mark, list=results.files[proof.LIST])
         self.host.step()
         self.after_probe(shared.path / "results")
         # The stand removes what it made, in its directory and among the temporary files.
         (root / "stand" / "vault.bin").unlink()
         shutil.rmtree(root / "tmp" / "pv-1")
         return dict.fromkeys(boundary.ATTACKS, "PASS")
+
+    reports = True  # Whether the probe says which directory and which list it made.
 
     def after_probe(self, results):
         """What a test does once the probe has written its results."""
@@ -1624,14 +1788,14 @@ class MacCase(StandCase):
 
         def delete(command, preexec_fn, **options):
             """The other account deletes its results by the list that the probe left."""
-            self.assertEqual(command[-2:], ["clear", "results"])
-            self.assertEqual(Path(command[-3]).read_bytes(),
+            self.assertEqual(command[-4:-2], ["clear", "results"])
+            self.assertEqual(Path(command[-5]).read_bytes(),
                              (Path(proof.__file__)).read_bytes())
             here, said = os.open(".", os.O_RDONLY), io.StringIO()
             try:
                 preexec_fn()  # The command starts in the open directory of the scene.
                 with contextlib.redirect_stderr(said):
-                    code = proof.main(["clear", "results"])
+                    code = proof.main(command[-4:])
             finally:
                 os.fchdir(here)
                 os.close(here)
@@ -1933,6 +2097,47 @@ class ProcedureTests(MacCase):
         self.assertEqual(sorted(os.listdir(papers.parents[1] / "made-by-the-probe")),
                          [proof.LIST, "runs.json"])
 
+    def test_results_of_another_run_under_the_name_stay(self):
+        """F-4. Results with a list of their own that is whole, but of an earlier run.
+
+        The clean-up goes by the volume and number that the probe of this run reported for
+        its directory and for its list. Both scenes: the owner deletes, and the agent does.
+        """
+        earlier = self.work / "earlier"
+        for scene in (OWNER, None):
+            with self.subTest(scene="owner" if scene else "agent"):
+                with proof.Directory.new(earlier) as place:
+                    place.listed().create("runs.json", b"of an earlier run")
+                done = []
+
+                def replace(results, scene=scene, done=done):
+                    if (self.host.owners[results] == OWNER) == bool(scene) and not done:
+                        done.append(results)
+                        results.rename(results.with_name("made-by-the-probe"))
+                        earlier.rename(results)
+                self.after_probe = replace
+                error, _, records = self.owner_run()
+                self.assertEqual(records["isolation/removal"]["decision"], "FAIL")
+                self.assertIn("The results of the probe were not deleted", str(error.__context__))
+                self.assertIn("is not the directory that was reported", str(error.__context__))
+                (results,) = done
+                self.assertEqual(sorted(os.listdir(results)), [proof.LIST, "runs.json"])
+                self.assertEqual((results / "runs.json").read_bytes(), b"of an earlier run")
+                self.assertEqual(sorted(os.listdir(results.with_name("made-by-the-probe"))),
+                                 [proof.LIST, "runs.json"])
+                shutil.rmtree(results.parents[1])  # By hand, for the next scene.
+                self.assertEqual(self.python("macos.stand", "remove").returncode, 0)
+
+    def test_results_that_no_probe_reported_stay(self):
+        """F-4. Without the report nothing shows which directory the probe made."""
+        self.reports = False
+        error, _, records = self.owner_run()
+        self.assertEqual(records["isolation/removal"]["decision"], "FAIL")
+        self.assertIn("was not reported by the probe of this run. It stays",
+                      str(error.__context__))
+        (results,) = self.host.shared[0].glob("pv-*/shared/results")
+        self.assertEqual(sorted(os.listdir(results)), [proof.LIST, "runs.json"])
+
     def test_a_snapshot_goes_into_the_directory_that_the_run_made(self):
         """F-6. Another directory takes the name of the output during the first search."""
         real, aside = snapshot.take, self.work / "made-by-the-run"
@@ -2189,6 +2394,12 @@ class InterruptionTests(MacCase):
         data = [path for path in self.host.shared[0].iterdir() if path.name.startswith("pv-")]
         for path in data:  # Of a measurement. The owner has looked at it.
             shutil.rmtree(path)
+        draft = self.host.root / "journal.new"
+        if data and draft.exists() and draft.stat().st_size == 0:
+            # The one step by hand that the guide keeps: the stand was killed in the instant
+            # after it made the file for the next version of its journal, which is empty.
+            self.assertIn(f"{draft} is incomplete", answer.stderr)
+            draft.unlink()
         if data:
             answer = self.python("macos.stand", "remove")
             if answer.returncode or self.host.root.exists():

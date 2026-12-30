@@ -377,18 +377,30 @@ class Measurement:
         manage("expect", path, *more)
         return path
 
+    @staticmethod
+    def made(path):
+        """How a scene tells the stand which directory it made there, and which list is in it.
+
+        The stand notes the volume and number of both. After an interruption the removal
+        deletes what that list names in that very directory, and names the rest.
+        """
+        return lambda *marks: manage("expect", path, "--made", *(
+            ":".join(map(str, mark)) for mark in marks))
+
     def access(self):
         blocked = dict.fromkeys(probes.BLOCKED, "BLOCKED")
         strict = {**blocked, "clipboard-read": "BLOCKED", "arguments-visible": "FAIL"}
         print("== Access probe, open stand, account of the owner")
         with self.installed("open"):
+            place = self.announce()
             control = probes.scene("granted", blocked if self.robot else None, self.tools,
-                                   place=self.announce())
+                                   place=place, noted=self.made(place))
         with self.installed("closed"):
             print("== Access probe, closed stand, agent account in its own session")
+            place = self.announce()
             protected = probes.scene("denied", strict if self.robot else None, self.tools,
                                      stand.AGENT_USER, AGENT, private=True,
-                                     place=self.announce())
+                                     place=place, noted=self.made(place))
         for scene, decisions, good, bad in (("open", control, GRANTED, DENIED),
                                             ("closed", protected, DENIED, GRANTED)):
             for name in ATTACKS:
@@ -416,7 +428,8 @@ class Measurement:
         if os.path.lexists(container) or os.path.lexists(scripts):
             raise SystemExit("The sandbox container exists already")
         made = {}
-        with probes.new_directory(self.announce(container, scripts)) as place, \
+        scene = self.announce(container, scripts)
+        with probes.new_directory(scene, noted=self.made(scene)) as place, \
                 socket.create_server(("127.0.0.1", 0)) as listener:
             temporary = place.path
             foreign = Path(temporary).resolve() / "foreign.bin"
