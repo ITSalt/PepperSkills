@@ -7,6 +7,7 @@ use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg}
 use rustix::termios::{
     OptionalActions, Termios, isatty, tcgetattr, tcgetwinsize, tcsetattr, tcsetwinsize,
 };
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, IoSliceMut, Read, Seek, Write};
 use std::mem::MaybeUninit;
@@ -230,22 +231,8 @@ fn copy(project: &Path) -> Result<(String, Option<File>)> {
         eprintln!("The agent continues in its copy {}", work.display());
         return Ok((name.into(), None));
     }
-    let git = |words: &[&str]| {
-        let answer = Command::new("git")
-            .arg("-C")
-            .arg(&project)
-            .args(words)
-            .output();
-        let answer = answer.during("git")?;
-        if !answer.status.success() {
-            return Err(format!("git: {}", String::from_utf8_lossy(&answer.stderr)));
-        }
-        Ok(String::from_utf8_lossy(&answer.stdout).trim().to_string())
-    };
-    let branch = git(&["symbolic-ref", "--short", "HEAD"])?;
     let bundle = Installation::channel().join("bundle");
-    let target = bundle.to_str().ok_or("the path of the copy is not text")?;
-    git(&["bundle", "create", "-q", target, "HEAD", &branch, "--tags"])?;
+    let branch = pack(&project, &bundle)?;
     let file = File::open(&bundle).during("the copy")?;
     fs::remove_file(&bundle).during("the copy")?;
     fs::write(&source, path).during("the copy")?;
@@ -254,4 +241,96 @@ fn copy(project: &Path) -> Result<(String, Option<File>)> {
         work.display()
     );
     Ok((name.into(), Some(file)))
+}
+
+/// Put the current branch of the repository into a file and return its name.
+///
+/// Git takes the repository around a directory if it has none of its own. The agent would get
+/// more than the owner chose, so only the root of a repository will do.
+fn pack(project: &Path, bundle: &Path) -> Result<String> {
+    let git = |words: &[&OsStr]| {
+        let answer = Command::new("git")
+            // These would lead to another repository than the chosen one.
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .arg("-C")
+            .arg(project)
+            .args(words)
+            .output();
+        let answer = answer.during("git")?;
+        if !answer.status.success() {
+            return Err(format!("git: {}", String::from_utf8_lossy(&answer.stderr)));
+        }
+        let text = String::from_utf8_lossy(&answer.stdout);
+        Ok(text.trim_end_matches('\n').to_string())
+    };
+    let root = git(&["rev-parse".as_ref(), "--show-toplevel".as_ref()])?;
+    if Path::new(&root).canonicalize().during(&root)? != project {
+        return Err(format!(
+            "{} is a part of the repository {root}. The agent would get a copy of all of it. \
+             If that is what you want, choose {root}",
+            project.display()
+        ));
+    }
+    let branch = git(&["symbolic-ref".as_ref(), "--short".as_ref(), "HEAD".as_ref()])?;
+    git(&[
+        "bundle".as_ref(),
+        "create".as_ref(),
+        "-q".as_ref(),
+        bundle.as_ref(),
+        "HEAD".as_ref(),
+        branch.as_ref(),
+        "--tags".as_ref(),
+    ])?;
+    Ok(branch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(place: &Path, words: &[&str]) -> String {
+        let answer = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Owner",
+                "-c",
+                "user.email=owner@example.invalid",
+            ])
+            .args(words)
+            .current_dir(place)
+            .output()
+            .unwrap();
+        assert!(answer.status.success(), "{words:?}: {answer:?}");
+        String::from_utf8(answer.stdout).unwrap()
+    }
+
+    /// A repository with two projects, on the branch `work`.
+    fn repository(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("pv-session-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("app")).unwrap();
+        let root = root.canonicalize().unwrap();
+        fs::write(root.join("app/main.txt"), "chosen").unwrap();
+        fs::write(root.join("sibling.txt"), "not chosen").unwrap();
+        git(&root, &["init", "-q", "-b", "work"]);
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "first"]);
+        root
+    }
+
+    #[test]
+    fn a_part_of_a_repository_is_refused_and_its_root_is_named() {
+        let root = repository("part");
+        let bundle = root.join("bundle");
+        let reason = pack(&root.join("app"), &bundle).unwrap_err();
+        assert!(
+            reason.contains(&format!("choose {}", root.display())),
+            "{reason}"
+        );
+        assert!(!bundle.exists());
+        assert_eq!(pack(&root, &bundle).unwrap(), "work");
+        assert!(bundle.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 }
