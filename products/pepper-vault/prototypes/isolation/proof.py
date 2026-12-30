@@ -464,6 +464,7 @@ class Directory:
         self.mark = mark(descriptor) if known is None else list(known)
         self.files, self.directories, self.writers = {}, {}, {}
         self.whole, self.list, self.gone = whole, None, False
+        self.seen = False  # Whether the list is from a look, see `survey`.
 
     @classmethod
     def new(cls, path, mode=None, above=False):
@@ -771,7 +772,12 @@ class Directory:
         call of the stand creates anything: this look is no proof of creation, and the guide
         names the place as an exception. What comes later is not on the list. A link is
         noted as a file and never followed, and what is on another volume is left out.
+
+        The stand made none of it. So what is gone again by the clean-up was deleted by the
+        program or by the system that made it, and the clean-up has nothing to say about it:
+        only an object that the stand made itself is named when it is not at its name.
         """
+        self.seen = True
         for entry in self.names():
             target, at = self.at(entry)
             found = look(target, at)
@@ -970,9 +976,9 @@ class Directory:
         try:
             if look(*self.own()) is None:
                 # Not there is not the same as deleted by the stand: what the stand deletes
-                # leaves its list at that moment.
+                # leaves its list at that moment. What a look found is not the stand's own.
                 self.release()
-                return [self.missing()]
+                return [] if self.seen else [self.missing()]
             self.reopen()
         except (OSError, NotOurs):
             self.release()
@@ -990,7 +996,7 @@ class Directory:
             self.release()
             return kept
         try:
-            return [] if self.discard() else [self.missing()]
+            return [] if self.discard() or self.seen else [self.missing()]
         except (OSError, NotOurs) as error:
             return [f"{self.path} could not be deleted: {why(error)}"]
 
@@ -1026,7 +1032,7 @@ class Directory:
                 continue
             target, at = self.at(name)
             try:
-                if unlink(target, at, known):
+                if unlink(target, at, known) or self.seen:
                     del self.files[name]
                 else:
                     kept.append(f"{named(self.path / name, known)} is not at its name any "

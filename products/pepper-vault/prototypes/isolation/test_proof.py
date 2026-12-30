@@ -971,6 +971,23 @@ class Way(unittest.TestCase):
         self.assertEqual(sorted(path.relative_to(made).as_posix() for path in made.rglob("*")),
                          ["Data", "Data/later"])
 
+    def test_what_a_first_look_found_and_its_maker_deleted_is_nothing_to_name(self):
+        """The component under App Sandbox deletes its own file before it ends.
+
+        The stand made nothing of what such a look notes. Only an object that the stand made
+        is named when it is not at its name any more.
+        """
+        made = self.root / "by-the-system"
+        (made / "Data" / "tmp").mkdir(parents=True)
+        (made / "Data" / "tmp" / "own.bin").write_bytes(b"synthetic")
+        (made / "Data" / "cache").mkdir()
+        with proof.Directory.known(made, proof.mark(os.lstat(made))) as place:
+            place.survey()
+            os.unlink(made / "Data" / "tmp" / "own.bin")
+            os.rmdir(made / "Data" / "cache")
+            self.assertEqual(place.clear(), [])
+        self.assertEqual(os.listdir(self.root), ["own"])
+
     def test_a_copy_of_a_tree(self):
         source = self.root / "source"
         (source / "inner" / "__pycache__").mkdir(parents=True)
