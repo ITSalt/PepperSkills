@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tempfile
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -390,10 +391,18 @@ class RemovalTests(StandCase):
         self.install()
         self.host.records["Users"][stand.AGENT_USER]["GeneratedUID"] = "OTHER"
         self.host.running[901] = self.accounts()[stand.AGENT_USER]["number"]
+        # A file with the number of the agent, where the removal deletes by that number.
+        left = self.host.shared[0] / "left.bin"
+        left.parent.mkdir(parents=True, exist_ok=True)
+        left.write_bytes(b"synthetic")
+        self.host.owners[left] = self.accounts()[stand.AGENT_USER]["number"]
         problems = self.remove()
         self.assertIn("no longer the only account", " ".join(problems))
         self.assertEqual(self.host.killed, [])
         self.assertIn(stand.AGENT_USER, self.host.records["Users"])
+        # The number is compared with the record of the journal right before it is used:
+        # held by another record, it proves nothing about a file.
+        self.assertEqual(left.read_bytes(), b"synthetic")
         self.assertIn(stand.SERVICE_USER, self.host.records["Users"])  # Accounts go last.
 
     def test_a_number_that_belongs_to_someone_else_proves_nothing(self):
@@ -2188,13 +2197,21 @@ class InterruptionTests(MacCase):
 
     def test_every_step_of_the_run(self):
         """F-10. A kill at any step leaves nothing behind that removal does not name."""
-        with multiprocessing.get_context("fork").Pool(min(8, os.cpu_count())) as pool:
+        # A run that is killed right after it made its directory for the validator leaves
+        # that directory, empty. Here it lies in a directory of this test.
+        with TemporaryDirectory() as scratch, patch.object(tempfile, "tempdir", scratch), \
+                multiprocessing.get_context("fork").Pool(min(8, os.cpu_count())) as pool:
             for step, wrong in enumerate(pool.imap(interrupted, range(1, 9999), 4), 1):
                 if wrong is None:  # The run came to its end before this step.
                     break
                 self.assertEqual(wrong, "")
             pool.terminate()
+            pool.join()  # Nothing of a run writes here any more when the directory goes.
+            left = sorted(os.listdir(scratch))
         self.assertGreater(step, 300)
+        # Nothing but such empty directories, and nothing of a run that came to its end.
+        for name in left:
+            self.assertTrue(name.startswith(("pv-check-", "tmp")), name)
 
 
 class ToolHost(FakeHost):
