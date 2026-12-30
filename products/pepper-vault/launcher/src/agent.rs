@@ -150,8 +150,8 @@ fn environment(program: &str, home: &Path) -> Command {
     command
 }
 
-/// Make the copy of the project from what the owner sent. It has the commits of one branch
-/// and the tags, no settings and no address of a server.
+/// Make the copy of the project from what the owner sent. It has the commits of one branch,
+/// no settings and no address of a server.
 fn copy(from: &mut impl Read, request: &Request, home: &Path, to: &Path) -> Result<()> {
     let bundle = home.join(".copy.bundle");
     // On the same volume, so that the finished copy appears at once.

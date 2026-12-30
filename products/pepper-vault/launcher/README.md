@@ -24,8 +24,8 @@ launchd listens on `start.sock`, which only the owner can open. For each connect
 as it does for SSH. No program with the rights of root waits for requests. That process opens a
 new terminal, passes it to the owner and starts the command with an environment of its own.
 
-The first session with a project copies the commits of its current branch and the tags to
-`work/NAME`. Files that are not committed, Git settings and addresses of servers stay with the
+The first session with a project copies the commits of its current branch to `work/NAME`.
+Other branches, tags, files that are not committed, Git settings and addresses of servers stay with the
 owner. PROJECT has to be the root of its repository: a directory inside one is refused, because
 the copy would have all of it.
 

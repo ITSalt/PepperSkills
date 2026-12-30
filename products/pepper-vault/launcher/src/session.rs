@@ -272,7 +272,8 @@ fn pack(project: &Path, bundle: &Path) -> Result<String> {
             project.display()
         ));
     }
-    let branch = git(&["symbolic-ref".as_ref(), "--short".as_ref(), "HEAD".as_ref()])?;
+    // By its full name: a tag of the same name would bring its own history.
+    let branch = git(&["symbolic-ref".as_ref(), "HEAD".as_ref()])?;
     git(&[
         "bundle".as_ref(),
         "create".as_ref(),
@@ -280,9 +281,8 @@ fn pack(project: &Path, bundle: &Path) -> Result<String> {
         bundle.as_ref(),
         "HEAD".as_ref(),
         branch.as_ref(),
-        "--tags".as_ref(),
     ])?;
-    Ok(branch)
+    Ok(branch.trim_start_matches("refs/heads/").into())
 }
 
 #[cfg(test)]
@@ -331,6 +331,24 @@ mod tests {
         assert!(!bundle.exists());
         assert_eq!(pack(&root, &bundle).unwrap(), "work");
         assert!(bundle.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_copy_has_the_current_branch_and_no_other_history() {
+        let root = repository("history");
+        git(&root, &["switch", "-q", "--orphan", "other"]);
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "unrelated"]);
+        for tag in ["v1", "work"] {
+            git(&root, &["tag", tag]);
+        }
+        git(&root, &["switch", "-q", "work"]);
+        let bundle = root.join("bundle");
+        assert_eq!(pack(&root, &bundle).unwrap(), "work");
+        let heads = git(&root, &["bundle", "list-heads", "bundle"]);
+        let own = git(&root, &["rev-parse", "refs/heads/work"]);
+        let own = own.trim();
+        assert_eq!(heads, format!("{own} HEAD\n{own} refs/heads/work\n"));
         fs::remove_dir_all(root).unwrap();
     }
 }
