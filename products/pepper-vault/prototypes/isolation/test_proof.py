@@ -50,20 +50,31 @@ WIN32 = {"CreateFileW", "CreateDirectoryW", "DeleteFileW", "RemoveDirectoryW", "
          "SHFileOperationW"}
 # Programs that create, replace or delete under the names they are given.
 TOOLS = {"rm", "rmdir", "mv", "cp", "ln", "chmod", "chown", "touch", "tee", "ditto", "dd",
-         "mkdir", "install", "truncate", "codesign", "xcrun", "clang", "del", "rd", "erase",
+         "mkdir", "install", "truncate", "codesign", "xcrun", "clang", "cargo", "del", "rd",
+         "erase",
          "xcopy", "robocopy", "icacls", "takeown", "Remove-Item", "Move-Item", "Copy-Item",
          "Rename-Item", "Set-Content", "Add-Content", "Out-File", "New-Item"}
 COMMAND = re.compile(
     r"(?:^|[;&|({'\"]|\b(?:sudo|then|do|else|if|while|exec|command)\s)\s*(?:\S*/)?("
-    + "|".join(sorted(map(re.escape, TOOLS), key=len, reverse=True)) + r")(?=\s|$)")
+    + "|".join(sorted(map(re.escape, TOOLS), key=len, reverse=True)) + r")(?:\.exe)?(?=\s|$)",
+    re.IGNORECASE)
 REDIRECT = re.compile(r"(?<![0-9&<>])>>?\s*(?!&|>|/dev/null)\S")
+# In C: the calls by a name, the flags of `open` that write, and every `fopen` or `freopen`
+# whose mode is not a text that only reads. "r+" writes, and a mode in a variable may.
 IN_C = re.compile(r"\b(?:(?:unlink|unlinkat|rename|renameat|remove|rmdir|mkdir|mkdirat|creat|"
-                  r"truncate|chmod|chown|symlink|link)\s*\(|fopen\s*\([^)]*\"[wa+]|"
+                  r"truncate|chmod|chown|symlink|link|mkstemp|mkdtemp|tmpfile)\s*\(|"
+                  r"f(?:re)?open\s*\((?![^;]*,\s*\"[rb]+\"\s*(?:,[^;]*)?\)\s*;)|"
                   r"O_CREAT\b|O_TRUNC\b|O_WRONLY\b|O_RDWR\b)")
-IN_RUST = re.compile(r"\b(fs::write|fs::remove_\w+|fs::rename|fs::create_dir\w*|fs::copy|"
-                     r"fs::hard_link|fs::set_permissions|File::create\w*|OpenOptions::new|"
+# What `std::fs` and its system extensions have to create, change or delete by a name.
+OF_FS = ("write", "remove_file", "remove_dir", "remove_dir_all", "rename", "create_dir",
+         "create_dir_all", "copy", "hard_link", "soft_link", "set_permissions", "symlink",
+         "symlink_file", "symlink_dir")
+IN_RUST = re.compile(r"\b(fs::(?:" + "|".join(OF_FS) + r")|File::create\w*|OpenOptions::new|"
                      r"CREATE_ALWAYS|CREATE_NEW|OPEN_ALWAYS|TRUNCATE_EXISTING|"
                      + "|".join(sorted(WIN32 - {"CreateFileW"})) + r")\b")
+# A `use` of `std::fs`, of one line or of several, with what it brings in.
+USE_FS = re.compile(r"\buse\s+std::(?:os::\w+::)?fs(?:\s+as\s+\w+|::(\*|\w+(?:\s+as\s+\w+)?|"
+                    r"\{[^}]*\}))?\s*;")
 
 # The exceptions: a reason, and the places it holds for. A place is a file, then for Python the
 # function and the call, and for everything else the line. A place that is listed and no
@@ -84,33 +95,48 @@ EXCEPTIONS = (
      [("macos/boundary.py", "", "uses tempfile")]),
     ("It reads the signature of a program (`-d`) and writes nothing.",
      [("macos/stand.py", "Host.requirement", "tool codesign")]),
-    ("Only the other account can delete the directory that it made, so the command has to be "
-     "its own. It starts in the directory of the scene that the driver made and holds open, "
-     "and names `results` in it.",
-     [("ci/probes.py", "scene", "tool rm")]),
-    ("The compiler, cp and codesign take names and nothing else. They get names inside a "
-     "directory that the script made under a free name and has entered: it checks that the "
-     "directory was empty, and that the name still leads to it before and after the work.",
-     [("macos/build", 'mkdir "$destination"'),
-      ("macos/build", "mkdir open closed common"),
+    ("The compiler, cp and codesign take names and nothing else. They work only inside the "
+     "working directory of a compiler: `proof new` makes it under a random name for this "
+     "account alone, the script enters it, `proof inside` sees that it stands in that very "
+     "one, and nothing else is put there. What others use leaves it through `proof publish`, "
+     "which makes every directory and file itself under a name that nothing has.",
+     [("macos/build", "mkdir open closed common"),
       ("macos/build", "xcrun clang -Wall -Wextra -Werror -Wno-unused-parameter "
        "-Wno-error=deprecated-declarations -O1 -fblocks \\"),
       ("macos/build", 'codesign --force --sign - --identifier "local.pv-boundary.$identifier" '
        '"$@" "$file"'),
       ("macos/build", 'cp "closed/$name" "open/$name"'),
       ("macos/build", 'cp common/probe "common/forged-$name"'),
-      ("macos/build", "cp common/core common/core-sandboxed")]),
-    ("The same for the signed helpers. cp and codesign work with names inside a directory "
-     "from `proof new`, after `proof inside` has seen that the script stands in that very "
-     "one. The results are then made in the directory that the script entered and found "
-     "empty, each under a name that nothing has (`noclobber`).",
-     [("ci/macos-tools", 'mkdir "$destination"'),
+      ("macos/build", "cp common/core common/core-sandboxed"),
       ("ci/macos-tools", 'cp "$built/access-target" target-open'),
       ("ci/macos-tools", 'cp "$built/access-target" target-closed'),
       ("ci/macos-tools", 'cp "$built/access-taskport" taskport'),
-      ("ci/macos-tools", 'sign() { codesign --force --sign - "$@"; }'),
-      ("ci/macos-tools", 'cat "$staged/$name" > "$name"'),
-      ("ci/macos-tools", 'chmod +x "$name"')]),
+      ("ci/macos-tools", 'sign() { codesign --force --sign - "$@"; }')]),
+    ("The compiler of Rust keeps a cache of its own, which it makes and fills by names: the "
+     "directory `target` of the checkout, or the one it is given. No stand deletes anything "
+     "there or takes anything from it by a name that it did not look at again: the Windows "
+     "build gives it a working directory from `proof`, and the others copy what was built "
+     "into a directory that `proof` made and holds, after a new look at that directory.",
+     [("rights/build.py", "build", "tool cargo"),
+      ("windows/build.py", "fill", "tool cargo"),
+      ("ci/macos-tools", "cargo build --locked --bins"),
+      ("ci/windows", "cargo clippy --locked -p pvb-windows --all-targets --features robot "
+       "-- -D warnings")]),
+    ("Windows adds an entry to the access list of a directory only by its name, and the "
+     "container of a component needs that entry. The stand holds every directory of its own "
+     "open from the creation on, which keeps its name on Windows, and looks at all of them "
+     "right before (`Stand.intact`). The entry names a container that only this run has.",
+     [("rights/dispatcher.py", "Container.prepare", "tool icacls")]),
+    ("What a person is told to delete by hand after looking at it. The stand left it because "
+     "nothing proves that the stand made it, so no command of the stand may take it either. "
+     "The guide says for each of them what it is and to look first, and gives no path that a "
+     "command could be run with as it stands, except the directory of the stand itself, "
+     "which `rmdir` takes only if it is empty.",
+     [("docs/macos-owner-run.md", "sudo rm -rf"),
+      ("docs/macos-owner-run.md", "sudo rmdir"),
+      ("docs/macos-owner-run.md", "sudo rmdir /Library/PvBoundaryStand"),
+      # The guide names the two commands where it lists the exceptions.
+      ("README.md", "sudo rm -rf"), ("README.md", "sudo rmdir")]),
     ("It makes the directory of the owner for results if it is missing, and changes nothing "
      "that is there.",
      [("docs/macos-owner-run.md", "mkdir -p ~/vault-mac-results")]),
@@ -132,8 +158,23 @@ EXCEPTIONS = (
 
 
 def calls(source):
-    """Every call in Python code that creates, changes or deletes by a name: where, and what."""
-    found = []
+    """Every place in Python code that creates, changes or deletes by a name: where, and what.
+
+    The guide lists the forms that this knows, see "What the search knows" in README.md.
+    """
+    found, tree = [], ast.parse(source)
+    # The names that the module `os` has in this file, and the calls as opposed to mentions.
+    modules, called, documents = {"os"}, set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules |= {alias.asname for alias in node.names
+                        if alias.name == "os" and alias.asname}
+        elif isinstance(node, ast.Assign) and ast.unparse(node.value) in modules:
+            modules |= {target.id for target in node.targets if isinstance(target, ast.Name)}
+        elif isinstance(node, ast.Call):
+            called.add(id(node.func))
+        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            documents.add(id(node.value))  # A text that stands alone, like a docstring.
 
     def mode_writes(node, position):
         given = [word.value for word in node.keywords if word.arg == "mode"] + node.args[
@@ -151,36 +192,65 @@ def calls(source):
             if node.module in ("shutil", "tempfile"):
                 found.append((where, f"uses {node.module}"))
             if node.module == "os":
+                # Under whatever name: `from os import remove as delete`.
                 found.extend((where, f"os.{alias.name}") for alias in node.names
-                             if alias.name in BY_NAME | {"open"})
+                             if alias.name in BY_NAME | {"open", "*"})
         if isinstance(node, ast.Constant) and isinstance(node.value, str) \
-                and node.value.rsplit("/", 1)[-1] in TOOLS - {"install"} \
-                and (node.value.startswith("/") or "/" not in node.value):
-            found.append((where, f"tool {node.value.rsplit('/', 1)[-1]}"))
+                and id(node) not in documents:
+            # The name of a program alone, as an element of a command: with or without its
+            # directory, and with the ending that Windows gives a program.
+            program = re.split(r"[/\\]", node.value)[-1]
+            program = program[:-4] if program.lower().endswith(".exe") else program
+            if program in TOOLS - {"install"} and " " not in node.value and (
+                    node.value[:1] in ("/", "\\") or node.value[1:3] == ":\\"
+                    or not re.search(r"[/\\]", node.value)):
+                found.append((where, f"tool {program}"))
+            elif " " in node.value.strip():
+                # A command line for a shell, whole or the fixed part of one.
+                tool = COMMAND.search(node.value.strip())
+                if tool and tool[1] != "install":
+                    found.append((where, f"command line with {tool[1]}"))
+        if isinstance(node, ast.Attribute) and ast.unparse(node.value) in modules:
+            # Called or only mentioned: `delete = os.remove` calls it later under another name.
+            if node.attr in BY_NAME:
+                found.append((where, f"os.{node.attr}"))
+            elif node.attr == "open" and id(node) not in called:
+                found.append((where, "os.open for writing"))
         if isinstance(node, ast.Call):
             call = node.func
             if isinstance(call, ast.Name) and call.id == "open" and mode_writes(node, 1):
                 found.append((where, "open for writing"))
+            if isinstance(call, ast.Name) and call.id == "getattr" and node.args and (
+                    ast.unparse(node.args[0]) in modules):
+                name = node.args[1].value if len(node.args) > 1 and isinstance(
+                    node.args[1], ast.Constant) else None
+                if not isinstance(name, str) or name in BY_NAME | {"open"}:
+                    found.append((where, f"os.{name}" if isinstance(name, str)
+                                  else "os by a computed name"))
             if isinstance(call, ast.Attribute):
                 of = ast.unparse(call.value)
                 if call.attr in WIN32:
                     found.append((where, call.attr))
-                elif of == "os" and call.attr in BY_NAME:
-                    found.append((where, f"os.{call.attr}"))
-                elif of == "os" and call.attr == "open":
+                elif of in modules and call.attr == "open":
                     flags = ast.unparse(node.args[1]) if len(node.args) > 1 else ""
                     if "O_RDONLY" not in flags or any(flag in flags for flag in WRITING):
                         found.append((where, "os.open for writing"))
+                elif of in modules:
+                    pass  # Named above, as a mention.
                 elif of != "proof" and call.attr in OF_A_PATH:
                     found.append((where, f".{call.attr}"))
-                elif of not in ("os", "proof") and call.attr in ("rename", "replace") \
-                        and len(node.args) == 1 and not node.keywords:
+                elif of != "proof" and call.attr in ("rename", "replace") and (
+                        # Of a path: one target, by position or by its name, or the class
+                        # itself with the path first. Of a text it takes two and no `target`.
+                        (len(node.args) == 1 and not node.keywords)
+                        or any(word.arg == "target" for word in node.keywords)
+                        or of.rsplit(".", 1)[-1] in ("Path", "PosixPath", "WindowsPath")):
                     found.append((where, f".{call.attr}"))
-                elif of != "os" and call.attr == "open" and mode_writes(node, 0):
+                elif call.attr == "open" and mode_writes(node, 0):
                     found.append((where, "open for writing"))
         for child in ast.iter_child_nodes(node):
             visit(child, where)
-    visit(ast.parse(source), "")
+    visit(tree, "")
     return found
 
 
@@ -195,20 +265,39 @@ def commands(text):
 
 
 def blocks(text):
-    """The lines of the code blocks of a document."""
+    """The commands of a document: the lines of its code blocks, and the code in its lines.
+
+    A piece of code in a line counts if it is more than one word: `sudo rm -rf` is a command
+    that the reader is told to type, `rm` alone is the name of a program.
+    """
     inside, lines = False, []
     for line in text.splitlines():
         if line.lstrip().startswith("```"):
             inside = not inside
         elif inside:
             lines.append(line)
+        else:
+            lines += [piece.strip() for piece in re.findall(r"`([^`\n]+)`", line)
+                      if " " in piece.strip()]
     return "\n".join(lines)
 
 
 def native(text, pattern):
+    """The lines of C or Rust code that create, change or delete by a name."""
+    said = set()
+    if pattern is IN_RUST:
+        # What a `use` brings in is called without `fs::` afterwards, so the `use` is the
+        # place: a function of the list, everything (`*`), or the module under another name.
+        for use in USE_FS.finditer(text):
+            statement = " ".join(use[0].split())
+            names = re.findall(r"\w+", use[1] or "")
+            if " as " in statement.split("::")[-1] and not names or "*" in (use[1] or "") or (
+                    set(names) & set(OF_FS)) or re.search(r"\bself\s+as\b", statement):
+                said.add(statement)
+                yield statement
     for line in text.splitlines():
         line = line.strip()
-        if not line.startswith("//") and pattern.search(line):
+        if not line.startswith("//") and line not in said and pattern.search(line):
             yield line
 
 
@@ -278,8 +367,25 @@ class Sources(unittest.TestCase):
             "from shutil import rmtree": "uses shutil", "import tempfile": "uses tempfile",
             "from tempfile import TemporaryDirectory": "uses tempfile",
             "from os import unlink": "os.unlink",
+            # F-8 of the review of the one way: five forms that the search did not know.
+            "delete = os.remove": "os.remove", "from os import remove as delete": "os.remove",
+            "draft.replace(target=path)": ".replace", "path.rename(target=other)": ".rename",
+            "Path.replace(draft, path)": ".replace", "pathlib.Path.rename(a, b)": ".rename",
+            "subprocess.run('rm -rf ' + path, shell=True)": "command line with rm",
+            "subprocess.run(f'rm -rf {path}', shell=True)": "command line with rm",
+            "os.system('mv a b')": "command line with mv",
+            "run(['sh', '-c', 'cd x && rm -r y'])": "command line with rm",
+            "run('sudo', 'sh', '-c', 'cp a b')": "command line with cp",
+            # And what is next to them.
+            "getattr(os, 'unlink')(path)": "os.unlink",
+            "getattr(os, name)(path)": "os by a computed name",
+            "from os import *": "os.*", "opener = os.open": "os.open for writing",
             "subprocess.run(['rm', '-rf', path])": "tool rm",
             "run('/bin/cp', a, b)": "tool cp",
+            # Found by hand after F-8: the ending that Windows gives a program.
+            "run([system / 'icacls.exe', path, '/grant', who])": "tool icacls",
+            "run('C:\\\\Windows\\\\System32\\\\takeown.exe', path)": "tool takeown",
+            "run(['cargo', 'build'])": "tool cargo",
             "kernel32.DeleteFileW(path)": "DeleteFileW",
             "kernel32.MoveFileExW(a, b, 1)": "MoveFileExW",
             "kernel32.CreateFileW(path, 0, 0, None, 2, 0, None)": "CreateFileW",
@@ -287,6 +393,15 @@ class Sources(unittest.TestCase):
         for text, what in direct.items():
             with self.subTest(text=text):
                 self.assertEqual(calls(f"def work():\n    {text}\n"), [("work", what)])
+        # The module under another name, wherever that name was given.
+        for text in ("import os as system\ndef work():\n    system.remove(path)\n",
+                     "import os\nsystem = os\ndef work():\n    system.remove(path)\n",
+                     "import os as system\ndef work():\n    delete = system.remove\n"):
+            with self.subTest(text=text):
+                self.assertEqual(calls(text), [("work", "os.remove")])
+        self.assertEqual(calls("import os as system\ndef work():\n"
+                               "    system.open(path, system.O_WRONLY)\n"),
+                         [("work", "os.open for writing")])
         through = (
             "proof.unlink(name, at, known)", "proof.rmdir(name, at, known)",
             "proof.create(name, data)", "place.replace(name, data)", "place.remove(name)",
@@ -296,6 +411,10 @@ class Sources(unittest.TestCase):
             "os.fchown(descriptor, 0, 0)", "os.write(descriptor, data)",
             "os.ftruncate(descriptor, 0)", "name.replace('/', '-')", "os.fdopen(number, 'wb')",
             "actions.add_parser('install')", "os.close(descriptor)",
+            "text.replace('a', 'b', 1)", "name.replace(old, new)", "getattr(os, 'getpid')()",
+            "print('the build uses cp and codesign')", "raise SystemExit('install it first')",
+            "parser.add_argument('--remove', help='delete what an earlier build made')",
+            '"rm -rf x"', "os.path.join(a, b)", "os.fstat(descriptor)",
         )
         for text in through:
             with self.subTest(text=text):
@@ -303,7 +422,8 @@ class Sources(unittest.TestCase):
         shell = ('rm -rf "$work"', 'trap \'rm -rf "$work"\' EXIT', "sudo rm /tmp/x",
                  'mv "$a" "$b"', "if ok; then rm x; fi", 'cp a "$b"', "echo text > file",
                  "echo text >> file", '/bin/rm -f "$x"', "Remove-Item -Recurse $build",
-                 "a && rmdir b", 'made=$(rm x)', "mkdir -p results", "codesign --force x")
+                 "a && rmdir b", 'made=$(rm x)', "mkdir -p results", "codesign --force x",
+                 "icacls.exe $path /grant x", "cargo build --locked --bins")
         for line in shell:
             with self.subTest(line=line):
                 self.assertEqual(list(commands(line)), [line])
@@ -316,12 +436,45 @@ class Sources(unittest.TestCase):
                 self.assertEqual(list(commands(line)), [])
         self.assertEqual(list(commands(blocks("text rm x\n```bash\nrm y\n```\nmv z\n"))),
                          ["rm y"])
+        # F-8: a command in a line of a document, as the guide of the owner has them. One
+        # word alone is the name of a program and no command.
+        self.assertEqual(list(commands(blocks(
+            "Delete it with `sudo rm -rf` and its full path. `rm` and `cp` take names, "
+            "`proof.py` does not, and `python3 -B -m proof discard` asks first.\n"
+            "| `no journal` | It can go with `sudo rmdir /Library/Stand` |\n"))),
+            ["sudo rm -rf", "sudo rmdir /Library/Stand"])
         self.assertEqual(list(native("int a = open(p, O_WRONLY | O_CREAT);\n// unlink(p)\n"
                                      "unlink(p);\nread(a);", IN_C)),
                          ["int a = open(p, O_WRONLY | O_CREAT);", "unlink(p);"])
+        # F-8: a mode that reads and writes, and a mode that nobody can read here.
+        writing = ('FILE *a = fopen(path, "r+");', 'FILE *a = fopen(path, "rb+");',
+                   'a = fopen("data.txt", "w");', 'a = fopen(path, "a");', "a = fopen(path, mode);",
+                   'a = freopen(path, "w", stdout);', "int a = mkstemp(name);")
+        reading = ('FILE *a = fopen(path, "r");', 'FILE *file = fopen(ROOT "/a.plist", "rb");',
+                   'a = fopen("wall.txt", "r");', "fclose(a);", "fread(data, 1, 4, a);")
+        self.assertEqual(list(native("\n".join(writing + reading), IN_C)), list(writing))
         self.assertEqual(list(native("fs::remove_file(path)?;\nlet a = File::open(p);\n"
                                      "DeleteFileW(name);", IN_RUST)),
                          ["fs::remove_file(path)?;", "DeleteFileW(name);"])
+        # F-8: what a `use` brings in is called without `fs::`, so the `use` is found.
+        brought = {
+            "use std::fs::{remove_file, File};\nremove_file(path)?;":
+                ["use std::fs::{remove_file, File};"],
+            "use std::fs::{\n    self,\n    File,\n    rename as mv,\n};\nmv(a, b)?;":
+                ["use std::fs::{ self, File, rename as mv, };"],
+            "use std::fs::write;": ["use std::fs::write;"],
+            "use std::fs::*;": ["use std::fs::*;"],
+            "use std::fs as files;\nfiles::read(p);": ["use std::fs as files;"],
+            "use std::fs::{self as files};": ["use std::fs::{self as files};"],
+            "use std::os::unix::fs::symlink;": ["use std::os::unix::fs::symlink;"],
+            "std::fs::create_dir_all(path)?;": ["std::fs::create_dir_all(path)?;"],
+            "use std::fs::{self, File, OpenOptions};\nlet a = File::open(p);": [],
+            "use std::os::unix::fs::{FileTypeExt, MetadataExt};": [],
+            "use std::fs::File;\nstd::fs::read_link(p);\nio::copy(&mut a, &mut b);": [],
+        }
+        for text, found in brought.items():
+            with self.subTest(text=text):
+                self.assertEqual(list(native(text, IN_RUST)), found)
 
 
 class Way(unittest.TestCase):
