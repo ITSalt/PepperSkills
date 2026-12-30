@@ -7,6 +7,14 @@ it must find something, which shows that the search works.
 
 `compare` ends with 0 if nothing is left, with 1 if something is, and with 3 if it found nothing
 but could not see everything, now or before the installation. It names what it could not see.
+
+The search takes minutes. So `take` and `compare` open the directory of the file before it
+starts, and make, read and delete the snapshot through that open directory: another directory
+that takes its name meanwhile gets nothing and loses nothing. `--directory VOLUME:NUMBER`
+names the directory that the caller made, and a directory from `proof place` carries both in
+its name: then only that very directory is used. `take` prints the volume and number of the
+snapshot, `compare --made` reads only that very file, and with `--delete` deletes it
+afterwards, and nothing else under its name.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -210,16 +218,42 @@ def written(descriptor):
     return ":".join(str(number) for number in proof.mark(descriptor))
 
 
-def taken(file, made=None):
+def numbers(word):
+    """The volume and the number in a word as `written` gives it."""
+    parts = word.split(":")
+    if len(parts) != 2 or not all(part.isdigit() for part in parts):
+        raise stand.Failure(f"{word} is not a volume and a number")
+    return [int(part) for part in parts]
+
+
+def held(file, known=None):
+    """The directory of the snapshot, opened now and held for as long as the search takes.
+
+    With `known`, or if its name carries its volume and number as one from `proof place`
+    does, only that very directory. The snapshot is made, read and deleted through this open
+    directory: whatever takes its name during the search gets nothing and loses nothing.
+    """
+    file = file.absolute()
+    known = numbers(known) if known else proof.carried(file.parent, "place")
+    try:
+        if known:
+            return proof.Directory.known(file.parent, known)
+        return proof.Directory(file.parent, proof.opened(str(file.parent)))
+    except proof.NotOurs as error:
+        raise stand.Failure(f"{error}. Nothing was written or read there") from None
+
+
+def taken(place, name, made=None):
     """The bytes of the snapshot. With `made`, only of the very file that `take` wrote.
 
     They are read through one descriptor, whose volume and number are compared first. Another
     file under the name is not read as a snapshot, and stays.
     """
-    with open(os.open(file, os.O_RDONLY | stand.NOFOLLOW | os.O_NONBLOCK), "rb") as source:
-        if made is not None and written(source.fileno()) != made:
-            raise stand.Failure(f"{file} is not the file that take wrote. It stays as it is")
-        return source.read()
+    try:
+        return place.read(name, numbers(made)) if made else place.contents(name)[0]
+    except proof.NotOurs:
+        raise stand.Failure(f"{place.path / name} is not the file that take wrote. It stays "
+                            "as it is") from None
 
 
 def main():
@@ -229,27 +263,46 @@ def main():
     parser.add_argument("numbers", type=int, nargs="*")
     parser.add_argument("--made", metavar="VOLUME:NUMBER", help="what `take` printed. `compare` "
                         "then reads only the very file that `take` wrote")
+    parser.add_argument("--directory", metavar="VOLUME:NUMBER", help="the volume and number of "
+                        "the directory of the file, as whoever made it noted them. Another "
+                        "directory under its name is refused")
+    parser.add_argument("--delete", action="store_true", help="`compare` deletes the snapshot "
+                        "afterwards, if it is the file that --made names")
     options = parser.parse_args()
     if sys.platform != "darwin" or os.geteuid():
         parser.error("this needs macOS and root")
+    if options.delete and not (options.action == "compare" and options.made):
+        parser.error("--delete needs compare and --made")
     host = stand.Host()
     try:
-        if options.action == "take":
-            state = json.dumps(take(host)).encode()
-            # It lists the accounts of the computer, so only root may read it. The file is
-            # new, and its volume and number are printed: whoever deletes or compares it
-            # later can tell it from another file under its name.
-            made = proof.create(str(options.file), state, 0o600, keep=True)
-            try:
-                print(written(made))
-            finally:
-                os.close(made)
-            return 0
         if options.action == "find":
             found = traces(host, options.numbers, [VOLUME + "/Library"]).found
             print("\n".join(found))
             return 0 if found else LEFT
-        return compare(host, json.loads(taken(options.file, options.made)), options.numbers)
+        # Opened before the search, which takes minutes.
+        with held(options.file, options.directory) as place:
+            name = options.file.name
+            if options.action == "take":
+                state = json.dumps(take(host)).encode()
+                # It lists the accounts of the computer, so only root may read it. The file
+                # is new, and its volume and number are printed: whoever deletes or compares
+                # it later can tell it from another file under its name.
+                made = place.writer(name, state, 0o600)
+                try:
+                    print(written(made))
+                finally:
+                    os.close(made)
+                return 0
+            code = compare(host, json.loads(taken(place, name, options.made)), options.numbers)
+            if options.delete:
+                try:
+                    place.remove(name, numbers(options.made))
+                except proof.NotOurs:
+                    print(f"Not deleted: {place.path / name} is not the file that take wrote "
+                          "any more. It stays as it is. The snapshot itself has another name "
+                          "now and lists the accounts of this computer", file=sys.stderr)
+                    return code or INCOMPLETE
+            return code
     except (stand.Failure, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f"Not searched: {options.action} stopped. {type(error).__name__}: {error}",
               file=sys.stderr)

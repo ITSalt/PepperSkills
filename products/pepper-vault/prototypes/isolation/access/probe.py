@@ -14,6 +14,7 @@ import sys
 import time
 
 from access import common
+import proof
 from access.common import DENIED, GRANTED, INCONCLUSIVE, SYSTEM
 
 if SYSTEM == "windows":
@@ -416,15 +417,18 @@ def main():
         if common.user_name().casefold() != options.user.casefold():
             raise common.Refused("The probe is not running as the requested account")
         drop_privileges()
-        options.output.mkdir()
+        # New, and with the list of what is made in it: whoever deletes the results later,
+        # another account perhaps, deletes by that list and nothing else. See proof.py.
+        results = proof.Directory.new(options.output).listed()
         records = measure(stand, options.expect, options.expect_reverse or options.expect)
         common.open_stand(options.stand)  # A stand that died midway proves nothing.
     except (common.Refused, OSError) as error:
         print(f"Refused: {error if isinstance(error, common.Refused) else type(error).__name__}",
               file=sys.stderr)
         return 2
-    with (options.output / "runs.json").open("x", encoding="utf-8") as output:
-        json.dump(records, output, indent=2)  # Never over a file that someone else put there.
+    # Never over a file that someone else put there.
+    results.create("runs.json", json.dumps(records, indent=2).encode("utf-8"))
+    results.release()
     for record in records:
         print(f"{record['decision']:8} {record['test']}: {record['notes']}")
     return 0

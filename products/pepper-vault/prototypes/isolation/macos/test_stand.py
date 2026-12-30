@@ -1516,17 +1516,24 @@ class MacCase(StandCase):
                 # its volume and its number.
                 if not stuck:
                     self.carried = self.work.with_name("-".join(
-                        [self.work.name, *map(str, proof.mark(os.lstat(self.work)))]))
+                        ["pv-work-AbCdEf", *map(str, proof.mark(os.lstat(self.work)))]))
                     self.work.rename(self.carried)
                 values["work"] = "" if stuck else str(self.carried)
                 skipped.append(stuck)
-            elif line in ('if bash macos/build "$work/build"; then',
-                          'bash macos/build "$work/build"'):
+            elif line == ('if bash macos/build "$work/build" && '
+                          'shots=$(python3 -B -m proof place); then'):
                 self.assertTrue(values["work"], "the build would go to the root directory")
                 place = Path(values["work"]) / "build"
                 place.mkdir() if fails else shutil.copytree(self.build, place)
-                if line.startswith("if "):
-                    skipped.append(fails)
+                if not fails:
+                    # What `place` does: a second directory, for the snapshot alone.
+                    made = self.work.with_name("pv-place-GhIjKl")
+                    made.mkdir()
+                    self.shots = made.with_name("-".join(
+                        [made.name, *map(str, proof.mark(os.lstat(made)))]))
+                    made.rename(self.shots)
+                    values["shots"] = str(self.shots)
+                skipped.append(fails)
             elif match := re.fullmatch(r"(\w+)=\$\(id -u (\w+)\)", line):
                 values[match[1]] = str(self.host.accounts("Users")[match[2]])
             elif match := re.fullmatch(r"(\w+)=\$\((sudo python3 -B -m .+)\)", line):
@@ -1542,6 +1549,10 @@ class MacCase(StandCase):
                 self.assertEqual(words[5:], [str(self.carried)], "a tree is deleted by name")
                 during("proof discard")
                 self.kept = proof.discard(words[5])
+            elif words[:5] == ["python3", "-B", "-m", "proof", "leave"]:
+                self.assertEqual(words[5:], [str(self.shots)])
+                during("proof leave")
+                self.unleft = proof.leave(words[5])
             else:
                 self.fail(f"unknown command in the document: {line}")
         self.assertEqual(skipped, [])
@@ -1549,18 +1560,30 @@ class MacCase(StandCase):
 
     def execute(self, root, shared, expected, user, prefix, private, tools):
         """Leave what the access stand and the access probe leave while they work."""
-        root = root.path
+        place, root = root, root.path
         owner = self.host.accounts("Users")[stand.AGENT_USER] if prefix else OWNER
         self.host.owners[root] = OWNER
-        for name, uid in (("stand/vault.bin", OWNER), ("tmp/pv-1/stand.keychain-db", OWNER),
-                          ("shared/results/runs.json", owner)):
+        # As `probes.running` does: the directory of the stand is made by the driver.
+        place.directory("stand").close()
+        for name, uid in (("stand/vault.bin", OWNER), ("tmp/pv-1/stand.keychain-db", OWNER)):
             path = root / name
-            path.parent.mkdir(parents=True)
+            path.parent.mkdir(exist_ok=True)
             self.host.owners[path.parent] = uid
             path.write_bytes(b"synthetic")
             self.host.step()
-        shutil.rmtree(root / "stand")
+        # The probe makes its results itself, with the list of what it made in them.
+        with proof.Directory.new(shared.path / "results") as results:
+            self.host.owners[results.path] = owner
+            results.listed().create("runs.json", b"synthetic")
+        self.host.step()
+        self.after_probe(shared.path / "results")
+        # The stand removes what it made, in its directory and among the temporary files.
+        (root / "stand" / "vault.bin").unlink()
+        shutil.rmtree(root / "tmp" / "pv-1")
         return dict.fromkeys(boundary.ATTACKS, "PASS")
+
+    def after_probe(self, results):
+        """What a test does once the probe has written its results."""
 
     def owner_run(self, during=lambda: None):
         """Play the documented lines. Return the error, the output and the records of the run.
@@ -1591,15 +1614,20 @@ class MacCase(StandCase):
             return answer
 
         def delete(command, preexec_fn, **options):
-            self.assertEqual(command[-3:], ["rm", "-rf", "results"])
-            here = os.open(".", os.O_RDONLY)
+            """The other account deletes its results by the list that the probe left."""
+            self.assertEqual(command[-2:], ["clear", "results"])
+            self.assertEqual(Path(command[-3]).read_bytes(),
+                             (Path(proof.__file__)).read_bytes())
+            here, said = os.open(".", os.O_RDONLY), io.StringIO()
             try:
                 preexec_fn()  # The command starts in the open directory of the scene.
-                shutil.rmtree("results")
+                with contextlib.redirect_stderr(said):
+                    code = proof.main(["clear", "results"])
             finally:
                 os.fchdir(here)
                 os.close(here)
             self.host.step()
+            return SimpleNamespace(returncode=code, stderr=said.getvalue())
 
         def rights(self, scene):
             if scene == "closed":
@@ -1659,8 +1687,9 @@ class ProcedureTests(MacCase):
                                         "macos.snapshot compare"), 0))
         self.assertIn("uid=", answers["macos.stand exec"].stdout)
         self.assertIn("are the same", answers["macos.snapshot compare"].stdout)
-        self.assertEqual(self.kept, [])
+        self.assertEqual((self.kept, self.unleft), ([], []))
         self.assertFalse(self.carried.exists())
+        self.assertFalse(self.shots.exists())
         self.work.mkdir()
         self.assert_clean()
 
@@ -1688,7 +1717,7 @@ class ProcedureTests(MacCase):
         self.assertEqual(os.listdir(self.carried), ["papers.txt"])
         self.assertEqual((self.carried / "papers.txt").read_bytes(), b"of a person")
         # The directory of these lines is elsewhere, with all that the lines put into it.
-        self.assertEqual(sorted(os.listdir(aside)), ["before.json", "build"])
+        self.assertEqual(os.listdir(aside), ["build"])
         # The command of the document ends with an error then.
         with contextlib.redirect_stderr(io.StringIO()) as said:
             self.assertEqual(proof.main(["discard", str(self.carried)]), 1)
@@ -1699,17 +1728,99 @@ class ProcedureTests(MacCase):
         self.assert_clean()
 
     def test_a_snapshot_that_was_replaced_is_not_compared(self):
-        """The directory is the same, and another file has the name of the snapshot."""
+        """F-1. The directory is the same, and another file has the name of the snapshot.
+
+        It is not compared, and no later line deletes it: not the one that deletes the
+        snapshot, and not the one that gives up its directory.
+        """
         def replace(line):
             if line == "macos.snapshot compare":
-                (self.carried / "before.json").rename(self.carried / "moved.json")
-                (self.carried / "before.json").write_bytes(b"of a person")
+                (self.shots / "before.json").rename(self.shots / "moved.json")
+                (self.shots / "before.json").write_bytes(b"of a person")
         answers = self.by_hand("Install and remove by hand", during=replace)
         self.assertEqual(answers["macos.snapshot compare"].returncode, snapshot.INCOMPLETE)
         self.assertIn("before.json is not the file that take wrote. It stays as it is",
                       answers["macos.snapshot compare"].stderr)
+        self.assertEqual(self.kept, [])
+        self.assertEqual(self.unleft, [
+            f"{self.shots / name} is not on the list of what the stand made here. It stays"
+            for name in ("before.json", "moved.json")])
+        self.assertEqual((self.shots / "before.json").read_bytes(), b"of a person")
+        self.assertIn('"version"', (self.shots / "moved.json").read_text())
+        # The command of the document ends with an error then.
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            self.assertEqual(proof.main(["leave", str(self.shots)]), 1)
+        self.assertIn("before.json", said.getvalue())
+        shutil.rmtree(self.shots)
         self.work.mkdir()
         self.assert_clean()
+
+    def test_a_snapshot_that_is_replaced_during_the_comparison_is_not_deleted(self):
+        """F-1. The comparison takes minutes. The deletion after it looks again."""
+        real = snapshot.compare
+
+        def compare(*arguments):
+            code = real(*arguments)
+            (self.shots / "before.json").rename(self.shots / "moved.json")
+            (self.shots / "before.json").write_bytes(b"of a person")
+            return code
+        with patch.object(snapshot, "compare", compare):
+            answers = self.by_hand("Install and remove by hand")
+        self.assertEqual(answers["macos.snapshot compare"].returncode, snapshot.INCOMPLETE)
+        self.assertIn("is not the file that take wrote any more. It stays as it is",
+                      answers["macos.snapshot compare"].stderr)
+        self.assertEqual(len(self.unleft), 2)
+        self.assertEqual((self.shots / "before.json").read_bytes(), b"of a person")
+        shutil.rmtree(self.shots)
+        self.work.mkdir()
+        self.assert_clean()
+
+    def test_a_directory_that_takes_the_name_during_the_search_gets_no_snapshot(self):
+        """F-6. `take` opens the directory before its search and writes through it."""
+        real, aside = snapshot.take, self.work.with_name("moved-aside")
+        for known in (True, False):
+            def take(host):
+                state = real(host)
+                self.shots.rename(aside)
+                self.shots.mkdir()
+                (self.shots / "papers.txt").write_bytes(b"of a person")
+                return state
+            with self.subTest(known=known):
+                self.shots = self.work.with_name("pv-place-GhIjKl")
+                self.shots.mkdir()
+                if known:  # As `proof place` names it.
+                    made = self.shots
+                    self.shots = made.with_name("-".join(
+                        [made.name, *map(str, proof.mark(os.lstat(made)))]))
+                    made.rename(self.shots)
+                with patch.object(snapshot, "take", take):
+                    answer = self.python("macos.snapshot", "take", self.shots / "before.json")
+                self.assertEqual(answer.returncode, 0, answer.stderr)
+                self.assertEqual(os.listdir(self.shots), ["papers.txt"])
+                # The snapshot is in the directory that was there when `take` started, and
+                # what it printed proves that file.
+                self.assertEqual(os.listdir(aside), ["before.json"])
+                self.assertEqual(answer.stdout.strip(), ":".join(
+                    map(str, proof.mark(os.lstat(aside / "before.json")))))
+                shutil.rmtree(self.shots)
+                shutil.rmtree(aside)
+
+    def test_another_directory_under_the_name_gets_no_snapshot_at_all(self):
+        """F-6. The directory that the caller made is named, and only that one is used."""
+        self.shots = self.work.with_name("made-by-the-caller")
+        self.shots.mkdir()
+        known = ":".join(map(str, proof.mark(os.lstat(self.shots))))
+        self.shots.rename(self.work.with_name("moved-aside"))
+        self.shots.mkdir()
+        for action, more in (("take", ()), ("compare", ("401", "700"))):
+            answer = self.python("macos.snapshot", action, "--directory", known,
+                                 self.shots / "before.json", *more)
+            self.assertEqual(answer.returncode, snapshot.INCOMPLETE)
+            self.assertIn("is not the directory that the stand made", answer.stderr)
+        self.assertEqual(os.listdir(self.shots), [])
+        self.assertEqual(os.listdir(self.work.with_name("moved-aside")), [])
+        for path in (self.shots, self.work.with_name("moved-aside")):
+            path.rmdir()
 
     def test_without_a_temporary_directory_nothing_runs(self):
         """F-1 on this system: the deletion depends on `mktemp` of the same lines."""
@@ -1788,6 +1899,69 @@ class ProcedureTests(MacCase):
         # is gone from it.
         self.assertEqual(sorted(path.name for path in aside.iterdir()),
                          ["runs.json", "table.md"])
+
+    def test_results_of_the_probe_that_were_replaced_stay(self):
+        """F-4. The other account deletes what its probe noted, not what has the name."""
+        def replace(results):
+            if self.host.owners[results] != OWNER:  # The scene of the agent account.
+                results.rename(results.with_name("made-by-the-probe"))
+                results.mkdir()
+                (results / "papers.txt").write_bytes(b"of a person")
+        self.after_probe = replace
+        error, text, records = self.owner_run()
+        # The scene ends with this error. The removal of the stand that follows it finds the
+        # directory of the scene still there, and that is the error of the run.
+        self.assertEqual(records["isolation/removal"]["decision"], "FAIL")
+        self.assertIn("The results of the probe were not deleted", str(error.__context__))
+        self.assertIn("has no list of what was made in it", str(error.__context__))
+        self.assertIn("data of an interrupted measurement", str(error))
+        (papers,) = self.host.shared[0].glob("pv-*/shared/results/papers.txt")
+        self.assertEqual(papers.read_bytes(), b"of a person")
+        # What the probe made is where it was moved to, and the directory of the scene stays
+        # with both.
+        self.assertEqual(sorted(path.name for path in papers.parents[1].iterdir()),
+                         ["made-by-the-probe", "results"])
+        self.assertEqual(sorted(os.listdir(papers.parents[1] / "made-by-the-probe")),
+                         [proof.LIST, "runs.json"])
+
+    def test_a_snapshot_goes_into_the_directory_that_the_run_made(self):
+        """F-6. Another directory takes the name of the output during the first search."""
+        real, aside = snapshot.take, self.work / "made-by-the-run"
+
+        def take(host):
+            state = real(host)
+            if not aside.exists():
+                self.output.rename(aside)
+                self.output.mkdir()
+                (self.output / "papers.txt").write_bytes(b"of a person")
+            return state
+        with patch.object(snapshot, "take", take):
+            error, _, records = self.owner_run()
+        self.assertIsNotNone(error)
+        self.assertIsNone(records)
+        self.assertEqual(self.left, {"papers.txt": b"of a person"})
+        self.assertNotIn("before.json", os.listdir(aside))
+        self.assertIn("runs.json", os.listdir(aside))
+
+    def test_the_sandbox_part_refuses_a_computer_that_is_not_thrown_away(self):
+        """The container is made by macOS, and the stand deletes it by a look. So only there."""
+        container = Path.home() / "Library" / "Containers" / "local.pv-boundary.core"
+        for kind in (None, "unknown", "self-hosted"):
+            with self.subTest(runner=kind), \
+                    patch.object(boundary.common, "runner", return_value=kind), \
+                    patch.object(boundary.native, "developer_mode", return_value=True,
+                                 create=True), \
+                    patch.object(boundary.subprocess, "Popen") as started, \
+                    patch.object(boundary.proof, "look") as looked:
+                measurement = boundary.Measurement(SimpleNamespace(
+                    build=self.build, tools=self.build))
+                with self.assertRaises(SystemExit) as refused:
+                    measurement.sandbox()
+                self.assertIn("only on a runner that GitHub throws away",
+                              str(refused.exception))
+                started.assert_not_called()
+                looked.assert_not_called()
+        self.assertFalse(os.path.lexists(container))
 
     def test_a_file_that_took_the_name_of_the_snapshot_stays(self):
         """RB-103. The output directory is the same, and the clean-up deleted the file of a

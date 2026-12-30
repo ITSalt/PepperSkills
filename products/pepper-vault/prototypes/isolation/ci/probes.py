@@ -169,13 +169,15 @@ def running(root, private, tools):
     place, errors = root.path / "stand", root.path / "errors"
     own = root.path / "tmp"  # See new_directory. Otherwise that of the account.
     environment = {**os.environ, "TMPDIR": str(own)} if own.is_dir() else None
+    # The stand takes a directory that is empty. Made here, it is on the list of the scene.
+    root.directory("stand").close()
     with root.directory("errors") as made:
         output = made.writer("stand.err")
     try:
         controller = subprocess.Popen(
             [sys.executable, "-B", "-m", "access.stand", str(place),
              "--markers", str(root.path / "markers.json"),
-             "--errors", str(errors / "children.err"),
+             "--errors", str(errors / "children.err"), "--report-made",
              *(["--private"] if private else []),
              *(["--tools", str(tools)] if tools else [])],
             cwd=root.path / "code", env=environment, stdin=subprocess.PIPE,
@@ -183,7 +185,19 @@ def running(root, private, tools):
     finally:
         os.close(output)
     try:
-        if controller.stdout.readline().strip() != b"READY":
+        line = controller.stdout.readline()
+        if line.startswith(b"MADE "):
+            # The two files that the stand makes here, by what it read from the descriptors
+            # of their creation. A file that it did not report is on no list, and stays.
+            reported = json.loads(line[5:])
+            if "markers" in reported:
+                root.adopt("markers.json", reported["markers"])
+            if "errors" in reported:
+                # Opened again by its mark: the note goes onto the list of that very one.
+                with root.directories["errors"].reopen() as made:
+                    made.adopt("children.err", reported["errors"])
+            line = controller.stdout.readline()
+        if line.strip() != b"READY":
             controller.stdin.close()
             controller.wait(120)
             raise SystemExit("The stand did not start: " + diagnostics(root))
@@ -251,11 +265,15 @@ def execute(root, shared, expected, user, prefix, private, tools):
 
 @contextlib.contextmanager
 def new_directory(path=None, shared=False):
-    """A new private directory for a scene, held open. It goes at the end with all in it.
+    """A new private directory for a scene, held open. At the end it goes with what the scene
+    made in it.
 
     Only if its name still leads to it: another directory under the name stays and is named.
-    Without a path it is a temporary one, and with `shared` it is where another account can
-    get to: the per-user temporary directory of macOS is closed to other accounts.
+    Only what is on its list goes, see `proof`: what the driver made through it, and what a
+    process of the scene reported as made by itself. Anything else in it stays and is named,
+    the directory stays with it, and the scene has failed. Without a path it is a temporary
+    one, and with `shared` it is where another account can get to: the per-user temporary
+    directory of macOS is closed to other accounts.
     """
     if path is None:
         place = proof.Directory.temporary("pv-", "/tmp" if shared else None)
@@ -267,10 +285,36 @@ def new_directory(path=None, shared=False):
             # So the temporary files of the stand are in here as well.
             place.directory("tmp").close()
         yield place
-    finally:
+    except BaseException:
         kept = place.clear()
-        if kept:
-            raise SystemExit("Not deleted: " + "; ".join(kept))
+        if kept:  # Said, but the error that ended the scene is the one that counts.
+            print("Not deleted: " + "; ".join(kept), file=sys.stderr, flush=True)
+        raise
+    kept = place.clear()
+    if kept:
+        raise SystemExit("Not deleted: " + "; ".join(kept))
+
+
+def forget(root, shared, prefix):
+    """Delete the results of the probe. Return what stays, with why.
+
+    The probe made the directory `results` and left the list of what it made in it. Only
+    that goes: another directory under the name has no such list, and stays with all that is
+    in it. Only the other account can delete what it made, so the command is its own. It
+    starts in the open directory `shared` of this scene and names `results` in it.
+    """
+    if not prefix:
+        try:
+            return ([] if shared.look("results") is None
+                    else proof.Directory.recorded("results", shared).clear())
+        except proof.NotOurs as error:
+            return [str(error)]
+    done = subprocess.run(
+        [*prefix, sys.executable, "-B", str(root.path / "code" / "proof.py"), "clear",
+         "results"], capture_output=True, text=True,
+        preexec_fn=lambda: os.fchdir(shared.descriptor))
+    return [] if done.returncode == 0 else [
+        done.stderr.strip() or f"the other account ended with {done.returncode}"]
 
 
 def scene(expected, decisions, tools, user=None, prefix=(), private=False, place=None):
@@ -286,14 +330,14 @@ def scene(expected, decisions, tools, user=None, prefix=(), private=False, place
             try:
                 actual = execute(root, shared, expected, user or common.user_name(), prefix,
                                  private, tools)
-            finally:
-                if prefix:
-                    # Only the other account can delete the directory that it made. Its
-                    # command starts in the open directory `shared` of this scene and names
-                    # `results` in it, so it deletes nothing under another directory that
-                    # took the path.
-                    subprocess.run([*prefix, "rm", "-rf", "results"], check=True,
-                                   preexec_fn=lambda: os.fchdir(shared.descriptor))
+            except BaseException:
+                for reason in forget(root, shared, prefix):
+                    print(f"Not deleted: {reason}", file=sys.stderr, flush=True)
+                raise
+            kept = forget(root, shared, prefix)
+            if kept:
+                raise SystemExit("The results of the probe were not deleted: "
+                                 + "; ".join(kept))
     wrong = {name: value for name, value in actual.items()
              if decisions is not None and value != decisions.get(name, "PASS")}
     if wrong:
@@ -308,6 +352,9 @@ def code(root):
     """
     with root.directory("code") as copies:
         copies.tree("access", STREAM / "access", ("__pycache__",)).close()
+        # The probe keeps the list of its results with it, and the other account deletes
+        # them by it.
+        copies.copy("proof.py", STREAM / "proof.py")
 
 
 def ask_targets(place):

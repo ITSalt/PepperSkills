@@ -126,18 +126,19 @@ remove their container again. The other 50 have to be complete.
 ## Install and remove by hand
 
 The build contains a program with the debugger entitlement, and the snapshot lists the accounts
-of the computer. Both go into a new private directory, which the last command deletes.
+of the computer. Each goes into a new private directory of its own.
 
 ```bash
 if work=$(python3 -B -m proof new); then
-    if bash macos/build "$work/build"; then
-        made=$(sudo python3 -B -m macos.snapshot take "$work/before.json")
+    if bash macos/build "$work/build" && shots=$(python3 -B -m proof place); then
+        made=$(sudo python3 -B -m macos.snapshot take "$shots/before.json")
         sudo python3 -B -m macos.stand install --build "$work/build"
         service=$(id -u pvboundary_service)
         agent=$(id -u pvboundary_agent)
         sudo python3 -B -m macos.stand exec --directory / -- /usr/bin/id
         sudo python3 -B -m macos.stand remove
-        sudo python3 -B -m macos.snapshot compare --made "$made" "$work/before.json" "$service" "$agent"
+        sudo python3 -B -m macos.snapshot compare --made "$made" --delete "$shots/before.json" "$service" "$agent"
+        python3 -B -m proof leave "$shots"
     fi
     python3 -B -m proof discard "$work"
 fi
@@ -146,12 +147,19 @@ fi
 If the build fails, nothing is installed and nothing is asked of `sudo`. If the first line fails,
 nothing below it runs, whatever `work` was before.
 
-The first line makes the directory and prints its path. The last name of that path ends with the
-volume and the number of the directory. The last line deletes the directory with all that is in
-it, but only while the path still leads to that very directory. If another directory has its
-name by then, the line deletes nothing, says so and ends with an error: look at both before you
-delete anything by hand. `take` prints the volume and the number of the snapshot that it wrote,
-and `compare --made` reads only that very file.
+`new` makes the working directory of the build and prints its path. The last name of that path
+ends with the volume and the number of the directory. `discard` deletes it with all that is in
+it, but only while the path still leads to that very directory. Only the build is ever put
+there. If another directory has its name by then, the line deletes nothing, says so and ends
+with an error: look at both before you delete anything by hand.
+
+`place` makes the directory of the snapshot, with its volume and number in its name as well.
+Nothing in it is deleted because it lies there. `take` opens that very directory before its
+search, makes the snapshot in it and prints the volume and the number of the file. `compare
+--made` reads only that very file, and `--delete` deletes it afterwards. `leave` deletes the
+directory if it is empty then. If another file has the name of the snapshot by then, or
+anything else lies in the directory, all of it stays, the line names it and ends with an
+error: look at it before you delete anything by hand.
 
 `exec` runs a command as the agent while the protected stand is installed. `compare` ends with
 0 if nothing is left, with 1 if something is, and with 3 if the search was incomplete.
@@ -180,8 +188,10 @@ It can be repeated. What to do depends on what it says:
 | `was changed`, `incomplete` | An interrupted installation can leave a part of a file. Delete it if it is not yours, then run `remove` again |
 | `no journal` | Look at what it lists and decide yourself. An empty `/Library/PvBoundaryStand` can go with `sudo rmdir /Library/PvBoundaryStand` |
 
-Then delete two things that a killed run cannot delete itself: the directory that it named
-after `Building in`, and `before.json` in the result directory.
+Two things are left that a killed run cannot delete itself. The working directory that it named
+after `Building in`: `python3 -B -m proof discard` with that path deletes it, if the path still
+leads to that very directory. And `before.json` in the result directory, which lists the
+accounts of this computer: look at it, and delete it yourself.
 
 ## Restore the Mac
 
@@ -192,8 +202,8 @@ after `Building in`, and `before.json` in the result directory.
    consent: `tccutil reset SystemPolicySysAdminFiles com.apple.Terminal`. macOS then asks again
    the next time.
 4. If developer mode was off before: `sudo DevToolsSecurity -disable`.
-5. Check that the private directories are gone: `$work` of the manual steps, and the one after
-   `Building in`.
+5. Check that the private directories are gone: `$work` and `$shots` of the manual steps, and
+   the one after `Building in`.
 6. Quit Terminal, so that it loses these rights and the remembered `sudo` password.
 
 What stays is the result directory, the build directory `target` in the checkout, whose programs

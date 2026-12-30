@@ -512,7 +512,12 @@ class Controller:
         return failures, kept
 
 
-def control(root, private, tools=None, markers=None, errors=None):
+def control(root, private, tools=None, markers=None, errors=None, report=False):
+    """`report` prints the volume and number of the two files that this call makes outside
+    the stand, read from the descriptors of their creation, before READY. Whoever deletes
+    them later can tell them from other files under their names.
+    """
+    made = {}
     closed, number = threading.Event(), 0
     signals = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP")
                if hasattr(signal, name)]
@@ -531,6 +536,9 @@ def control(root, private, tools=None, markers=None, errors=None):
             pass
         closed.set()
     with new_file(errors) if errors else contextlib.nullcontext(subprocess.DEVNULL) as output:
+        if errors:
+            made["errors"] = [os.fstat(output.fileno()).st_dev,
+                              os.fstat(output.fileno()).st_ino]
         controller = Controller(root, private, tools, output)
         # A closed terminal or a plain kill must clean up as well.
         for name in signals:
@@ -539,9 +547,13 @@ def control(root, private, tools=None, markers=None, errors=None):
             controller.write_files()
             if markers:  # For the owner's leak search. The file must be outside the stand.
                 with new_file(markers) as listing:
+                    made["markers"] = [os.fstat(listing.fileno()).st_dev,
+                                       os.fstat(listing.fileno()).st_ino]
                     listing.write(json.dumps(controller.markers).encode())
             controller.start()
             threading.Thread(target=wait, daemon=True).start()
+            if report:
+                print("MADE " + json.dumps(made))
             print("READY", flush=True)
             while not closed.wait(1):
                 if not controller.healthy():
@@ -579,6 +591,8 @@ def main():
                         help="write the marker values to this new file, readable by the owner")
     parser.add_argument("--errors", type=Path,
                         help="write the error output of the stand processes to this new file")
+    parser.add_argument("--report-made", action="store_true",
+                        help="print the volume and number of these two files before READY")
     parser.add_argument("--role", choices=("vault", "window"), help=argparse.SUPPRESS)
     parser.add_argument("--port", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--pipe", help=argparse.SUPPRESS)
@@ -592,7 +606,8 @@ def main():
     elif options.role == "window":
         window()
     else:
-        control(root, options.private, options.tools, options.markers, options.errors)
+        control(root, options.private, options.tools, options.markers, options.errors,
+                options.report_made)
 
 
 if __name__ == "__main__":
