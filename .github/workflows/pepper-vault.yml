@@ -27,6 +27,7 @@ jobs:
       jobs: ${{ steps.plan.outputs.jobs }}
       core: ${{ steps.plan.outputs.core }}
       desktop: ${{ steps.plan.outputs.desktop }}
+      launcher: ${{ steps.plan.outputs.launcher }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -39,7 +40,7 @@ jobs:
       - run: python docs/pepper-vault/examples/check_contracts.py
       - id: plan
         run: python products/pepper-vault/scripts/ci.py plan
-      - if: steps.plan.outputs.jobs != '[]' || steps.plan.outputs.core != '[]' || steps.plan.outputs.desktop != '[]'
+      - if: steps.plan.outputs.jobs != '[]' || steps.plan.outputs.core != '[]' || steps.plan.outputs.desktop != '[]' || steps.plan.outputs.launcher != '[]'
         run: python -m unittest discover -s products/pepper-vault/scripts -p 'test_*.py'
 
   prototype:
@@ -144,9 +145,44 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  launcher:
+    needs: contracts
+    if: needs.contracts.outputs.launcher != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.contracts.outputs.launcher) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    outputs:
+      launcher_linux: ${{ steps.done.outputs.launcher_linux }}
+      launcher_macos: ${{ steps.done.outputs.launcher_macos }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.12'
+      - id: done
+        shell: bash
+        working-directory: products/pepper-vault/launcher
+        run: |
+          PYTHON=python bash ci/${{ matrix.platform }}
+          echo "launcher_${{ matrix.platform }}=passed" >> "$GITHUB_OUTPUT"
+      # The command that the job has just built and tried, and the page for the
+      # owner. It is not signed.
+      - if: matrix.platform == 'macos'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pepper-vault-launcher-macos-unsigned
+          path: products/pepper-vault/launcher/target/bundle
+          if-no-files-found: error
+          retention-days: 14
+
   vault:
     if: always()
-    needs: [contracts, prototype, core, desktop]
+    needs: [contracts, prototype, core, desktop, launcher]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -161,6 +197,8 @@ jobs:
           CORE_OUTPUTS: ${{ toJSON(needs.core.outputs) }}
           DESKTOP_RESULT: ${{ needs.desktop.result }}
           DESKTOP_OUTPUTS: ${{ toJSON(needs.desktop.outputs) }}
+          LAUNCHER_RESULT: ${{ needs.launcher.result }}
+          LAUNCHER_OUTPUTS: ${{ toJSON(needs.launcher.outputs) }}
         run: |
           test "$CONTRACTS" = success
           python3 products/pepper-vault/scripts/ci.py verify
