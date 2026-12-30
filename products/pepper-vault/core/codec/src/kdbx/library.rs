@@ -6,15 +6,17 @@
 //! is read back by the own reader. A panic of the library is caught here.
 use super::shape::{identity, leaf};
 use super::{compare, policy};
-use ov_kdbx::model::{self, Argon2Type, Cipher, Compression, Database, KdbxVersion, Kdf};
+pub(super) use ov_kdbx::model::Database;
+use ov_kdbx::model::{self, Argon2Type, Cipher, Compression, KdbxVersion, Kdf};
 use pepper_vault_kdbx_reader::{
     Document, Element, PROFILE, Place, Stop, base64, read, reference_index,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::str::FromStr;
+use zeroize::Zeroizing;
 
 /// Seconds from the year 1, where KDBX counts from, to 1970.
-const EPOCH: i64 = 62_135_596_800;
+pub(super) const EPOCH: i64 = 62_135_596_800;
 
 /// The elements that hold a time, wherever they stand.
 const TIMES: &[&str] = &[
@@ -34,7 +36,7 @@ const TIMES: &[&str] = &[
 ];
 
 /// The seconds in a time element, if it is written as KDBX 4 writes it.
-fn seconds(text: &str) -> Option<i64> {
+pub(super) fn seconds(text: &str) -> Option<i64> {
     let bytes = base64(text)?;
     Some(i64::from_le_bytes(<[u8; 8]>::try_from(&bytes[..]).ok()?))
 }
@@ -458,25 +460,73 @@ pub(super) enum Trial {
     Failed(&'static str),
 }
 
-/// Save through the library with the profile that the codec writes, read
-/// the result with the own reader, and accept it only if it is a new, whole
-/// file that holds what the source holds or what a save is foretold to make
-/// of it. The result is dropped.
-pub(super) fn trial(
-    document: &Document,
-    mut library: Database,
-    key: &Key,
-    passphrase: &[u8],
-    key_file: Option<&[u8]>,
-) -> Result<(), Trial> {
-    // The library writes the salt that its model holds.
+/// Why a save through the library gave no file.
+pub(super) enum Stopped {
+    /// The system gave no random numbers.
+    Entropy,
+    /// The library stopped.
+    Panic,
+    /// The library refused to write.
+    Write,
+    /// The own reader finds the result larger than a file may be.
+    Size,
+    /// The own reader finds more fields, elements or nesting than it reads.
+    Count,
+    /// The system gave no memory for reading the result.
+    Memory,
+    /// The own reader does not read the result, or it is not what the codec
+    /// writes.
+    File,
+}
+
+impl Stopped {
+    /// As the outcome of a trial save.
+    fn trial(self) -> Trial {
+        match self {
+            Self::Entropy => Trial::Failed("entropy"),
+            Self::Panic => Trial::Failed("panic"),
+            Self::Write => Trial::ReadOnly("save"),
+            Self::Size => Trial::ReadOnly("saved-size"),
+            Self::Count | Self::Memory | Self::File => Trial::ReadOnly("saved-file"),
+        }
+    }
+
+    /// As the cause of a refused edit.
+    pub(super) fn edited(self) -> &'static str {
+        match self {
+            Self::Entropy => "entropy",
+            Self::Panic => "panic",
+            Self::Write => "edit-write",
+            Self::Size | Self::Count => "edit-limit",
+            Self::Memory => "memory",
+            Self::File => "edit-unreadable",
+        }
+    }
+
+    /// As the cause of a save that was asked for.
+    pub(super) fn written(self) -> &'static str {
+        match self {
+            Self::Entropy => "entropy",
+            Self::Panic => "panic",
+            Self::Write => "write",
+            Self::Size | Self::Count => "written-size",
+            Self::Memory => "memory",
+            Self::File => "written-file",
+        }
+    }
+}
+
+/// Set what a file is written with: KDBX 4.1, AES-256, GZip and Argon2id at
+/// these costs with a new salt. The library writes the salt that its model
+/// holds, so it is drawn here, for every file anew.
+fn settle(header: &mut model::Header, costs: (u64, u64, u32)) -> Result<(), Stopped> {
     let mut salt = vec![0; 32];
-    getrandom::fill(&mut salt).map_err(|_| Trial::Failed("entropy"))?;
-    let (memory, iterations, parallelism) = PROFILE;
-    library.header.version = KdbxVersion { major: 4, minor: 1 };
-    library.header.cipher = Cipher::Aes256Cbc;
-    library.header.compression = Compression::Gzip;
-    library.header.kdf = Kdf::Argon2 {
+    getrandom::fill(&mut salt).map_err(|_| Stopped::Entropy)?;
+    let (memory, iterations, parallelism) = costs;
+    header.version = KdbxVersion { major: 4, minor: 1 };
+    header.cipher = Cipher::Aes256Cbc;
+    header.compression = Compression::Gzip;
+    header.kdf = Kdf::Argon2 {
         kind: Argon2Type::Id,
         salt,
         memory,
@@ -486,25 +536,102 @@ pub(super) fn trial(
         secret: None,
         associated_data: None,
     };
-    let written = catch_unwind(AssertUnwindSafe(|| ov_kdbx::write(&library, &key.key)));
-    drop(library);
-    let written = written.map_err(|_| Trial::Failed("panic"))?;
-    let written = written.map_err(|_| Trial::ReadOnly("save"))?;
-    let saved = read(&written, passphrase, key_file).map_err(|stop| match stop {
-        Stop::FileLimit | Stop::InflatedLimit => Trial::ReadOnly("saved-size"),
-        _ => Trial::ReadOnly("saved-file"),
-    })?;
-    drop(written);
+    Ok(())
+}
+
+fn write(library: &Database, key: &Key) -> Result<Vec<u8>, Stopped> {
+    let written = catch_unwind(AssertUnwindSafe(|| ov_kdbx::write(library, &key.key)));
+    written
+        .map_err(|_| Stopped::Panic)?
+        .map_err(|_| Stopped::Write)
+}
+
+fn reread(written: &[u8], passphrase: &[u8], key_file: Option<&[u8]>) -> Result<Document, Stopped> {
+    read(written, passphrase, key_file).map_err(|stop| match stop {
+        Stop::FileLimit | Stop::InflatedLimit => Stopped::Size,
+        Stop::FieldLimit | Stop::NodeLimit | Stop::DepthLimit => Stopped::Count,
+        Stop::Memory => Stopped::Memory,
+        _ => Stopped::File,
+    })
+}
+
+/// The one way to a file for the owner: save the model through the library
+/// with the profile that the codec writes and a new salt, and read the
+/// result with the own reader under the owner's key. Only a whole KDBX 4.1
+/// file within the limits and the profile comes back, with what the own
+/// reader read in it. `encode` and `create` go this way. What the file has
+/// to hold is the caller's to check.
+pub(super) fn save(
+    library: &mut Database,
+    key: &Key,
+    passphrase: &[u8],
+    key_file: Option<&[u8]>,
+) -> Result<(Vec<u8>, Document), Stopped> {
+    settle(&mut library.header, PROFILE)?;
+    let written = write(library, key)?;
+    let saved = reread(&written, passphrase, key_file)?;
     if saved.version != 0x40001 || policy::reason(&saved, true).is_some() {
-        return Err(Trial::ReadOnly("saved-file"));
+        return Err(Stopped::File);
     }
-    let reused = |(old, new): (&[u8; 32], &[u8; 32])| old == new;
-    if document.randoms.iter().zip(&saved.randoms).any(reused) {
+    Ok((written, saved))
+}
+
+/// Whether a file that was written has a salt, a seed, an IV or an inner
+/// key of the file that its database came from.
+pub(super) fn reused(source: &[[u8; 32]; 4], saved: &Document) -> bool {
+    let same = |(old, new): (&[u8; 32], &[u8; 32])| old == new;
+    source.iter().zip(&saved.randoms).any(same)
+}
+
+/// The least cost of the key derivation, for a file that never leaves
+/// memory.
+const SCRATCH: (u64, u64, u32) = (64 << 10, 1, 1);
+
+/// What the own reader reads of a model. The library writes the model into
+/// a file in memory, exactly as it writes a file for the owner but for the
+/// key and the cost of its derivation: the key is drawn here and dropped
+/// here, and the cost is the least. The own reader reads that file. So what
+/// a save makes of a database is seen without the owner's key and without
+/// the second or more that its derivation takes. The trial save of `open`
+/// and every `edit` go this way. Only a whole KDBX 4.1 file within the
+/// limits that holds nothing but what the codec writes comes back.
+pub(super) fn render(library: &mut Database) -> Result<Document, Stopped> {
+    let mut drawn = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut drawn[..]).map_err(|_| Stopped::Entropy)?;
+    let mut passphrase = Zeroizing::new(String::with_capacity(64));
+    for byte in drawn.iter() {
+        for digit in [byte >> 4, byte & 15] {
+            passphrase.push(char::from(b"0123456789abcdef"[usize::from(digit)]));
+        }
+    }
+    let key = Key::new(&passphrase, None);
+    settle(&mut library.header, SCRATCH)?;
+    let written = write(library, &key)?;
+    let saved = reread(&written, passphrase.as_bytes(), None)?;
+    if saved.version != 0x40001 || policy::scratch(&saved).is_some() {
+        return Err(Stopped::File);
+    }
+    Ok(saved)
+}
+
+/// Save through the library as the codec saves, read the result with the
+/// own reader, and accept it only if it is a new, whole file that holds what
+/// the source holds or what a save is foretold to make of it. The result is
+/// dropped. The model comes back as it was written: `edit` and `encode` go
+/// on from it.
+///
+/// The trial file is written under a key of its own at the least cost. That
+/// a file for the owner is in the profile, has a new salt and opens with
+/// the owner's key is not shown here: `encode` shows it of every file that
+/// it gives out.
+pub(super) fn trial(document: &Document, mut library: Database) -> Result<Database, Trial> {
+    let saved = render(&mut library).map_err(Stopped::trial)?;
+    if reused(&document.randoms, &saved) {
         return Err(Trial::ReadOnly("reused-randomness"));
     }
     // Part by part, as `compare` does it: no whole view of either document.
     match compare::kept_by_save(document, &saved).map_err(Trial::ReadOnly)? {
-        true => Ok(()),
+        true => Ok(library),
         false => Err(Trial::ReadOnly("loss")),
     }
 }

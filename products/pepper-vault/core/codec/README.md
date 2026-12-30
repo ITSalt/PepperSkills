@@ -6,7 +6,7 @@ synthetic data only.
 | Part | Content |
 | --- | --- |
 | [src](./src/lib.rs) | The contract between the store and a codec. Without features this crate is the contract alone |
-| [src/kdbx](./src/kdbx/mod.rs) | The KDBX codec, behind the feature `kdbx`: open, read, read-only cause, compare and check. It does not edit or save yet: `edit` and `encode` refuse |
+| [src/kdbx](./src/kdbx/mod.rs) | The KDBX codec, behind the feature `kdbx`: open, read, read-only cause, compare, check, edit, encode, the outline of a database and a new, empty database |
 | [reader](./reader/src/lib.rs) | The crate `pepper-vault-kdbx-reader`: an independent reading of KDBX 4 that shares no parsing with any KDBX library |
 
 ## How a file is opened
@@ -51,17 +51,180 @@ that fails. Nothing of the database is released before the last one.
    disagreement refuses the file as `Mismatch`.
 7. The codec settles whether the database may be saved, see below.
 
-`read` and `compare` answer from the own reading, which the library has
-confirmed. The model of the library is dropped at the end of `open`.
+`read`, `compare` and `outline` answer from the own reading, which the
+library has confirmed. The snapshot of a database that may be saved keeps the
+model of the library, for `edit` and `encode`. For any other database the
+model is dropped at the end of `open`.
 
 `check` does steps 1 to 6 and compares the result with the expected snapshot
 as `compare` does. It accepts the file only if the list is empty.
 
-One open derives the key four times: the own reader and the library each read
-the file, the library saves it for the trial, and the own reader reads that
-save. The derivations are not shared. The trial save is the only save that
-exists until the codec saves by itself, and it has to show that a save draws a
-new salt and that the file under that salt opens with the same passphrase.
+One open derives the key twice: the own reader and the library each read the
+file. The derivations are not shared. The trial save takes none at the cost
+of the file, see below.
+
+## How a database is edited and saved
+
+`Kdbx.edit(snapshot, edits, now)` never changes the snapshot that it is given
+and gives either a new snapshot or a refusal:
+
+1. A snapshot that opened for reading only is refused with its cause.
+2. The edits are made in order on a copy of the model that the library
+   writes ([edit.rs](./src/kdbx/edit.rs)). The first edit that cannot be made
+   refuses the whole list.
+3. The first guard: the changed model is judged for what it became. The
+   model before and the edits say what each entry that an edit names, the
+   settings, the deletion marks and the attachments have to be, and anything
+   else refuses the edit as `edit-mismatch`.
+4. The library writes the changed model into a file in memory, as it writes
+   any file but under a key that is drawn for this one file and at the least
+   cost of the key derivation. The own reader reads that file. The owner's
+   key is not needed, and no second is spent on its derivation.
+5. The own reading must hold what the changed model holds, by the same
+   agreement of the two readings that `open` requires.
+6. The second guard: `compare` between the snapshot before and the own
+   reading may list only places that the edits changed. Anything else, in
+   another entry, in a group, in the settings, or in the edited entry at a
+   field or an attachment that no edit named, refuses the edit as
+   `edit-mismatch`. Both guards are described below.
+
+`Kdbx.encode(snapshot, key)` saves the model through the library in the
+profile, Argon2id with 64 MiB, 3 passes and 4 lanes, with a new salt, and
+gives the file out only if all of this holds for what the own reader reads in
+it under the owner's key: it is a whole KDBX 4.1 file within the limits and
+the profile, its salt, seed, IV and inner key are not those of the file that
+the database was opened from, `compare` finds no difference between the
+snapshot and the file, and the attachments of the file are those of the
+snapshot one by one. So every file that leaves the codec has been read by
+the own reader and held to the snapshot, and the snapshot of an edit has been
+held to the snapshot before it.
+
+`Kdbx.create(key, name, now)` gives the file of a new, empty database in the
+same profile, by the same way: the root group, named as the database, and
+the recycle bin in it. `Kdbx.outline(snapshot)` lists the groups and the
+entries of any snapshot, a read-only one too.
+
+What an edit changes besides the place that it names:
+
+- The first edit of an entry in one call keeps the state that the entry had
+  before the call as its latest earlier version and sets the times of its
+  last change and last access. More edits of the same entry in the same call
+  add no further version. An entry that the same call added keeps none. A
+  call that moves an entry into the recycle bin and changes it keeps the
+  state before both, in either order.
+- The limits of the settings, `HistoryMaxItems` and `HistoryMaxSize`, are
+  held for the edited entry alone, the oldest versions first. An entry that
+  no edit names keeps every earlier version that it has, more than the limit
+  too.
+- `RemoveEntry` moves the entry into the recycle bin and sets
+  `LocationChanged` and `PreviousParentGroup`. An entry that lies in the bin
+  already, at any depth, or in a database whose settings switch the bin off,
+  is removed for good and leaves a deletion mark, which is a difference of
+  the `Database`. If the settings keep a bin and no group is one yet, the
+  edit is refused as `no-recycle-bin`: the codec does not make a group that
+  no edit names.
+- A new attachment gets the flag for memory protection, as KeePassXC writes
+  it. Content that the database holds already is named again and not stored
+  twice. Content that a call brings in and that nothing names when the call
+  ends, an attachment that was set and then set again or removed, is not
+  stored.
+- A value has to be text in UTF-8, and a name must not be empty. An edit
+  whose result does not read back as it was entered is refused as
+  `edit-lost`: a control character in a value that is not protected, which
+  XML cannot hold. Line ends of every kind, tabs, spaces at the ends and
+  characters outside ASCII come back as they were entered, and so does any
+  text in a protected value ([save.rs](./tests/save.rs)).
+
+Known and left as it is: an attachment that no entry names and that the
+database held before the call. The library writes it back, `compare` leaves
+it out, and a save keeps it ([save.rs](./tests/save.rs)): `edit` refuses a
+result without it, and `encode` gives out no file whose attachments are not
+those of the snapshot one by one, in number, in content and in whether each is
+protected. Removing it would be a change that no edit asked for. Replacing or
+removing an attachment whose earlier versions fall to the history limit can
+leave such content behind. So can a removal for good: the attachment of an
+entry that is removed for good stays in the encrypted file for now. `check`
+goes by `compare` and does not see an attachment that no entry names.
+
+### What holds an edit to what was asked
+
+Two guards stand between an edit and a snapshot, and both take what the
+result has to be from the snapshot before and from the edits, never from the
+code that made the change:
+
+1. A judgment of what each place became, `held` in
+   [edit.rs](./src/kdbx/edit.rs). An entry that an edit names has the fields
+   and attachments that the edits say, with the last value said, and every
+   other one as it was. They stand in the order that follows from the entry
+   before and the edits in theirs: one that is set keeps its place, a new
+   one stands at the end, a removed one is gone. Where a name stands more
+   than once among the attachments, a set changes the first and a removal
+   takes all. Its earlier versions are those before and the state
+   before the call as the latest, less the oldest that the limits of the
+   settings take away and not one more. Of the rest of it only the times of
+   the last change and access change, and for a recycled entry the time and
+   the group that it came from. It lies in the group that the edits say. No
+   setting changes. The deletion marks are those before and one for each
+   entry that was removed for good, with its identity and the time of the
+   call. The attachments before the call stay, and each new one is named.
+2. A comparison of the two readings by place: the changed model is read
+   back through a file by the own reader, and it may differ from the
+   snapshot before only at the places of the edits. Where an entry was
+   removed for good, the rest of the file may differ by its deletion marks
+   and by nothing else.
+
+Both refuse as `edit-mismatch`. They are tested with saves that go wrong, in
+[mod.rs](./src/kdbx/mod.rs): the result of an edit is damaged in 18 ways
+outside what the edit named and in 12 ways inside it, a lost or changed
+earlier version and another value, protection, place or time of the edited
+field among them, and the
+result of a removal for good in 7 ways in the settings and the deletion marks.
+Each is refused by `edit`. A file that differs from its snapshot in any of
+the first 30 is refused by `encode`, and so is a file with a salt, a seed, an
+IV or an inner key that was used before.
+
+### The trial save
+
+Whether a database may be saved is settled while it opens, by saving it once
+and reading the result. That save goes the way of step 4: under a key of its
+own and at the least cost. It shows that a save keeps the content. It does
+not show that a file for the owner has a new salt and opens with the owner's
+key: `encode` shows that of every file that it gives out.
+
+### Key derivations and time
+
+One save through the store derives the key ten times at the cost of the
+file: two in `open`, none in `edit`, two in `encode`, the write and the own
+reading of it, and two in each of the three checks that the store makes: of
+the file as `encode` gave it, of the draft that was written to disk and read
+again, and of the file in its place. With the trial save under the owner's
+key it was twelve.
+
+Measured in release on Linux x86-64 by `one_save_takes_this_long` in
+[tests/scale.rs](./tests/scale.rs), for one changed field in a database of 50
+entries, 85 797 bytes, and in the database of 2000 entries of the section on
+memory and time. The host was busy with other work, at a load of 18 to 21 on
+16 cores, so the table gives the two runs that were made:
+
+| Step | 50 entries | 2000 entries |
+| --- | --- | --- |
+| `open` | 1.0 and 1.1 s | 6.4 and 6.7 s |
+| `edit` | 0.06 and 0.07 s | 3.1 and 3.2 s |
+| `encode` | 0.9 and 1.1 s | 3.7 and 4.1 s |
+| `check` | 1.0 and 1.0 s | 4.3 and 4.4 s |
+| `check` of the draft | 0.9 and 1.1 s | 3.9 and 4.5 s |
+| `check` of the file in place | 1.0 and 1.0 s | 4.2 and 4.4 s |
+| One save | 4.8 and 5.4 s | 26.4 and 26.4 s |
+
+The gain of the trial save under a key of its own, two derivations of twelve,
+is stated by their count alone: four earlier runs of one and the same code on
+this host differed by more than two derivations take. A small database spends
+its time in the key derivation, 0.35 to 0.4 s each on a quiet host. Fewer of
+them need a new mechanism: one derivation that the own reader and the library
+share inside a call, which the library does not offer, since it takes a
+passphrase and never a derived key. A large database spends its time reading
+and writing: one save reads the content seven times with the own reader and
+four times with the library, and writes it three times.
 
 ## Limits
 
@@ -108,14 +271,18 @@ other work. Memory is the most that a call held above what its caller holds.
 
 | Call | Before this representation | Now |
 | --- | --- | --- |
-| `open` | 1174 MiB, 14.3 s | 235 MiB, 8 to 9 s |
+| `open` | 1174 MiB, 14.3 s | 257 MiB, 6.0 to 8.7 s |
 | `compare`, one field changed | 880 MiB, 2.5 s | less than 1 MiB, 0.5 to 0.7 s |
-| `check` | 1027 MiB, 7.4 s | 222 MiB, 3.6 to 5.5 s |
+| `check` | 1027 MiB, 7.4 s | 222 MiB, 3.3 to 5.8 s |
+| `edit`, one field changed | | 150 MiB, 3.1 to 4.2 s |
+| `encode` | | 132 MiB, 4.2 to 5.0 s |
 
 The own reading alone holds 130 MiB at its most and takes 1.8 s. One key
-derivation holds 64 MiB and takes 0.4 s, so the four of one open take 1.7 s.
+derivation holds 64 MiB and takes 0.4 s, so the two of one open take 0.8 s.
+`open` held 235 MiB before a writable snapshot kept the model of the library.
 The test requires less than 320 MiB of `open` and `check` and less than 8 MiB
-of `compare`.
+of `compare`. `edit` and `encode` are measured by `one_save_takes_this_long`
+and not held to a limit.
 
 What changed: an element holds its name as one of the known names of the
 format without memory of its own, and no room that its children do not fill.
@@ -139,11 +306,11 @@ in this order wins:
 | `loss` and the other codes of the trial save | `Loss` | see below |
 
 If none of these holds, the codec saves the database once through the library
-with the profile above and a new salt, reads the result with the own reader and
-drops it. The database is writable only if the result is a whole KDBX 4.1 file
-within the limits and the profile, with a new salt, seed, IV and inner key, and
-holds either exactly what the source holds or what a save is foretold to make
-of it. Foretold are only: the version 4.1, `True` and `False` in lower case for
+as it saves any file, but under a key of its own and at the least cost of the
+key derivation, reads the result with the own reader and drops it. The
+database is writable only if the result is a whole KDBX 4.1 file within the
+limits, with a new salt, seed, IV and inner key, and holds either exactly what
+the source holds or what a save is foretold to make of it. Foretold are only: the version 4.1, `True` and `False` in lower case for
 the two flags of a group that can also be `null`, semicolons for commas between
 plain tags of an entry, an empty `History` where an entry has none, and the
 defaults of a sparse recycle bin and of the entries directly in it. Everything
@@ -201,6 +368,28 @@ Nothing read from a file is ever put into a message.
 | `memory` | `Failed` | the system gave no memory for this file: close other programs and try again |
 | `entropy` | `Failed` | the system gave no random numbers: try again |
 | `panic` | `Failed` | the KDBX library stopped on this file: nothing was released, report the file to the developers |
+| `no-edit` | `InvalidEdit` | there is no change to make: change something first, then save |
+| `edit-time` | `InvalidEdit` | the time of the change lies outside what a database holds: set the clock of this computer and try again |
+| `value-text` | `InvalidEdit` | a value is not text in UTF-8, and a field holds text only: enter it as text, or keep it as an attachment |
+| `edit-name` | `InvalidEdit` | a field or an attachment has no name: give it one |
+| `identity-in-use` | `InvalidEdit` | the new entry has no identity of its own, or one that the database knows already: nothing was changed, add the entry again |
+| `no-recycle-bin` | `InvalidEdit` | the database keeps a recycle bin but has none yet, so the entry has nowhere to go: remove any entry once in the program that wrote the database, which makes the recycle bin, then remove this one again |
+| `edit-lost` | `InvalidEdit` | the database would not hold the change as it was entered, as with a control character in a value that is not protected: remove such characters or protect the field, and if there are none, report this to the developers |
+| `no-entry` | `NotFound` | the entry is not in the database any more: open the database again and repeat the change |
+| `no-group` | `NotFound` | the group is not in the database any more: open the database again and choose another group |
+| `no-field` | `NotFound` | the entry has no field of this name: open the entry again |
+| `no-attachment` | `NotFound` | the entry has no attachment of this name: open the entry again |
+| `edit-limit` | `Limit` | the change makes the database larger than this program reads: use fewer or smaller fields and attachments |
+| `written-size` | `Limit` | the saved file would be larger than 64 MiB, or 256 MiB when unpacked: nothing was written, move large attachments out of the database |
+| `edit-mismatch` | `Mismatch` | the change altered more than it was asked to: nothing was written, report this to the developers |
+| `written-mismatch` | `Mismatch` | the saved file does not hold what was to be saved: nothing was written, try again, and report this to the developers if it repeats |
+| `edit-write` | `Failed` | the changed database could not be written for reading it back: nothing was changed, report this to the developers |
+| `edit-unreadable` | `Failed` | the changed database does not read back: nothing was changed, report this to the developers |
+| `not-opened` | `Failed` | this copy of the database was not opened for saving: open the file again |
+| `write` | `Failed` | the database could not be written: nothing was written, try again, and report this to the developers if it repeats |
+| `written-file` | `Failed` | the saved file does not open or is not in the profile: nothing was written, report this to the developers |
+| `written-randomness` | `Failed` | the saved file reused a salt, a seed or a key: nothing was written, report this to the developers |
+| `outline` | `Failed` | a group or an entry was not where it was found: open the file again |
 | `public` | `ReadOnly` | the header holds public data of another program, which a save here would not keep: edit the database in that program |
 | `outer-extension` | `ReadOnly` | the header holds fields that this program does not know: edit the database in the program that wrote it |
 | `inner-extension` | `ReadOnly` | the inner header holds fields or flags that this program does not know: edit the database in the program that wrote it |
@@ -210,7 +399,7 @@ Nothing read from a file is ever put into a message.
 | `recycle-bin` | `ReadOnly` | the settings name a recycle bin that is not there, or that is there twice: repair it in the program that wrote the file |
 | `save` | `ReadOnly` | a trial save failed: edit the database in the program that wrote it |
 | `saved-size` | `ReadOnly` | a trial save gave a file larger than 64 MiB, or 256 MiB when unpacked: move large attachments out of the database in the program that wrote it |
-| `saved-file` | `ReadOnly` | a trial save gave a file that does not open or is not in the profile: edit the database in the program that wrote it |
+| `saved-file` | `ReadOnly` | a trial save gave a file that does not open or is not what this program writes: edit the database in the program that wrote it |
 | `reused-randomness` | `ReadOnly` | a trial save reused a salt, a seed or a key: nothing was written, report this to the developers |
 
 ## Compare
@@ -310,10 +499,12 @@ compared in both directions.
 
 ## The library and the own reader
 
-The library is `openvireo-kdbx`, pinned to 1.2.2. It is used in
+The library is `openvireo-kdbx`, pinned to 1.2.2. It reads and writes in
 [library.rs](./src/kdbx/library.rs) only, never before the own reader has read
 the whole file, and nothing that it returns is released unless the own reader
-read the same. What is known about it:
+read the same. [edit.rs](./src/kdbx/edit.rs) changes the model that it writes
+and calls none of its functions for entries: the one that edits an entry trims
+the history of every entry of the database. What is known about it:
 
 - It reads more than the profile and with fewer checks: it inflates without a
   limit, derives keys at any cost before it authenticates, drops namespace
@@ -331,7 +522,10 @@ read the same. What is known about it:
   [tests/traces.rs](./tests/traces.rs) on Linux x86-64, for one read and one
   save of a file with one plain value, one protected value and one attachment:
   3 freed blocks still held the plain value and 5 the attachment, none held
-  the passphrase or the protected value. The own reader and the codec leave
+  the passphrase or the protected value. The model that a writable snapshot
+  keeps erases the values of fields and the attachments when it is dropped,
+  and not the names of groups, notes of groups, tags, custom data and other
+  text that the library holds in ordinary strings. The own reader and the codec leave
   none: the test requires that. Not measured, so unknown: the stack, registers,
   memory that the system swapped or copied, and what the allocator does with
   freed blocks.

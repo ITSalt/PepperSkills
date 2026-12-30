@@ -5,7 +5,7 @@
 mod support;
 
 use pepper_vault_codec::kdbx::Kdbx;
-use pepper_vault_codec::{Change, Codec, Difference, Place, Uuid};
+use pepper_vault_codec::{Change, Codec, Difference, Edit, Place, Uuid};
 use pepper_vault_kdbx_reader::Element;
 use sha2::{Digest, Sha256};
 use std::time::Instant;
@@ -229,4 +229,47 @@ fn a_large_database_opens_and_compares_in_bounded_memory() {
     println!("check: {peak} MiB, {seconds:.1} s");
     assert_eq!(checked, Ok(()));
     assert!(peak < OPEN, "check held {peak} MiB");
+}
+
+/// One save as the store makes it: open, edit, encode, and three checks: of
+/// the file as it was encoded, of the draft that was written and read again,
+/// and of the file in its place. That is ten key derivations. It prints the
+/// time and the memory of each step for a small and a large database. Run it
+/// in release:
+///
+///     cargo test --release --features kdbx --test scale -- --ignored --nocapture
+#[test]
+#[ignore = "a measurement, run in release when the numbers are asked for"]
+fn one_save_takes_this_long() {
+    let key = key(PASSPHRASE, None);
+    let mut first = [0x5a; 16];
+    first[..4].copy_from_slice(&0u32.to_le_bytes());
+    for entries in [50, ENTRIES] {
+        let file = database("synthetic-title", entries);
+        println!("{entries} entries, {} bytes", file.len());
+        let started = Instant::now();
+        let (opened, peak, seconds) = measured(|| Kdbx.open(&file, &key));
+        println!("  open: {seconds:.2} s, {peak} MiB");
+        assert_eq!(verdict(&opened), "writable");
+        let opened = opened.unwrap();
+        let edits = [Edit::SetField {
+            entry: Uuid(first),
+            name: "Title".into(),
+            value: String::from("synthetic-edited").into(),
+            protected: false,
+        }];
+        let (edited, peak, seconds) = measured(|| Kdbx.edit(&opened, &edits, 1_800_000_000));
+        println!("  edit: {seconds:.2} s, {peak} MiB");
+        let edited = edited.unwrap();
+        let (written, peak, seconds) = measured(|| Kdbx.encode(&edited, &key));
+        println!("  encode: {seconds:.2} s, {peak} MiB");
+        let written = written.unwrap();
+        let checks = ["check", "check of the draft", "check of the file in place"];
+        for step in checks {
+            let (checked, peak, seconds) = measured(|| Kdbx.check(&written, &key, &edited));
+            println!("  {step}: {seconds:.2} s, {peak} MiB");
+            assert_eq!(checked, Ok(()));
+        }
+        println!("  one save: {:.2} s", started.elapsed().as_secs_f64());
+    }
 }

@@ -271,6 +271,18 @@ pub(super) struct Rest<'a> {
     root: Node<'a>,
 }
 
+impl Rest<'_> {
+    /// Without the list of deletion marks, which a removal for good adds
+    /// to.
+    pub(super) fn unmarked(mut self) -> Self {
+        if let Some(root) = self.root.child_mut("Root") {
+            let marks = |(label, _): &Child<'_>| label.name == "DeletedObjects";
+            root.children.retain(|child| !marks(child));
+        }
+        self
+    }
+}
+
 struct Builder<'s, 'a> {
     source: &'s Source<'a>,
     /// The number of the next element, if elements are numbered.
