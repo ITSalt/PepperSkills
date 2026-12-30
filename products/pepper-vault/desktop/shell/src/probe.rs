@@ -40,7 +40,36 @@ pub fn probe(app: AppHandle, trial: State<'_, Trial>, mut report: Value) {
         report["system"] = json!(std::env::consts::OS);
         report["webview"] = json!(tauri::webview_version().unwrap_or_default());
         report["version"] = json!(app.package_info().version.to_string());
+        report["file"] = json!("encrypted KDBX 4");
+        if let Err(wrong) = encrypted(&file(folder)) {
+            report["file"] = json!(wrong);
+            // What stopped the walk comes first.
+            if report["failed"].is_null() {
+                report["failed"] = json!(wrong);
+            }
+        }
         finish(folder, &report);
+    }
+}
+
+/// The walk leaves a KDBX 4 file without its texts in the open.
+fn encrypted(file: &Path) -> Result<(), &'static str> {
+    const KDBX: [u8; 8] = [0x03, 0xd9, 0xa2, 0x9a, 0x67, 0xfb, 0x4b, 0xb5];
+    let bytes = std::fs::read(file).map_err(|_| "no database file")?;
+    if !bytes.starts_with(&KDBX) || bytes.get(10) != Some(&4) {
+        return Err("not a KDBX 4 file");
+    }
+    let open = |text: &str| {
+        bytes
+            .windows(text.len())
+            .any(|part| part == text.as_bytes())
+    };
+    match ["demo-user", "synthetic-first", "second line"]
+        .into_iter()
+        .any(open)
+    {
+        true => Err("a value is in the open in the file"),
+        false => Ok(()),
     }
 }
 

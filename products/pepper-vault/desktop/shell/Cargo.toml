@@ -9,7 +9,7 @@ publish = false
 tauri-build = { version = "2", default-features = false }
 
 [dependencies]
-pepper-vault-desktop-logic = { path = "../logic", features = ["standin"] }
+pepper-vault-desktop-logic = { path = "../logic" }
 serde_json = "1"
 tauri = { version = "2", default-features = false, features = ["custom-protocol", "wry", "compression"] }
 

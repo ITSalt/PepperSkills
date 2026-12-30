@@ -1,5 +1,5 @@
 use super::*;
-use crate::Standin;
+use crate::{Kdbx, Standin};
 use std::sync::atomic::AtomicUsize;
 
 const PHRASE: &str = "invented phrase 7319";
@@ -34,20 +34,20 @@ impl Host for Fake {
     }
 }
 
-struct Trial {
+struct Trial<E: Engine = Standin> {
     folder: PathBuf,
-    desk: Desk<Standin, Fake>,
+    desk: Desk<E, Fake>,
     now: Moment,
     answers: Vec<String>,
 }
 
-impl Drop for Trial {
+impl<E: Engine> Drop for Trial<E> {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.folder);
     }
 }
 
-impl Trial {
+impl<E: Engine + Default> Trial<E> {
     fn new() -> Self {
         static NUMBER: AtomicUsize = AtomicUsize::new(0);
         let number = NUMBER.fetch_add(1, Ordering::Relaxed);
@@ -56,7 +56,7 @@ impl Trial {
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(folder.join("base")).unwrap();
         let now = Moment::new(Duration::ZERO, Duration::from_secs(1_800_000_000));
-        let desk = Desk::new(Standin, Fake::default(), folder.join("data"), now).unwrap();
+        let desk = Desk::new(E::default(), Fake::default(), folder.join("data"), now).unwrap();
         Self {
             folder,
             desk,
@@ -96,8 +96,12 @@ impl Trial {
     }
 
     fn created() -> Self {
+        Self::named("demo")
+    }
+
+    fn named(name: &str) -> Self {
         let mut trial = Self::new();
-        assert_eq!(trial.pick(true, "demo")["ok"]["session"], "new");
+        assert_eq!(trial.pick(true, name)["ok"]["session"], "new");
         let state = trial.ok(json!({ "op": "create", "phrase": PHRASE }));
         assert_eq!(state["session"], "open");
         trial
@@ -136,23 +140,23 @@ impl Trial {
             passphrase: PHRASE.to_owned().into(),
             key_file: None,
         };
-        use pepper_vault_codec::Codec;
-        let opened = Standin.open(&fs::read(self.file()).unwrap(), &key).unwrap();
-        let entry = crate::Browse::outline(&Standin, &opened).unwrap().entries[0].id;
+        let codec = E::default();
+        let opened = codec.open(&fs::read(self.file()).unwrap(), &key).unwrap();
+        let entry = codec.outline(&opened).unwrap().entries[0].id;
         let edit = Edit::SetField {
             entry,
             name: "Notes".into(),
             value: value.to_owned().into(),
             protected: false,
         };
-        let new = Standin.edit(&opened, &[edit], 1).unwrap();
-        fs::write(self.file(), Standin.encode(&new, &key).unwrap()).unwrap();
+        let new = codec.edit(&opened, &[edit], 1).unwrap();
+        fs::write(self.file(), codec.encode(&new, &key).unwrap()).unwrap();
     }
 }
 
 #[test]
 fn a_database_is_made_filled_changed_and_opened_again() {
-    let mut trial = Trial::created();
+    let mut trial = Trial::<Standin>::created();
     let id = trial.add("Mail");
     let mark = |trial: &mut Trial| {
         trial.ok(json!({ "op": "entry", "id": id }))["fields"][2]["mark"].take()
@@ -205,9 +209,95 @@ fn a_database_is_made_filled_changed_and_opened_again() {
     assert_eq!(trial.titles(None, ""), ["Shop"]);
 }
 
+/// The path of the owner on a real file, on every system of the build.
+#[test]
+fn a_real_database_keeps_everything_and_shows_nothing_in_its_file() {
+    let mut trial = Trial::<Kdbx>::created();
+    let id = trial.add("synthetic-title-7319");
+    assert!(
+        trial
+            .change(&id, "first-line\nsecond-line")
+            .get("ok")
+            .is_some()
+    );
+    let file = fs::read(trial.file()).unwrap();
+    assert!(file.starts_with(&[0x03, 0xd9, 0xa2, 0x9a, 0x67, 0xfb, 0x4b, 0xb5]));
+    let texts = [
+        MARKER,
+        PHRASE,
+        "synthetic-title",
+        "demo-user",
+        "example.com",
+        "first-line",
+    ];
+    // The kept versions too.
+    let mut files = vec![trial.folder.clone()];
+    let mut read = 0;
+    while let Some(path) = files.pop() {
+        if path.is_dir() {
+            files.extend(fs::read_dir(path).unwrap().map(|one| one.unwrap().path()));
+            continue;
+        }
+        // Windows lets nobody read the file of the lock.
+        let Ok(bytes) = fs::read(&path) else { continue };
+        read += usize::from(bytes.starts_with(&file[..8]));
+        for text in texts {
+            let open = bytes
+                .windows(text.len())
+                .any(|part| part == text.as_bytes());
+            assert!(!open, "{text} in {}", path.display());
+        }
+    }
+    assert!(read >= 3, "the database and its earlier versions: {read}");
+
+    trial.ok(json!({ "op": "lock" }));
+    let wrong = json!({ "op": "unlock", "phrase": "another phrase" });
+    assert_eq!(trial.refused(wrong, "wrong_phrase")["saved"], "no");
+    trial.ok(json!({ "op": "unlock", "phrase": PHRASE }));
+    let reveal = json!({ "op": "reveal", "id": id, "field": "Password" });
+    assert_eq!(trial.ok(reveal), "first-line\nsecond-line");
+    let entry = trial.ok(json!({ "op": "entry", "id": id }));
+    assert_eq!(entry["fields"][4]["value"], "first\nsecond");
+    assert_eq!(entry["modified"], trial.now.unix());
+
+    // An open value is text in XML, which holds no control characters.
+    let fields = json!([{ "name": "Notes", "value": "a\u{1}b" }]);
+    let change = json!({ "op": "change", "id": id, "fields": fields });
+    assert_eq!(trial.refused(change, "invalid_edit")["saved"], "no");
+    let entry = trial.ok(json!({ "op": "entry", "id": id }));
+    assert_eq!(entry["fields"][4]["value"], "first\nsecond");
+
+    trial.foreign("from another program");
+    let answer = trial.change(&id, "own value");
+    assert_eq!(answer["failure"]["code"], "changed_elsewhere");
+    let versions = trial.ok(json!({ "op": "versions" }));
+    let mut versions = versions.as_array().unwrap().iter();
+    let theirs = versions.find(|row| row["on_disk"] == true).unwrap();
+    assert_eq!(theirs["changed"], 1);
+    trial.ok(json!({ "op": "decide", "version": theirs["id"] }));
+    let entry = trial.ok(json!({ "op": "entry", "id": id }));
+    assert_eq!(entry["fields"][4]["value"], "from another program");
+
+    trial.ok(json!({ "op": "remove", "id": id }));
+    assert!(trial.titles(None, "").is_empty());
+    let state = trial.ok(json!({ "op": "state" }));
+    let mut groups = state["groups"].as_array().unwrap().iter();
+    let bin = groups.find(|group| group["bin"] == true).unwrap();
+    let bin = bin["id"].as_str().unwrap();
+    assert_eq!(trial.titles(Some(bin), ""), ["synthetic-title-7319"]);
+}
+
+#[test]
+fn without_a_recycle_bin_nothing_is_deleted() {
+    let mut trial = Trial::<Standin>::named("no-bin");
+    let id = trial.add("Mail");
+    trial.refused(json!({ "op": "remove", "id": id }), "no_recycle_bin");
+    assert_eq!(trial.titles(None, ""), ["Mail"]);
+}
+
 #[test]
 fn a_new_database_never_takes_the_place_of_a_file() {
-    let mut trial = Trial::new();
+    let mut trial = Trial::<Standin>::new();
     fs::write(trial.file(), "someone's file").unwrap();
     assert_eq!(trial.pick(true, "demo.kdbx")["failure"]["code"], "exists");
     for name in ["demo 2.kdbx", "de"] {
@@ -226,7 +316,7 @@ fn a_new_database_never_takes_the_place_of_a_file() {
 #[test]
 fn a_change_by_another_program_is_not_written_over() {
     for take_theirs in [true, false] {
-        let mut trial = Trial::created();
+        let mut trial = Trial::<Standin>::created();
         let id = trial.add("Mail");
         trial.foreign("from another program");
         let theirs = fs::read(trial.file()).unwrap();
@@ -265,7 +355,7 @@ fn a_change_by_another_program_is_not_written_over() {
 
 #[test]
 fn a_file_that_is_gone_comes_back_from_the_copy() {
-    let mut trial = Trial::created();
+    let mut trial = Trial::<Standin>::created();
     trial.add("Mail");
     trial.ok(json!({ "op": "lock" }));
     fs::remove_file(trial.file()).unwrap();
@@ -279,7 +369,7 @@ fn a_file_that_is_gone_comes_back_from_the_copy() {
 
 #[test]
 fn a_copied_value_leaves_the_clipboard_if_it_is_still_there() {
-    let mut trial = Trial::created();
+    let mut trial = Trial::<Standin>::created();
     let id = trial.add("Mail");
     let copy = json!({ "op": "copy", "id": id, "field": "Password" });
     let held = |trial: &Trial| trial.desk.host.get().unwrap();
@@ -311,7 +401,7 @@ fn a_copied_value_leaves_the_clipboard_if_it_is_still_there() {
 
 #[test]
 fn five_idle_minutes_lock() {
-    let mut trial = Trial::created();
+    let mut trial = Trial::<Standin>::created();
     let id = trial.add("Mail");
     let start = trial.now;
     trial.now = start.after(IDLE_SECONDS - 1);
@@ -336,7 +426,7 @@ fn five_idle_minutes_lock() {
 
 #[test]
 fn a_second_long_request_is_refused_while_one_works() {
-    let mut trial = Trial::created();
+    let mut trial = Trial::<Standin>::created();
     let id = trial.add("Mail");
     let work = trial.desk.work().ok().unwrap();
     // The window asks this before it closes.
@@ -357,7 +447,7 @@ fn a_second_long_request_is_refused_while_one_works() {
 
 #[test]
 fn values_and_the_phrase_stay_out_of_answers_failures_and_settings() {
-    let mut trial = Trial::created();
+    let mut trial = Trial::<Standin>::created();
     let id = trial.add("Mail");
     trial.ok(json!({ "op": "list", "group": null, "query": "" }));
     trial.ok(json!({ "op": "entry", "id": id }));

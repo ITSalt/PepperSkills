@@ -3,8 +3,6 @@
 // data is intact, what to do.
 const texts = {
   preview: ['Предварительная сборка: только выдуманные данные', 'Preview build: invented data only'],
-  standin: ['Шифрование в этой сборке ещё не подключено: файл базы читается без фразы.',
-    'This build does not encrypt yet: the database file can be read without the phrase.'],
   language: ['English', 'Русский'],
   close: ['Скрыть', 'Dismiss'],
   details: ['Подробности для сообщения об ошибке', 'Details for a defect report'],
@@ -139,7 +137,9 @@ const texts = {
     too_large: ['База или значение больше допустимого размера. Файл не изменён.', 'The database or a value is above the size limit. The file was not changed.'],
     read_only: ['Базу можно только читать: при сохранении часть данных могла бы потеряться. Файл не изменён.', 'This database can only be read: saving could lose a part of it. The file was not changed.'],
     not_found: ['Такой записи или поля уже нет. Обновите список поиском.', 'This entry or field is no longer there. Refresh the list with a search.'],
-    invalid_edit: ['Такую правку база не принимает. Файл не изменён. Проверьте, нет ли в тексте необычных знаков.', 'The database does not accept this change. The file was not changed. Check the text for unusual characters.'],
+    invalid_edit: ['База не может сохранить правку в таком виде. Файл не изменён. Уберите из текста управляющие знаки: они бывают в тексте, скопированном из других программ. Если их нет, сообщите об ошибке.', 'The database cannot hold this change as it was entered. The file was not changed. Remove control characters from the text: they can come with text copied from other programs. If there are none, report a defect.'],
+    no_recycle_bin: ['В этой базе нет корзины, и запись исчезла бы навсегда, поэтому она не удалена. Файл не изменён. Включите корзину в программе, где создана база, и удалите там любую запись. Затем повторите здесь.', 'This database has no recycle bin, and the entry would be gone for good, so it was not deleted. The file was not changed. Turn the recycle bin on in the program that made the database and delete any entry there. Then try again here.'],
+    clock: ['На компьютере неверная дата, база не может её записать. Файл не изменён. Исправьте дату и повторите.', 'The date of this computer is wrong and the database cannot hold it. The file was not changed. Correct the date and try again.'],
     check_failed: ['Проверка перед записью не сошлась, поэтому файл оставлен прежним. Повторите. Если не поможет, сообщите об ошибке.', 'The check before writing failed, so the file was left as it was. Try again. If that does not help, report a defect.'],
     used_elsewhere: ['С этой базой работает другая программа или второе окно Pepper Vault. Закройте его и повторите. Файл не изменён.', 'Another program or a second Pepper Vault window uses this database. Close it and try again. The file was not changed.'],
     changed_elsewhere: ['Файл базы изменила другая программа. Он не перезаписан, обе версии целы. Выберите нужную.', 'Another program changed the database file. It was not overwritten, and both versions are intact. Choose the one you need.'],

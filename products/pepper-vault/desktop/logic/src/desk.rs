@@ -1,10 +1,12 @@
 //! The state of the window and the requests of the page.
-use crate::browse::{Engine, EntryInfo, Outline};
+use crate::Engine;
 use crate::clip::{Clip, Clipboard};
 use crate::failure::{Code, Failure, Result, Saved, decidable};
 use crate::generator::{Recipe, generate};
 use crate::settings::{Language, Settings};
-use pepper_vault_codec::{Change, Edit, Key, Place as Changed, ReadOnly, Secret, Uuid};
+use pepper_vault_codec::{
+    Change, Edit, EntryInfo, GroupInfo, Key, Outline, Place as Changed, ReadOnly, Secret, Uuid,
+};
 use pepper_vault_store::{
     Accepted, Block, Choice, Decision, Digest, Disk, Error, Opened, Place, Side, Vault,
 };
@@ -550,8 +552,16 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 if entry.in_bin {
                     return Err(Code::InvalidEdit.into());
                 }
-                let edit = Edit::RemoveEntry { entry: entry.id };
-                self.save(inner, &[edit], now)?;
+                let id = entry.id;
+                let edit = [Edit::RemoveEntry { entry: id }];
+                // In a database without a bin it would be gone for good.
+                let open = opened(inner)?;
+                let after = self.engine.edit(&open.snapshot, &edit, now.unix())?;
+                let after = self.engine.outline(&after)?;
+                if !after.entries.iter().any(|entry| entry.id == id) {
+                    return Err(Code::NoRecycleBin.into());
+                }
+                self.save(inner, &edit, now)?;
             }
             Request::Versions => return self.versions(inner),
             Request::Decide { version } => self.decide(inner, &version)?,
@@ -570,7 +580,6 @@ impl<E: Engine, H: Host> Desk<E, H> {
         let mut state = json!({
             "session": session,
             "language": inner.settings.language,
-            "encrypts": E::ENCRYPTS,
             "clipboard": self.clip().pending(),
         });
         if let Some(file) = file {
@@ -589,7 +598,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
             let read_only = self.engine.read_only(&open.snapshot).map(cause);
             state["read_only"] = json!(read_only);
             state["root"] = json!(hex(open.outline.root));
-            let group = |group: &crate::GroupInfo| {
+            let group = |group: &GroupInfo| {
                 json!({
                     "id": hex(group.id),
                     "parent": group.parent.map(hex),

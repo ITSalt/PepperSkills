@@ -1,9 +1,10 @@
-//! A stand-in codec for the tests. Its file is readable JSON: it encrypts
-//! nothing and is for invented data only.
-use crate::browse::{Browse, Engine, EntryInfo, FieldInfo, GroupInfo, Outline};
+//! A stand-in codec for the tests. It derives no key, so it is fast, and its
+//! file is readable JSON, so a test can change it like another program. It
+//! encrypts nothing.
+use crate::Engine;
 use pepper_vault_codec::{
-    Change, Codec, Difference, Edit, Key, Parent, Place, ReadOnly, Reason, Refusal, Secret, Uuid,
-    ZeroizeOnDrop,
+    Browse, Change, Codec, Difference, Edit, EntryInfo, FieldInfo, GroupInfo, Key, Outline, Parent,
+    Place, ReadOnly, Reason, Refusal, Secret, Uuid, ZeroizeOnDrop,
 };
 use pepper_vault_store::Digest;
 use serde::{Deserialize, Serialize};
@@ -137,6 +138,10 @@ impl Codec for Standin {
                         Some(known) => *known = field,
                         None => entry.fields.push(field),
                     }
+                }
+                // A database that keeps no recycle bin.
+                Edit::RemoveEntry { entry } if new.name == "no-bin" => {
+                    new.entries.retain(|known| known.id != entry.0);
                 }
                 Edit::RemoveEntry { entry } => {
                     let entry = new.find(entry)?;
@@ -308,8 +313,6 @@ impl Browse for Standin {
 }
 
 impl Engine for Standin {
-    const ENCRYPTS: bool = false;
-
     fn create(&self, key: &Key, name: &str, _now: i64) -> Result<Vec<u8>, Refusal> {
         let database = Database {
             name: name.into(),

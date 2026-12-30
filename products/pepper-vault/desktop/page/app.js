@@ -167,9 +167,7 @@ async function edit(op, values) {
 // ---------------------------------------------------------------- screens
 
 function render() {
-  byId('preview').replaceChildren(
-    h('strong', {}, t('preview')),
-    state.encrypts === false ? h('span', {}, t('standin')) : '');
+  byId('preview').replaceChildren(h('strong', {}, t('preview')));
   const screens = {
     start: startScreen,
     new: phraseScreen,
@@ -425,7 +423,7 @@ function card() {
     h('h2', { id: 'entry-title', tabindex: -1 }, value('Title') || t('untitled')),
     h('dl', {}, rows),
     entry.attachments.length ? h('p', { class: 'muted' }, t('attachments', { names: entry.attachments.join(', ') })) : null,
-    h('p', { class: 'muted' }, t('modified', { time })),
+    entry.modified ? h('p', { class: 'muted' }, t('modified', { time })) : null,
     entry.in_bin ? h('p', { class: 'muted' }, t('in_bin')) : null,
     entry.in_bin || state.read_only ? null : h('div', { class: 'actions', id: 'entry-actions' },
       button(t('edit'), startEditing, { id: 'edit' }),
@@ -752,10 +750,13 @@ function save(event) {
   });
 }
 
-/** The chosen group, but never the recycle bin. */
+/** The chosen group, but never the recycle bin or a group in it. */
 function groupForNew() {
-  const group = state.groups.find((one) => one.id === view.group);
-  return group && !group.bin ? group.id : state.root;
+  const find = (id) => state.groups.find((one) => one.id === id);
+  for (let group = find(view.group); group; group = find(group.parent)) {
+    if (group.bin) return state.root;
+  }
+  return find(view.group)?.id ?? state.root;
 }
 
 // ---------------------------------------------------------------- versions

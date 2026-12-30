@@ -1,5 +1,6 @@
 //! Every way in which a request can fail, as a code. The texts for the owner
 //! are in page/texts.js: what happened, whether the data is intact, what to do.
+use pepper_vault_codec::kdbx::CAUSES;
 use pepper_vault_codec::{Reason, Refusal};
 use pepper_vault_store::{Block, Error, FileError};
 use serde::Serialize;
@@ -40,6 +41,8 @@ codes! {
     ReadOnly = "read_only",
     NotFound = "not_found",
     InvalidEdit = "invalid_edit",
+    NoRecycleBin = "no_recycle_bin",
+    Clock = "clock",
     CheckFailed = "check_failed",
     // The file and the state of the store.
     UsedElsewhere = "used_elsewhere",
@@ -90,8 +93,15 @@ impl From<Code> for Failure {
     }
 }
 
-fn reason(reason: Reason) -> Code {
-    match reason {
+/// The codec tells some causes apart that the owner settles in different ways.
+fn refused(refusal: &Refusal) -> Code {
+    let cause = CAUSES.iter().find(|cause| cause.detail == refusal.detail);
+    match cause.map(|cause| cause.code) {
+        Some("no-recycle-bin") => return Code::NoRecycleBin,
+        Some("edit-time") => return Code::Clock,
+        _ => (),
+    }
+    match refusal.reason {
         Reason::Authentication => Code::WrongPhrase,
         Reason::Damaged => Code::Damaged,
         Reason::Unsupported => Code::Unsupported,
@@ -105,7 +115,7 @@ fn reason(reason: Reason) -> Code {
 
 impl From<Refusal> for Failure {
     fn from(refusal: Refusal) -> Self {
-        Self::new(reason(refusal.reason), refusal)
+        Self::new(refused(&refusal), refusal)
     }
 }
 
@@ -171,7 +181,7 @@ impl From<Error> for Failure {
                 let first = first.or(blocks.first());
                 (first.map_or(Code::Internal, block), Saved::No)
             }
-            Error::Refused(failure) => (reason(failure.refusal.reason), Saved::No),
+            Error::Refused(failure) => (refused(&failure.refusal), Saved::No),
             Error::Stale(_) | Error::FileChanged { .. } => (Code::ChangedElsewhere, Saved::No),
             Error::Conflict(_) => (Code::ChangedElsewhere, Saved::Unknown),
             Error::ChangedAfter { .. } => (Code::ChangedElsewhere, Saved::Yes),

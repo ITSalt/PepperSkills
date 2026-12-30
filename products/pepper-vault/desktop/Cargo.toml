@@ -2,3 +2,7 @@
 members = ["logic", "dev", "shell"]
 default-members = ["logic", "dev"]
 resolver = "3"
+
+# As in ../core: one key derivation takes seconds in unoptimized code.
+[profile.dev.package."*"]
+opt-level = 2

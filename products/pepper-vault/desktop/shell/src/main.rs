@@ -5,7 +5,7 @@
 mod probe;
 
 use arboard::Clipboard as System;
-use pepper_vault_desktop_logic::{Clipboard, Desk, Host, Language, Moment, Standin};
+use pepper_vault_desktop_logic::{Clipboard, Desk, Host, Kdbx, Language, Moment};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -20,7 +20,7 @@ struct Desktop {
 }
 
 struct Shared {
-    desk: Desk<Standin, Desktop>,
+    desk: Desk<Kdbx, Desktop>,
     start: Instant,
 }
 
@@ -160,7 +160,7 @@ fn main() {
                 picked: folder.as_ref().map(|folder| probe::file(folder)),
             };
             let start = Instant::now();
-            let desk = Desk::new(Standin, desktop, data.join("data"), Moment::now(start))?;
+            let desk = Desk::new(Kdbx, desktop, data.join("data"), Moment::now(start))?;
             menu(app.handle(), desk.language());
             app.manage(Shared { desk, start });
 

@@ -3,7 +3,7 @@
 async function walk() {
   const PHRASE = 'invented phrase 7319';
   const FIRST = 'synthetic-first-7319';
-  const report = { page: location.href, title: document.title, language: document.documentElement.lang, steps: [] };
+  const report = { page: location.href, title: document.title, language: document.documentElement.lang, steps: [], milliseconds: {} };
   const screen = document.getElementById('screen');
   const get = (selector) => document.querySelector(selector);
   const press = (selector) => {
@@ -18,7 +18,8 @@ async function walk() {
     input.dispatchEvent(new Event('input', { bubbles: true }));
   };
   const until = async (what, check) => {
-    const end = Date.now() + 60000;
+    const start = Date.now();
+    const end = start + 60000;
     while (!check()) {
       if (Date.now() > end) {
         const failure = document.getElementById('failure').textContent;
@@ -27,6 +28,7 @@ async function walk() {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     report.steps.push(what);
+    report.milliseconds[what] = Date.now() - start;
   };
   const idle = () => !document.body.classList.contains('working');
   const at = (session) => screen.className === session && idle();

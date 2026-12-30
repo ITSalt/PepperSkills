@@ -51,11 +51,12 @@ function connect(profile) {
   return { process, send, listeners };
 }
 
-/** A server with an empty folder, and the page on it. */
-async function open(language = 'ru') {
+/** A server with an empty folder, and the page on it. The stand-in codec is
+    fast, and a test can change its file like another program. */
+async function open(language = 'ru', codec = ['standin']) {
   const folder = mkdtempSync(join(tmpdir(), 'pepper-vault-page-'));
   const binary = process.env.DEV_SERVER ?? join(here, '../target/debug/pepper-vault-desktop-dev');
-  const server = spawn(binary, [folder], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const server = spawn(binary, [folder, ...codec], { stdio: ['ignore', 'pipe', 'inherit'] });
   const address = await new Promise((resolve, reject) => {
     server.stdout.setEncoding('utf8').once('data', (text) => resolve(text.trim()));
     server.once('error', reject);
@@ -146,10 +147,15 @@ after(async () => {
 });
 
 test('the whole path of the owner, without a request to anywhere else', async () => {
-  const page = await open();
+  // With the codec of the application, on a real file.
+  const page = await open('ru', []);
   try {
     const report = await page.run(`${read('walk.js')}\nwalk()`);
     assert.equal(report.failed, null, JSON.stringify(report));
+    const file = readFileSync(join(page.folder, 'base/demo.kdbx'));
+    assert.equal(file.subarray(0, 8).toString('hex'), '03d9a29a67fb4bb5');
+    for (const text of ['demo-user', 'synthetic-first', 'second line']) assert.ok(!file.includes(text), text);
+    if (process.env.TIMES) console.log(report.milliseconds);
     for (const url of page.requests) assert.ok(url.startsWith(`${page.address}/`), url);
     // A refusal of the policy or an error of the script would be here.
     assert.deepEqual(page.messages, []);
@@ -438,6 +444,32 @@ describe('with the clipboard of the browser', { concurrency: 1 }, () => {
       await page.close();
     }
   });
+});
+
+test('a group in the bin takes no new entry, and an unknown time is not shown', async () => {
+  const page = await open('en');
+  try {
+    // A database of another program: a group in the bin, an entry without a time.
+    await page.run(`{ const invoke = window.__TAURI__.core.invoke; window.added = [];
+      window.__TAURI__.core.invoke = async (command, values) => {
+        if (values.request.op === 'add') window.added.push(values.request.group);
+        const answer = await invoke(command, values);
+        const bin = answer.ok?.groups?.find((group) => group.bin);
+        if (bin) answer.ok.groups.push({ id: 'ab'.repeat(16), parent: bin.id, name: 'Inner', bin: false });
+        if (values.request.op === 'entry') answer.ok.modified = 0;
+        return answer;
+      }; }`);
+    await page.create();
+    const inner = `[...document.querySelectorAll('#groups button')].find((one) => one.textContent === 'Inner')`;
+    await page.until(`${inner} !== undefined`);
+    await page.run(`${inner}.click()`);
+    await page.until(`${inner}.getAttribute('aria-current') === 'true'`);
+    await page.add('Mail');
+    assert.deepEqual(await page.run('window.added'), ['09'.repeat(16)]);
+    assert.doesNotMatch(await page.text('#card'), /Changed|1970/);
+  } finally {
+    await page.close();
+  }
 });
 
 test('the keyboard is enough', async () => {

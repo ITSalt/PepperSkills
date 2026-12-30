@@ -1,10 +1,11 @@
 //! Shows the page in a browser on this computer, over the same logic as the
 //! application. For development and the page test: no part of the build.
 //!
-//! `pepper-vault-desktop-dev FOLDER` prints its address. The dialog picks
+//! `pepper-vault-desktop-dev FOLDER [standin]` prints its address. With
+//! `standin` the file is readable JSON and nothing is encrypted. The dialog picks
 //! `base/demo.kdbx` in that folder, the clipboard is a variable, and
 //! `/test/…` moves the clock and reads the clipboard.
-use pepper_vault_desktop_logic::{Clipboard, Desk, Host, Language, Moment, Standin};
+use pepper_vault_desktop_logic::{Clipboard, Desk, Engine, Host, Kdbx, Language, Moment, Standin};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -43,8 +44,8 @@ impl Host for Browser {
     }
 }
 
-struct Server {
-    desk: Desk<Standin, Browser>,
+struct Server<E: Engine> {
+    desk: Desk<E, Browser>,
     start: Instant,
     /// Seconds that a test has added to the clock.
     later: AtomicU64,
@@ -52,7 +53,7 @@ struct Server {
     policy: String,
 }
 
-impl Server {
+impl<E: Engine> Server<E> {
     fn now(&self) -> Moment {
         Moment::now(self.start).after(self.later.load(Ordering::Relaxed))
     }
@@ -126,6 +127,14 @@ impl Server {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    match std::env::args().nth(2).as_deref() {
+        None => run(Kdbx),
+        Some("standin") => run(Standin),
+        Some(_) => Err("FOLDER [standin]".into()),
+    }
+}
+
+fn run<E: Engine + Sync>(engine: E) -> Result<(), Box<dyn std::error::Error>> {
     let folder = std::env::args_os().nth(1).ok_or("which folder?")?;
     let folder = PathBuf::from(folder);
     std::fs::create_dir_all(folder.join("base"))?;
@@ -142,7 +151,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         clipboard: Mutex::default(),
     };
     let server = Arc::new(Server {
-        desk: Desk::new(Standin, browser, folder.join("data"), Moment::now(start))?,
+        desk: Desk::new(engine, browser, folder.join("data"), Moment::now(start))?,
         start,
         later: AtomicU64::new(0),
         page: desktop.join("page"),

@@ -6,7 +6,7 @@ only, not signed.** Instructions for trying a build are in
 
 | Directory | Content |
 | --- | --- |
-| [logic](./logic/src/desk.rs) | Everything the window does, without a window: the session, the list, saving through the [store](../core/store/README.md), the clipboard, the idle lock, the password generator. Tested on all three systems |
+| [logic](./logic/src/desk.rs) | Everything the window does, without a window: the session, the list, saving through the [store](../core/store/README.md) with the [KDBX codec](../core/codec/README.md), the clipboard, the idle lock, the password generator. Tested on all three systems |
 | [page](./page/app.js) | The page: HTML, CSS and JavaScript without a build step. Every text is in [texts.js](./page/texts.js), in Russian and English |
 | [shell](./shell/src/main.rs) | The window in Tauri 2: the dialog, the clipboard and the menu of the system. macOS and Windows only |
 | [dev](./dev/src/main.rs) | A server that shows the page in a browser over the same logic. Not part of a build |
@@ -34,7 +34,11 @@ only, not signed.** Instructions for trying a build are in
   names of files and fingerprints. Nothing writes a log.
 - Opening and saving run outside the thread of the window. Meanwhile every other
   request is refused and the window does not close.
-- "Saved" appears only after the store has confirmed the new version.
+- "Saved" appears only after the store has confirmed the new version. The store and
+  the codec check it several times, and each check derives the key anew, so a save
+  takes seconds.
+- An entry is deleted only into the recycle bin. If a database keeps none, the
+  deletion is refused.
 
 ## Checks
 
@@ -42,11 +46,15 @@ Run `bash ../scripts/check.sh desktop`, then `cargo build --package
 pepper-vault-desktop-dev` and `node --test tests/page.test.mjs` (Node 20.11 or
 later, `CHROME` names the browser). On Linux the shell is audited and not compiled.
 To look at the page, start the dev server with an empty directory and open the
-address that it prints.
+address that it prints. With `standin` as its second argument the server uses a
+codec for tests, which is fast and encrypts nothing. The application does not
+contain it. The tests of the page use it, except for the path of the owner, which
+runs on a real file.
 
 CI builds the application on macOS and Windows and starts it with `--probe FOLDER`.
 The window then walks through its own page with invented data in that folder, and
-`probe-report.json` in the archive says what it saw.
+`probe-report.json` in the archive says what it saw and how long each step took. It
+fails unless the file is KDBX 4 without the texts of the walk in the open.
 
 ## Licenses
 
