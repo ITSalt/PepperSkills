@@ -176,6 +176,61 @@ class RealFiles(unittest.TestCase):
         self.stand.allow("work", f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;{sid})")
         self.assertIn(sid, shown())
 
+    def test_an_access_list_that_is_not_in_force_is_named(self):
+        """RB-83. What `unapplied` reads back, on the directory and on what is below it."""
+        sids = ["S-1-5-21-1-2-3-1234", "S-1-5-21-1-2-3-1235"]  # Nobody has them.
+        lists = [f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;{sid})" for sid in sids]
+        work = str(self.root / "work")
+        below = sorted([str(self.root / "work" / "inner"), str(self.root / "work" / "own.txt")])
+        (self.root / "work" / "inner").mkdir()
+        apart = str(self.root / "work" / "apart.txt")
+        self.stand.file("work/apart.txt", b"own", OPEN)  # It takes nothing from above.
+        heirs = self.host.heirs(work)
+        self.assertEqual(sorted(heirs), below)
+        self.host.allow(work, lists[0])
+        self.assertEqual(self.host.unapplied(work, lists[0], heirs), [])
+        self.assertEqual(sorted(self.host.heirs(work)), below)
+        # Another list was asked for than the one that is in force.
+        self.assertEqual(sorted(self.host.unapplied(work, lists[1], heirs)), [work, *below])
+        # An entry for the directory alone is passed on to nothing.
+        alone = f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FR;;;{sids[1]})"
+        self.host.allow(work, alone)
+        self.assertEqual(self.host.unapplied(work, alone, heirs), [])
+        self.assertEqual(self.host.unapplied(work, lists[0], heirs)[0], work)
+        # What took entries from above before the call, and has a list of its own after it.
+        self.assertEqual(self.host.unapplied(work, alone, [*heirs, apart]), [apart])
+
+    def test_the_stand_goes_on_only_with_what_another_look_shows(self):
+        """RB-83. Somebody holds the directory with the right to delete it.
+
+        `hold` says why that matters: Windows may then set the list of the directory alone.
+        Whatever this Windows does, the stand goes on only if `icacls` shows the new entry on
+        the file below.
+        """
+        sid = "S-1-5-21-1-2-3-1236"  # Nobody has it, so `icacls` shows it as it is.
+        wanted = f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;{sid})"
+        work, below = str(self.root / "work"), str(self.root / "work" / "own.txt")
+
+        def lists():
+            with self.system.File(below, 0x00020080, 7, 3) as held:
+                have, inherits = self.system.access_list(held.raw)
+            return [(kind, flags, hex(rights), who.hex()) for kind, flags, rights, who
+                    in have], inherits
+        before, stopped = lists(), ""
+        with self.host.take(work):
+            try:
+                self.stand.grant(work, wanted)
+            except stand.Failure as failure:
+                stopped = str(failure)
+        shown = subprocess.run(["icacls", below], capture_output=True, text=True,
+                               check=True).stdout
+        seen = {"stopped": stopped, "icacls": shown, "before": before, "after": lists()}
+        if sid in shown:
+            self.assertEqual(stopped, "", seen)
+        else:
+            self.assertRegex(stopped, r"Windows did not set the rights of .*work|"
+                                      r"are not in force on .*own\.txt", seen)
+
     def test_every_directory_above_a_new_object_is_held(self):
         self.stand.directory("work/inner", OPEN[4:])
         real, seen = self.host.make_file, []

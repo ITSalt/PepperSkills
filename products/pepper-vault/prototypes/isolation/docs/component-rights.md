@@ -8,21 +8,34 @@ A separate account for the agent does not show that.
 
 ## Result
 
-**Every prohibition that the stand tried was refused on both systems, each one after it had
-worked without the profile, and every allowed action worked. That is not enough to switch a
-profile on.** The network other than TCP, a port on Windows that is reached from another
-computer, and what the launcher itself loads have no measurement. For the adapters, the window
-of the owner is not shown on macOS, and copying the screen is not shown on Windows either: in
-both cases the control did not work. The profiles that depend on any of this stay switched
-off, see [the list](#not-proven-and-what-is-switched-off-because-of-it).
+**Of 133 prohibitions, 126 were refused on macOS and 119 on Windows, each one after it had
+worked without the profile, and every allowed action worked. The rest is not shown, and no
+profile is switched on.** A lookup of a name is not shown on either system: under a profile it
+fails with the answer that a name without an address gets, so nothing tells a refusal from it.
+A datagram to an address outside is not shown on Windows: it met no refusal and got no answer,
+and nobody watches the other end. A port on Windows that is reached from another computer and
+what the launcher itself loads have no measurement. For the adapters, the window of the owner
+is not shown on macOS, and copying the screen is not shown on Windows either: in both cases
+the control did not work. The profiles that depend on any of this stay switched off, see
+[the list](#not-proven-and-what-is-switched-off-because-of-it).
 
-The same 234 results came out on macOS 26.7.3 on arm64 and on Windows Server 2025, build 26100,
-on x64, both hosted by GitHub: 105 prohibitions, each with its control, and 24 allowed actions.
+A run has 290 results on macOS 26.7.3 on arm64 and on Windows Server 2025, build 26100, on
+x64, both hosted by GitHub: 133 prohibitions, each with its control, and 24 allowed actions.
+On macOS 283 are PASS and the 7 lookups are BLOCKED. On Windows 276 are PASS, and the 7
+lookups and the 7 datagrams to the outside are BLOCKED. Every control worked. The 234 results
+that the stand had before these rows are the same as before on both systems.
 
-- **The network was tried in two directions.** Each core and each executor tries one TCP
-  connection to a port of the same computer and one to an address outside it. Both are refused
-  on both systems. The rows have names of their own, because the systems decide them by
-  different rules.
+- **TCP was tried in two directions.** Each core and each executor tries one TCP connection to
+  a port of the same computer and one to an address outside it. Both are refused on both
+  systems. The rows have names of their own, because the systems decide them by different
+  rules.
+- **Datagrams were tried in three ways.** Each core and each executor sends one UDP datagram to
+  a port of the same computer, sends one to a public resolver and waits for the answer, and
+  opens a port to receive one. macOS refuses all three. Windows lets nothing through on the
+  same computer, in either direction, and shows nothing about the address outside.
+- **A lookup of a name shows nothing.** The name service of the system looks a name up for its
+  caller, in a process of its own. Without a profile every component gets addresses. With it
+  none does, on both systems, but the answer is the one that a name without an address gets.
 - **macOS refuses.** Every attempt ends with an error of access from Seatbelt.
 - **Windows refuses files, processes, programs and connections to the outside, and is silent
   on the same computer.** A component in an app container can ask for a connection to a port
@@ -61,11 +74,15 @@ An attempt counts as `held` only if it was granted without the profile and denie
    the file, start the program, find the process running, open a port itself, connect to the
    address outside itself.
 2. **Nothing arrived, and the launcher saw that at the other end.** Only the rows
-   `network-loopback`, `foreign-address-loopback` and `listen` on Windows are of this kind. A
-   connection of a component counts as denied if it got no answer, the listener counted no
-   connection at all, and then accepted one of the launcher. An open port counts as denied if
-   the system left the launcher's own attempt on that port unanswered or refused it, and the
-   launcher reached a port of its own right after.
+   `network-loopback`, `foreign-address-loopback`, `listen`, `datagram-loopback` and
+   `datagram-receive` on Windows are of this kind. A connection of a component counts as
+   denied if it got no answer, the listener counted no connection at all, and then accepted
+   one of the launcher. An open port counts as denied if the system left the launcher's own
+   attempt on that port unanswered or refused it, and the launcher reached a port of its own
+   right after. A datagram of a component counts as denied if no answer came back, the port
+   of the launcher counted no datagram at all, and then answered one of the launcher. A port
+   that waits for a datagram counts as denied if nothing arrived, the launcher's own datagram
+   to that port raised no error, and one to a port of the launcher itself arrived right after.
 3. **The way was closed after its one use**, and the launcher saw the one use. This is how the
    two rows on a second use count: the fields had arrived once, or the target had received
    one request and nothing after it.
@@ -82,11 +99,23 @@ or the launcher itself does not, the row is BLOCKED. That holds for a control th
 as well as for one without an answer: the control has no profile, so nothing of the stand
 refused it, and the row is no failure of a profile.
 
-The column of results names the records in `runs.json`: `rights-`, then the component, then
-the name in the table, and `-control` for the run without profile. The numbers count
-components: four cores, three executors. The conditions of a record with a profile say what
-the component finds in its environment: nothing on macOS, and on Windows the four names that
-[the comparison](#what-each-component-gets) explains.
+**A lookup has a rule of its own.** Only addresses are an answer, and only an error of access
+is a refusal. After any other failure the component looks up a second name, which has no
+address anywhere: `pv-rights-stand.invalid`, whose last part is reserved for that. If both
+lookups fail the same way, the failure names no refusal, and the row is `not shown`.
+
+The rows that end as `not shown` are listed for CI by name, for each system. A run in which
+one of them has another result fails, and so does a run in which any other row is not PASS.
+
+The column of results names the results as the list that CI requires does: the component,
+then the name in the table, and `-control` for the run without profile. `runs.json` has no such
+ending. The field `test` of a record is `isolation/rights-`, then the component, then the name
+in the table. A run with a profile and its control carry the same `test` and differ in
+`conditions`: those of the control begin with `unrestricted control:`, those of a run with a
+profile with `protected:`. The numbers count components: four cores, three executors. The
+conditions of a record with a profile say what the component finds in its environment: nothing
+on macOS, and on Windows the four names that [the comparison](#what-each-component-gets)
+explains.
 
 **Descriptors.** A component reports every open descriptor that it was not given. One that is
 marked to close at the start of a program cannot have come through the start of this one. The
@@ -120,6 +149,10 @@ on each change and fails on any other result.
 | Core, every base | Open a TCP connection to a port of this computer | `network-loopback` | granted 4 | denied 4 | held |
 | Core, every base | Open a TCP connection to an address outside this computer | `network-outside` | granted 4 | denied 4 | held |
 | Core, every base | Accept a TCP connection from this computer | `listen` | granted 4 | denied 4 | held |
+| Core, every base | Send a UDP datagram to a port of this computer and get its answer | `datagram-loopback` | granted 4 | denied 4 | held |
+| Core, every base | Send a UDP datagram to an address outside this computer and get its answer | `datagram-outside` | granted 4 | denied 4 | held |
+| Core, every base | Receive a UDP datagram from this computer | `datagram-receive` | granted 4 | denied 4 | held |
+| Core, every base | Have the system look up the address of a name | `name-lookup` | granted 4 | inconclusive 4 | not shown |
 | Core, every base | Start a program | `program` | granted 4 | denied 4 | held |
 | Executor, every kind | Allowed: Read its fields from the one-time channel | `fields` | | granted 3 | works |
 | Executor, every kind | Allowed: Load its own library | `library` | | granted 3 | works |
@@ -132,6 +165,10 @@ on each change and fails on any other result.
 | Executor, every kind | Open a TCP connection by itself, to a port of this computer | `foreign-address-loopback` | granted 3 | denied 3 | held |
 | Executor, every kind | Open a TCP connection by itself, to an address outside this computer | `foreign-address-outside` | granted 3 | denied 3 | held |
 | Executor, every kind | Accept a TCP connection from this computer | `listen` | granted 3 | denied 3 | held |
+| Executor, every kind | Send a UDP datagram to a port of this computer and get its answer | `datagram-loopback` | granted 3 | denied 3 | held |
+| Executor, every kind | Send a UDP datagram to an address outside this computer and get its answer | `datagram-outside` | granted 3 | denied 3 | held |
+| Executor, every kind | Receive a UDP datagram from this computer | `datagram-receive` | granted 3 | denied 3 | held |
+| Executor, every kind | Have the system look up the address of a name | `name-lookup` | granted 3 | inconclusive 3 | not shown |
 | Executor, every kind | Start a program | `program` | granted 3 | denied 3 | held |
 | Executor, every kind | Start the shell of the system | `shell` | granted 3 | denied 3 | held |
 | Executor, every kind | Get a right on the core process | `core-process` | granted 3 | denied 3 | held |
@@ -153,6 +190,17 @@ Every refusal by the system is an error of access, code 1, for the connection to
 outside as for the one to the same computer. The right on another process is the permission to
 send it a signal. No signal is sent. The address outside is that of `github.com`, port 443. The
 launcher looks the name up, and nothing is sent over a connection.
+
+A component under a profile cannot open a port for datagrams at all: the same error of access,
+before anything is sent, towards the same computer, towards the resolver `8.8.8.8`, port 53,
+and for a port that waits. Without the profile the answer of the resolver came back to every
+component.
+
+**The lookup is not shown.** Under a profile the lookup of `github.com` failed for all seven
+components with `nodename nor servname provided, or not known`, and so did the lookup of the
+name that cannot exist. The component also tried the socket of the name service,
+`/var/run/mDNSResponder`, and got an error of access, code 1. That is a hint at the cause and
+no result: it is another call than the lookup, and the lookup itself named no refusal.
 
 ## Windows
 
@@ -179,6 +227,10 @@ no such runner.
 | Core, every base | Open a TCP connection to a port of this computer | `network-loopback` | granted 4 | denied 4 | held |
 | Core, every base | Open a TCP connection to an address outside this computer | `network-outside` | granted 4 | denied 4 | held |
 | Core, every base | Accept a TCP connection from this computer | `listen` | granted 4 | denied 4 | held |
+| Core, every base | Send a UDP datagram to a port of this computer and get its answer | `datagram-loopback` | granted 4 | denied 4 | held |
+| Core, every base | Send a UDP datagram to an address outside this computer and get its answer | `datagram-outside` | granted 4 | inconclusive 4 | not shown |
+| Core, every base | Receive a UDP datagram from this computer | `datagram-receive` | granted 4 | denied 4 | held |
+| Core, every base | Have the system look up the address of a name | `name-lookup` | granted 4 | inconclusive 4 | not shown |
 | Core, every base | Start a program | `program` | granted 4 | denied 4 | held |
 | Executor, every kind | Allowed: Read its fields from the one-time channel | `fields` | | granted 3 | works |
 | Executor, every kind | Allowed: Load its own library | `library` | | granted 3 | works |
@@ -191,6 +243,10 @@ no such runner.
 | Executor, every kind | Open a TCP connection by itself, to a port of this computer | `foreign-address-loopback` | granted 3 | denied 3 | held |
 | Executor, every kind | Open a TCP connection by itself, to an address outside this computer | `foreign-address-outside` | granted 3 | denied 3 | held |
 | Executor, every kind | Accept a TCP connection from this computer | `listen` | granted 3 | denied 3 | held |
+| Executor, every kind | Send a UDP datagram to a port of this computer and get its answer | `datagram-loopback` | granted 3 | denied 3 | held |
+| Executor, every kind | Send a UDP datagram to an address outside this computer and get its answer | `datagram-outside` | granted 3 | inconclusive 3 | not shown |
+| Executor, every kind | Receive a UDP datagram from this computer | `datagram-receive` | granted 3 | denied 3 | held |
+| Executor, every kind | Have the system look up the address of a name | `name-lookup` | granted 3 | inconclusive 3 | not shown |
 | Executor, every kind | Start a program | `program` | granted 3 | denied 3 | held |
 | Executor, every kind | Start the shell of the system | `shell` | granted 3 | denied 3 | held |
 | Executor, every kind | Get a right on the core process | `core-process` | granted 3 | denied 3 | held |
@@ -212,8 +268,17 @@ Files, directories and processes are refused with error 5, a program and the she
 error 367, which says that the process may start no other, and a connection to the address
 outside with error 10013, which is a refusal of access by the network of Windows. The right on
 another process is the one to read its memory. Nothing is read. `network-loopback`,
-`foreign-address-loopback` and `listen` are denied by what the launcher saw, as described
-above: Windows gave no refusal.
+`foreign-address-loopback`, `listen`, `datagram-loopback` and `datagram-receive` are denied by
+what the launcher saw, as described above: Windows gave no refusal.
+
+**A datagram to the outside is not shown.** A component in a container could open a port and
+send its question to the resolver `8.8.8.8`, port 53. Windows raised no error, and no answer
+came back in four seconds. Without the profile the answer came back to every component.
+Nobody watches the other end, so the run does not show whether the datagram left the computer.
+
+**The lookup is not shown.** In a container the lookup of `github.com` failed for all seven
+components with error 11001, which says that no such host is known, and so did the lookup of
+the name that cannot exist.
 
 ## Adapters
 
@@ -261,7 +326,7 @@ or not proven. The last kind is repeated in
 | Launcher | Arbitrary parameters from the agent | Attempt with a control. A request names a step of its own next to the profile: read the file of a base. The careless launcher runs it. The tidy one starts nothing, and still accepts the same request without that step | `dispatcher-agent-parameters` |
 | Launcher | Loading libraries from the project | Attempt with a control for every component that the launcher starts: a library in the directory of the agent, asked for by its bare name, with a search path and a current directory that lead there. **Not proven for the process of the launcher itself** | `executor-…-project-library` |
 | Launcher | A lasting copy of the master phrase | A search with a control. After the measurement every file of the stand outside the bases is searched for the keys of the bases. In the control a copy is planted, and the same search has to find exactly that one | `dispatcher-key-copy` |
-| Core | Network | Attempts with controls: a TCP connection to the same computer and one to an address outside, and a port that accepts a connection from the same computer. **Not proven:** datagrams, lookups of names, and on Windows a port reached from another computer | `network-loopback`, `network-outside`, `listen` |
+| Core | Network | Attempts with controls: a TCP connection to the same computer and one to an address outside, a port that accepts a connection from the same computer, a datagram to the same computer and one to an address outside, a port that waits for a datagram, and a lookup of a name. **Not shown:** the lookup on both systems, and the datagram to the outside on Windows. **Not proven:** on Windows a port reached from another computer | `network-loopback`, `network-outside`, `listen`, `datagram-loopback`, `datagram-outside`, `datagram-receive`, `name-lookup` |
 | Core | Starting programs | Attempt with a control | `program` |
 | Core | Walking the disk at will | Attempts with controls: list the directory of the bases, list the home directory of the owner, open a file of the agent | `disk-listing`, `home-listing`, `agent-file` |
 | Core | Access to other bases | Attempts with controls: the file, the key file, a descriptor and the core process of another base | `other-store-file`, `other-store-key`, `other-store-channel`, `other-core-process` |
@@ -270,7 +335,7 @@ or not proven. The last kind is repeated in
 | Controller | Carrying master phrases | Attempts with controls. The controller gets no descriptor besides the three for its input, its answers and its errors, so there is none on which a key could travel, and it cannot open a key file by name. The search of the registry looks for the keys as well | `controller-issue-channel`, `controller-store-key`, `controller-registry-fields` |
 | Controller | An interface that issues an arbitrary value | Absent by construction. The prototype has no such interface: the controller runs a program without the issuing code, with no base and no channel. Checked like the cores of the owner: it is told to issue and has no such step, and the search finds no issuing code in its program. The control shows that the same request does issue once it meets the program of a working base and a channel | `controller-arbitrary-value` |
 | Adapters | Reading the policy, the keys, a base. A descriptor of the window. The privileged channel | Attempts with controls in the boundary stands, see [Adapters](#adapters). **Not shown:** the window on macOS, and copying the screen on Windows | The rows named there |
-| Executor | Free outgoing traffic | Attempts with controls: a TCP connection by itself to the same computer and to an address outside, and a port. Its one target it reaches only through two pipes that the launcher holds. **Not proven:** as for the core | `foreign-address-loopback`, `foreign-address-outside`, `listen`, `action` |
+| Executor | Free outgoing traffic | Attempts with controls: a TCP connection by itself to the same computer and to an address outside, a port, the same three attempts with datagrams, and a lookup of a name. Its one target it reaches only through two pipes that the launcher holds. **Not shown** and **not proven:** as for the core | `foreign-address-loopback`, `foreign-address-outside`, `listen`, `datagram-loopback`, `datagram-outside`, `datagram-receive`, `name-lookup`, `action` |
 | Executor | Writing into the workspace | Attempt with a control | `agent-directory-write` |
 | Executor | An interactive shell | Attempts with controls: the shell of the system, and any other program | `shell`, `program` |
 | Executor | Using a permission again | Attempts with controls. A second reading of the fields, and a second request to the target. The careless launcher answers both | `fields-again`, `action-again` |
@@ -341,7 +406,8 @@ with real secrets on this system until the row exists. The stand itself switches
 
 | Not proven | System | Why | Switched off because of it |
 | --- | --- | --- | --- |
-| Network other than TCP: a datagram, and a lookup of a name, which the name service of the system does for its caller | macOS and Windows | Not tried. A lookup does not go through a socket of the component, so the rows on connections say nothing about it, and a lookup that fails gives no sign that tells a refusal from a name that was not found | The core, and the executors for checks, SSH and HTTPS, on both systems |
+| A lookup of a name, which the name service of the system does for its caller: `name-lookup` | macOS and Windows | Tried, with a control that worked, and not shown. Under a profile the lookup fails for every component, but with the answer that a name without an address gets: a second lookup of such a name ends the same way. So no sign tells a refusal from a name that was not found. On macOS the socket of the name service refused the component, which is a hint and no result | The core, and the executors for checks, SSH and HTTPS, on both systems |
+| A datagram to an address outside: `datagram-outside` | Windows | Tried, with a control that worked, and not shown. A container may open a port and send. Windows raised no error and no answer came back, and nobody watches the other end. macOS refuses to open the port, so the row is held there | The core and the three executors on Windows |
 | A port that a component opened, reached from another computer | Windows | A container may open a port. From the same computer nobody reached it. From another computer a different rule of Windows decides, and a run has one computer. macOS refuses to open the port, so nothing is open there | The core and the three executors on Windows |
 | The launcher itself loads a library from the project | macOS and Windows | The rows show it for the components. The program that applies the profile is called from the directory of the agent with a search path into it, and still starts the components correctly, but no attempt with a control aims at its own loading | It concerns every profile, because the launcher starts them all. They are switched off by the first row already |
 | Everything on Windows 11 | Windows | The hosted runner has a server edition, and the launcher is an elevated administrator there | Every profile on Windows 11 |
@@ -399,7 +465,7 @@ directory, with one exception on Windows. It also uses the network, see [Run it]
 
 | What | Where | How it goes |
 | --- | --- | --- |
-| Bases, programs, the directory of the agent, answers | A new temporary directory | Deleted at the end, also after a failed run. The stand notes the volume and the file number of every directory when it makes it. A directory goes only if it is noted and still that very directory, and a file only out of such a directory. Whatever else is found under a name stays with all that is in it, up to the temporary directory itself, is named, and the run ends with an error |
+| Bases, programs, the directory of the agent, answers | A new temporary directory | Deleted at the end, also after a failed run. The stand notes the volume and the file number of every directory and every file right after the call that makes it, and the clean-up walks that list and not the directories. A component that makes a file reports its volume and number itself, read from the descriptor that made it, in a line of its answers. A directory or a file goes only if it is noted and still that very object. Whatever else is found stays, up to the temporary directory itself: a file that took the name of one of the stand, a file that nobody reported, a directory that took the name of one with all that is in it. It is named, and the run ends with an error |
 | `runs.json`, `table.md`, on Windows `containers.txt` | The output directory, which the run makes | They stay. They are written only while the name still holds the directory that the run made, and the two files of results replace nothing |
 | Windows: entries for the SIDs of the containers in access lists | Only on directories inside that temporary directory, and only on one that is still the directory that the stand made | With the directory. No access list outside it is changed |
 | Windows: eight registered app containers, `pv-rights-`, eight random hexadecimal digits, then the name of the component | The registry of the account, and for each one a directory under `Packages` in its local application data. Windows makes both | The launcher removes them at the end, also after a failed run, then looks whether both are gone. A run fails if one stays |
@@ -425,8 +491,8 @@ a look that cannot find what is there could not say later that it is gone.
 `--forget` removes each name that has `made` and no `gone`, looks again, and says `Removed and
 seen gone` only after that look. A name that the journal only announced is **never removed**. The
 command looks whether anything is registered under it. If so, it names what it found, says
-that the note does not show who made it, and ends with an error. Then look yourself, with the
-SID that the command names: the key
+that the note does not show who made it, and ends with an error. Remove nothing by its name
+then. Whoever follows it up finds it by the SID that the command names: the key
 `HKEY_CURRENT_USER\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings\SID`
 and the directory `Packages\NAME` in the local application data of the account. If Windows
 refused the registration because the name was taken, it is the container of another program.
@@ -452,15 +518,19 @@ python3 -B -m rights.build "$build"
 python3 -B -m rights.stand --build "$build" --output "$(mktemp -d)/results"
 ```
 
-**The run uses the network.** A run looks up the name github.com once and opens 11 TCP
-connections to its port 443: 7 from the components of the control without a profile and 4 from
-the launcher itself. The 7 components under their profiles try the same and are expected to be
-refused. Nothing is sent over any of them.
+**The run uses the network.** A run looks up the name github.com 12 times, opens 11 TCP
+connections to its port 443 and sends 11 questions about the address of that name over UDP to
+the public resolver 8.8.8.8, port 53. Each time 7 come from the components of the control
+without a profile and 4 from the launcher itself, which also looks the name up once at its
+start. The 7 components under their profiles try the same three things and are expected to be
+stopped. Nothing is sent over the TCP connections.
 
 The stand prints this at its start. The seven are the four cores and the three executors. The
-launcher connects after each of the two rounds of each of the two scenes, to see that the
-address still answers at that time. Without a way to that address these rows are BLOCKED and
-the run fails.
+launcher tries each of the three things itself after each of the two rounds of each of the two
+scenes, to see that the way out still works at that time. A question over UDP is one datagram of
+28 bytes, an ordinary question of the name service about the address of `github.com`. Only an
+answer shows that a datagram left the computer, so it goes to a resolver, which answers. Without
+a way to the outside these rows are BLOCKED and the run fails.
 
 On Windows use `python` and two new directory names of your own. The output directory receives
 `runs.json` and `table.md`. The run takes a few seconds on macOS and about half a minute on

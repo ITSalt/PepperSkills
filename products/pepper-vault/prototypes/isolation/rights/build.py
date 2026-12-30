@@ -4,9 +4,10 @@
 """
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
+
+import proof
 
 STREAM = Path(__file__).resolve().parents[1]
 SUFFIX = ".exe" if sys.platform == "win32" else ""
@@ -23,16 +24,27 @@ PROGRAMS = {
 
 
 def build(destination):
-    destination.mkdir()  # Fails if it exists: nothing of somebody else is overwritten.
-    subprocess.run(["cargo", "build", "--locked", "-p", "pv-rights", "--bins", "--lib",
-                    "--examples"], cwd=STREAM, check=True)
-    made = Path(os.environ.get("CARGO_TARGET_DIR", STREAM / "target")) / "debug"
-    for name, source in PROGRAMS.items():
-        shutil.copyfile(made / source, destination / name)
-        (destination / name).chmod(0o755)
+    """The directory is made here and held open: every program goes into that very one.
+
+    Cargo works for long, and by names of its own. So the name of the directory is looked at
+    again after it, and once more after the copying. Another directory that took the name
+    gets nothing and is named.
+    """
+    # Fails if it exists: nothing of somebody else is overwritten.
+    with proof.Directory.new(destination) as place:
+        subprocess.run(["cargo", "build", "--locked", "-p", "pv-rights", "--bins", "--lib",
+                        "--examples"], cwd=STREAM, check=True)
+        made = Path(os.environ.get("CARGO_TARGET_DIR", STREAM / "target")) / "debug"
+        place.check()
+        for name, source in PROGRAMS.items():
+            place.copy(name, made / source, 0o755)
+        place.check()
 
 
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         raise SystemExit(__doc__)
-    build(Path(sys.argv[1]))
+    try:
+        build(Path(sys.argv[1]))
+    except proof.NotOurs as error:
+        raise SystemExit(f"Nothing was built there: {error}") from None

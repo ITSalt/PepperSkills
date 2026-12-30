@@ -6,14 +6,18 @@ import io
 import itertools
 import json
 import ntpath
+import os
 from pathlib import Path
 import struct
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 import uuid
 
+import proof
+import windows
 from access import common
 from access.common import DENIED, GRANTED, INCONCLUSIVE
 from windows import boundary, stand
@@ -92,7 +96,8 @@ class Object:
 
     def __init__(self, kind, owner, data=b"", volume=1):
         self.kind, self.owner, self.data, self.volume = kind, owner, data, volume
-        self.number = f"{next(self.numbers):032x}"
+        # As Windows gives it: sixteen bytes, the low ones first.
+        self.number = next(self.numbers).to_bytes(16, "little").hex()
 
 
 class Handle:
@@ -314,6 +319,19 @@ class FakeHost:
         else:
             self.not_passed_on.discard(key)
         self.after()
+
+    def heirs(self, path):
+        """What takes entries from above. Here `not_passed_on` says what a real look finds."""
+        return []
+
+    def unapplied(self, path, sddl, heirs):
+        """What a look at the lists finds afterwards: the directory, and what is below it."""
+        key = self.key(path)
+        # All that is right below the root has a list of its own and takes nothing from above,
+        # so nothing there waits for the list of the root.
+        below = key in self.not_passed_on and key != self.key(ROOT)
+        return ([path] if self.access_lists.get(key) != sddl else []) + (
+            [path + "\\*"] if below else [])
 
     def search(self, program, name, sids):
         self.step("search")
@@ -607,6 +625,48 @@ class Rights(Case):
             for name in ("bin", "service", "agent", "owner"):
                 self.assertNotIn(rf"{ROOT}\{name}", self.host.not_passed_on, (mode, name))
 
+    def configured(self, made, allow):
+        """Configure the open stand with another `allow` of Windows. Return what it changed."""
+        settings = self.host.get(rf"{ROOT}\settings.txt")[1]
+        with patch.object(self.host, "allow", allow), self.assertRaises(Failure) as stopped:
+            made.configure("open")
+        # Nothing after the access lists was changed: the settings are those from before.
+        self.assertIs(self.host.get(rf"{ROOT}\settings.txt")[1], settings)
+        return str(stopped.exception)
+
+    def test_a_refusal_of_windows_stops_the_configuration(self):
+        """RB-83. Windows refuses an access list after the directory was proven."""
+        made = self.install()
+
+        def refused(path, sddl):
+            raise PermissionError(13, "Access is denied")
+        text = self.configured(made, refused)
+        self.assertIn(rf"Windows did not set the rights of {ROOT}\bin", text)
+        self.assertIn("Access is denied", text)
+        self.assertIn("The stand is not configured", text)
+
+    def test_rights_that_are_not_in_force_stop_the_configuration(self):
+        """RB-83. Windows reports no error, and the rights from before are still in force."""
+        made = self.install()
+        real = self.host.allow
+        for place, case in (("service", "on the directory"), ("owner", "below it"), ("", "root")):
+            with self.subTest(case=case):
+                path = rf"{ROOT}\{place}".rstrip("\\")
+
+                def silent(target, sddl, path=path, case=case):
+                    if target != path:
+                        return real(target, sddl)
+                    if case == "below it":  # The list of the directory alone, as `hold` says.
+                        real(target, sddl)
+                        self.host.not_passed_on.add(self.host.key(target))
+                    return None
+                text = self.configured(made, silent)
+                self.assertIn("Windows reported no error, but the rights that the stand asked "
+                              f"for are not in force on {path}", text)
+                self.assertIn("The stand is not configured", text)
+                self.host.not_passed_on.clear()
+        made.configure("open")  # The control: with a Windows that does it, the stand goes on.
+
 
 class Removal(Case):
     def test_both_kinds_of_installation_leave_nothing(self):
@@ -895,12 +955,40 @@ class Proof(Case):
         made.directory("work/abc", "")
         for name, kind in (("results", "directory"), (r"results\runs.json", "file")):
             self.host.put(rf"{ROOT}\work\abc\{name}", kind, PERSON, b"")
-        made.adopt("work/abc/results")
-        made.adopt("work/abc/results/runs.json")
+        made.adopt("work/abc/results", self.reported("work/abc/results"))
+        made.adopt("work/abc/results/runs.json", self.reported("work/abc/results/runs.json"))
         made.close()
         self.host.restart()
         self.assertEqual(self.remove(), [])
         self.assert_clean()
+
+    def reported(self, name):
+        """What the program that made this object says about it: its volume and number."""
+        info = self.host.look(rf"{ROOT}\{name}".replace("/", "\\"))
+        return [info.volume, int.from_bytes(bytes.fromhex(info.number), "little")]
+
+    def test_a_file_that_its_maker_did_not_report_is_not_adopted(self):
+        """A look at the name after a program ended proves nothing about who made the file.
+
+        The file of a person took the name of the results. The program reported the numbers
+        of its own file, so this one is not noted, stays, and the removal names it.
+        """
+        made = self.install(person=Person())
+        made.directory("work/abc", "")
+        path = rf"{ROOT}\work\abc\runs.json"
+        self.host.put(path, "file", PERSON, b"of the probe")
+        reported = self.reported("work/abc/runs.json")
+        del self.host.objects[path]
+        self.host.put(path, "file", PERSON, b"of a person")
+        for value in (reported, None, [], ["x", 1]):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    Failure, "is not from the measurement, it stays"):
+                made.adopt("work/abc/runs.json", value)
+        self.assertNotIn("work/abc/runs.json", made.part("files"))
+        made.close()
+        self.host.restart()
+        self.stays(path)
+        self.assertEqual(self.host.objects[path].data, b"of a person")
 
     def displaced(self, made, name):
         """Another directory takes this name of the stand. Return what is in it."""
@@ -923,7 +1011,7 @@ class Proof(Case):
                 before = inside()
                 for action in (lambda: made.directory(f"{parent}/new", ""),
                                lambda: made.file(f"{parent}/new.txt", b"synthetic"),
-                               lambda: made.adopt(f"{parent}/runs.json")):
+                               lambda: made.adopt(f"{parent}/runs.json", [1, 1])):
                     with self.assertRaisesRegex(Failure, "is not the directory that the stand "
                                                 "made. Nothing in it was changed"):
                         action()
@@ -965,6 +1053,36 @@ class Proof(Case):
                 self.assertRaisesRegex(Failure, "is not the stand's own account"):
             made.sign_in("agent")
         set_password.assert_not_called()
+
+    def test_the_account_of_a_person_is_never_proof_of_a_file(self):
+        """An object on no list goes only if its owner is an account that this stand created.
+
+        On a personal computer the person plays the owner. The stand did not create that
+        account, so it is not among those whose files go.
+        """
+        made = self.install(person=Person())
+        self.assertEqual(sorted(made.part("accounts")), ["agent", "other"])
+        self.assertNotIn(PERSON, made.accounts())
+        self.assertEqual(made.owner, PERSON)
+        made.directory("work/abc", "")
+        agent = made.part("accounts")["agent"]["sid"]
+        self.host.put(rf"{ROOT}\work\abc\left.bin", owner=agent)
+        self.host.put(rf"{ROOT}\work\abc\papers.txt", owner=PERSON, data=b"of a person")
+        self.host.restart()
+        self.stays(rf"{ROOT}\work\abc\papers.txt", text="is not from the stand, it stays")
+        self.assertNotIn(rf"{ROOT}\work\abc\left.bin", self.host.objects)
+
+    def test_the_owner_counts_where_the_stand_created_that_account(self):
+        """On a runner that is thrown away the stand creates the account of the owner too."""
+        made = self.install()
+        owner = made.part("accounts")["owner"]["sid"]
+        self.assertIn(owner, made.accounts())
+        self.assertNotEqual(owner, PERSON)
+        made.directory("work/abc", "")
+        self.host.put(rf"{ROOT}\work\abc\left.bin", owner=owner)
+        self.host.restart()
+        self.assertEqual(self.remove(), [])
+        self.assert_clean()
 
     def test_files_of_a_person_that_were_not_adopted_stay(self):
         made = self.install(person=Person())
@@ -1728,18 +1846,23 @@ class Judgement(unittest.TestCase):
     def test_results_go_only_into_the_directory_that_the_run_made(self):
         with TemporaryDirectory() as temporary:
             output, aside = Path(temporary) / "results", Path(temporary) / "aside"
-            output.mkdir()
-            made = boundary.identity(output)
-            self.assertIsNone(boundary.save(output, made, "runs.json", "[]"))
-            # Nothing of this name is replaced.
-            self.assertIn("FileExistsError", boundary.save(output, made, "runs.json", "other"))
-            self.assertEqual((output / "runs.json").read_text(encoding="utf-8"), "[]")
-            output.rename(aside)
-            self.assertIn("FileNotFoundError", boundary.save(output, made, "table.md", "text"))
-            output.mkdir()
-            self.assertIn("is not the directory that this run made",
-                          boundary.save(output, made, "table.md", "text"))
-            self.assertEqual(list(output.iterdir()), [])
+            with proof.Directory.new(output) as made:
+                self.assertIsNone(boundary.save(made, "runs.json", "[]"))
+                # Nothing of this name is replaced.
+                self.assertIn("FileExistsError", boundary.save(made, "runs.json", "other"))
+                self.assertEqual((output / "runs.json").read_text(encoding="utf-8"), "[]")
+                try:
+                    output.rename(aside)
+                except PermissionError:
+                    # Windows keeps the name of a directory that is held open.
+                    self.assertEqual(os.name, "nt")
+                    return
+                for _ in range(2):  # Nothing has the name, and then another directory.
+                    self.assertIn("is not the directory that this run made",
+                                  boundary.save(made, "table.md", "text"))
+                    output.mkdir(exist_ok=True)
+                self.assertEqual(list(output.iterdir()), [])
+                self.assertEqual([path.name for path in aside.iterdir()], ["runs.json"])
 
     def test_only_a_working_attack_can_be_held(self):
         for without, protected, expected in (
@@ -1894,6 +2017,72 @@ class Summaries(Case):
         self.assertIn("exists already", str(measurement.error))
         self.assertEqual((found["removal"], found["windows11-removal"]), ("BLOCKED", "BLOCKED"))
         self.assertEqual(self.host.facts().found, before)
+
+    def test_a_run_that_finds_a_stand_stops_before_it_changes_anything(self):
+        """F-14. A stand that is there is not of this run: it stays, and the run says so.
+
+        The run built for minutes, made its directory for the results and was refused only
+        at its own installation. Now the first thing after the look at its own rights is the
+        look for a stand, and nothing else has happened by then.
+        """
+        self.installed()
+        before, started = self.host.facts().found, []
+        system = SimpleNamespace(elevated=lambda: True, Host=lambda: self.host)
+        with TemporaryDirectory() as temporary, contextlib.ExitStack() as patches:
+            for patched in (
+                    patch.object(sys, "platform", "win32"),
+                    patch.dict(sys.modules, {"windows.system": system}),
+                    patch.object(windows, "system", system, create=True),
+                    patch.object(sys, "argv", ["boundary", "--output",
+                                               str(Path(temporary) / "results")]),
+                    patch.object(boundary, "built", lambda hosted: started.append("build")),
+                    patch.object(self.host, "prepare", lambda: started.append("rights"),
+                                 create=True),
+                    patch.object(proof, "new", lambda *_, **__: started.append("directory"))):
+                patches.enter_context(patched)
+            with self.assertRaises(SystemExit) as stopped:
+                boundary.main()
+            self.assertEqual(os.listdir(temporary), [])  # No directory for results.
+        for part in (f"A stand is installed already: {self.host.root} exists",
+                     "This run stops here and leaves it as it is",
+                     "`python -B -m windows.stand remove`"):
+            self.assertIn(part, str(stopped.exception))
+        self.assertEqual(started, [])
+        self.assertEqual(self.host.facts().found, before)
+        # The one command of the guide removes it, and then a run may start.
+        self.assertEqual(self.remove(), [])
+        self.assertEqual(self.host.facts().found, self.before.found)
+        boundary.ready(stand.Stand(self.host))
+
+    def test_a_second_run_at_the_same_time_stops_and_removes_nothing(self):
+        """F-14. While one run measures its stand, another one is started."""
+        seen = {}
+
+        def second():
+            before = self.host.facts().found
+            with self.assertRaises(SystemExit) as stopped:
+                boundary.ready(stand.Stand(self.host))
+            seen["stopped"] = str(stopped.exception)
+            # One that had looked before the first run installed gets as far as its own
+            # installation. That is refused, and it removes nothing: not its own stand.
+            other = boundary.Measurement(stand.Stand(self.host), True)
+            other.measure = lambda: self.fail("measured the stand of another run")
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    boundary.carry_out(other, contextlib.nullcontext(self.build), None)
+            except Failure as error:
+                seen["refused"] = str(error)
+            seen["removal"] = [item["decision"] for item in other.records
+                               if boundary.names_of([item])[0] == "removal"]
+            seen["same"] = self.host.facts().found == before
+        measurement, found = self.carried_out(second)
+        self.assertIn("A stand is installed already", seen["stopped"])
+        self.assertIn("exists already", seen["refused"])
+        self.assertEqual((seen["removal"], seen["same"]), (["BLOCKED"], True))
+        # The first run went on with its own stand and removed it itself.
+        self.assertFalse(hasattr(measurement, "error"))
+        self.assertEqual(found["removal"], "PASS")
+        self.assertEqual(self.host.facts().found, self.before.found)
 
     def test_a_failed_installation(self):
         with patch.object(self.host, "logon", side_effect=OSError(1385, "not here")):

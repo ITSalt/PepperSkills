@@ -15,8 +15,21 @@ fi
 here=$(cd "$(dirname "$0")" && pwd)
 native=$here/native
 rights=$here/../access/entitlements
-mkdir "$destination" "$destination/open" "$destination/closed" "$destination/common"
-cd "$destination"
+proof=$here/../proof.py
+python=${PYTHON:-python3}
+[[ $destination == /* ]] || destination=$PWD/$destination
+# The compiler, cp and codesign write and replace by name. So they work in a working directory
+# of their own, see proof.py: new, private, entered here, and used for nothing else. It goes at
+# the end with all that is in it, but only while its name still leads to that very directory.
+# What others use is made at the very end by `proof publish`, in a new directory that is held
+# open: the name must be free, and each program is made under a name that nothing has.
+# A destination in a directory from `proof new` puts this working directory into that very
+# one, which its maker named and deletes. Otherwise `new` names it here: `Working in PATH`.
+work=$("$python" -B "$proof" new "$destination")
+trap '"$python" -B "$proof" discard "$work" || exit 1' EXIT
+cd "$work"
+"$python" -B "$proof" inside "$work"
+mkdir open closed common
 
 compile() {  # OUTPUT SOURCE ARGUMENTS...
     local output=$1 source=$2
@@ -58,3 +71,8 @@ sign common/probe probe --options runtime --entitlements "$rights/debugger.plist
 cp common/core common/core-sandboxed
 sign common/core core
 sign common/core-sandboxed core --entitlements "$native/entitlements/sandbox.plist"
+# The compiler took its time. Only now the directory for the programs is made, and every
+# directory on the way to a program is looked at again after the copying.
+"$python" -B "$proof" publish "$work" "$destination" closed/service closed/window open/service \
+    open/window common/client common/probe common/target common/job common/core \
+    common/core-sandboxed common/forged-client common/forged-window

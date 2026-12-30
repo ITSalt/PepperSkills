@@ -20,12 +20,15 @@ pub struct Parent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Place {
     /// A whole group. `from` is its parent before and `to` its parent after:
-    /// `Added` has only `to`, `Removed` only `from`, and `Changed` means a
-    /// move and has both. `recycled` differs between them exactly if the
-    /// move goes into the recycle bin or out of it. What a moved group holds
-    /// has not moved itself and is not listed. What an added or removed group
-    /// holds is listed, each group and entry for itself. The root group has
-    /// no parent: if its identity differs, both parents are `None`.
+    /// `Added` has only `to` and `Removed` only `from`. A group or an entry
+    /// that is there on both sides is listed as `Changed` if and only if its
+    /// `from` differs from its `to`: it has another parent group, or its
+    /// parent has come into the recycle bin or out of it. So a group that
+    /// moves into the recycle bin or out of it is listed together with all
+    /// that it holds at any depth, and a group that moves otherwise is
+    /// listed alone. What an added or removed group holds is listed, each
+    /// group and entry for itself. The root group has no parent: if its
+    /// identity differs, both parents are `None`.
     Group {
         group: Uuid,
         from: Option<Parent>,

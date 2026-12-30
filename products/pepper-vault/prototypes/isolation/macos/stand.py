@@ -38,12 +38,14 @@ import sys
 import time
 import uuid
 
+import proof
+
 SERVICE_LABEL, AGENT_LABEL = "local.pv-boundary.service", "local.pv-boundary.agent"
 CHANNELS = (SERVICE_LABEL + ".agent", SERVICE_LABEL + ".approval")
 SERVICE_USER, AGENT_USER = "pvboundary_service", "pvboundary_agent"
 # Each account gets the first number from here on that nothing uses.
 NUMBERS = {SERVICE_USER: range(400, 499), AGENT_USER: range(700, 799)}
-JOURNAL = 4  # The format. Another number for every change, removal must never guess a key.
+JOURNAL = 5  # The format. Another number for every change, removal must never guess a key.
 OUTPUT = ("io/out", "io/err", "io/status")
 PROGRAMS = {"service": "{mode}/service", "window": "{mode}/window", "client": "common/client",
             "probe": "common/probe", "target": "common/target", "job": "common/job",
@@ -54,6 +56,9 @@ FAILED = 70  # Exit code of the stand itself, to tell it from that of a command 
 MISMATCH = 79  # Exit code of `bin/job`: its directory or a file is not what the stand made.
 UNCONFIRMED = ("The journal announced it, but does not show that the stand made it. It may be from "
                "somebody else, so it stays")
+# What the owner does with a list of what stays. Nothing in it is for the owner to judge.
+SEND = ("Do not delete it yourself. Send these lines to whoever asked you to run the stand, and "
+        "run `remove` again when you are told to")
 NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
@@ -99,7 +104,7 @@ class Host:
 
     def own(self, target, uid, gid, path=None):
         """Give an open object to an account. The path only tells a test which one it is."""
-        os.chown(target, uid, gid)
+        os.fchown(target, uid, gid)
 
     def identity(self, descriptor, path=None):
         """The volume and the number of an open object. Its name can lead elsewhere later."""
@@ -307,15 +312,28 @@ class Stand:
         with self.inside() as root:
             self.remove_draft(root)
             old = self.own_journal(root)
-            new = self.create(self.root / "journal.new", sealed(self.journal), 0o644, at=root,
-                              keep=True)
+            made, new = [], None
             try:
-                if not self.same("journal.new", root, new) or (
-                        old is not None and not self.same(self.journal_path.name, root, old)):
-                    raise Failure(f"{self.journal_path} or its draft was replaced while the stand "
-                                  "wrote it. Both stay as they are")
-                os.replace("journal.new", self.journal_path.name, src_dir_fd=root,
-                           dst_dir_fd=root)
+                # Every version of the journal names its own volume and number, read from the
+                # descriptor of its creation. A copy of it, byte for byte, is another file
+                # and proves nothing.
+                new = self.create(self.root / "journal.new", b"", 0o644, at=root, keep=True,
+                                  noted=made.append)
+                self.journal["self"] = made[0]
+                proof.write(new, sealed(self.journal))
+                os.fsync(new)
+                # Both are looked at right before the name changes hands. Without an old
+                # journal the name has to be free.
+                proof.replace("journal.new", self.journal_path.name, root, new, old)
+            except proof.NotOurs:
+                raise Failure(f"{self.journal_path} or its draft was replaced while the stand "
+                              "wrote it. Both stay as they are") from None
+            except Exception:
+                # A part of a journal would look like a foreign file. Only that very draft.
+                if made:
+                    with contextlib.suppress(OSError, proof.NotOurs):
+                        proof.unlink("journal.new", root, made[0])
+                raise
             finally:
                 for descriptor in (old, new):
                     if descriptor is not None:
@@ -334,13 +352,26 @@ class Stand:
         except OSError as error:
             raise Failure(f"{self.journal_path} cannot be opened: {error.strerror}. It stays as "
                           "it is") from None
-        journal = unsealed(self.read(descriptor)) if stat.S_ISREG(
-            os.fstat(descriptor).st_mode) else None
+        try:
+            journal = self.whole(descriptor)
+        except OSError:
+            journal = None
         if not journal or journal.get("id") != self.journal.get("id"):
             os.close(descriptor)
             raise Failure(f"{self.journal_path} is not the journal of this stand. It stays as it "
                           "is")
         return descriptor
+
+    def whole(self, descriptor):
+        """The journal in an open file, if that very file is one that the stand wrote.
+
+        It is complete and unchanged, and it names the volume and number of the file that
+        holds it. None otherwise: the same bytes in another file are a copy.
+        """
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return None
+        journal = unsealed(self.read(descriptor))
+        return journal if journal and journal.get("self") == proof.mark(descriptor) else None
 
     @staticmethod
     def same(name, at, descriptor):
@@ -349,10 +380,7 @@ class Stand:
         Asked right before a name is deleted or replaced. With `at`, the name is looked up in
         that open directory.
         """
-        try:
-            return os.path.samestat(os.lstat(name, dir_fd=at), os.fstat(descriptor))
-        except FileNotFoundError:
-            return False
+        return proof.same(name, at, descriptor)
 
     def load(self):
         try:
@@ -360,7 +388,7 @@ class Stand:
                 found = self.host.identity(root, self.root)
                 with open(os.open(self.journal_path.name, os.O_RDONLY | NOFOLLOW | os.O_NONBLOCK,
                                   dir_fd=root), "rb") as source:
-                    data = source.read()
+                    data, written = source.read(), proof.mark(source.fileno())
         except FileNotFoundError:
             raise Failure("The stand is not installed") from None
         except OSError as error:
@@ -375,6 +403,10 @@ class Stand:
             raise Failure(f"{self.journal_path} is from another version of the stand. Nothing was "
                           "done, everything stays. Check out the version that installed it and "
                           "use its remove")
+        if journal.get("self") != written:
+            raise Failure(f"{self.journal_path} is not the file that the stand wrote: it names "
+                          "the volume and number of another file, so it is a copy and proves "
+                          f"nothing. Nothing was done, {self.root} stays")
         if journal.get("root") != found:
             raise Failure(f"{self.root} is not the directory that the stand made. Nothing was "
                           "done, everything stays")
@@ -438,13 +470,14 @@ class Stand:
         except FileNotFoundError:
             return
         with open(descriptor, "rb") as source:
-            journal = unsealed(source.read()) if stat.S_ISREG(
-                os.fstat(descriptor).st_mode) else None
+            journal = self.whole(descriptor)
             if not journal or journal.get("id") != self.journal["id"]:
                 raise Failure(f"{draft} is incomplete or not from the stand, it stays")
-            if not self.same(draft.name, root, descriptor):
-                raise Failure(f"{draft} was replaced while the stand looked at it, it stays")
-            os.unlink(draft.name, dir_fd=root)
+            try:
+                proof.unlink(draft.name, root, descriptor)
+            except proof.NotOurs:
+                raise Failure(f"{draft} was replaced while the stand looked at it, it "
+                              "stays") from None
 
     def note(self, part, name, value):
         self.journal[part][name] = value
@@ -467,24 +500,24 @@ class Stand:
         found = self.leftovers()
         if found:
             raise Failure("Already there, remove it first: " + ", ".join(found))
-        self.root.mkdir(mode=0o755)
         try:
-            root = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW)
-        except OSError as error:
+            root = proof.make(str(self.root), 0o755)
+        except FileExistsError:
+            raise
+        except (OSError, proof.NotOurs) as error:
             raise Failure(f"{self.root} is not the directory that was just made: "
-                          f"{error.strerror}. It stays") from None
+                          f"{getattr(error, 'strerror', error)}. It stays") from None
         try:
             self.journal = {
                 "version": JOURNAL, "id": str(uuid.uuid4()), "mode": mode, "owner": owner,
                 "root": self.host.identity(root, self.root), "accounts": {},
                 "directories": {}, "files": {}, "daemon": None, "agent": None,
-                "searched": [], "unsearched": [], "expected": []}
-            os.fchmod(root, 0o755)
+                "searched": [], "unsearched": [], "expected": {}}
             self.save()
         except BaseException:
             # Made just now. Only that very directory goes, and only if nothing is in it.
-            if self.same(self.root, None, root):
-                self.root.rmdir()
+            with contextlib.suppress(proof.NotOurs):
+                proof.rmdir(str(self.root), None, root)
             raise
         finally:
             os.close(root)
@@ -531,9 +564,9 @@ class Stand:
             "Label": SERVICE_LABEL, "ProgramArguments": [str(self.root / "bin/service")],
             "UserName": SERVICE_USER if mode == "closed" else self.name_of(owner),
             "MachServices": dict.fromkeys(CHANNELS, True), "RunAtLoad": True})
-        self.journal["daemon"] = digest(plist)
+        self.journal["daemon"] = {"digest": digest(plist), "mark": None}
         self.save()
-        self.create(self.daemon, plist, 0o644)
+        self.create(self.daemon, plist, 0o644, noted=lambda made: self.made("daemon", made))
         self.host.load(self.daemon)
 
     def name_of(self, uid):
@@ -637,12 +670,18 @@ class Stand:
         self.note("directories", name, {"owner": uid, "identity": None})
         path = self.root / name
         with self.inside() as root:
-            os.mkdir(name, mode=0o700, dir_fd=root)
-            with self.opened(name, at=root) as descriptor:
+            try:
+                descriptor = proof.make(name, 0o700, root)
+            except proof.NotOurs:
+                raise Failure(f"{path} is not the directory that was just made. It "
+                              "stays") from None
+            try:
                 self.note("directories", name,
                           {"owner": uid, "identity": self.host.identity(descriptor, path)})
                 self.host.own(descriptor, uid, self.group(uid) if group is None else group, path)
                 os.fchmod(descriptor, mode)
+            finally:
+                os.close(descriptor)
 
     def group(self, uid):
         """The group of a stand account has the same number. Everyone else keeps to wheel."""
@@ -650,51 +689,64 @@ class Stand:
         return uid if uid in numbers else 0
 
     @staticmethod
-    def create(path, data, mode, own=None, at=None, keep=False):
+    def create(path, data, mode, own=None, at=None, keep=False, noted=None):
         """Write a new file. Its rights and its owner are set on the file that was made here.
 
         Its directory may belong to an account that could put another object under the name.
         With `at`, the open directory that was proven to be the one of the stand, only the
         last name of the path is used. With `keep`, return a descriptor of the new file for
         reading: as long as it is open, no other file can get the number of this one.
+        `noted` gets the volume and number of the new file, before its first byte.
         """
-        target = path if at is None else path.name
-        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW, 0o600,
-                             dir_fd=at)
-        kept = None
-        try:
-            rest = memoryview(data)
-            while rest:
-                rest = rest[os.write(descriptor, rest):]
-            os.fsync(descriptor)
-            os.fchmod(descriptor, mode)
-            if own:
-                own(descriptor)
-            if keep:
-                kept = os.open(target, os.O_RDONLY | NOFOLLOW | os.O_NONBLOCK, dir_fd=at)
-                if not os.path.samestat(os.fstat(kept), os.fstat(descriptor)):
-                    raise Failure(f"{path} was replaced while the stand made it. What is under "
-                                  "this name now stays")
-        except BaseException:
-            if kept is not None:
-                os.close(kept)
-            # A part of a file would look like a foreign one. But only the file that was made
-            # here goes: another one that took its name in the meantime stays.
-            with contextlib.suppress(OSError):
-                if Stand.same(target, at, descriptor):
-                    os.unlink(target, dir_fd=at)
-            raise
-        finally:
-            os.close(descriptor)
-        return kept
+        target = str(path) if at is None else path.name
+        made = proof.create(target, data, mode, at, own, keep=True, read=True, noted=noted)
+        if keep:
+            if proof.same(target, at, made):
+                return made
+            os.close(made)
+            raise Failure(f"{path} was replaced while the stand made it. What is under this "
+                          "name now stays")
+        os.close(made)
+        return None
 
     def file(self, name, data, uid, mode, group=None):
-        self.note("files", name, digest(data))
+        """Write a file of the stand, and note which one it is.
+
+        The journal announces it first. As soon as the file is there, before its first byte,
+        the journal has its volume and number: removal deletes that very file and no other
+        one, whatever it holds.
+        """
+        wanted = {"digest": digest(data), "mark": None}
+        self.note("files", name, wanted)
         path, gid = self.root / name, self.group(uid) if group is None else group
         directory, _ = self.held(name)
         with directory as at:
             self.create(path, data, mode,
-                        lambda descriptor: self.host.own(descriptor, uid, gid, path), at)
+                        lambda descriptor: self.host.own(descriptor, uid, gid, path), at,
+                        noted=lambda made: self.note("files", name, {**wanted, "mark": made}))
+
+    def made(self, job, mark):
+        """Note the volume and number of the definition of a job, right after its creation."""
+        self.journal[job] = {**self.journal[job], "mark": mark}
+        self.save()
+
+    def written(self, path, wanted, at=None):
+        """Whether a name leads to the file that the stand wrote under it, unchanged.
+
+        `wanted` is what the journal has: the volume and number from the creation of the
+        file, and the digest of its bytes. The same bytes in another file are not it.
+        """
+        try:
+            descriptor = os.open(str(path) if at is None else path.name,
+                                 os.O_RDONLY | NOFOLLOW | os.O_NONBLOCK, dir_fd=at)
+        except OSError:
+            return False
+        try:
+            return (stat.S_ISREG(os.fstat(descriptor).st_mode)
+                    and proof.mark(descriptor) == wanted["mark"]
+                    and digest(self.read(descriptor)) == wanted["digest"])
+        finally:
+            os.close(descriptor)
 
     def replace(self, name, data):
         directory, _ = self.held(name)
@@ -709,9 +761,8 @@ class Stand:
         `made` is the descriptor that `create` kept. Another file under the name stays.
         """
         try:
-            if os.path.samestat(os.lstat(name, dir_fd=at), os.fstat(made)):
-                os.unlink(name, dir_fd=at)
-        except FileNotFoundError:
+            proof.unlink(name, at, made)
+        except proof.NotOurs:
             pass
         finally:
             os.close(made)
@@ -763,10 +814,11 @@ class Stand:
                         str(self.root / "bin/job"), str(self.root / "io"), self.mark(io),
                         *(self.mark(mine[name]) for name in ("status", "out", "err")),
                         *command]})
-                self.journal["agent"] = digest(job)
+                self.journal["agent"] = {"digest": digest(job), "mark": None}
                 self.save()
-                made.append((plist.name, root, self.create(plist, job, 0o644, at=root,
-                                                           keep=True)))
+                made.append((plist.name, root, self.create(
+                    plist, job, 0o644, at=root, keep=True,
+                    noted=lambda mark: self.made("agent", mark))))
                 # launchd reaches the job description by its name. The name has to lead to
                 # the directory that is open here, now that the file is in it.
                 with self.inside("io"):
@@ -805,19 +857,27 @@ class Stand:
         size = os.fstat(descriptor).st_size
         return os.pread(descriptor, size, 0)
 
-    def expect(self, paths):
+    def expect(self, paths, made=None):
         """Note where a measurement is about to keep its data, before anything is there.
 
-        The measurement deletes the data itself. After an interruption removal only names it.
+        The measurement deletes the data itself. With `made` it tells, once it has made the
+        directory, the volume and number of the directory and of the list that it keeps in
+        it of what it makes there. After an interruption removal deletes what that list
+        names, and names the rest. Without `made` it only names the directory.
         """
         self.load()
-        self.journal["expected"] += map(str, paths)
+        for path in map(str, paths):
+            if made is None and path in self.journal["expected"]:
+                raise Failure(f"{path} was announced before")
+            if made is not None and self.journal["expected"].get(path, 0) is not None:
+                raise Failure(f"{path} was not announced, or its numbers are noted already")
+            self.journal["expected"][path] = made
         self.save()
 
     def confirm(self):
         """Whether each file still holds what the stand wrote. Root can always read it."""
         self.load()
-        return {name: digest((self.root / name).read_bytes()) == wanted
+        return {name: digest((self.root / name).read_bytes()) == wanted["digest"]
                 for name, wanted in self.journal["files"].items()}
 
     # Removal
@@ -869,7 +929,7 @@ class Stand:
         for name in reversed(list(self.journal["directories"])):
             attempt(str(self.root / name), self.remove_directory, name)
         for path in self.journal["expected"]:
-            attempt("data of an interrupted measurement", self.confirm_gone, path)
+            attempt("data of an interrupted measurement", self.remove_data, path)
         attempt(str(self.root), self.remove_files)
         if not problems:
             for name in accounts:
@@ -897,7 +957,7 @@ class Stand:
         running = self.host.job(f"system/{label}")
         if running is None:
             return
-        if not wanted or running != str(plist) or digest(plist.read_bytes()) != wanted:
+        if not wanted or running != str(plist) or not self.written(plist, wanted):
             raise Failure(f"system/{label} is not the job of this stand, it keeps running. "
                           f"Its definition stays: {running}")
         self.host.unload(f"system/{label}")
@@ -932,12 +992,18 @@ class Stand:
             except OSError:  # A link, for example.
                 raise Failure("changed by someone else, it stays") from None
             try:
+                wanted = self.journal["daemon"]
+                if wanted["mark"] is None:
+                    raise Failure(f"{self.daemon} stays. {UNCONFIRMED}")
                 if (not stat.S_ISREG(os.fstat(descriptor).st_mode)
-                        or digest(self.read(descriptor)) != self.journal["daemon"]):
+                        or proof.mark(descriptor) != wanted["mark"]):
+                    raise Failure("not the file that the stand made, it stays")
+                if digest(self.read(descriptor)) != wanted["digest"]:
                     raise Failure("changed by someone else, it stays")
-                if not self.same(name, place, descriptor):
-                    raise Failure("replaced while the stand looked at it, it stays")
-                os.unlink(name, dir_fd=place)
+                try:
+                    proof.unlink(name, place, descriptor)
+                except proof.NotOurs:
+                    raise Failure("replaced while the stand looked at it, it stays") from None
             finally:
                 os.close(descriptor)
         finally:
@@ -997,7 +1063,8 @@ class Stand:
             if doubt:
                 return [f"{path} {doubt}, it stays"]
             if not stat.S_ISDIR(found.st_mode):
-                os.unlink(target, dir_fd=at)
+                # The very object that was judged above. Another one under the name stays.
+                proof.unlink(target, at, self.judged(path, at, found))
                 return []
             descriptor = os.open(target, os.O_RDONLY | os.O_DIRECTORY | NOFOLLOW, dir_fd=at)
             try:
@@ -1008,13 +1075,16 @@ class Stand:
                 try:
                     kept = [reason for name in sorted(os.listdir(descriptor))
                             for reason in self.clear(path / name, uid, descriptor)]
-                    if not kept and not self.same(target, at, descriptor):
-                        kept = [f"{path} is not the directory that was emptied any more, it "
-                                "stays"]
                     if not kept:
-                        # The name still leads to the directory that was emptied here.
-                        os.rmdir(target, dir_fd=at)
-                        gone = True
+                        try:
+                            # Only while the name still leads to the directory that was
+                            # emptied here.
+                            gone = proof.rmdir(target, at, descriptor)
+                        except proof.NotOurs:
+                            gone = False
+                        if not gone:
+                            kept = [f"{path} is not the directory that was emptied any more, "
+                                    "it stays"]
                     return kept
                 finally:
                     if not gone:  # Whoever has a file in there must still reach it.
@@ -1023,6 +1093,8 @@ class Stand:
                 os.close(descriptor)
         except FileNotFoundError:
             return []
+        except proof.NotOurs:
+            return [f"{path} was replaced while the stand looked at it, it stays"]
         except Failure as error:
             return [str(error)]
         except OSError as error:
@@ -1044,7 +1116,11 @@ class Stand:
                 if self.host.identity(again, path) != known["identity"]:
                     raise Failure(f"{path} is not the directory that the stand made any more. "
                                   "It stays")
-            os.rmdir(name, dir_fd=root)
+                try:
+                    proof.rmdir(name, root, again)
+                except proof.NotOurs:
+                    raise Failure(f"{path} is not the directory that the stand made any more. "
+                                  "It stays") from None
 
     def empty_directory(self, name, path, known, uid, root):
         """Return whether the directory was there. It is empty then, or a Failure says why not."""
@@ -1094,7 +1170,12 @@ class Stand:
             agent, found = self.number(AGENT_USER), self.host.look(path, at)
             if agent is None or found.st_uid != agent or self.doubt(path, found):
                 raise Failure(f"{path} is not from the stand, it stays")
-            os.unlink(target, dir_fd=at)
+            try:
+                # The very object that was judged above.
+                proof.unlink(target, at, self.judged(path, at, found))
+            except proof.NotOurs:
+                raise Failure(f"{path} was replaced while the stand looked at it, it "
+                              "stays") from None
             return
         wanted = (self.journal["agent"] if name == "agent.plist"
                   else self.journal["files"].get(name))
@@ -1102,18 +1183,55 @@ class Stand:
             raise Failure(f"{path} is not from the stand, it stays")
         descriptor = os.open(target, os.O_RDONLY | NOFOLLOW | os.O_NONBLOCK, dir_fd=at)
         try:
+            # The file that the journal noted when the stand made it, by volume and number.
+            # The same bytes in another file are not it.
+            if wanted["mark"] is None:
+                raise Failure(f"{path} stays. {UNCONFIRMED}")
             if (not stat.S_ISREG(os.fstat(descriptor).st_mode)
-                    or digest(self.read(descriptor)) != wanted):
+                    or proof.mark(descriptor) != wanted["mark"]):
+                raise Failure(f"{path} is not the file that the stand made, it stays")
+            if digest(self.read(descriptor)) != wanted["digest"]:
                 raise Failure(f"{path} was changed, it stays")
-            if not self.same(target, at, descriptor):
-                raise Failure(f"{path} was replaced while the stand looked at it, it stays")
-            os.unlink(target, dir_fd=at)
+            try:
+                proof.unlink(target, at, descriptor)
+            except proof.NotOurs:
+                raise Failure(f"{path} was replaced while the stand looked at it, it "
+                              "stays") from None
         finally:
             os.close(descriptor)
 
-    def confirm_gone(self, path):
-        if not self.host.gone(path):
-            raise Failure(f"{path}, it stays")
+    @staticmethod
+    def judged(path, at, found):
+        """The mark of the object that a look of the host has judged, for its deletion.
+
+        The numbers come from the system itself, and the name has to lead to the object of
+        that look still.
+        """
+        seen = proof.look(path.name, at)
+        if seen is None or seen.st_ino != found.st_ino:
+            raise Failure(f"{path} was replaced while the stand looked at it, it stays")
+        return proof.mark(seen)
+
+    def remove_data(self, path):
+        """What an interrupted measurement left where it had announced its data.
+
+        A measurement that ends deletes its data itself, and then nothing is there. Otherwise
+        only what the list of the directory names goes, and only if the directory and the
+        list are the very ones whose volume and number the measurement noted here after it
+        had made them. The rest is named, each with its path. None of it is for the owner to
+        judge.
+        """
+        known = self.journal["expected"][path]
+        if self.host.gone(path):
+            return
+        if known is None:
+            raise Failure(f"{path}, it stays. {SEND}")
+        try:
+            kept = proof.Directory.recorded(path, known).clear()
+        except proof.NotOurs as error:
+            kept = [str(error)]
+        if kept:
+            raise Failure("; ".join(kept) + f". {SEND}")
 
     def remove_account(self, kind, name):
         account, numbers = self.journal["accounts"][name], self.host.accounts(kind)
@@ -1157,15 +1275,27 @@ class Stand:
                 if journal is None or not self.same(self.journal_path.name, root, journal):
                     raise Failure(f"{self.journal_path} is not the journal of this stand any "
                                   "more. It stays")
-                os.unlink(self.journal_path.name, dir_fd=root)
+                proof.unlink(self.journal_path.name, root, journal)
+            except proof.NotOurs:
+                raise Failure(f"{self.journal_path} is not the journal of this stand any "
+                              "more. It stays") from None
             finally:
                 if journal is not None:
                     os.close(journal)
             # The name goes only while it still leads to the proven directory that is open.
-            if not self.same(self.root, None, root):
+            try:
+                if not proof.rmdir(str(self.root), None, root):
+                    raise proof.NotOurs(self.root)
+            except proof.NotOurs:
                 raise Failure(f"{self.root} is not the directory that the stand made any more. "
-                              "It stays")
-            self.root.rmdir()
+                              "It stays") from None
+
+
+# What a run says that finds a stand. That stand is not of this run: another run may be
+# using it, or an earlier one was killed. The guide quotes the command.
+INSTALLED = ("A stand is installed already: {}. This run stops here and leaves it as it is. "
+             "If another run is going on, let it end. Otherwise remove that stand with "
+             "`sudo python3 -B -m macos.stand remove`, then start the run again")
 
 
 def main():
@@ -1177,15 +1307,32 @@ def main():
     install.add_argument("--forged-service", action="store_true",
                          help="start a service with other code than the settings name")
     actions.add_parser("remove")
+    actions.add_parser("absent", help="tell whether anything has a name of the stand, as "
+                                      "any account")
     actions.add_parser("confirm")
     expect = actions.add_parser("expect", help="note where a measurement will keep its data")
     expect.add_argument("paths", type=Path, nargs="+")
+    expect.add_argument("--made", nargs=2, metavar="VOLUME:NUMBER",
+                        help="of the directory that was made there, and of the list in it")
     execute = actions.add_parser("exec", help="run a command as the agent")
     execute.add_argument("--timeout", type=int, default=150)
     execute.add_argument("--directory", type=Path, default=Path.cwd(),
                          help="working directory, which the agent must be able to enter")
     execute.add_argument("command", nargs="+")
     options = parser.parse_args()
+    if options.action == "absent":
+        # What a run asks before it builds or changes anything. It changes nothing itself.
+        if sys.platform != "darwin":
+            parser.error("this needs macOS")
+        try:
+            found = Stand(Host()).leftovers()
+        except Failure as error:  # No answer is no proof that nothing is there.
+            print(f"{error}. Nothing shows whether a stand is installed, so this run stops "
+                  "here", file=sys.stderr)
+            return FAILED
+        if found:
+            print(INSTALLED.format(", ".join(found)), file=sys.stderr)
+        return FAILED if found else 0
     if sys.platform != "darwin" or os.geteuid():
         parser.error("this needs macOS and root")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # Unwind, so an installation is undone.
@@ -1197,7 +1344,14 @@ def main():
         elif options.action == "confirm":
             print(json.dumps(stand.confirm()))
         elif options.action == "expect":
-            stand.expect(options.paths)
+            try:
+                made = options.made and [[int(number) for number in part.split(":")]
+                                         for part in options.made]
+                if made and [len(part) for part in made] != [2, 2]:
+                    raise ValueError(options.made)
+            except ValueError:
+                parser.error("--made takes VOLUME:NUMBER twice")
+            stand.expect(options.paths, made)
         elif options.action == "exec":
             code, output, errors = stand.execute(options.command, options.directory,
                                                  options.timeout)

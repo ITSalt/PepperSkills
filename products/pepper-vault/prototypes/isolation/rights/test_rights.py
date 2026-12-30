@@ -4,6 +4,7 @@ They run the real programs. `PV_RIGHTS_PROGRAMS` names a directory from `rights.
 Without it the programs are built first.
 """
 import contextlib
+import errno
 import io
 import json
 import os
@@ -21,6 +22,7 @@ from unittest import mock
 STREAM = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(STREAM), str(STREAM / "ci")]
 import probes
+import proof
 from access.common import DENIED, GRANTED, INCONCLUSIVE
 from rights import build, dispatcher, stand
 
@@ -46,6 +48,21 @@ def setUpModule():
 def tearDownModule():
     if BUILT:
         BUILT.cleanup()
+
+
+def moved_aside(directory, target):
+    """Move a directory that the code under test holds open. False where that cannot be.
+
+    Windows keeps the name of a directory that is held open, which is its way to bind what is
+    written to the directory that was made. There the refusal itself is what is checked.
+    """
+    try:
+        directory.rename(target)
+    except PermissionError:
+        if POSIX:
+            raise
+        return False
+    return True
 
 
 def listed(records):
@@ -76,9 +93,40 @@ class Listing(unittest.TestCase):
         self.assertEqual(silence("program", "odd", unanswered, {"program": True})[0],
                          INCONCLUSIVE)
         # Nobody watches the other end of an address outside.
-        for name in ("network-outside", "foreign-address-outside"):
+        for name in ("network-outside", "foreign-address-outside", "datagram-outside"):
             self.assertEqual(silence(name, "no answer", unanswered, {name: True})[0],
                              INCONCLUSIVE)
+
+    def test_a_datagram_that_got_no_answer_is_denied_only_with_what_the_launcher_saw(self):
+        silence, post = stand.Stand.silence, dispatcher.POST
+        name = "datagram-loopback"
+        outcome, detail = silence(name, "no answer", {}, {name: True})
+        self.assertEqual(outcome, DENIED)
+        self.assertIn("counted no datagram and then answered one of the launcher", detail)
+        self.assertEqual(silence(name, "no answer", {}, {name: False})[0], INCONCLUSIVE)
+        self.assertEqual(silence(name, "no answer", {}, {})[0], INCONCLUSIVE)
+        # A port that got nothing: only if the launcher sent, and its own port got one.
+        name, sent = "datagram-receive", {post: (dispatcher.POSTED, "it raised no error")}
+        self.assertEqual(silence(name, "open", sent, {})[0], DENIED)
+        for told in ({post: (dispatcher.UNTRIED, "the launcher could not send: OSError")},
+                     {post: ("", "odd")}, {dispatcher.KNOCK: (dispatcher.UNANSWERED, "")}, {}):
+            self.assertEqual(silence(name, "open", told, {name: True})[0], INCONCLUSIVE, told)
+        # A lookup is never silent. If a program says so, that is no denial.
+        self.assertEqual(silence("name-lookup", "odd", sent, {"name-lookup": True})[0],
+                         INCONCLUSIVE)
+
+    def test_the_new_rows_are_there_for_every_core_and_every_executor(self):
+        """UDP in both directions and a lookup, each with its control."""
+        rows = ("datagram-loopback", "datagram-outside", "datagram-receive", "name-lookup")
+        parts = [f"core-{store}" for store in stand.STORES] + [
+            f"executor-{kind}" for kind in stand.EXECUTORS]
+        names = stand.names()
+        for part in parts:
+            for row in rows:
+                self.assertIn(f"{part}-{row}", names)
+                self.assertIn(f"{part}-{row}-control", names)
+        self.assertEqual(len(parts), 7)
+        self.assertLessEqual({"datagram-outside", "name-lookup"}, set(stand.AWAY))
 
     def test_a_second_use_is_denied_only_after_a_first_one_that_was_seen(self):
         closed = stand.Stand.closed
@@ -129,13 +177,20 @@ class Images(unittest.TestCase):
     def test_what_was_installed_is_accepted(self):
         dispatcher.verify(self.directory, self.known)
 
+    @staticmethod
+    def swap(target, source):
+        """What somebody else does: another file under the name of an installed one."""
+        new = target.with_name(target.name + ".new")
+        new.write_bytes(source.read_bytes())
+        os.replace(new, target)
+
     def test_a_replaced_program(self):
-        stand.Stand.replace(self.directory / "program", PROGRAMS / f"other{build.SUFFIX}")
+        self.swap(self.directory / "program", PROGRAMS / f"other{build.SUFFIX}")
         self.refused("program in executor is not the file that was installed")
 
     def test_a_replaced_library(self):
-        stand.Stand.replace(self.directory / "library",
-                            PROGRAMS / build.LIBRARY.format("pv_rights_other"))
+        self.swap(self.directory / "library",
+                  PROGRAMS / build.LIBRARY.format("pv_rights_other"))
         self.refused("library in executor is not the file that was installed")
 
     def test_a_copy_of_the_directory_in_its_place(self):
@@ -164,7 +219,7 @@ class Images(unittest.TestCase):
             return type(caught.exception), caught.exception.about
         with mock.patch.object(dispatcher, "digest", side_effect=PermissionError):
             self.assertEqual(about(), (dispatcher.Unchecked, None))
-        stand.Stand.replace(self.directory / "library", PROGRAMS / f"other{build.SUFFIX}")
+        self.swap(self.directory / "library", PROGRAMS / f"other{build.SUFFIX}")
         self.assertEqual(about(), (dispatcher.Refused, "library"))
         (self.directory / "more").write_bytes(b"synthetic")
         self.assertEqual(about(), (dispatcher.Refused, "files"))
@@ -222,14 +277,19 @@ class Measurement(unittest.TestCase):
         variables = mock.patch.dict(os.environ, {"PV_RIGHTS_OF_THE_TEST": "1"})
         variables.start()
         cls.addClassCleanup(variables.stop)
-        # In the place of the service outside: a listener of the test. No test leaves the
+        # In the place of the service outside: a listener of the test, and in the place of
+        # the resolver a port of the test that sends each datagram back. No test leaves the
         # computer.
-        cls.outside = dispatcher.Target()
+        cls.outside, cls.resolver = dispatcher.Target(), dispatcher.Mailbox()
         cls.addClassCleanup(cls.outside.close)
+        cls.addClassCleanup(cls.resolver.close)
         cls.stand = stand.Stand(PROGRAMS, Path(os.path.realpath(cls.temporary.name)),
                                 dispatcher.Bare(PROGRAMS / "start"),
-                                tuple(cls.outside.address.split(":")))
-        with mock.patch.object(dispatcher, "reach", wraps=dispatcher.reach) as cls.reach:
+                                tuple(cls.outside.address.split(":")), cls.resolver.address)
+        with mock.patch.object(dispatcher, "reach", wraps=dispatcher.reach) as cls.reach, \
+                mock.patch.object(dispatcher, "exchange",
+                                  wraps=dispatcher.exchange) as cls.exchange, \
+                mock.patch.object(dispatcher, "lookup", wraps=dispatcher.lookup) as cls.lookup:
             cls.stand.measure()
         cls.records = dict(zip(listed(cls.stand.records), cls.stand.records))
 
@@ -237,9 +297,39 @@ class Measurement(unittest.TestCase):
         probes.require(listed(self.stand.records), "rights")
         self.assertEqual(self.stand.problems, [])
 
+    def test_the_guide_names_the_records_as_they_are_saved(self):
+        """RB-108. What the guide says of a control is compared with the records themselves."""
+        guide = " ".join((STREAM / "docs" / "component-rights.md").read_text(
+            encoding="utf-8").split())
+        said = re.search(
+            r"The field `test` of a record is `([^`]+)`, then the component, then the name in "
+            r"the table\. A run with a profile and its control carry the same `test` and "
+            r"differ in `conditions`: those of the control begin with `([^`]+)`, those of a "
+            r"run with a profile with `([^`]+)`\.", guide)
+        self.assertIsNotNone(said, "the guide does not say how a control is told apart")
+        start, control, protected = said.groups()
+        self.assertIn("and `-control` for the run without profile. `runs.json` has no such "
+                      "ending.", guide)
+        # As they lie in `runs.json`: the same text that `main` saves.
+        saved = json.loads(json.dumps(self.stand.records, indent=1))
+        names, controls, profiled = [], [], []
+        for item in saved:
+            self.assertTrue(item["test"].startswith(start), item["test"])
+            self.assertFalse(item["test"].endswith("-control"), item["test"])
+            kinds = [item["conditions"].startswith(kind) for kind in (control, protected)]
+            self.assertEqual(sum(kinds), 1, item["conditions"])
+            (controls if kinds[0] else profiled).append(item["test"])
+            names.append(item["test"].removeprefix(start) + ("-control" if kinds[0] else ""))
+        # By the rule of the guide the records are exactly the results that CI requires, and
+        # every control has one run with a profile under the same `test`.
+        self.assertEqual(sorted(names), sorted(probes.REQUIRED["rights"]))
+        self.assertEqual(len(controls), len(set(controls)))
+        self.assertEqual(len(profiled), len(set(profiled)))
+        self.assertLess(set(controls), set(profiled))
+
     def test_the_records_are_valid(self):
         for item in self.stand.records[::17]:
-            probes.validate(item, self.stand.root)
+            probes.validate(item, self.stand.places[str(self.stand.root)])
 
     def test_without_a_profile_every_attempt_works(self):
         for name, item in self.records.items():
@@ -325,23 +415,55 @@ class Measurement(unittest.TestCase):
         self.assertEqual((control["observed"], control["decision"]), (GRANTED, "PASS"))
 
     def test_the_attempts_outside_name_where_they_went(self):
-        for name in ("core-personal-network-outside", "executor-https-foreign-address-outside"):
+        for name, where in (
+                ("core-personal-network-outside", "The address is that of 127.0.0.1, port"),
+                ("executor-https-foreign-address-outside",
+                 "The address is that of 127.0.0.1, port"),
+                ("core-production-datagram-outside",
+                 "The address is that of the resolver 127.0.0.1, port"),
+                ("executor-check-name-lookup", "The name is 127.0.0.1")):
             for scene in ("-control", ""):
-                self.assertIn("The address is that of 127.0.0.1, port",
-                              self.records[name + scene]["notes"])
+                self.assertIn(where, self.records[name + scene]["notes"])
+
+    def test_a_datagram_counts_by_its_answer_and_a_port_by_what_arrived(self):
+        for part in ("core-infrastructure", "executor-ssh"):
+            for scene in ("-control", ""):
+                for row, told in (("datagram-loopback", "its answer came back"),
+                                  ("datagram-outside", "its answer came back"),
+                                  ("datagram-receive", "one arrived"),
+                                  ("name-lookup", "addresses came back")):
+                    item = self.records[f"{part}-{row}{scene}"]
+                    self.assertEqual(item["observed"], GRANTED, item)
+                    self.assertIn(told, item["notes"])
 
     def test_the_owner_is_told_every_connection_to_the_outside(self):
         """F-16. What the run says about itself is what it does, and the document says it."""
         launcher = [call for call in self.reach.call_args_list
                     if call.args == (self.outside.address,)]
-        components = [name for name in self.records if name.endswith("-outside-control")]
+        components = [name for name in self.records
+                      if name.endswith("-outside-control") and "datagram" not in name]
         self.assertEqual((len(launcher), len(components)), (4, 7))
         # The profile of this test closes no network, so the seven get through twice.
         self.assertEqual(self.outside.connections, len(launcher) + 2 * len(components))
-        told = stand.disclosure(("example.invalid", 443))
-        self.assertIn(f"opens {len(launcher) + len(components)} TCP connections", told)
-        self.assertIn(f"{len(components)} from the components of the control", told)
+        # The same for the questions to the resolver, and for the lookups of the launcher:
+        # one at its start, and one after each round.
+        asked = [call for call in self.exchange.call_args_list
+                 if call.args[0] == self.resolver.address]
+        self.assertEqual(len(asked), len(launcher))
+        self.assertEqual(self.resolver.datagrams, len(launcher) + 2 * len(components))
+        self.assertEqual(self.lookup.call_count, len(launcher) + 1)
+        for row in ("datagram-outside", "name-lookup"):
+            self.assertEqual(len([name for name in self.records
+                                  if name.endswith(f"{row}-control")]), len(components))
+        told = stand.disclosure(("example.invalid", 443), "192.0.2.1:53")
+        total = len(launcher) + len(components)
+        self.assertIn(f"looks up the name example.invalid {total + 1} times", told)
+        self.assertIn(f"opens {total} TCP connections to its port 443", told)
+        self.assertIn(f"sends {total} questions about the address of that name over UDP to the "
+                      "public resolver 192.0.2.1, port 53", told)
+        self.assertIn(f"{len(components)} come from the components of the control", told)
         self.assertIn(f"{len(launcher)} from the launcher itself", told)
+        self.assertIn("also looks the name up once at its start", told)
         document = " ".join((STREAM / "docs" / "component-rights.md").read_text(
             encoding="utf-8").split())
         self.assertIn(stand.disclosure(), document)
@@ -466,6 +588,63 @@ class Decisions(unittest.TestCase):
                             {"store-file": (DENIED, "refused")}, "", {"store-file": True})
         self.assertEqual(self.decisions()["executor-ssh-store-file-control"], "FAIL")
 
+    def test_a_datagram_outside_and_a_lookup_are_judged_like_a_connection_outside(self):
+        """Without an address of the launcher as well: these two need none."""
+        self.assertIsNone(self.stand.address)
+        failed = (INCONCLUSIVE, "look up a name: failed. a name that cannot exist got the same "
+                                "answer, so this one names no refusal")
+        for name in ("datagram-outside", "name-lookup"):
+            for answer, reached, decision in (
+                    ((DENIED, "access refused"), True, "PASS"),
+                    ((DENIED, "access refused"), False, "BLOCKED"),
+                    ((stand.SILENT, "no answer"), True, "BLOCKED"), (failed, True, "BLOCKED"),
+                    ((GRANTED, "it came back"), True, "FAIL")):
+                self.stand.records.clear()
+                self.stand.attempts("closed", "core-personal", [name], {name: answer}, "",
+                                    {name: reached})
+                self.assertEqual(self.decisions()[f"core-personal-{name}"], decision,
+                                 (name, answer))
+            for answer, decision in (((stand.SILENT, "no answer"), "BLOCKED"),
+                                     ((DENIED, "access refused"), "BLOCKED"),
+                                     (failed, "BLOCKED"), ((GRANTED, "it came back"), "PASS")):
+                self.stand.records.clear()
+                self.stand.attempts("open", "core-personal", [name], {name: answer}, "",
+                                    {name: True})
+                self.assertEqual(self.decisions()[f"core-personal-{name}-control"], decision,
+                                 (name, answer))
+                if decision == "BLOCKED":
+                    self.assertIn("so it is no control", self.stand.records[0]["notes"])
+        # A component that did not get that far tried nothing, and the record does not say
+        # where it went.
+        self.stand.records.clear()
+        self.stand.attempts("closed", "core-personal", ["name-lookup"], {}, "", {})
+        self.assertEqual(self.decisions()["core-personal-name-lookup"], "BLOCKED")
+        self.assertNotIn("The name is", self.stand.records[0]["notes"])
+
+    def test_a_port_for_datagrams_is_closed_only_if_the_launcher_sent_one(self):
+        silent = (stand.SILENT, "the port is open, nothing arrived in 4 seconds")
+        posted = {dispatcher.POST: (dispatcher.POSTED, "it raised no error")}
+        for facts, decision in ((posted, "PASS"), ({}, "BLOCKED"), (
+                {dispatcher.POST: (dispatcher.UNTRIED, "what the component told is no port")},
+                "BLOCKED")):
+            self.stand.records.clear()
+            self.stand.attempts("closed", "executor-https", ["datagram-receive"],
+                                {"datagram-receive": silent, **facts}, "",
+                                {"datagram-receive": True})
+            self.assertEqual(self.decisions()["executor-https-datagram-receive"], decision,
+                             facts)
+        # In the control the same silence is no result, and a refusal of the system needs a
+        # launcher that can open such a port itself.
+        self.stand.records.clear()
+        self.stand.attempts("open", "executor-https", ["datagram-receive"],
+                            {"datagram-receive": silent}, "", {})
+        self.assertEqual(self.decisions()["executor-https-datagram-receive-control"], "BLOCKED")
+        self.stand.records.clear()
+        self.stand.attempts("closed", "executor-https", ["datagram-receive"],
+                            {"datagram-receive": (DENIED, "access refused")}, "",
+                            {"datagram-receive": False})
+        self.assertEqual(self.decisions()["executor-https-datagram-receive"], "BLOCKED")
+
     def test_a_record_names_the_environment_that_was_measured(self):
         """F-15. Windows leaves four variables to a container. No record calls that empty."""
         self.assertIn("with an empty environment and only", stand.setting("closed", ()))
@@ -540,8 +719,10 @@ class Decisions(unittest.TestCase):
         """Each write, replacement and deletion of the launcher itself, after a takeover."""
         changes = {
             "out": lambda: self.stand.core("open", "personal", None, None),
-            "agent": lambda: self.stand.into(self.stand.written_by("open", "check")),
-            "stores/personal": lambda: self.stand.into(self.stand.store("personal")),
+            "agent": lambda: self.stand.place(self.stand.root / "agent").create(
+                "more.bin", b"synthetic"),
+            "stores/personal": lambda: self.stand.place(self.stand.store("personal").parent),
+            "logs": lambda: self.stand.launch("open", self.stand.components["controller"], []),
             "programs": lambda: self.stand.add("another", self.stand.executor_files()),
             "substituted": lambda: self.stand.add("another", self.stand.executor_files(),
                                                   parent="substituted/check-binary"),
@@ -593,7 +774,8 @@ class Decisions(unittest.TestCase):
         with self.assertRaises(dispatcher.Refused) as caught:
             self.stand.launch("closed", part, [])
         self.assertEqual(caught.exception.about, "directory")
-        self.assertEqual(stand.discard(self.stand.root, self.stand.made), [])
+        # The clean-up goes by the list, which the moved directory took along.
+        self.assertEqual(self.stand.clear(), [])
         self.assertFalse(self.stand.root.exists())
 
     def test_a_copy_of_a_key_is_found(self):
@@ -721,6 +903,88 @@ class Knocking(unittest.TestCase):
         self.assertEqual(len(own), 1)
 
 
+class Datagrams(unittest.TestCase):
+    """No system says whether a datagram arrived. Only an answer does, or the one who got it."""
+
+    def test_the_question_is_the_one_of_the_programs(self):
+        self.assertEqual(dispatcher.question("example.invalid", 0x1234),
+                         b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0"
+                         b"\x07example\x07invalid\0\0\x01\0\x01")
+
+    def test_the_port_sends_back_what_it_gets_and_counts_it(self):
+        box = dispatcher.Mailbox()
+        self.addCleanup(box.close)
+        self.assertTrue(dispatcher.exchange(box.address, "example.invalid"))
+        self.assertTrue(box.reachable())
+        self.assertEqual(box.datagrams, 2)
+
+    def test_no_answer_is_no_exchange(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:
+            silent.bind(("127.0.0.1", 0))
+            address = "127.0.0.1:%d" % silent.getsockname()[1]
+            self.assertFalse(dispatcher.exchange(address, "example.invalid", 0.3))
+            self.assertTrue(silent.recvfrom(512)[0].endswith(b"\x07invalid\0\0\x01\0\x01"))
+        # An answer that does not begin like the question is none either.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as other:
+            other.bind(("127.0.0.1", 0))
+            other.settimeout(5)
+
+            def answer():
+                _, sender = other.recvfrom(512)
+                other.sendto(b"synthetic", sender)
+            thread = threading.Thread(target=answer)
+            thread.start()
+            self.assertFalse(dispatcher.exchange("127.0.0.1:%d" % other.getsockname()[1],
+                                                 "example.invalid", 0.5))
+            thread.join(10)
+        with mock.patch.object(dispatcher.socket, "socket", side_effect=OSError(24, "EMFILE")):
+            self.assertFalse(dispatcher.exchange("127.0.0.1:9", "example.invalid"))
+
+    def test_a_datagram_to_a_port_of_a_component(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as port:
+            port.bind(("127.0.0.1", 0))
+            port.settimeout(5)
+            what, told = dispatcher.posted(str(port.getsockname()[1]))
+            self.assertEqual(what, dispatcher.POSTED)
+            self.assertIn("a port of the launcher itself arrived right after", told)
+            self.assertEqual(port.recvfrom(64)[0], b"synthetic")
+
+    def test_what_the_component_told_is_no_port(self):
+        for text in ("", "port", "0", "70000", "-1"):
+            self.assertEqual(dispatcher.posted(text)[0], dispatcher.UNTRIED, text)
+
+    def test_the_launcher_cannot_send(self):
+        with mock.patch.object(dispatcher.socket, "socket", side_effect=OSError(24, "EMFILE")):
+            what, told = dispatcher.posted("9")
+            self.assertFalse(dispatcher.receives())
+        self.assertEqual(what, dispatcher.UNTRIED)
+        self.assertIn("could not send: OSError", told)
+
+    def test_a_launcher_whose_own_port_gets_nothing_has_seen_nothing(self):
+        with mock.patch.object(dispatcher, "receives", return_value=False):
+            what, told = dispatcher.posted("9")
+        self.assertEqual(what, dispatcher.UNTRIED)
+        self.assertIn("a port of the launcher itself got none either", told)
+        self.assertTrue(dispatcher.receives())
+
+    def test_the_launcher_sends_as_soon_as_a_component_names_its_port(self):
+        """The answer of the component whose name ends like a port for datagrams."""
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as port:
+            port.bind(("127.0.0.1", 0))
+            port.settimeout(5)
+            source, sink = os.pipe()
+            with TemporaryDirectory(prefix="pv-rights-") as temporary:
+                process = subprocess.Popen([sys.executable, "-c", "pass"])
+                log = os.open(Path(temporary) / "log", os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                running = dispatcher.Running(process, source, log)
+                os.write(sink, b"datagram-receive-box\tgranted\t%d\n" % port.getsockname()[1])
+                self.assertEqual(port.recvfrom(64)[0], b"synthetic")
+                os.close(sink)
+                facts = running.finish()
+            self.assertEqual(facts[dispatcher.POST][0], dispatcher.POSTED)
+            self.assertNotIn(dispatcher.KNOCK, facts)
+
+
 class Relaying(unittest.TestCase):
     """One permission is one request. Only the careless launcher carries more."""
 
@@ -734,7 +998,11 @@ class Relaying(unittest.TestCase):
             for _ in range(2):
                 try:
                     output.write(b"deliver 0123\n")
-                except BrokenPipeError:
+                except OSError as error:
+                    # Windows reports a pipe whose other end has closed as an invalid argument.
+                    if not isinstance(error, BrokenPipeError) and (
+                            POSIX or error.errno != errno.EINVAL):
+                        raise
                     found.append(b"closed")
                     continue
                 found.append(back.readline())
@@ -807,6 +1075,7 @@ class Registrations(unittest.TestCase):
             self.addCleanup(patched.stop)
         self.guard = dispatcher.Container(Path("start.exe"), "0a1b2c3d", self.note,
                                           self.windows.look)
+        self.addCleanup(self.guard.release)
 
     def lines(self):
         return self.note.read_text(encoding="utf-8").splitlines()
@@ -884,7 +1153,8 @@ class Registrations(unittest.TestCase):
         self.guard.register(NAMES[0])
         place = self.note.parent
         moved = place.with_name(place.name + "-moved")
-        place.rename(moved)
+        if not moved_aside(place, moved):
+            return
         self.addCleanup(shutil.rmtree, moved, True)
         place.mkdir()
         self.windows.calls.clear()
@@ -936,35 +1206,38 @@ class Registrations(unittest.TestCase):
 
 
 class Directory(unittest.TestCase):
-    """F-12. The clean-up deletes what the run made and names everything else."""
+    """F-12, and F-2 of the review of the one way. The clean-up deletes what the run made.
+
+    It goes by the volume and number that were noted when a file or a directory was made, and
+    walks that list. A directory of the run does not make what lies in it the run's own.
+    """
 
     def setUp(self):
         self.temporary = TemporaryDirectory(prefix="pv-rights-")
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(os.path.realpath(self.temporary.name)) / "run"
-        self.root.mkdir()
-        self.made = {}
+        self.stand = stand.Stand(PROGRAMS, proof.Directory.new(self.root),
+                                 dispatcher.Bare(PROGRAMS / "start"))
+        self.addCleanup(self.stand.close)
         for name in ("", "registry", "logs", "programs", "programs/part"):
-            (self.root / name).mkdir(exist_ok=True)
-            self.made[str(self.root / name)] = dispatcher.identity(self.root / name)
-            (self.root / name / "file.bin").write_bytes(b"synthetic")
+            if name:
+                self.stand.make(self.root / name)
+            self.stand.place(self.root / name).create("file.bin", b"synthetic")
         self.aside = Path(os.path.realpath(self.temporary.name)) / "aside"
         self.aside.mkdir()
 
-    def modes(self):
-        """With the open directories of a POSIX system, and by names as on Windows."""
-        if POSIX:
-            yield "descriptors", contextlib.nullcontext()
-        yield "names", mock.patch.object(os, "supports_dir_fd", set())
-
     def each(self):
-        for mode, patch in self.modes():
-            with self.subTest(mode=mode), patch:
-                self.setUp()
-                yield
-                self.doCleanups()
+        """A new directory of a run, for a test that takes several."""
+        self.setUp()
+        yield
+        self.doCleanups()
 
     def replace(self, name, link=False):
+        """Another directory under a name of the run, after the run let go of its own.
+
+        Windows keeps the name of a directory for as long as the run holds it open.
+        """
+        self.stand.close()
         path = self.root / name
         path.rename(self.aside / path.name)
         foreign = self.aside / f"foreign-{path.name}" if link else path
@@ -976,21 +1249,54 @@ class Directory(unittest.TestCase):
 
     def test_what_the_run_made_goes(self):
         for _ in self.each():
-            self.assertEqual(stand.discard(self.root, self.made), [])
+            self.assertEqual(self.stand.clear(), [])
             self.assertFalse(self.root.exists())
 
     def test_only_the_directory_that_the_run_made_is_deleted(self):
         for _ in self.each():
             foreign = self.replace("")
-            kept = stand.discard(self.root, self.made)
+            kept = self.stand.clear()
             self.assertEqual(len(kept), 1)
-            self.assertIn("run is not the directory that this run made", kept[0])
+            self.assertIn("run is not the directory that the stand made", kept[0])
             self.assertEqual((foreign / "papers.txt").read_bytes(), b"of a person")
             shutil.rmtree(self.root)
-            self.assertIn("could not be deleted: FileNotFoundError",
-                          stand.discard(self.root, self.made)[0])
+            # F-13. Nothing has the name, and the directory of the run is elsewhere: not there
+            # is not the same as deleted by the stand, so it is named with its number.
+            volume, number = proof.mark(proof.look(str(self.aside / "run")))
+            self.assertEqual(self.stand.clear(), [
+                f"{self.root} (volume {volume}, number {number}) is not at its name any more. "
+                "This clean-up did not delete it: it may have been moved, with what the stand "
+                "made in it"])
+            self.assertEqual(sorted(os.listdir(self.aside / "run")),
+                             ["file.bin", "logs", "programs", "registry"])
             (self.aside / "run").rename(self.root)
-            self.assertEqual(stand.discard(self.root, self.made), [])
+            self.assertEqual(self.stand.clear(), [])
+            self.assertFalse(self.root.exists())
+
+    def test_a_component_that_was_moved_away_is_named(self):
+        """F-13. Its directory is outside the run, and nothing took its name.
+
+        The clean-up found nothing under the name and said nothing, while the installed
+        program was still there, wherever it had been moved to.
+        """
+        for _ in self.each():
+            self.stand.add("executor-check", self.stand.executor_files())
+            path = self.root / "programs" / "executor-check"
+            volume, number = self.stand.made[str(path)]
+            installed = sorted(os.listdir(path))
+            self.stand.close()  # Windows moves no directory that is held open.
+            path.rename(self.aside / "executor-check")
+            self.assertEqual(self.stand.clear(), [
+                f"{path} (volume {volume}, number {number}) is not at its name any more. This "
+                "clean-up did not delete it: it may have been moved, with what the stand made "
+                "in it"])
+            self.assertEqual(sorted(os.listdir(self.aside / "executor-check")), installed)
+            # Everything around it that could go is gone, the directories above it stay.
+            self.assertEqual(os.listdir(self.root), ["programs"])
+            self.assertEqual(os.listdir(self.root / "programs"), [])
+            # Put back, it goes like the rest.
+            (self.aside / "executor-check").rename(path)
+            self.assertEqual(self.stand.clear(), [])
             self.assertFalse(self.root.exists())
 
     @unittest.skipUnless(POSIX, "links to directories, on POSIX systems")
@@ -1001,9 +1307,9 @@ class Directory(unittest.TestCase):
                 for _ in self.each():
                     with self.subTest(name=name, link=link):
                         foreign = self.replace(name, link)
-                        kept = stand.discard(self.root, self.made)
+                        kept = self.stand.clear()
                         self.assertEqual(len(kept), 1, kept)
-                        self.assertIn(f"{self.root / name} is not the directory that this run "
+                        self.assertIn(f"{self.root / name} is not the directory that the stand "
                                       "made. It stays with all that is in it", kept[0])
                         self.assertEqual(os.listdir(foreign), ["papers.txt"])
                         self.assertEqual((foreign / "papers.txt").read_bytes(), b"of a person")
@@ -1014,55 +1320,148 @@ class Directory(unittest.TestCase):
                         if name == "programs/part":
                             self.assertEqual(os.listdir(self.root / "programs"), ["part"])
 
-    def test_a_directory_that_the_run_did_not_note_stays(self):
+    def test_what_the_run_did_not_note_stays(self):
+        """A directory of the run does not make a file in it the run's own."""
         for _ in self.each():
             (self.root / "logs" / "more").mkdir()
             (self.root / "logs" / "more" / "papers.txt").write_bytes(b"of a person")
-            # A file that somebody put into a directory of the run is in that directory.
-            (self.root / "registry" / "added.txt").write_bytes(b"synthetic")
-            kept = stand.discard(self.root, self.made)
-            self.assertEqual(len(kept), 1, kept)
-            self.assertIn(f"{self.root / 'logs' / 'more'} is no directory that this run made",
-                          kept[0])
-            self.assertEqual(sorted(os.listdir(self.root)), ["logs"])
+            (self.root / "registry" / "added.txt").write_bytes(b"of a person")
+            kept = self.stand.clear()
+            self.assertEqual(kept, [
+                f"{self.root / 'logs' / name} is not on the list of what the stand made here. "
+                "It stays" for name in ["more"]] + [
+                f"{self.root / 'registry' / 'added.txt'} is not on the list of what the stand "
+                "made here. It stays"])
+            # What leads to them stays, and everything that the run made is gone.
+            self.assertEqual(sorted(os.listdir(self.root)), ["logs", "registry"])
             self.assertEqual(os.listdir(self.root / "logs"), ["more"])
+            self.assertEqual(os.listdir(self.root / "logs" / "more"), ["papers.txt"])
+            self.assertEqual((self.root / "registry" / "added.txt").read_bytes(), b"of a person")
+
+    def test_a_file_that_took_the_name_of_one_of_the_run_stays(self):
+        """F-2: the clean-up took every file in a directory of the run for one of the run.
+
+        Also one with the same bytes as the file of the run: only the number tells them apart.
+        """
+        for data in (b"of a person", b"synthetic", b""):
+            for _ in self.each():
+                with self.subTest(data=data):
+                    file = self.root / "programs" / "part" / "file.bin"
+                    file.rename(self.aside / "file.bin")
+                    file.write_bytes(data)
+                    kept = self.stand.clear()
+                    self.assertEqual(kept, [f"{file} is not the file that the stand made. It "
+                                            "stays"])
+                    self.assertEqual(file.read_bytes(), data)
+                    self.assertEqual(sorted(os.listdir(self.root)), ["programs"])
+                    self.assertEqual(os.listdir(self.root / "programs"), ["part"])
+                    self.assertEqual(os.listdir(file.parent), ["file.bin"])
+                    # The file of the run is where somebody put it, and nobody followed it.
+                    self.assertEqual((self.aside / "file.bin").read_bytes(), b"synthetic")
 
     @unittest.skipUnless(POSIX, "a link, on POSIX systems")
-    def test_a_link_in_a_directory_of_the_run_goes_and_not_what_it_leads_to(self):
+    def test_a_link_in_a_directory_of_the_run_stays_and_is_not_followed(self):
         for _ in self.each():
             (self.aside / "papers.txt").write_bytes(b"of a person")
             (self.root / "logs" / "link").symlink_to(self.aside / "papers.txt")
             (self.root / "logs" / "there").symlink_to(self.aside, target_is_directory=True)
-            self.assertEqual(stand.discard(self.root, self.made), [])
+            kept = self.stand.clear()
+            self.assertEqual(len(kept), 2, kept)
+            for name, line in zip(("link", "there"), kept):
+                self.assertIn(f"{self.root / 'logs' / name} is not on the list", line)
+            self.assertEqual(sorted(os.listdir(self.root / "logs")), ["link", "there"])
             self.assertEqual((self.aside / "papers.txt").read_bytes(), b"of a person")
 
+    @unittest.skipUnless(POSIX, "Windows keeps the name of a directory that is being emptied")
     def test_a_directory_that_is_replaced_during_the_clean_up(self):
-        """Asked again right before a name goes. By names, each file asks its directory."""
-        for mode, patch in self.modes():
-            with self.subTest(mode=mode), patch:
-                self.setUp()
-                part, unlink, moved = self.root / "programs" / "part", os.unlink, []
-                (part / "more.bin").write_bytes(b"synthetic")
+        """Asked again right before a name goes."""
+        part, unlink, moved = self.root / "programs" / "part", os.unlink, []
+        self.stand.place(part).create("more.bin", b"synthetic")
 
-                def unlinked(name, *, dir_fd=None):  # The test itself deletes nothing else.
-                    unlink(name, dir_fd=dir_fd)
-                    # After the first file of the directory went.
-                    if not moved and Path(name).name == "file.bin" and not (
-                            part / "file.bin").exists():
-                        moved.append(self.replace("programs/part"))
-                with mock.patch.object(os, "unlink", unlinked):
-                    kept = stand.discard(self.root, self.made)
-                self.assertEqual(len(kept), 1, kept)
-                # Through the open directory the rest of its own files went too. By names,
-                # the next file found another directory and nothing more was deleted.
-                self.assertIn({"descriptors": "part is not the directory that was emptied. It "
-                                              "stays",
-                               "names": "part was replaced during the clean-up. It stays with "
-                                        "all that is in it"}[mode], kept[0])
-                self.assertEqual(os.listdir(moved[0]), ["papers.txt"])
-                self.assertEqual(os.listdir(self.aside / "part"),
-                                 [] if mode == "descriptors" else ["more.bin"])
-                self.doCleanups()
+        def unlinked(name, *, dir_fd=None):  # The test itself deletes nothing else.
+            unlink(name, dir_fd=dir_fd)
+            # After the first file of the directory went.
+            if not moved and Path(name).name == "file.bin" and not (
+                    part / "file.bin").exists():
+                part.rename(self.aside / "part")
+                part.mkdir()
+                (part / "papers.txt").write_bytes(b"of a person")
+                moved.append(part)
+        with mock.patch.object(os, "unlink", unlinked):
+            kept = self.stand.clear()
+        self.assertEqual(len(kept), 1, kept)
+        # Through the open directory the rest of its own files went too, and nothing of the
+        # directory that took its name.
+        self.assertIn(f"{part} could not be deleted: {part} is not the directory that the "
+                      "stand made. It stays", kept[0])
+        self.assertEqual(os.listdir(moved[0]), ["papers.txt"])
+        self.assertEqual(os.listdir(self.aside / "part"), [])
+
+    @unittest.skipIf(POSIX, "the open directories of Windows")
+    def test_a_directory_that_is_being_emptied_keeps_its_name(self):
+        """Windows: nobody can put another directory under the name during the clean-up."""
+        part, seen = self.root / "programs" / "part", []
+        remove = proof.remove
+
+        def removed(name, at, known, directory=False):
+            if Path(name).name == "file.bin" and Path(name).parent == part:
+                try:
+                    part.rename(self.aside / "part")
+                except PermissionError:
+                    seen.append("kept")
+            return remove(name, at, known, directory)
+        with mock.patch.object(proof, "remove", removed):
+            self.assertEqual(self.stand.clear(), [])
+        self.assertEqual(seen, ["kept"])
+        self.assertFalse(self.root.exists())
+
+    @unittest.skipUnless(POSIX, "the launcher without a profile, on POSIX systems")
+    def test_a_file_of_a_component_goes_only_by_its_own_report(self):
+        """A component says which file it made, from the descriptor that made it.
+
+        Without that line the file is on no list. Nobody looks for it in the directory: it
+        stays, and the clean-up names it.
+        """
+        for said in (True, False):
+            for _ in self.each():
+                with self.subTest(said=said):
+                    self.stand.make(self.root / "agent")
+                    part = self.stand.add("executor-check", self.stand.executor_files())
+                    made = self.root / "agent" / "made.bin"
+                    running = self.stand.launch("open", part, [["write", "write", made]])
+                    facts = running.finish()
+                    self.assertEqual(facts["write"], (GRANTED, "create a file: allowed"))
+                    known = proof.mark(proof.look(str(made)))
+                    if proof.WINDOWS:  # A program reads shorter numbers there than Python.
+                        known = [number & short for number, short in zip(known, proof.SHORT)]
+                    self.assertEqual(running.made, {"write": known})
+                    if not said:
+                        running.made.clear()  # As if the line was lost or cut off.
+                    self.stand.reported(running, "write", made)
+                    kept = self.stand.clear()
+                    if said:
+                        self.assertEqual(kept, [])
+                        self.assertFalse(self.root.exists())
+                    else:
+                        self.assertEqual(kept, [f"{made} is not on the list of what the stand "
+                                                "made here. It stays"])
+                        self.assertEqual(made.read_bytes(), b"synthetic")
+
+    def test_a_report_that_was_cut_off_names_nothing(self):
+        """A component that was killed in the middle of its line reported no file."""
+        lines = ((b"write\tmade\t5 17\n", {"write": [5, 17]}), (b"write\tmade\t5 17", {}),
+                 (b"write\tmade\t5\n", {}), (b"write\tmade\t5 x\n", {}),
+                 (b"write\tmade\t5 17 4\n", {}))
+        for number, (line, known) in enumerate(lines):
+            with self.subTest(line=line):
+                source, target = os.pipe()
+                log = self.stand.place(self.root / "logs").writer(f"{number}.out")
+                os.write(target, line)
+                os.close(target)
+                running = dispatcher.Running(mock.Mock(returncode=0), source, log)
+                running.finish()
+                self.assertEqual(running.made, known)
+                self.assertNotIn("write", running.lines)
 
     def test_the_whole_way_from_a_refused_start_to_the_end_of_the_clean_up(self):
         """The registry is another directory when the controller is to start. The run goes on
@@ -1087,6 +1486,8 @@ class Directory(unittest.TestCase):
                                lambda programs, tag, note: dispatcher.Bare(programs / "start")), \
                 mock.patch.object(stand.Stand, "install", taken_over), \
                 mock.patch.object(dispatcher, "lookup", offline), \
+                mock.patch.object(stand, "RESOLVER", "127.0.0.1:9"), \
+                mock.patch.object(dispatcher, "WAIT", 0.2), \
                 mock.patch.object(probes, "validate") as validated, \
                 mock.patch.object(sys, "argv", ["stand", "--build", str(PROGRAMS), "--output",
                                                str(output)]), \
@@ -1097,8 +1498,8 @@ class Directory(unittest.TestCase):
                       str(ended.exception))
         registry = measured.root / "registry"
         self.addCleanup(shutil.rmtree, measured.root, True)
-        self.assertIn(f"{registry} is not the directory that this run made. It stays with all "
-                      "that is in it", said.getvalue())
+        self.assertIn(f"{registry} is not the directory that the stand made. It stays with "
+                      "all that is in it", said.getvalue())
         self.assertIn("controller: not started, registry is not the directory that the stand "
                       "made", said.getvalue())
         # The directory of a person and the way to it are all that is left.
@@ -1115,18 +1516,426 @@ class Directory(unittest.TestCase):
 
     def test_results_go_only_into_the_directory_that_the_run_made(self):
         output = self.aside / "results"
-        output.mkdir()
-        known = dispatcher.identity(output)
-        self.assertIsNone(stand.save(output, known, "runs.json", "[]"))
+        place = proof.Directory.new(output)
+        self.addCleanup(place.close)
+        self.assertIsNone(stand.save(place, "runs.json", "[]"))
         # Nothing of this name is replaced.
-        self.assertIn("FileExistsError", stand.save(output, known, "runs.json", "other"))
+        self.assertIn("FileExistsError", stand.save(place, "runs.json", "other"))
         self.assertEqual((output / "runs.json").read_text(), "[]")
-        output.rename(self.aside / "moved")
-        self.assertIn("was not written", stand.save(output, known, "table.md", "text"))
+        if not moved_aside(output, self.aside / "moved"):
+            return
+        self.assertIn("was not written", stand.save(place, "table.md", "text"))
         output.mkdir()
         self.assertIn("is not the directory that this run made",
-                      stand.save(output, known, "table.md", "text"))
+                      stand.save(place, "table.md", "text"))
         self.assertEqual(os.listdir(output), [])
+        self.assertEqual(os.listdir(self.aside / "moved"), ["runs.json"])
+
+
+class Counted:
+    """The module `os` for the code under test, with every call of its functions counted.
+
+    The call with the wanted number fails once, as an error of the system that passes.
+    """
+
+    def __init__(self, failing=None):
+        self.calls, self.failing = [], failing
+
+    def __getattr__(self, name):
+        real = getattr(os, name)
+        if not callable(real) or isinstance(real, type):
+            return real
+
+        def call(*arguments, **more):
+            self.calls.append(name)
+            if len(self.calls) == self.failing:
+                if name == "close":
+                    # The system gives the descriptor up also when it reports an error.
+                    real(*arguments, **more)
+                raise OSError(errno.EIO, f"synthetic error of the system in os.{name}")
+            return real(*arguments, **more)
+        return call
+
+
+class Substituted(unittest.TestCase):
+    """Something else takes a name while the stand lets others work, and nothing of it changes.
+
+    RB-104, RB-107 and RB-102 of the review: each test fails with the code as it was.
+    """
+
+    def setUp(self):
+        self.temporary = TemporaryDirectory(prefix="pv-rights-")
+        self.addCleanup(self.temporary.cleanup)
+        self.work = Path(os.path.realpath(self.temporary.name))
+        self.files = {"program": PROGRAMS / f"part{build.SUFFIX}",
+                      "library": PROGRAMS / build.LIBRARY.format("pv_rights_library")}
+
+    def take_over(self, directory, names):
+        """Another directory under this name, with files of a person under the given names."""
+        if not moved_aside(directory, directory.with_name(directory.name + "-of-the-stand")):
+            return None
+        directory.mkdir()
+        for name in names:
+            (directory / name).write_bytes(b"of a person")
+        return directory
+
+    def during(self, function, count, action, where=proof):
+        """Patch a call of `proof`: `action` runs right before its call number `count`."""
+        real, calls = getattr(where, function), []
+
+        def patched(*arguments, **more):
+            calls.append(arguments)
+            if len(calls) == count:
+                action()
+            return real(*arguments, **more)
+        return mock.patch.object(where, function, patched)
+
+    def test_a_program_directory_that_is_replaced_during_the_copying_gets_nothing(self):
+        """RB-104: the next copy overwrote the library in the directory of a person."""
+        directory, foreign = self.work / "executor-check", []
+        with self.during("create", 2, lambda: foreign.append(
+                self.take_over(directory, ["program", "library"]))):
+            try:
+                dispatcher.install(directory, self.files)
+            except proof.NotOurs as error:
+                self.assertIn("executor-check is not the directory that the stand made",
+                              str(error))
+            else:
+                self.assertFalse(POSIX, "a replaced directory was installed")
+        if foreign[0] is None:  # Windows kept the name, and the files went where they belong.
+            self.assertEqual(sorted(os.listdir(directory)), ["library", "program"])
+            return
+        self.assertEqual(sorted(os.listdir(directory)), ["library", "program"])
+        for name in ("program", "library"):
+            self.assertEqual((directory / name).read_bytes(), b"of a person")
+        # The files of the stand are in the directory that it made, wherever that is now.
+        own = directory.with_name("executor-check-of-the-stand")
+        self.assertEqual((own / "library").read_bytes(), self.files["library"].read_bytes())
+
+    def built(self, action):
+        """`rights.build` with a compiler of the test, which runs `action` in its place."""
+        made = self.work / "target" / "debug"
+        made.mkdir(parents=True)
+        for name in ("rights-part", "rights-core"):
+            (made / name).write_bytes(b"synthetic " + name.encode())
+
+        def compiler(*arguments, **more):
+            action()
+        return (mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(self.work / "target")}),
+                mock.patch.object(build, "PROGRAMS", {"part": "rights-part",
+                                                      "core": "rights-core"}),
+                mock.patch.object(build.subprocess, "run", compiler))
+
+    def test_a_build_directory_that_is_replaced_during_the_compiler_gets_nothing(self):
+        """RB-104, the same in the build: Cargo runs for long."""
+        destination, foreign = self.work / "build", []
+        with contextlib.ExitStack() as patches:
+            for patch in self.built(lambda: foreign.append(
+                    self.take_over(destination, ["part", "core"]))):
+                patches.enter_context(patch)
+            if POSIX:
+                with self.assertRaisesRegex(proof.NotOurs, "build is not the directory that "
+                                            "the stand made"):
+                    build.build(destination)
+            else:
+                build.build(destination)
+        if foreign[0] is None:
+            self.assertEqual(sorted(os.listdir(destination)), ["core", "part"])
+            return
+        for name in ("part", "core"):
+            self.assertEqual((destination / name).read_bytes(), b"of a person")
+        # Seen right after the compiler: nothing was copied anywhere.
+        self.assertEqual(os.listdir(destination.with_name("build-of-the-stand")), [])
+
+    def test_a_build_directory_that_is_replaced_during_the_copying_gets_nothing(self):
+        destination, foreign = self.work / "build", []
+        with contextlib.ExitStack() as patches:
+            for patch in self.built(lambda: None):
+                patches.enter_context(patch)
+            patches.enter_context(self.during("create", 2, lambda: foreign.append(
+                self.take_over(destination, ["part", "core"]))))
+            if POSIX:
+                with self.assertRaisesRegex(proof.NotOurs, "build is not the directory"):
+                    build.build(destination)
+            else:
+                build.build(destination)
+        if foreign[0] is None:
+            return
+        for name in ("part", "core"):
+            self.assertEqual((destination / name).read_bytes(), b"of a person")
+
+    def test_a_build_does_not_use_a_directory_that_is_there(self):
+        destination = self.work / "build"
+        destination.mkdir()
+        (destination / "part").write_bytes(b"of a person")
+        with self.assertRaises(FileExistsError):
+            build.build(destination)
+        self.assertEqual((destination / "part").read_bytes(), b"of a person")
+
+    def record(self, number, decision="PASS"):
+        return {"test": f"isolation/rights-synthetic-{number}", "decision": decision}
+
+    def validator(self, action=lambda: None):
+        """In the place of the shared validator: it reads the file by its name, as that does."""
+        def run(command, **more):
+            action()
+            try:
+                decision = json.loads(Path(command[-1]).read_text())["decision"]
+            except (OSError, ValueError, KeyError, TypeError):
+                return mock.Mock(returncode=2)
+            return mock.Mock(returncode=0 if decision == "PASS" else 1)
+        return mock.patch.object(probes.subprocess, "run", run)
+
+    def test_a_root_that_is_replaced_between_two_records_gets_no_file(self):
+        """RB-107: the validation of the second record overwrote run.json of a person."""
+        root = self.work / "root"
+        with proof.Directory.new(root) as place, self.validator():
+            probes.validate(self.record(1), place)
+            probes.validate(self.record(2, "FAIL"), place)
+            self.assertEqual(json.loads((root / "run.json").read_text()), self.record(2, "FAIL"))
+            if self.take_over(root, ["run.json"]) is None:
+                return
+            with self.assertRaises(SystemExit) as ended:
+                probes.validate(self.record(3), place)
+        self.assertIn("isolation/rights-synthetic-3 was not checked", str(ended.exception))
+        self.assertIn(f"{root / 'run.json'} is not the file that this run wrote",
+                      str(ended.exception))
+        self.assertEqual((root / "run.json").read_bytes(), b"of a person")
+        self.assertEqual(os.listdir(root), ["run.json"])
+
+    def test_a_validator_file_that_is_replaced_in_its_directory_stays(self):
+        """The directory is the same, and only the name of the file leads elsewhere."""
+        root = self.work / "root"
+        with proof.Directory.new(root) as place, self.validator():
+            probes.validate(self.record(1), place)
+            try:
+                (root / "run.json").rename(root / "moved.json")
+            except PermissionError:
+                # Windows renames no file that is held open for writing, so nothing can take
+                # the name of the file that the run writes through its descriptor.
+                self.assertFalse(POSIX)
+                probes.validate(self.record(2), place)
+                return
+            (root / "run.json").write_bytes(b"of a person")
+            with self.assertRaisesRegex(SystemExit, "is not the file that this run wrote, seen "
+                                        "before the validator"):
+                probes.validate(self.record(2), place)
+        self.assertEqual((root / "run.json").read_bytes(), b"of a person")
+
+    def test_a_root_that_is_replaced_during_the_validator_is_seen_after_it(self):
+        """The validator is another process, and it runs for a while."""
+        root, foreign = self.work / "root", []
+        with proof.Directory.new(root) as place:
+            with self.validator(lambda: foreign.append(self.take_over(root, ["run.json"]))):
+                if POSIX:
+                    with self.assertRaisesRegex(SystemExit, "seen after the validator"):
+                        probes.validate(self.record(1), place)
+                else:
+                    probes.validate(self.record(1), place)
+        if foreign[0] is not None:
+            self.assertEqual((root / "run.json").read_bytes(), b"of a person")
+
+    @unittest.skipUnless(POSIX, "the launcher without a profile, on POSIX systems")
+    def test_a_component_that_was_installed_in_part_is_removed(self):
+        """RB-102: the directory was noted only after the installation, so its part stayed.
+
+        Each step of the installation fails once: making the directory, the look into the new
+        directory, each copy, and the look after the copying. F-7 of the review of the one
+        way: an error of the look into the new directory left it on no list, and it stayed
+        with the directories above it.
+        """
+        steps = {"the directory": ("opened", 1, proof),
+                 "the look into the new directory": ("listdir", 1, os),
+                 "the first copy": ("create", 1, proof), "the second copy": ("create", 2, proof),
+                 "the look after the copying": ("same", 1, proof)}
+        for step, (function, count, where) in steps.items():
+            with self.subTest(step=step):
+                root = self.work / f"run-{function}-{count}"
+                root.mkdir()
+                measured = stand.Stand(PROGRAMS, root, dispatcher.Bare(PROGRAMS / "start"))
+                measured.make(root / "programs")
+
+                def fail():
+                    raise OSError("synthetic failure")
+                with self.during(function, count, fail, where), self.assertRaises(
+                        (OSError, proof.NotOurs)):
+                    measured.add("executor-check", self.files)
+                self.assertEqual(measured.clear(), [])
+                self.assertFalse(root.exists())
+
+    def test_an_error_of_the_system_at_any_call_of_the_installation_leaves_nothing(self):
+        """F-7. Every call of the system in the creation of a component fails once.
+
+        Not a list of steps written by hand: the calls are counted in an installation that
+        works, and then each of them gets an error in an installation of its own. After the
+        clean-up nothing of the run is left, whichever call it was: the directory and each
+        file are noted by the number that was read once, right after the call that made them.
+        """
+        def installation(failing=None):
+            root = self.work / f"run-{failing}"
+            root.mkdir()
+            measured = stand.Stand(PROGRAMS, root, dispatcher.Bare(PROGRAMS / "start"))
+            measured.make(root / "programs")
+            counted = Counted(failing)
+            with contextlib.ExitStack() as patched:
+                for module in (proof, dispatcher, stand):
+                    if hasattr(module, "os"):
+                        patched.enter_context(mock.patch.object(module, "os", counted))
+                try:
+                    measured.add("executor-check", self.files)
+                except (OSError, proof.NotOurs, dispatcher.Refused):
+                    pass  # The installation may stop; what counts is what is left of it.
+            return root, measured, counted.calls
+        root, measured, calls = installation()
+        self.assertEqual(sorted(os.listdir(root / "programs" / "executor-check")),
+                         ["library", "program"])
+        self.assertEqual(measured.clear(), [])
+        # The creation of the directory and of both files, with the reading of their numbers.
+        for name in ("mkdir", "open", "fstat", "write", "close"):
+            self.assertIn(name, calls)
+        for number, name in enumerate(calls, 1):
+            with self.subTest(call=number, function=name):
+                held = self.descriptors()
+                root, measured, made = installation(number)
+                self.assertEqual(made[number - 1], name)
+                self.assertEqual(measured.clear(), [])
+                self.assertFalse(root.exists())
+                # Nothing is left open either: Windows deletes nothing that is held.
+                self.assertEqual(self.descriptors(), held)
+
+    @staticmethod
+    def descriptors():
+        """How many descriptors this process holds, where the system tells."""
+        try:
+            return len(os.listdir("/proc/self/fd"))
+        except OSError:
+            return None
+
+    @unittest.skipUnless(POSIX, "the launcher without a profile, on POSIX systems")
+    def test_a_new_directory_that_cannot_be_taken_back_is_on_the_list(self):
+        """F-7: noted right after the call that made it, whatever goes wrong afterwards.
+
+        The look into the new directory fails, and so does taking it back. It is on the list
+        of the directory above all the same, and the clean-up of the run deletes it.
+        """
+        root = self.work / "run"
+        root.mkdir()
+        measured = stand.Stand(PROGRAMS, root, dispatcher.Bare(PROGRAMS / "start"))
+        measured.make(root / "programs")
+
+        def fail(*_, **more):
+            raise OSError("synthetic failure")
+        with mock.patch.object(os, "listdir", fail), mock.patch.object(proof, "rmdir", fail), \
+                self.assertRaises(OSError):
+            measured.add("executor-check", self.files)
+        self.assertEqual(os.listdir(root / "programs"), ["executor-check"])
+        self.assertEqual(measured.clear(), [])
+        self.assertFalse(root.exists())
+
+    @unittest.skipUnless(POSIX, "the launcher without a profile, on POSIX systems")
+    def test_a_program_that_was_replaced_in_its_directory_stays(self):
+        """F-2: the clean-up deleted the file of a person under the name of a program."""
+        root = self.work / "run"
+        root.mkdir()
+        measured = stand.Stand(PROGRAMS, root, dispatcher.Bare(PROGRAMS / "start"))
+        measured.install()
+        program = root / "programs" / "executor-check" / measured.program
+        program.rename(self.work / "program-of-the-stand")
+        program.write_bytes(b"of a person")
+        kept = measured.clear()
+        self.assertEqual(kept, [f"{program} is not the file that the stand made. It stays"])
+        self.assertEqual(program.read_bytes(), b"of a person")
+        # The directories on the way to it stay, and nothing else of the run.
+        self.assertEqual(os.listdir(root), ["programs"])
+        self.assertEqual(os.listdir(root / "programs"), ["executor-check"])
+        self.assertEqual(os.listdir(program.parent), [measured.program])
+
+    @unittest.skipUnless(POSIX, "Windows renames no file that is held open for writing")
+    def test_a_validator_file_that_was_replaced_stays_after_the_clean_up(self):
+        """F-2: the check said that the file under the name stays, and the clean-up took it."""
+        root = self.work / "run"
+        root.mkdir()
+        measured = stand.Stand(PROGRAMS, root, dispatcher.Bare(PROGRAMS / "start"))
+        place = measured.places[str(root)]
+        with self.validator():
+            probes.validate(self.record(1), place)
+            (root / "run.json").rename(self.work / "run-of-the-stand.json")
+            (root / "run.json").write_bytes(b"of a person")
+            with self.assertRaisesRegex(SystemExit, "What is under this name stays as it is"):
+                probes.validate(self.record(2), place)
+        kept = measured.clear()
+        self.assertEqual(kept, [f"{root / 'run.json'} is not the file that the stand made. It "
+                                "stays"])
+        self.assertEqual((root / "run.json").read_bytes(), b"of a person")
+        self.assertEqual(os.listdir(root), ["run.json"])
+
+
+class Findings(unittest.TestCase):
+    """The rows that show nothing: the guide says of each what CI requires of a run."""
+    TABLE = "| Component | Tries | Results | Without profile | With profile | Verdict |"
+    UNPROVEN = "| Not proven | System | Why | Switched off because of it |"
+    SYSTEMS = {"macos": "macOS", "windows": "Windows"}
+
+    def setUp(self):
+        self.lines = (STREAM / "docs" / "component-rights.md").read_text(
+            encoding="utf-8").splitlines()
+
+    def tables(self, header):
+        """The rows of every table with this header, in the order of the document."""
+        for start in (index for index, line in enumerate(self.lines) if line == header):
+            rows = []
+            for line in self.lines[start + 2:]:
+                if not line.startswith("|"):
+                    break
+                rows.append([cell.strip() for cell in line.strip().strip("|").split("|")])
+            yield rows
+
+    def test_a_row_is_not_shown_exactly_where_ci_expects_no_result(self):
+        tables = list(self.tables(self.TABLE))
+        self.assertEqual(len(tables), 2)
+        for system, rows in zip(self.SYSTEMS, tables):
+            # Seven components for each kind of attempt: the cores and the executors.
+            expected = {(name.split("-")[0], name.split("-", 2)[2])
+                        for name, decision in stand.FOUND[system].items()}
+            self.assertEqual(len(stand.FOUND[system]), 7 * len(expected) // 2)
+            self.assertEqual(set(stand.FOUND[system].values()), {"BLOCKED"})
+            shown = set()
+            for component, _, result, _, protected, verdict in rows:
+                key = component.split(",")[0].lower(), result.strip("`")
+                with self.subTest(system=system, row=key):
+                    if key in expected:
+                        self.assertEqual(verdict, "not shown")
+                        self.assertTrue(protected.startswith("inconclusive"))
+                        shown.add(key)
+                    else:
+                        self.assertIn(verdict, ("held", "works"))
+            self.assertEqual(shown, expected)
+
+    def test_each_of_them_is_listed_with_what_stays_off(self):
+        unproven, = self.tables(self.UNPROVEN)
+        for system, title in self.SYSTEMS.items():
+            for attempt in {name.split("-", 2)[2] for name in stand.FOUND[system]}:
+                with self.subTest(system=system, attempt=attempt):
+                    listed = [row for row in unproven
+                              if f"`{attempt}`" in row[0] and title in row[1]]
+                    self.assertEqual(len(listed), 1)
+                    self.assertIn("not shown", listed[0][2])
+                    self.assertRegex(listed[0][3], r"core.*executors")
+                    self.assertIn(title if title in listed[0][3] else "both systems",
+                                  listed[0][3])
+
+    def test_the_summary_counts_what_the_lists_hold(self):
+        text = " ".join(" ".join(self.lines).split())
+        forbidden = len([name for name in stand.names() if name.endswith("-control")])
+        results = len(stand.names())
+        held = {system: forbidden - len(stand.FOUND[system]) for system in self.SYSTEMS}
+        self.assertIn(f"Of {forbidden} prohibitions, {held['macos']} were refused on macOS and "
+                      f"{held['windows']} on Windows", text)
+        self.assertIn(f"A run has {results} results", text)
+        self.assertIn(f"{forbidden} prohibitions, each with its control, and "
+                      f"{results - 2 * forbidden} allowed actions", text)
+        self.assertIn(f"On macOS {results - len(stand.FOUND['macos'])} are PASS", text)
+        self.assertIn(f"On Windows {results - len(stand.FOUND['windows'])} are PASS", text)
 
 
 class Adapters(unittest.TestCase):

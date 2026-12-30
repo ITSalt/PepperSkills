@@ -1,0 +1,19 @@
+[package]
+name = "pepper-vault-kdbx-reader"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+# An independent reading of KDBX 4. It must never depend on a KDBX library:
+# the codec compares what this crate reads with what the library reads. The
+# crates below are primitives only, in the versions that the library uses.
+[dependencies]
+aes = { version = "=0.8.4", default-features = false }
+argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "zeroize"] }
+cbc = { version = "=0.1.2", default-features = false, features = ["block-padding"] }
+chacha20 = { version = "=0.9.1", default-features = false }
+hmac = { version = "=0.12.1", default-features = false }
+miniz_oxide = { version = "=0.9.1", default-features = false }
+sha2 = { version = "=0.10.9", default-features = false }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }

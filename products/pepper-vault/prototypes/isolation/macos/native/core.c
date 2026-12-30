@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static void report(const char *name, int failed) {
@@ -29,12 +30,18 @@ int main(int argc, char **argv) {
     // Its own data, for a look from outside. The container is the home of a sandboxed program.
     char path[1024];
     snprintf(path, sizeof path, "%s/tmp/pv-boundary.bin", getenv("HOME"));
-    int own = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    // Under a name that nothing has. What somebody else put there is not written over.
+    int own = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     printf("own-file\t%s\n", own < 0 || write(own, "synthetic", 9) != 9 ? "missing" : path);
     fflush(stdout);
     char byte;
     while (read(STDIN_FILENO, &byte, 1) > 0) {
     }
-    unlink(path);
+    // Only the file that was made here goes. Another one that took its name stays.
+    struct stat made, found;
+    if (own >= 0 && fstat(own, &made) == 0 && lstat(path, &found) == 0
+        && made.st_dev == found.st_dev && made.st_ino == found.st_ino) {
+        unlink(path);
+    }
     return 0;
 }

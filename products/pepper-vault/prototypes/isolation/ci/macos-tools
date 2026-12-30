@@ -3,21 +3,28 @@
 # target-open allows debugging, target-closed does not, taskport may ask for task ports.
 set -euo pipefail
 destination=$1
-mkdir "$destination"
+[[ $destination == /* ]] || destination=$PWD/$destination
+python=${PYTHON:-python3}
+proof=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/proof.py
+built=$PWD/target/debug
+rights=$PWD/access/entitlements
 cargo build --locked --bins
-# cp and codesign replace files by name, so they work in a new private directory. The results
-# are then created in the destination, which fails if someone else has put a file there.
-staged=$(mktemp -d)
-trap 'rm -rf "$staged"' EXIT
-cp target/debug/access-target "$staged/target-open"
-cp target/debug/access-target "$staged/target-closed"
-cp target/debug/access-taskport "$staged/taskport"
+# cp and codesign replace files by name, so they work in a working directory of their own,
+# see proof.py: new, private, entered here after a look that it is that very directory, and
+# deleted at the end with all that is in it. What others use is made by `proof publish` after
+# the build and the signing: a new directory under a name that nothing has, held open, with
+# each helper made in it under a name that nothing has. A destination in a directory from
+# `proof new` puts this working directory into that very one, which its maker named and
+# deletes. Otherwise `new` names it here: `Working in PATH`.
+work=$("$python" -B "$proof" new "$destination")
+trap '"$python" -B "$proof" discard "$work" || exit 1' EXIT
+cd "$work"
+"$python" -B "$proof" inside "$work"
+cp "$built/access-target" target-open
+cp "$built/access-target" target-closed
+cp "$built/access-taskport" taskport
 sign() { codesign --force --sign - "$@"; }
-sign --entitlements access/entitlements/target.plist "$staged/target-open"
-sign --options runtime "$staged/target-closed"
-sign --options runtime --entitlements access/entitlements/debugger.plist "$staged/taskport"
-set -o noclobber
-for name in target-open target-closed taskport; do
-    cat "$staged/$name" > "$destination/$name"
-    chmod +x "$destination/$name"
-done
+sign --entitlements "$rights/target.plist" target-open
+sign --options runtime target-closed
+sign --options runtime --entitlements "$rights/debugger.plist" taskport
+"$python" -B "$proof" publish "$work" "$destination" target-open target-closed taskport

@@ -1,0 +1,396 @@
+# Pepper Vault codec
+
+Three things live here, under GPL-3.0-only like the rest of Pepper Vault. Use
+synthetic data only.
+
+| Part | Content |
+| --- | --- |
+| [src](./src/lib.rs) | The contract between the store and a codec. Without features this crate is the contract alone |
+| [src/kdbx](./src/kdbx/mod.rs) | The KDBX codec, behind the feature `kdbx`: open, read, read-only cause, compare, check, edit, encode, the outline of a database and a new, empty database |
+| [reader](./reader/src/lib.rs) | The crate `pepper-vault-kdbx-reader`: an independent reading of KDBX 4 that shares no parsing with any KDBX library |
+
+## How a file is opened
+
+`Kdbx.open(file, key)` does these steps in this order and stops at the first
+that fails. Nothing of the database is released before the last one.
+
+1. The own reader looks at the header without the key, in the order of the
+   advice. First the size of the file, the signature and the version: whether
+   this is a file for this reader at all. Then it finds the end of the header
+   by the lengths of its fields and holds the header to its checksum. Only a
+   header that matches is judged field by field: cipher, compression, the
+   parameters of the key derivation and their limits, then the lengths of all
+   blocks. So a header that was altered is called altered (`digest`), whatever
+   the alteration made of a field, and a cause that names a field is said of
+   what the writer wrote. No memory is taken for the content yet.
+2. It derives the key and checks the HMAC of the header and of every block.
+   Only then it decrypts. A header that fails is `authentication`: the key
+   does not fit. A block that fails under a header that held is `block`: the
+   key fits and the content is damaged. So the owner can tell a wrong
+   passphrase from a damaged file.
+3. It counts the unpacked size through a window of 64 KiB, and only a size
+   within the limit gets a buffer. It reads the inner header and the XML with
+   its own parser, which has no document type declarations, no external
+   entities and no namespaces. It refuses a `Key` that is encrypted, which no
+   known program writes, and two fields of one name in an entry or in an
+   earlier version of one. Because no name is encrypted, the names that it
+   compares are the names that are read. Then it decrypts the protected
+   values.
+4. The codec checks the shape: one `Meta`, one `Root`, one root group, entries
+   only inside groups, exactly one 16-byte identity in every group and entry,
+   no identity twice.
+5. Only now the KDBX library reads the same bytes. A panic of the library is
+   caught and refused.
+6. Both readings are compared: the tree of groups and entries with their
+   identities, every field of every entry and of its earlier versions by
+   name, value and protection, every attachment by name, content and flag,
+   and every value that the library keeps under a name: times, icons, tags,
+   settings, custom data, deletion marks. A value that the file does not state
+   in the one plain way (absent, repeated, or not spelled as the format spells
+   it) cannot be held against the library and is left to the trial save. Any
+   disagreement refuses the file as `Mismatch`.
+7. The codec settles whether the database may be saved, see below.
+
+`read` and `compare` answer from the own reading, which the library has
+confirmed. The model of the library is dropped at the end of `open`.
+
+`check` does steps 1 to 6 and compares the result with the expected snapshot
+as `compare` does. It accepts the file only if the list is empty.
+
+One open derives the key four times: the own reader and the library each read
+the file, the library saves it for the trial, and the own reader reads that
+save. The derivations are not shared. The trial save is the only save that
+exists until the codec saves by itself, and it has to show that a save draws a
+new salt and that the file under that salt opens with the same passphrase.
+
+## Limits
+
+| Limit | Value | Beyond it |
+| --- | --- | --- |
+| File | 64 MiB | `file-limit`, by the length alone |
+| Content after decompression, inner header and attachments included | 256 MiB | `inflated-limit`, counted before a buffer is taken |
+| Memory of the key derivation | 512 MiB | `kdf-limit`, from the header alone |
+| Passes of the key derivation | 10 | `kdf-limit` |
+| Lanes of the key derivation | 8 | `kdf-limit` |
+| The least that Argon2 runs with | one pass, one lane, 8 KiB for each lane | `kdf-floor`, from the header alone |
+| Nesting of elements | 128 | `depth-limit` |
+| Elements, attributes, comments and processing instructions | 2 097 152 | `node-limit` |
+| Attributes of one element | 16 | `attribute-limit`, by the count, before the names are compared |
+| Fields of one entry, or of one earlier version | 1024 | `field-limit`, before the library sees the file |
+| Passphrase, key file | 1 MiB each | `key-limit` |
+
+The limits of attributes and fields bound time, not memory. A parser looks
+for a repeated name among the attributes that an element has so far, and a
+hundred thousand attributes on one element, in a file of a quarter of a
+megabyte, took the own reader and the library more than half a minute each.
+KDBX 4 has one attribute on an element at most, `Protected` or `Ref`. An entry
+of a KeePass program has five fields and those that its owner adds, a few
+dozen at the outside. Both limits stand far above that, and whatever reads an
+entry afterwards, the library included, has a bounded number of fields to
+search. Attachments and custom data have no limit of their own: `compare`
+sorts them and passes over both sides once, and it goes through the content
+of an attachment once for each document, however many places name it.
+
+[tests/limits.rs](./tests/limits.rs) opens a file at each threshold and refuses
+one a step beyond, and measures that the refusal took no memory for what was
+refused. It states the numbers of the storage specification as numbers of its
+own and requires them of the code, so a limit that is changed in the code
+alone fails. [tests/judge.rs](./tests/judge.rs) holds every file of the corpus
+to 1 GiB and 90 seconds.
+
+## Memory and time
+
+[tests/scale.rs](./tests/scale.rs) makes a database of 2000 entries in 20
+groups, each entry with ten earlier versions, text that does not compress, the
+profile that the codec writes: a file of 3 152 593 bytes. It opens for
+writing. Measured in release on Linux x86-64, on a host that was busy with
+other work. Memory is the most that a call held above what its caller holds.
+
+| Call | Before this representation | Now |
+| --- | --- | --- |
+| `open` | 1174 MiB, 14.3 s | 235 MiB, 8 to 9 s |
+| `compare`, one field changed | 880 MiB, 2.5 s | less than 1 MiB, 0.5 to 0.7 s |
+| `check` | 1027 MiB, 7.4 s | 222 MiB, 3.6 to 5.5 s |
+
+The own reading alone holds 130 MiB at its most and takes 1.8 s. One key
+derivation holds 64 MiB and takes 0.4 s, so the four of one open take 1.7 s.
+The test requires less than 320 MiB of `open` and `check` and less than 8 MiB
+of `compare`.
+
+What changed: an element holds its name as one of the known names of the
+format without memory of its own, and no room that its children do not fill.
+`compare` and the trial save view one group or one entry of each side at a
+time and drop it, instead of a keyed copy of both documents. Not measured:
+memory that the allocator keeps beyond what was asked of it, and other
+systems than Linux x86-64.
+
+## Read-only
+
+A database that opens may still be one that must not be saved. The first cause
+in this order wins:
+
+| Code | `ReadOnly` | Meaning |
+| --- | --- | --- |
+| `public` | `PublicData` | public data in the header |
+| `outer-extension` | `UnknownContent` | unknown fields in the header |
+| `profile` | `Profile` | not GZip with Argon2id at 64 MiB, 3 passes, 4 lanes |
+| `inner-extension` | `UnknownContent` | unknown fields or flags in the inner header |
+| `xml-extension` | `UnknownContent` | elements, attributes or text that the codec does not know, a value of `Protected` other than `True`, comments, processing instructions |
+| `loss` and the other codes of the trial save | `Loss` | see below |
+
+If none of these holds, the codec saves the database once through the library
+with the profile above and a new salt, reads the result with the own reader and
+drops it. The database is writable only if the result is a whole KDBX 4.1 file
+within the limits and the profile, with a new salt, seed, IV and inner key, and
+holds either exactly what the source holds or what a save is foretold to make
+of it. Foretold are only: the version 4.1, `True` and `False` in lower case for
+the two flags of a group that can also be `null`, semicolons for commas between
+plain tags of an entry, an empty `History` where an entry has none, and the
+defaults of a sparse recycle bin and of the entries directly in it. Everything
+else that a save changes is a `loss`.
+
+`Snapshot::cause` gives the code and the advice. `Codec::read_only` gives the
+cause in the terms of the contract.
+
+## Refusals and advice
+
+Every refusal of `open` and every read-only cause is one line of the table
+`CAUSES` in [cause.rs](./src/kdbx/cause.rs): a code, the `Reason` of the
+contract, and fixed text that says what is wrong and what the owner can do.
+Nothing read from a file is ever put into a message.
+
+| Code | Reason | What is wrong, and what to do |
+| --- | --- | --- |
+| `authentication` | `Authentication` | the passphrase or the key file does not fit this file: check both, and if both are right, the header of the file was altered, so take an earlier copy |
+| `block` | `Damaged` | the key fits, but the content of the file is damaged or was changed: the passphrase is right, take an earlier copy of the file |
+| `file-limit` | `Limit` | the file is larger than 64 MiB: move large attachments out of the database in the program that wrote it |
+| `inflated-limit` | `Limit` | the content is larger than 256 MiB when unpacked: move large attachments out of the database in the program that wrote it |
+| `kdf-limit` | `Limit` | the key derivation asks for more than 512 MiB, 10 passes or 8 lanes: lower its cost in the program that wrote the file |
+| `attribute-limit` | `Limit` | an element has more than 16 attributes, where a database has one at most: do not trust this file, take an earlier copy |
+| `field-limit` | `Limit` | an entry has more than 1024 fields: move fields to other entries in the program that wrote the file |
+| `depth-limit` | `Limit` | groups are nested deeper than this program reads: flatten them in the program that wrote the file |
+| `node-limit` | `Limit` | the database holds more elements than this program reads: split it in the program that wrote it |
+| `key-limit` | `Limit` | the passphrase or the key file is larger than 1 MiB: check that the right file was chosen as the key file |
+| `signature` | `Unsupported` | this is not a KDBX file: check that the right file was chosen |
+| `version` | `Unsupported` | the file is not KDBX 4.0 or 4.1: save it as KDBX 4 in the program that wrote it |
+| `compression` | `Unsupported` | the file uses a compression that this program does not read: save it as KDBX 4 with GZip in the program that wrote it |
+| `cipher` | `Unsupported` | the file is encrypted with another cipher than AES-256: choose AES-256 in the program that wrote it |
+| `kdf` | `Unsupported` | the key is derived with another function than Argon2id 1.3: choose Argon2id in the program that wrote the file |
+| `inner-stream` | `Unsupported` | protected values are encrypted with another cipher than ChaCha20: save the file as KDBX 4 in the program that wrote it |
+| `keyfile` | `Unsupported` | the key file is not an XML key file of version 2.0 with a valid checksum: check that the right file was chosen |
+| `passphrase` | `Unsupported` | the passphrase is not valid UTF-8: enter it as text |
+| `doctype` | `Unsupported` | the content declares a document type, which no KDBX file needs: do not trust this file, take an earlier copy |
+| `namespace` | `Unsupported` | the content uses XML namespaces, which readers take in different ways: save the file anew in the program that wrote it |
+| `duplicate-field` | `Unsupported` | an entry has two fields of one name: rename one of them in the program that wrote the file |
+| `protected-name` | `Unsupported` | the name of a field, an attachment or a custom item is encrypted, which no known program writes: save the file anew in the program that wrote it |
+| `duplicate-entry` | `Unsupported` | two entries have one identity: remove one of them in the program that wrote the file |
+| `duplicate-identity` | `Unsupported` | two groups, or a group and an entry, have one identity: save the file anew in the program that wrote it |
+| `identity` | `Unsupported` | a group or an entry has no identity, or more than one: save the file anew in the program that wrote it |
+| `structure` | `Unsupported` | the content is not one settings part and one root group with entries inside groups: save the file anew in the program that wrote it |
+| `time-range` | `Unsupported` | a time lies before the year 1: correct it in the program that wrote the file |
+| `truncated` | `Damaged` | the file ends too early: copy it again from its source, or take an earlier copy |
+| `header` | `Damaged` | a header field is missing, repeated or has a wrong size: take an earlier copy of the file |
+| `kdf-floor` | `Damaged` | the key derivation asks for no pass, no lane or less than 8 KiB of memory for each lane, and no key is derived with that: take an earlier copy of the file, or raise the cost in the program that wrote it |
+| `dictionary` | `Damaged` | the parameters of the key derivation cannot be read: take an earlier copy of the file |
+| `trailing-data` | `Damaged` | there are bytes after the end of the database: take an earlier copy of the file |
+| `digest` | `Damaged` | the header does not match its checksum: copy the file again from its source, or take an earlier copy |
+| `inner-header` | `Damaged` | the inner header lacks the cipher of protected values or its key, or repeats them: take an earlier copy of the file |
+| `invalid` | `Damaged` | the content is damaged although the key fits: take an earlier copy of the file |
+| `open` | `Mismatch` | the second reading of the file failed where the first succeeded: nothing was released, report the file to the developers |
+| `reader-disagreement` | `Mismatch` | two independent readings of the file differ: nothing was released, open the file in the program that wrote it and save it anew |
+| `memory` | `Failed` | the system gave no memory for this file: close other programs and try again |
+| `entropy` | `Failed` | the system gave no random numbers: try again |
+| `panic` | `Failed` | the KDBX library stopped on this file: nothing was released, report the file to the developers |
+| `no-edit` | `InvalidEdit` | there is no change to make: change something first, then save |
+| `edit-time` | `InvalidEdit` | the time of the change lies outside what a database holds: set the clock of this computer and try again |
+| `value-text` | `InvalidEdit` | a value is not text in UTF-8, and a field holds text only: enter it as text, or keep it as an attachment |
+| `edit-name` | `InvalidEdit` | a field or an attachment has no name: give it one |
+| `identity-in-use` | `InvalidEdit` | the new entry has no identity of its own, or one that the database knows already: nothing was changed, add the entry again |
+| `no-recycle-bin` | `InvalidEdit` | the database keeps a recycle bin but has none yet, so the entry has nowhere to go: remove any entry once in the program that wrote the database, which makes the recycle bin, then remove this one again |
+| `edit-lost` | `InvalidEdit` | the database would not hold the change as it was entered, as with a control character in a value: remove such characters and try again, and if there are none, report this to the developers |
+| `no-entry` | `NotFound` | the entry is not in the database any more: open the database again and repeat the change |
+| `no-group` | `NotFound` | the group is not in the database any more: open the database again and choose another group |
+| `no-field` | `NotFound` | the entry has no field of this name: open the entry again |
+| `no-attachment` | `NotFound` | the entry has no attachment of this name: open the entry again |
+| `edit-limit` | `Limit` | the change makes the database larger than this program reads: use fewer or smaller fields and attachments |
+| `written-size` | `Limit` | the saved file would be larger than 64 MiB, or 256 MiB when unpacked: nothing was written, move large attachments out of the database |
+| `edit-mismatch` | `Mismatch` | the change altered more than it was asked to: nothing was written, report this to the developers |
+| `written-mismatch` | `Mismatch` | the saved file does not hold what was to be saved: nothing was written, try again, and report this to the developers if it repeats |
+| `edit-write` | `Failed` | the changed database could not be written for reading it back: nothing was changed, report this to the developers |
+| `edit-unreadable` | `Failed` | the changed database does not read back: nothing was changed, report this to the developers |
+| `not-opened` | `Failed` | this copy of the database was not opened for saving: open the file again |
+| `write` | `Failed` | the database could not be written: nothing was written, try again, and report this to the developers if it repeats |
+| `written-file` | `Failed` | the saved file does not open or is not in the profile: nothing was written, report this to the developers |
+| `written-randomness` | `Failed` | the saved file reused a salt, a seed or a key: nothing was written, report this to the developers |
+| `outline` | `Failed` | a group or an entry was not where it was found: open the file again |
+| `public` | `ReadOnly` | the header holds public data of another program, which a save here would not keep: edit the database in that program |
+| `outer-extension` | `ReadOnly` | the header holds fields that this program does not know: edit the database in the program that wrote it |
+| `inner-extension` | `ReadOnly` | the inner header holds fields or flags that this program does not know: edit the database in the program that wrote it |
+| `xml-extension` | `ReadOnly` | the content holds elements, attributes, text, comments or instructions that this program does not know: edit the database in the program that wrote it |
+| `profile` | `ReadOnly` | the file is not compressed with GZip, or its key derivation is not Argon2id with 64 MiB, 3 passes and 4 lanes: set these in the program that wrote it |
+| `loss` | `ReadOnly` | a trial save changed the content: edit the database in the program that wrote it |
+| `recycle-bin` | `ReadOnly` | the settings name a recycle bin that is not there, or that is there twice: repair it in the program that wrote the file |
+| `save` | `ReadOnly` | a trial save failed: edit the database in the program that wrote it |
+| `saved-size` | `ReadOnly` | a trial save gave a file larger than 64 MiB, or 256 MiB when unpacked: move large attachments out of the database in the program that wrote it |
+| `saved-file` | `ReadOnly` | a trial save gave a file that does not open or is not in the profile: edit the database in the program that wrote it |
+| `reused-randomness` | `ReadOnly` | a trial save reused a salt, a seed or a key: nothing was written, report this to the developers |
+
+## Compare
+
+One rule: an empty list means that nothing in the two documents differs, apart
+from what this section names as left out. Every part of a document is compared
+for itself. What has no place of its own is `Metadata` of its group or entry,
+or `Database`. A difference never hides another one at the same place.
+
+A document is taken in parts: each group without the groups and entries in
+it, each entry with its earlier versions, and the rest of the file. One part
+of each side is viewed, compared and dropped, so a comparison holds no second
+copy of a database. In a part, the fields and attachments of an entry and
+custom data go by their name, icons and deletion marks by their identity,
+everything else by its position among the elements of the same name. A name
+means this only at the place that the format gives it, from the root of the
+document down: a `String` outside an entry, or anything inside an element
+that no program knows, is an element like any other. Both sides are taken as a save would
+write them, so that defaults which a save only spells out are no differences.
+If a save would damage either side, both are compared as they are.
+
+- A group or an entry that is there on both sides is listed as `Changed` if
+  and only if its `from` differs from its `to`: another parent group, or a
+  parent that came into the recycle bin or out of it. So recycling a group
+  lists the group and all that it holds, and an edit of an entry inside can be
+  told from an edit of an entry outside.
+- The recycle bin is the group that `Meta/RecycleBinUUID` names, whether or not
+  `RecycleBinEnabled` is set. A database whose settings name it twice or with
+  a wrong identity has none.
+- A field lists its value (`Field`) and its protection (`Protection`) apart,
+  and both if both changed. Protected is a value with exactly
+  `Protected="True"`, the one spelling that the reader decrypts. Any other
+  value of that attribute stays in the view as it is written, and a change of
+  it is `Metadata` of the entry.
+- An attachment lists its content (`Attachment`). Its flags are `Metadata` of
+  the entry, whether or not the content changed too. Attachments that share a
+  name are matched as whole items, content, flags and the rest together.
+  Those that are the same in everything are taken out first. Of the others,
+  two with the same content are one attachment whose flags or other parts
+  changed. What is left then has a content that came, went or was replaced.
+  So a content that is replaced never hides what changed at an attachment
+  that stayed.
+- A `Ref` means an attachment only at the `Value` of a `Binary` that stands
+  directly in an entry or in an earlier version of one. The reader holds it
+  to the pool only there, and the agreement with the library and the
+  comparison go by the same rule (`Place` in the reader). There the
+  content and the flags behind it are compared, by length and SHA-256, taken
+  once for each attachment however many places name it. On any other element
+  a `Ref` is an attribute like any other and stays as it is written.
+- `Metadata` of an entry is also the order of the fields that both sides
+  have, and everything else of the entry. Earlier versions are `History`.
+- A comment or a processing instruction belongs to the element in whose text
+  or behind which it stands, with its content and with how far into that text
+  it stands. Inside an entry it is `Metadata` of the entry, inside an earlier
+  version `History`, in a group outside its entries `Metadata` of the group,
+  anywhere else `Database`, also before and behind the root element.
+- Public data and unknown fields of either header are `Database`.
+- Known limit: defaults are spelled out for the recycle bin only. If a sparse
+  group, one that lacks elements which every known program writes, becomes the
+  recycle bin or stops being it, its `Metadata` is listed too.
+
+Left out on purpose, so two files that differ only in these compare as equal:
+
+- The encryption of the file: version, cipher, key derivation and its costs,
+  compression, salt, seed, IV, the inner key and its length, the content of
+  the end field of either header, and whether a field for public data is
+  there when it is empty. Some of these decide whether a database may be
+  saved, so two snapshots with an empty list can differ in `read_only`.
+- The spelling of the XML where it does not change what is read: the XML
+  declaration, quotes, character and entity references, CDATA sections, the
+  two ways to write an empty element, the order of the attributes of an
+  element.
+- Indentation: text between elements that is only spaces, tabs and line
+  breaks. The place of a comment counts such text before it, so a file that
+  is indented anew lists the places of its comments.
+- The order of groups and of entries inside their group: the contract says
+  that it is no difference. Two files that differ only in it compare as
+  equal, and `check` takes one for the other.
+- The order of elements of different names under one parent, and the order of
+  custom data, icons, deletion marks and attachments, which go by a name or
+  an identity. The order of the fields of an entry is compared.
+- The number in the `Ref` of an attachment. The content and the flags behind
+  it are compared.
+- An attachment that no entry names.
+- Spaces and line breaks inside an empty `History` or `DeletedObjects`.
+
+[tests/enumeration.rs](./tests/enumeration.rs) takes every element of the
+richest reference and, one at a time, changes it, removes it, marks it with an
+unknown attribute, puts a comment and a processing instruction into it, puts
+text behind it, gives a value another spelling of `Protected`, and makes two
+changes at once. It requires the place of each: 1950 changes are found, 39 are
+refused by `open` and 11 are changes of an identity or of the recycle bin,
+which [tests/compare.rs](./tests/compare.rs) covers with the cases of each
+rule above. It also gives the live entry three attachments of one name and
+changes their contents and flags, one change and two at once, 45 cases, each
+compared in both directions.
+
+## The library and the own reader
+
+The library is `openvireo-kdbx`, pinned to 1.2.2. It is used in
+[library.rs](./src/kdbx/library.rs) only, never before the own reader has read
+the whole file, and nothing that it returns is released unless the own reader
+read the same. What is known about it:
+
+- It reads more than the profile and with fewer checks: it inflates without a
+  limit, derives keys at any cost before it authenticates, drops namespace
+  prefixes, takes the last of repeated elements and gives defaults for missing
+  ones. The own reader refuses such files first, or the comparison finds the
+  difference.
+- It takes `Protected` in any case of the letters, the own reader only
+  `True`. A value that only the library decrypts is a disagreement.
+- It subtracts the epoch from a time without a check. A time before the year 1
+  is refused as `time-range` before the library sees it.
+- It can panic. `open` catches the panic and refuses with `panic`. The panic
+  hook of the process still runs, so an application must install a hook that
+  prints no payload, and must not build with `panic = "abort"`.
+- It frees plain values and attachments without erasing them. Measured by
+  [tests/traces.rs](./tests/traces.rs) on Linux x86-64, for one read and one
+  save of a file with one plain value, one protected value and one attachment:
+  3 freed blocks still held the plain value and 5 the attachment, none held
+  the passphrase or the protected value. The own reader and the codec leave
+  none: the test requires that. Not measured, so unknown: the stack, registers,
+  memory that the system swapped or copied, and what the allocator does with
+  freed blocks.
+
+The own reader depends on these crates and on nothing else, each in the one
+version that the library uses too: `aes` 0.8.4, `cbc` 0.1.2, `chacha20` 0.9.1,
+`hmac` 0.12.1, `sha2` 0.10.9, `argon2` 0.5.3, the DEFLATE decoder of
+`miniz_oxide` 0.9.1, and `zeroize`. These primitives are shared, so a defect in
+one of them is seen by neither reading. The container, the gzip frame with its
+checksum, the inner header, the XML parser, base64 and the key file are read by
+code of the reader itself. [tests/independence.rs](./tests/independence.rs)
+checks this in the dependency tree. The key file must be an XML key file whose
+version is exactly `2.0`, without attributes and without space around it.
+
+The comparison of step 6 is tested with a library that reads wrongly. The
+test in [library.rs](./src/kdbx/library.rs) takes the model that the library
+made of the reference written by KeePassXC, which has every kind of data, and
+alters one value at a time: 106 values, and each must be refused. Then it
+switches off each of the 92 checks in turn and requires that one of the
+altered values gets through. So every check is reached, none repeats another,
+and none can be taken out without the test failing.
+
+## The second judge
+
+[tests/judge/judge.py](./tests/judge/judge.py) asks the Python guard of the
+storage prototype about every file of the corpus: the references, the inputs
+that the fuzz targets of the prototype start from, mutations of them from fixed
+seeds, the minimal inputs of every known defect of the library, and damaged
+files. It writes the files and the answers to `tests/corpus`. It needs Linux,
+the libraries that the prototype names and its codec probe:
+
+    KDBX_PROBE=.../pepper-vault-storage python3 -B tests/judge/judge.py tests/corpus
+
+[tests/judge.rs](./tests/judge.rs) requires the same answer from the codec for
+each file, and for each file that opens the same content, by a digest of every
+name, attribute, text and attachment. Where the codec answers otherwise, the
+difference stands in that test with its reason, and a listed difference that
+is gone fails the test too. The two files of the prototype that are too large
+for the corpus, at the limits of the file and of the unpacked size, are made by
+[tests/limits.rs](./tests/limits.rs).

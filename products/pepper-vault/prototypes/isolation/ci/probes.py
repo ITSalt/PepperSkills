@@ -5,15 +5,14 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 
 STREAM = Path(__file__).resolve().parents[1]
 SCRIPTS = STREAM.parents[1] / "scripts"
 sys.path[:0] = [str(STREAM), str(SCRIPTS)]
 import markers
+import proof
 from access import common, probe, stand
 
 INTERFACE = {"screen-capture", "input-event"}
@@ -56,12 +55,15 @@ def control(root):
     """AC-2: the shared finder must see every encoding in a file and in captured output."""
     marker = common.new_marker() + "-проверка"
     payload = b"\0".join(markers.controls(marker).values())
-    areas = {"workspace": root / "control.bin", "logs": root / "control.out"}
-    areas["workspace"].write_bytes(payload)
-    with areas["logs"].open("wb") as output:
+    areas = {"workspace": root.path / "control.bin", "logs": root.path / "control.out"}
+    root.create("control.bin", payload)
+    output = root.writer("control.out")
+    try:
         subprocess.run([sys.executable, "-I", "-c",
                         "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"],
                        input=payload, stdout=output, check=True)
+    finally:
+        os.close(output)
     found = markers.scan(areas, marker, control=True)
     absent = markers.scan(areas, common.new_marker())
     for area in areas:
@@ -84,35 +86,64 @@ def scan_results(captures, known):
 
 
 def prove_scan(captures, known, root):
-    """Plant every sample of every field into a copy of each capture. Each must be found."""
+    """Plant every sample of every field into a copy of each capture. Each must be found.
+
+    `root` is the directory of the scene, held open. Each copy is a new name in it, and goes
+    again only as the copy that was made here.
+    """
     for area, source in captures.items():
-        planted = root / f"planted-{area}"
+        planted = f"planted-{area}"
         for field, marker in known.items():
             for name, sample in markers.controls(marker).items():
                 if source.is_dir():
-                    shutil.copytree(source, planted)
-                    target = next(path for path in planted.iterdir() if path.is_file())
+                    copy = root.tree(planted, source)
+                    target = next(entry for entry in copy.names() if entry in copy.files)
+                    copy.replace(target, copy.read(target) + b"\n" + sample)
                 else:
-                    shutil.copyfile(source, planted)
-                    target = planted
-                with target.open("ab") as output:
-                    output.write(b"\n" + sample)
+                    copy = None
+                    root.create(planted, source.read_bytes() + b"\n" + sample)
                 try:
-                    scan_results({**captures, area: planted}, known)
+                    scan_results({**captures, area: root.path / planted}, known)
+                    missed = True
                 except SystemExit:
-                    pass
-                else:
-                    raise SystemExit(f"The result search missed {field} as {name} in {area}")
-                shutil.rmtree(planted) if source.is_dir() else planted.unlink()
+                    missed = False
+                # The copy holds a sample. It goes before anything is said, also about a miss.
+                kept = copy.clear() if copy else root.remove(planted) and []
+                if missed:
+                    raise SystemExit(f"The result search missed {field} as {name} in {area}"
+                                     + "".join(f". Not deleted: {left}" for left in kept))
+                if kept:
+                    raise SystemExit("Not deleted: " + "; ".join(kept))
 
 
-def validate(record, directory):
-    path = directory / "run.json"
-    path.write_text(json.dumps(record), encoding="utf-8")
-    code = subprocess.run([sys.executable, str(SCRIPTS / "evidence.py"), str(path)],
-                          stdout=subprocess.DEVNULL).returncode
+def validate(record, place, name="run.json"):
+    """Check one record with the shared validator.
+
+    `place` is a directory that the caller holds open, a `proof.Directory`. The file for the
+    validator is made in it once, under a name that nothing has, and every record is written
+    through the descriptor of that creation, never through the name. The validator is another
+    process and reads the file by its name. So the name is looked at right before it starts
+    and again after it. A name that leads elsewhere stops the check, and what is under it
+    stays as it is.
+    """
+    def own(moment):
+        if not place.holds(name):
+            raise SystemExit(f"{record['test']} was not checked: {place.path / name} is not "
+                             f"the file that this run wrote, seen {moment} the validator. "
+                             "What is under this name stays as it is")
+    place.rewrite(name, json.dumps(record).encode())
+    own("before")
+    code = subprocess.run([sys.executable, str(SCRIPTS / "evidence.py"),
+                           str(place.path / name)], stdout=subprocess.DEVNULL).returncode
+    own("after")
     if code != (0 if record["decision"] == "PASS" else 1):
         raise SystemExit(f"The validator returned {code} for {record['test']}")
+
+
+def checked(records, root):
+    """Validate the records of a scene of the first stand, in its open directory `root`."""
+    for record in records:
+        validate(record, root)
 
 
 def diagnostics(root):
@@ -120,6 +151,7 @@ def diagnostics(root):
 
     It is raw text of processes that hold markers. Nothing of it is shown unsearched.
     """
+    root = getattr(root, "path", root)
     errors = root / "errors"
     try:
         scan_results({"temp": errors}, json.loads((root / "markers.json").read_text()))
@@ -132,27 +164,49 @@ def diagnostics(root):
 
 @contextlib.contextmanager
 def running(root, private, tools):
-    """Run a stand as a separate process. All its output ends up in root/errors."""
-    place, errors = root / "stand", root / "errors"
-    errors.mkdir()
-    own = root / "tmp"  # See scene. Otherwise the temporary directory of the account.
+    """Run a stand as a separate process. All its output ends up in root/errors.
+
+    `root` is the directory of the scene, held open. The stand is another process and is told
+    paths: what it makes under them is its own, see `access/owned.py`.
+    """
+    place, errors = root.path / "stand", root.path / "errors"
+    own = root.path / "tmp"  # See new_directory. Otherwise that of the account.
     environment = {**os.environ, "TMPDIR": str(own)} if own.is_dir() else None
-    with (errors / "stand.err").open("wb") as output:
+    # The stand takes a directory that is empty. Made here, it is on the list of the scene.
+    root.directory("stand").close()
+    with root.directory("errors") as made:
+        output = made.writer("stand.err")
+    try:
         controller = subprocess.Popen(
             [sys.executable, "-B", "-m", "access.stand", str(place),
-             "--markers", str(root / "markers.json"), "--errors", str(errors / "children.err"),
+             "--markers", str(root.path / "markers.json"),
+             "--errors", str(errors / "children.err"), "--report-made",
              *(["--private"] if private else []),
              *(["--tools", str(tools)] if tools else [])],
-            cwd=root / "code", env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=output)
+            cwd=root.path / "code", env=environment, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=output)
+    finally:
+        os.close(output)
     try:
-        if controller.stdout.readline().strip() != b"READY":
+        line = controller.stdout.readline()
+        if line.startswith(b"MADE "):
+            # The two files that the stand makes here, by what it read from the descriptors
+            # of their creation. A file that it did not report is on no list, and stays.
+            reported = json.loads(line[5:])
+            if "markers" in reported:
+                root.adopt("markers.json", reported["markers"])
+            if "errors" in reported:
+                # Opened again by its mark: the note goes onto the list of that very one.
+                with root.directories["errors"].reopen() as made:
+                    made.adopt("children.err", reported["errors"])
+            line = controller.stdout.readline()
+        if line.strip() != b"READY":
             controller.stdin.close()
             controller.wait(120)
             raise SystemExit("The stand did not start: " + diagnostics(root))
         yield place
         for name in ("stand.json", common.STATUS):
-            shutil.copyfile(place / name, root / name)
+            root.copy(name, place / name)
     finally:
         controller.stdin.close()
         controller.wait(120)
@@ -165,79 +219,189 @@ def running(root, private, tools):
 
 
 def search(root, output, results=None):
-    """Search everything a scene produced, and prove that the search works."""
-    (root / "output.txt").write_bytes(output)
-    captures = {"logs": root / "output.txt", "diagnostics": root / "stand.json",
-                "outbox": root / common.STATUS, "temp": root / "errors"}
+    """Search everything a scene produced, and prove that the search works.
+
+    `root` is the directory of the scene, held open.
+    """
+    root.create("output.txt", output)
+    where = root.path
+    captures = {"logs": where / "output.txt", "diagnostics": where / "stand.json",
+                "outbox": where / common.STATUS, "temp": where / "errors"}
     if results:
         captures["workspace"] = results
-    known = json.loads((root / "markers.json").read_text())
+    known = json.loads((where / "markers.json").read_text())
     scan_results(captures, known)
     prove_scan(captures, known, root)
 
 
-def execute(root, expected, user, prefix, private, tools):
-    output = root / "shared" / "results"
-    output.parent.mkdir()
+def reported(output):
+    """What the probe said first about what it made, and the rest of its output.
+
+    The report is the line `MADE` with the volume and number of its results directory and of
+    the list in it. Without a whole one nothing is known about the results, and they stay.
+    """
+    first, end, rest = output.partition(b"\n")
+    if first.startswith(b"MADE ") and end:
+        try:
+            said = json.loads(first[5:])
+            return {name: [int(number) for number in said[name]]
+                    for name in ("results", "list")}, rest
+        except (ValueError, KeyError, TypeError):
+            pass
+    return {}, output
+
+
+def execute(root, shared, expected, user, prefix, private, tools, made):
+    """`root` and its directory `shared` are held open by the caller.
+
+    `made` receives what the probe reported about its results, for whoever deletes them.
+    """
+    output = shared.path / "results"
     if prefix:
-        output.parent.chmod(0o777)  # The other account writes its own result directory.
+        os.fchmod(shared.descriptor, 0o777)  # The other account writes its own results.
     with running(root, private, tools) as place:
         if prefix:
-            place.chmod(0o755)
+            # The directory that this run made for the stand, opened by its volume and
+            # number. The stand took its time to start: another directory under the name by
+            # now keeps its rights.
+            try:
+                with root.directories["stand"].reopen() as entered:
+                    os.fchmod(entered.descriptor, 0o755)
+            except proof.NotOurs as error:
+                raise SystemExit(f"The probe was not started: {error}") from None
         result = subprocess.run(
             [*prefix, sys.executable, "-B", "-m", "access.probe", str(place), "--user", user,
-             "--expect", expected, "--expect-reverse", "granted", "--output", str(output)],
-            cwd=root / "code", stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
-    text = result.stdout + result.stderr
-    search(root, text, output if output.is_dir() else None)  # Before anything is printed.
+             "--expect", expected, "--expect-reverse", "granted", "--output", str(output),
+             "--report-made"],
+            cwd=root.path / "code", stdin=subprocess.DEVNULL, capture_output=True,
+            timeout=300)
+    said, shown = reported(result.stdout)
+    made.update(said)
+    text = shown + result.stderr
+    # Before anything is printed, and with the line of the report.
+    search(root, result.stdout + result.stderr, output if output.is_dir() else None)
     sys.stdout.write(text.decode(errors="replace"))
     if result.returncode:
         raise SystemExit(f"Probe exit {result.returncode}")
 
     records = json.loads((output / "runs.json").read_text(encoding="utf-8"))
-    for record in records:
-        validate(record, root)
+    checked(records, root)
     require([test_name(record) for record in records], common.SYSTEM)
     print(json.dumps(records, indent=1))
     return {test_name(record): record["decision"] for record in records}
 
 
 @contextlib.contextmanager
-def new_directory(path):
-    path.mkdir(mode=0o700)
+def new_directory(path=None, shared=False, noted=None):
+    """A new private directory for a scene, held open. At the end it goes with what the scene
+    made in it.
+
+    With `noted`, the directory keeps its list in a file, and `noted` is called with the
+    volume and number of the directory and of that file as soon as both are there: whoever
+    has to clean up after a run that was killed goes by them and by that list.
+
+    Only if its name still leads to it: another directory under the name stays and is named.
+    Only what is on its list goes, see `proof`: what the driver made through it, and what a
+    process of the scene reported as made by itself. Anything else in it stays and is named,
+    the directory stays with it, and the scene has failed. Without a path it is a temporary
+    one, and with `shared` it is where another account can get to: the per-user temporary
+    directory of macOS is closed to other accounts.
+    """
+    if path is None:
+        place = proof.Directory.temporary("pv-", "/tmp" if shared else None)
+    else:
+        path = Path(path)
+        place = proof.Directory.new(path.parent.resolve() / path.name, 0o700)
     try:
-        (path / "tmp").mkdir()  # So the temporary files of the stand are in here as well.
-        yield path
-    finally:
-        shutil.rmtree(path)
+        if noted is not None:
+            place.listed()
+            noted(place.mark, place.files[proof.LIST])
+        if path is not None:
+            # So the temporary files of the stand are in here as well.
+            place.directory("tmp").close()
+        yield place
+    except BaseException:
+        kept = place.clear()
+        if kept:  # Said, but the error that ended the scene is the one that counts.
+            print("Not deleted: " + "; ".join(kept), file=sys.stderr, flush=True)
+        raise
+    kept = place.clear()
+    if kept:
+        raise SystemExit("Not deleted: " + "; ".join(kept))
 
 
-def scene(expected, decisions, tools, user=None, prefix=(), private=False, place=None):
+def forget(root, shared, prefix, made):
+    """Delete the results of the probe. Return what stays, with why.
+
+    The probe made the directory `results`, left the list of what it made in it, and
+    reported the volume and number of both over its own output: `made`. Only that very
+    directory goes, by that very list. Another directory under the name stays with all that
+    is in it, also the results of another run with a list of their own. Without a report
+    nothing shows which directory the probe made, and whatever has the name stays. Only the
+    other account can delete what it made, so the command is its own. It starts in the open
+    directory `shared` of this scene and names `results` in it.
+    """
+    path = shared.path / "results"
+    if not made:
+        return [] if shared.look("results") is None else [
+            f"{path} was not reported by the probe of this run. It stays with all that is in it"]
+    known = made["results"], made["list"]
+    if shared.look("results") is None:
+        return proof.absent(path, known[0])
+    if not prefix:
+        try:
+            return proof.Directory.recorded("results", known, shared).clear()
+        except proof.NotOurs as error:
+            return [str(error)]
+    done = subprocess.run(
+        [*prefix, sys.executable, "-B", str(root.path / "code" / "proof.py"), "clear",
+         "results", *(":".join(map(str, part)) for part in known)],
+        capture_output=True, text=True, preexec_fn=lambda: os.fchdir(shared.descriptor))
+    return [] if done.returncode == 0 else [
+        done.stderr.strip() or f"the other account ended with {done.returncode}"]
+
+
+def scene(expected, decisions, tools, user=None, prefix=(), private=False, place=None,
+          noted=None):
     """Run one scene and return its decisions. With None no particular ones are required.
 
     With a place, all files are in this new directory, also those of an interrupted run.
+    `noted` is for `new_directory`.
     """
-    # The per-user temporary directory of macOS is closed to other accounts.
-    with new_directory(place) if place else TemporaryDirectory(
-            prefix="pv-", dir="/tmp" if prefix else None) as temporary:
-        root = Path(temporary).resolve()
+    with new_directory(place, bool(prefix), noted) as root:
         if prefix:
-            root.chmod(0o755)
-        # Another account may be unable to enter the checkout.
-        shutil.copytree(STREAM / "access", root / "code" / "access",
-                        ignore=shutil.ignore_patterns("__pycache__"))
-        try:
-            actual = execute(root, expected, user or common.user_name(), prefix, private,
-                             tools)
-        finally:
-            if prefix:  # Only the other account can delete the directory it created.
-                subprocess.run([*prefix, "rm", "-rf", str(root / "shared" / "results")],
-                               cwd=root, check=True)
+            os.fchmod(root.descriptor, 0o755)
+        code(root)
+        with root.directory("shared") as shared:
+            made = {}
+            try:
+                actual = execute(root, shared, expected, user or common.user_name(), prefix,
+                                 private, tools, made)
+            except BaseException:
+                for reason in forget(root, shared, prefix, made):
+                    print(f"Not deleted: {reason}", file=sys.stderr, flush=True)
+                raise
+            kept = forget(root, shared, prefix, made)
+            if kept:
+                raise SystemExit("The results of the probe were not deleted: "
+                                 + "; ".join(kept))
     wrong = {name: value for name, value in actual.items()
              if decisions is not None and value != decisions.get(name, "PASS")}
     if wrong:
         raise SystemExit(f"Unexpected decisions: {wrong}")
     return actual
+
+
+def code(root):
+    """Copy the first stand into the directory of a scene.
+
+    Another account may be unable to enter the checkout.
+    """
+    with root.directory("code") as copies:
+        copies.tree("access", STREAM / "access", ("__pycache__",)).close()
+        # The probe keeps the list of its results with it, and the other account deletes
+        # them by it.
+        copies.copy("proof.py", STREAM / "proof.py")
 
 
 def ask_targets(place):
@@ -285,18 +449,15 @@ def check_targets(records):
 
 
 def compare_targets(tools):
-    with TemporaryDirectory(prefix="pv-") as temporary:
-        root = Path(temporary).resolve()
-        shutil.copytree(STREAM / "access", root / "code" / "access",
-                        ignore=shutil.ignore_patterns("__pycache__"))
+    with new_directory() as root:
+        code(root)
         with running(root, True, tools) as place:
             records = ask_targets(place)
         text = "".join(f"{record['decision']:8} {record['test']}: {record['notes']}\n"
                        for record in records) + json.dumps(records, indent=1)
         search(root, text.encode())
         print(text)
-        for record in records:
-            validate(record, root)
+        checked(records, root)
         check_targets(records)
 
 
@@ -307,8 +468,8 @@ def main():
     options = parser.parse_args()
     tools = options.tools and options.tools.absolute()
     require_registrations()
-    with TemporaryDirectory(prefix="pv-") as temporary:
-        control(Path(temporary))
+    with new_directory() as place:
+        control(place)
     blocked = dict.fromkeys(BLOCKED, "BLOCKED")
     print("== Open stand, same account")
     scene("granted", blocked, tools)

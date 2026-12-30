@@ -216,6 +216,23 @@ class Journal:
                           "where it is from")
 
 
+def short(made):
+    """The ends of a volume and a number that every way of asking Windows gives, or None.
+
+    A handle tells 32 bits of the volume and 64 of the number, Python may read longer ones.
+    """
+    try:
+        volume, number = (int(part) for part in made)
+    except (TypeError, ValueError):
+        return None
+    return [volume & 0xFFFFFFFF, number & 0xFFFFFFFFFFFFFFFF]
+
+
+def numbers(info):
+    """The same ends of what the stand read from an open object."""
+    return short([info.volume, int.from_bytes(bytes.fromhex(info.number), "little")])
+
+
 class Stand:
     def __init__(self, host):
         self.host, self.root = host, host.root
@@ -302,13 +319,17 @@ class Stand:
 
     # Installation
 
-    def install(self, build, person=None):
-        """Create everything. Without the token of a person an account plays the owner."""
+    def present(self):
+        """Whether anything has the name of the directory of the stand, whoever made it."""
         try:
             self.host.look(self.root)
         except FileNotFoundError:
-            pass
-        else:
+            return False
+        return True
+
+    def install(self, build, person=None):
+        """Create everything. Without the token of a person an account plays the owner."""
+        if self.present():
             raise Failure(f"{self.root} exists already. Run remove first")
         mark, self.build = secrets.token_hex(4), Path(build)
         programs = {name: (self.build / f"pvb-{name}.exe").read_bytes() for name in PROGRAMS}
@@ -479,7 +500,7 @@ class Stand:
         """Protect the stand, or open it to show that the attacks work without protection."""
         for name in ("bin", "service", "agent", "owner"):
             self.allow(name, self.access(name, mode))
-        self.host.allow(self.root, self.access("", mode))  # Held open since the installation.
+        self.grant(self.root, self.access("", mode))  # Held open since the installation.
         settings = {"checks": int(mode == "closed"), "wide": int(wide), "owner": self.owner,
                     "agent": self.sid("agent"), "service": self.service_sid,
                     "channel": f"pvb-{self.mark}", "floor": floor}
@@ -500,7 +521,26 @@ class Stand:
                     self.held.info.volume, known["number"], "directory"]:
                 raise Failure(f"{path} is not the directory that the stand made, its rights stay "
                               "as they are")
+            self.grant(path, access)
+
+    def grant(self, path, access):
+        """Set an access list and read it back. Rights that are not in force stop the stand.
+
+        An error of Windows is one reason. The other is a success that set less than was
+        asked for: then the directory, or what is below it, still has the rights from before.
+        Nothing after this is configured, so no measurement runs with those.
+        """
+        try:
+            heirs = self.host.heirs(path)
             self.host.allow(path, access)
+            missing = self.host.unapplied(path, access, heirs)
+        except OSError as error:
+            raise Failure(f"Windows did not set the rights of {path}: {error}. The stand is not "
+                          "configured, and nothing after this was changed") from None
+        if missing:
+            raise Failure(f"Windows reported no error, but the rights that the stand asked for "
+                          f"are not in force on {', '.join(missing)}. The stand is not "
+                          "configured, and nothing after this was changed")
 
     def admit(self):
         """Tell the service which logon sessions of the owner and of the agent are meant."""
@@ -660,16 +700,18 @@ class Stand:
         return proof == "registry" or (inner in known["logs"] if proof == "log"
                                        else digest(file.read()) == proof)
 
-    def adopt(self, name):
-        """Note what a program of the owner has just made on behalf of the stand.
+    def adopt(self, name, made):
+        """Note what a program of the owner has made on behalf of the stand.
 
-        On a personal computer its owner is a person, which proves nothing. Only right after a
-        program has reported success that never uses an object which was there before, and only in
-        a new directory of the stand that nobody else knows.
+        On a personal computer its owner is a person, which proves nothing, and neither does a
+        look at the name afterwards. `made` is the volume and the number that the program itself
+        reported: it read them from the descriptor of the call that made the object under a
+        name that nothing had. Whatever has the name with other numbers is not noted and stays.
         """
         with self.within(name), self.host.take(self.path(name)) as file:
             if file.info.kind == "link" or file.info.volume != self.held.info.volume or (
-                    file.info.owner not in {self.owner, *self.accounts()}):
+                    file.info.owner not in {self.owner, *self.accounts()}) or (
+                        numbers(file.info) != short(made)):
                 raise Failure(f"{self.path(name)} is not from the measurement, it stays")
             if file.info.kind == "directory":
                 self.note("directories", name, number=file.info.number)
