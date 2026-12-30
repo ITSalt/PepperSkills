@@ -28,6 +28,7 @@ codes! {
     // The request came at the wrong time or makes no sense.
     Busy = "busy",
     NotOpen = "not_open",
+    Interrupted = "interrupted",
     Internal = "internal",
     // Before a database is opened.
     ShortPhrase = "short_phrase",

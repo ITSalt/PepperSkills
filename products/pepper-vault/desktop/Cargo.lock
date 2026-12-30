@@ -2344,11 +2344,16 @@ name = "pepper-vault-desktop"
 version = "0.0.0"
 dependencies = [
  "arboard",
+ "libc",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "pepper-vault-desktop-logic",
  "rfd",
  "serde_json",
  "tauri",
  "tauri-build",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

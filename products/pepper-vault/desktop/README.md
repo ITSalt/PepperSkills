@@ -6,9 +6,9 @@ only, not signed.** Instructions for trying a build are in
 
 | Directory | Content |
 | --- | --- |
-| [logic](./logic/src/desk.rs) | Everything the window does, without a window: the session, the list, saving through the [store](../core/store/README.md) with the [KDBX codec](../core/codec/README.md), the clipboard, the idle lock, the password generator. Tested on all three systems |
+| [logic](./logic/src/desk.rs) | Everything the window does, without a window: the session, the list, saving through the [store](../core/store/README.md) with the [KDBX codec](../core/codec/README.md), the clipboard, the locking, the earlier versions, the password generator. Tested on all three systems |
 | [page](./page/app.js) | The page: HTML, CSS and JavaScript without a build step. Every text is in [texts.js](./page/texts.js), in Russian and English |
-| [shell](./shell/src/main.rs) | The window in Tauri 2: the dialog, the clipboard and the menu of the system. macOS and Windows only |
+| [shell](./shell/src/main.rs) | The window in Tauri 2: the dialog, the clipboard and the menu of the system, and [its events](./shell/src/system). macOS and Windows only |
 | [dev](./dev/src/main.rs) | A server that shows the page in a browser over the same logic. Not part of a build |
 | [tests](./tests/page.test.mjs) | The page in Chromium, and [the path of the owner](./tests/walk.js) that a finished build walks too |
 
@@ -30,6 +30,13 @@ only, not signed.** Instructions for trying a build are in
 - A field whose value the page does not hold is not an empty field. The form says
   that it is hidden and takes no text for it before Show. Only the password can be
   replaced unseen: while its input is empty, it stays as it is.
+- Sleep, a locked screen and a switch to another user take the way of the Lock
+  button: they drop the key and the content, empty the page and clear the clipboard
+  if it still holds the copied value. An event never waits. A save that is under way
+  ends first, and its result is told on the locked screen. If the computer falls
+  asleep in the middle of one, that happens after it wakes up.
+- macOS names the lock of the screen only by a notification that Apple does not
+  document, `com.apple.screenIsLocked`.
 - An answer to a question from before the database was locked is dropped.
 - The password can have several lines. They are kept, with `\n` as the line end.
   The other inputs of one line refuse such a text and change nothing.
@@ -40,11 +47,28 @@ only, not signed.** Instructions for trying a build are in
   names of files and fingerprints. Nothing writes a log.
 - Opening and saving run outside the thread of the window. Meanwhile every other
   request is refused and the window does not close.
+- Going back to an earlier version is a decision of the store: the version that is
+  replaced stays among the copies. The store keeps no dates, so this program writes
+  down when it saved a version or saw it first, with its fingerprint, next to the
+  state directory. Versions from before this list have no date.
+- If the file is gone or does not open, the accepted version is offered, or the
+  latest readable one if that copy is lost too. A damaged file stays among the copies.
 - "Saved" appears only after the store has confirmed the new version. The store and
   the codec check it several times, and each check derives the key anew, so a save
   takes seconds.
 - An entry is deleted only into the recycle bin. If a database keeps none, the
   deletion is refused.
+
+## After a crash
+
+| System | Turned off | Not covered |
+| --- | --- | --- |
+| macOS | The core file: its size limit is 0 and cannot be raised again | The crash report of the system, with the stacks of calls and the registers |
+| Windows | The error report for an ordinary crash, and the heap in any report | A report about an abort that skips the settings of the process, such as one for damaged memory. It can hold parts of the stack |
+| Both | | The processes of the browser engine, which hold what the page shows and make reports of their own. A dump that the user, an administrator or the system itself takes. The swap and hibernation files |
+
+The trial of a build reads these settings back and fails without them. No test
+crashes the application.
 
 ## Checks
 
@@ -61,6 +85,12 @@ CI builds the application on macOS and Windows and starts it with `--probe FOLDE
 The window then walks through its own page with invented data in that folder, and
 `probe-report.json` in the archive says what it saw and how long each step took. It
 fails unless the file is KDBX 4 without the texts of the walk in the open.
+
+The walk also makes each event happen. On macOS it posts the notification, which
+comes back only through the subscription. On Windows it puts the message into the
+queue of the window that listens, and the report says whether the system accepted
+the two subscriptions. **Not tested:** real sleep, a really locked screen and a real
+switch of the user. The owner tries them by [README.ru.md](./README.ru.md).
 
 ## Licenses
 

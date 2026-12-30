@@ -11,10 +11,14 @@ let view = fresh();
 let working = false;
 /** Counts the sessions that the page has shown. */
 let shownSession = 0;
+/** The state that the screen was drawn for. Null if it was dropped since. */
+let drawn = null;
+/** What to say if the database is locked before a confirmed change is shown. */
+let confirmed = null;
 
 /** What the owner looks at. Everything from a database is in here. */
 function fresh() {
-  return { group: null, query: '', selected: null, entry: null, editor: null, list: null, versions: null };
+  return { group: null, query: '', selected: null, entry: null, editor: null, list: null, versions: null, history: null };
 }
 
 // ---------------------------------------------------------------- program
@@ -26,34 +30,51 @@ class Refused extends Error {
   }
 }
 
-/** The answer to a question of a session that is over. */
-class Late extends Error {}
+/** The answer to a question of a session that is over. It may be a failure. */
+class Late extends Error {
+  constructor(failure) {
+    super('late');
+    this.failure = failure;
+  }
+}
+
+/** These open a database. The program refuses them if the system has locked
+ *  since the page last heard from it. */
+const OPENING = ['create', 'unlock', 'decide'];
 
 /** Every question to the program. An answer that comes after the database was
  *  locked or replaced is dropped here, before anybody can keep it. */
 async function call(op, values = {}) {
   const asked = shownSession;
+  if (OPENING.includes(op)) values = { ...values, locks: state.locks };
   let answer;
   try {
     answer = await window.__TAURI__.core.invoke('call', { request: { op, ...values } });
   } catch {
     answer = { failure: { code: 'lost', saved: 'no', detail: '' } };
   }
-  if (asked !== shownSession) throw new Late();
+  if (asked !== shownSession) throw new Late(answer.failure);
   if (answer.failure) throw new Refused(answer.failure);
   return answer.ok;
 }
 
 /** Run an action of the owner and show how it failed. */
-async function act(action, keepFailure = false) {
+async function act(action, keepFailure = false, lasting = false) {
   if (!keepFailure) clearFailure();
+  if (lasting || !working) confirmed = null;
   try {
     await action();
   } catch (error) {
-    if (error instanceof Late) return;
-    if (!(error instanceof Refused)) throw error;
+    if (!(error instanceof Refused || error instanceof Late)) throw error;
+    // Who has dropped the screen draws the next one, but not while this works.
+    if (error instanceof Late && !lasting) return;
     await refresh();
-    showFailure(error.failure);
+    const { failure } = error;
+    // The system or the idle minutes have locked in the middle of this. That is
+    // no failure, unless it came before a change that is lost now.
+    if (!failure || (failure.code === 'not_open' && state.session === 'locked' && !failure.lost)) {
+      say(t(confirmed ?? 'locked_now'));
+    } else showFailure(failure);
   }
 }
 
@@ -65,7 +86,7 @@ async function long(text, action, keepFailure = false) {
   document.body.classList.add('working');
   say(t(text), true);
   try {
-    await act(action, keepFailure);
+    await act(action, keepFailure, true);
   } finally {
     working = false;
     screen.inert = false;
@@ -82,11 +103,12 @@ function compare() {
 }
 
 async function refresh() {
-  const before = state.session;
-  const next = await call('state').catch(() => null);
-  if (!next || next.session === 'working') return;
+  let next;
+  // An event can come once more while this asks.
+  do next = await call('state').catch((error) => error); while (next instanceof Late);
+  if (next instanceof Error || next.session === 'working') return;
   state = next;
-  if (state.session !== before) enter();
+  if (state.session !== drawn) enter();
 }
 
 /** Another session state: drop what belonged to the former one. */
@@ -154,12 +176,26 @@ function warn(text) {
   byId('failure').replaceChildren(h('p', {}, text), button(t('close'), clearFailure));
 }
 
-/** A change of the database: its failure says whether it was saved. */
+/** A change of the file. Whether it was made is told even if the database was
+ *  locked meanwhile: `done` says so. */
+async function change(op, values, done) {
+  try {
+    const answer = await call(op, values);
+    confirmed = done;
+    return answer;
+  } catch (error) {
+    if (error.failure) error.failure.lost = true;
+    else confirmed = done;
+    throw error;
+  }
+}
+
+/** A change of an entry: its failure says whether it was saved. */
 async function edit(op, values) {
   try {
-    return await call(op, values);
+    return await change(op, values, 'saved_locked');
   } catch (error) {
-    if (error instanceof Refused) error.failure.edit = true;
+    if (error.failure) error.failure.edit = true;
     throw error;
   }
 }
@@ -175,8 +211,10 @@ function render() {
     open: openScreen,
     blocked: versionsScreen,
   };
-  screen.className = state.session;
-  screen.replaceChildren(...screens[state.session]());
+  drawn = state.session;
+  const history = drawn === 'open' && view.history;
+  screen.className = history ? 'history' : drawn;
+  screen.replaceChildren(...(history ? historyScreen() : screens[drawn]()));
   if (view.editor) drawCard();
   const first = screen.querySelector('[data-first]') ?? screen;
   first.focus();
@@ -237,6 +275,7 @@ function phraseScreen() {
         for (const input of screen.querySelectorAll('input')) input.value = '';
       }
       enter();
+      if (state.session === 'locked') say(t('locked_now'));
     }).then(() => byId('phrase')?.focus());
   };
   return [
@@ -282,6 +321,7 @@ function openScreen() {
       h('h1', {}, state.file.name),
       searching,
       state.read_only ? null : button(t('add'), startAdding, { class: 'primary', id: 'add' }),
+      button(t('history'), () => long('looking', openHistory), { id: 'history' }),
       button(t('lock'), lock, { id: 'lock' }),
       languageButton()),
     state.read_only ? h('p', { class: 'note' }, t('read_only', { cause: t(state.read_only) })) : null,
@@ -390,7 +430,7 @@ function drawCard() {
     for (const name of FIELDS) if (name !== 'Password') drawSecret(name);
   }
   // Locking stays possible at any time.
-  for (const part of [byId('groups'), byId('entries'), byId('add'), byId('language'), screen.querySelector('.search')]) {
+  for (const part of [byId('groups'), byId('entries'), byId('add'), byId('history'), byId('language'), screen.querySelector('.search')]) {
     if (part) part.inert = editing;
   }
 }
@@ -817,33 +857,117 @@ async function loadVersions() {
   render();
 }
 
+/** The date of a version, if this program knows it. */
+function saved(version) {
+  return version.saved
+    ? new Date(version.saved * 1000).toLocaleString(document.documentElement.lang)
+    : t('date_unknown');
+}
+
 function versionsScreen() {
-  const rows = (view.versions ?? []).map((version) => {
+  const versions = view.versions ?? [];
+  const onDisk = versions.find((version) => version.on_disk);
+  // Without a usable file this is no choice between two: bring one back.
+  const broken = versions.length > 0 && !onDisk?.opens;
+  const what = !broken ? 'versions' : !onDisk ? 'missing' : onDisk.damaged ? 'damaged' : 'closed';
+  const choose = t(broken ? 'version_restore' : 'version_choose');
+  const rows = versions.filter((version) => !broken || version.opens).map((version) => {
     const name = version.on_disk && version.accepted ? 'version_both'
       : version.accepted ? 'version_accepted'
-        : version.on_disk ? 'version_disk' : 'version_other';
+        : version.on_disk ? 'version_disk' : broken ? 'version_kept' : 'version_other';
     return h('li', { class: 'version' },
       h('h2', {}, t(name)),
+      version.accepted || version.saved ? h('p', { class: 'muted' }, t('version_date', { date: saved(version) })) : null,
       version.accepted || version.added === undefined ? null : h('p', {}, t('version_differs', version)),
       version.opens
-        ? button(t('version_choose'), () => long('saving', async () => {
+        ? button(choose, () => long('saving', async () => {
           try {
             state = await call('decide', { version: version.id });
           } catch (error) {
-            await loadVersions().catch(() => {});
+            if (error instanceof Refused) await loadVersions().catch(() => {});
             throw error;
           }
           await rebase();
           await enter();
-          say(t('version_done'));
-        }), { 'data-version': name, 'aria-label': `${t('version_choose')}: ${t(name)}` })
+          if (!drawn) throw new Late();
+          say(t(state.session === 'locked' ? 'locked_now' : broken ? 'version_restored' : 'version_done'));
+        }), { class: broken ? 'primary' : null, 'data-version': name, 'aria-label': `${choose}: ${t(name)}` })
         : h('p', { class: 'muted' }, t('version_closed')));
   });
   return [
-    h('header', {}, h('h1', {}, t('versions_title', { name: state.file.name })), button(t('lock'), lock, { id: 'lock' })),
-    h('p', {}, t('versions_about')),
+    h('header', {},
+      h('h1', {}, t(`${what}_title`, { name: state.file.name })), button(t('lock'), lock, { id: 'lock' })),
+    broken ? h('p', { class: 'muted path' }, t('folder', { folder: state.file.folder })) : null,
+    h('p', { id: 'versions-about' }, t(`${what}_about`)),
     view.editor ? h('p', { class: 'note' }, t('versions_draft')) : null,
     h('ul', {}, rows),
+  ].filter(Boolean);
+}
+
+// ---------------------------------------------------------------- history
+
+async function openHistory() {
+  const rows = await call('history');
+  view.history = { rows, chosen: null, found: null, asking: false };
+  render();
+  say('');
+}
+
+function closeHistory() {
+  view.history = null;
+  render();
+  act(loadList);
+}
+
+/** Every kept version. A choice first says what would change. */
+function historyScreen() {
+  const { rows, chosen, found, asking } = view.history;
+  const redraw = (focus) => {
+    render();
+    byId(focus)?.focus();
+  };
+  const look = (id) => long('comparing', async () => {
+    view.history.chosen = null;
+    const answer = await call('compare', { version: id });
+    Object.assign(view.history, { chosen: id, found: answer, asking: false });
+    redraw('found');
+  });
+  const restore = () => long('saving', async () => {
+    state = await change('restore', { version: chosen }, 'restored_locked');
+    await enter();
+    if (!drawn) throw new Late();
+    say(t(state.session === 'locked' ? confirmed : 'restored'));
+  });
+  const ask = (value, focus) => () => {
+    view.history.asking = value;
+    redraw(focus);
+  };
+  const details = () => {
+    const count = (found.added ?? 0) + (found.removed ?? 0) + (found.changed ?? 0);
+    return h('div', { class: 'found', id: 'found', tabindex: -1 },
+      h('p', {}, !found.opens ? t(found.damaged ? 'history_damaged' : 'version_closed')
+        : count ? t('history_differs', { count, ...found }) : t('history_same')),
+      !found.opens ? null : asking
+        ? h('div', { class: 'actions' },
+          h('p', { role: 'alert' }, t('restore_ask')),
+          button(t('restore_yes'), restore, { class: 'primary', id: 'restore-yes' }),
+          button(t('cancel'), ask(false, 'restore')))
+        : button(t('restore'), ask(true, 'restore-yes'), { id: 'restore' }));
+  };
+  return [
+    h('header', {},
+      h('h1', {}, t('history_title', { name: state.file.name })),
+      button(t('back'), closeHistory, { id: 'back', 'data-first': true }),
+      button(t('lock'), lock, { id: 'lock' })),
+    h('p', {}, t('history_about')),
+    h('ul', {}, rows.map((version) => h('li', { class: 'version' },
+      version.current
+        ? h('p', {}, h('strong', {}, saved(version)), ` ${t('history_current')}`)
+        : button(saved(version), () => look(version.id), {
+          class: 'date', 'data-kept': version.id, 'aria-expanded': chosen === version.id ? 'true' : 'false',
+        }),
+      chosen === version.id ? details() : null))),
+    rows.length < 2 ? h('p', { class: 'muted' }, t('history_none')) : null,
   ].filter(Boolean);
 }
 
@@ -853,6 +977,7 @@ function versionsScreen() {
 function forget() {
   shownSession += 1;
   view = fresh();
+  drawn = null;
   screen.replaceChildren();
   clearFailure();
 }
@@ -874,6 +999,7 @@ async function poll() {
   if (!next || working || next.session === 'working') return;
   if (state.clipboard && !next.clipboard) say(t('cleared'));
   state.clipboard = next.clipboard;
+  state.locks = next.locks;
   if (next.session === state.session) return;
   if (next.session === 'locked') {
     forget();
@@ -886,7 +1012,16 @@ async function poll() {
   }
 }
 
-window.pepperVaultLocked = poll;
+/** The computer goes to sleep, the screen is locked, another user takes over or
+ *  the idle minutes are over. Drop everything before asking anything: the page may
+ *  not run again until the computer wakes up. No answer to a question from before
+ *  is shown. An action that still works says at its end what became of it. */
+window.pepperVaultSecured = () => {
+  if (drawn === 'open' || drawn === 'blocked') forget();
+  else shownSession += 1;
+  for (const input of screen.querySelectorAll('input')) input.value = '';
+  poll();
+};
 
 async function pollAlways() {
   await poll();
@@ -915,6 +1050,8 @@ window.addEventListener('keydown', (event) => {
   if (command && event.code === 'KeyL') {
     event.preventDefault();
     lock();
+  } else if (view.history) {
+    if (event.key === 'Escape') closeHistory();
   } else if (view.editor) {
     if (event.key !== 'Escape') return;
     if (changed().length) say(t('unsaved'));
