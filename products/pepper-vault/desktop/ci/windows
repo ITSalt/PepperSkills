@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 bash ../scripts/check.sh desktop
-cargo build --locked --release --package pepper-vault-desktop
 out=target/bundle
 rm -rf "$out"
 mkdir -p "$out"
-cp target/release/pepper-vault-desktop.exe "$out/Pepper Vault.exe"
+bash ci/package "${PEPPER_VAULT_VERSION:-0.0.0}" "$out"
 cp README.ru.md ../LICENSE "$out/"
-bash ci/probe "$out/Pepper Vault.exe"
+bash ci/probe "$out/Pepper-Vault-windows-x64.exe"
+bash ci/update

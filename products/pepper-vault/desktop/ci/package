@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# ci/package VERSION FOLDER: builds the application for this system with this
+# number and puts into the folder what a release holds of it.
+# PEPPER_VAULT_UPDATE_PUBLIC is the key of its updates. Without it the build does
+# not update itself.
+set -euo pipefail
+version=$1 out=$2
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a version: $version" >&2; exit 2; }
+export TAURI_CONFIG="{\"version\":\"$version\"}"
+cargo build --locked --release --package pepper-vault-desktop
+mkdir -p "$out"
+if [[ $(uname) != Darwin ]]; then
+    cp target/release/pepper-vault-desktop.exe "$out/Pepper-Vault-windows-x64.exe"
+    exit
+fi
+app="target/app/Pepper Vault.app"
+rm -rf target/app
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp target/release/pepper-vault-desktop "$app/Contents/MacOS/"
+cp shell/icons/icon.icns "$app/Contents/Resources/"
+sed "s/>0\.0\.0</>$version</" shell/Info.plist > "$app/Contents/Info.plist"
+# An ad hoc signature: Apple silicon starts nothing without one. It does not
+# say who made the application.
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"
+# The archive keeps the right to execute, which the upload alone would lose.
+rm -f "$out/Pepper-Vault-macos-arm64.zip"
+ditto -c -k --keepParent "$app" "$out/Pepper-Vault-macos-arm64.zip"

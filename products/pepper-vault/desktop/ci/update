@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# The whole update in the finished application: version 0.0.1 finds version 0.0.2
+# on a server of this computer, and by one press it is replaced and opens again.
+# The key is made here and forgotten.
+set -euo pipefail
+python=${PYTHON:-python3} port=47318
+trial=$PWD/target/update
+rm -rf "$trial"
+mkdir -p "$trial/site/download/pepper-vault-v0.0.2" "$trial/installed" "$trial/folder/base"
+PEPPER_VAULT_UPDATE_KEY=$(openssl rand -hex 32)
+export PEPPER_VAULT_UPDATE_KEY
+tool() { cargo run --quiet --locked --package pepper-vault-release -- "$@"; }
+public=$(tool public)
+# The builds get the open half only.
+build() {
+    env -u PEPPER_VAULT_UPDATE_KEY PEPPER_VAULT_UPDATE_PUBLIC="$public" \
+        PEPPER_VAULT_UPDATE_PORT=$port bash ci/package "$1" "$2"
+}
+build 0.0.1 "$trial/old"
+build 0.0.2 "$trial/site/download/pepper-vault-v0.0.2"
+echo '[{"ref":"refs/tags/pepper-vault-v0.0.1"},{"ref":"refs/tags/pepper-vault-v0.0.2"}]' > "$trial/site/tags"
+if [[ $(uname) == Darwin ]]; then
+    system=macos-arm64
+    ditto -x -k "$trial/old/Pepper-Vault-macos-arm64.zip" "$trial/installed"
+    program="$trial/installed/Pepper Vault.app/Contents/MacOS/pepper-vault-desktop"
+    folder=$trial/folder
+else
+    system=windows-x64
+    program="$trial/installed/Pepper Vault.exe"
+    cp "$trial/old/Pepper-Vault-windows-x64.exe" "$program"
+    folder=$(cygpath -w "$trial/folder")
+fi
+NOTES_RU='Проба' NOTES_EN='A trial' \
+    tool sign 0.0.2 "$trial/site/download/pepper-vault-v0.0.2" "$system"
+unset PEPPER_VAULT_UPDATE_KEY
+"$python" -m http.server $port --bind 127.0.0.1 --directory "$trial/site" 2> "$trial/requests" &
+server=$!
+trap 'kill $server' EXIT
+code=0
+"$program" --probe-update "$folder" || code=$?
+# The new version writes the report. The old one does only if it fails.
+for ((i = 0; i < 240; i++)); do
+    [[ ! -s $trial/folder/report.json ]] || break
+    sleep 1
+done
+cat "$trial/requests" "$trial/folder/report.json"
+cp "$trial/folder/report.json" target/bundle/update-report.json
+"$python" - "$trial/folder/report.json" <<'PYTHON'
+import json, sys
+report = json.load(open(sys.argv[1], encoding="utf-8"))
+if report["failed"] is not None or report["version"] != "0.0.2" or "0.0.2" not in report["shown"]:
+    raise SystemExit("The update has failed")
+PYTHON
+[[ $code == 0 ]]
+# Give the new version a moment to remove the former one, and look at the disk.
+for ((i = 0; i < 20; i++)); do
+    [[ $(find "$trial/installed" -mindepth 1 -maxdepth 1 | wc -l) -gt 1 ]] || break
+    sleep 1
+done
+[[ $(find "$trial/installed" -mindepth 1 -maxdepth 1 | wc -l) -eq 1 ]]
+echo 'The update works'
