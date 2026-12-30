@@ -218,47 +218,129 @@ fn the_corpus_is_refused_in_fixed_words() {
     }
 }
 
-/// The sources of the codec and of its reader. A new file belongs here.
-const SOURCES: &[&str] = &[
-    include_str!("../src/kdbx/cause.rs"),
-    include_str!("../src/kdbx/compare.rs"),
-    include_str!("../src/kdbx/library.rs"),
-    include_str!("../src/kdbx/mod.rs"),
-    include_str!("../src/kdbx/policy.rs"),
-    include_str!("../src/kdbx/shape.rs"),
-    include_str!("../src/kdbx/view.rs"),
-    include_str!("../reader/src/keys.rs"),
-    include_str!("../reader/src/lib.rs"),
-    include_str!("../reader/src/outer.rs"),
-    include_str!("../reader/src/payload.rs"),
-    include_str!("../reader/src/text.rs"),
-    include_str!("../reader/src/xml.rs"),
+/// Every Rust source below a directory, by listing it: a new file is read
+/// without being named here.
+///
+/// The lints of this crate keep the codec away from files. This test reads
+/// the sources of the codec itself, so it alone is let through, here and
+/// nowhere else.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a test of the sources has to list and read them"
+)]
+fn sources(directory: &str, found: &mut Vec<(String, String)>) {
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path().to_string_lossy().replace('\\', "/");
+        if entry.file_type().unwrap().is_dir() {
+            sources(&path, found);
+        } else if path.ends_with(".rs") {
+            let source = std::fs::read_to_string(&path).unwrap();
+            found.push((path, source));
+        }
+    }
+}
+
+/// A source without its test modules and its doc comments.
+///
+/// A test module is `#[cfg(test)]` on a line of its own right before a
+/// `mod` in the first column, up to the brace that closes it in the first
+/// column. A `#[cfg(test)]` anywhere else stands inside production code,
+/// which goes on behind it and is kept. Doc comments hold examples and
+/// are not code.
+fn production(source: &str) -> String {
+    let mut kept = String::new();
+    let mut lines = source.lines().peekable();
+    while let Some(line) = lines.next() {
+        let opens = |next: &&str| next.starts_with("mod ") && next.ends_with('{');
+        if line == "#[cfg(test)]" && lines.peek().is_some_and(opens) {
+            for line in lines.by_ref() {
+                if line == "}" {
+                    break;
+                }
+            }
+            continue;
+        }
+        let text = line.trim_start();
+        if !(text.starts_with("///") || text.starts_with("//!")) {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    kept
+}
+
+const PRINTS: [&str; 8] = [
+    "println!",
+    "eprintln!",
+    "print!",
+    "eprint!",
+    "dbg!",
+    "log::",
+    "tracing::",
+    "std::io",
 ];
+/// Whatever a failed check would print is fixed text too: no value is ever
+/// formatted into a message.
+const FORMATS: [&str; 5] = ["format!", "panic!", "unwrap()", "expect(", "assert"];
+
+#[test]
+fn only_test_modules_are_left_out_of_the_search() {
+    let source = [
+        "//! println!(\"in a doc comment\")",
+        "fn first() {",
+        "    #[cfg(test)]",
+        "    let hook = tests::hook();",
+        "    eprintln!(\"behind a hook\");",
+        "}",
+        "",
+        "#[cfg(test)]",
+        "mod tests {",
+        "    fn hook() {",
+        "        println!(\"in a test\");",
+        "    }",
+        "}",
+        "",
+        "fn last() {",
+        "    dbg!(1);",
+        "}",
+    ]
+    .join("\n");
+    let kept = production(&source);
+    assert!(kept.contains("eprintln!") && kept.contains("dbg!") && kept.contains("let hook"));
+    assert!(!kept.contains("println!(\"in a test\")") && !kept.contains("doc comment"));
+    assert!(!kept.contains("mod tests"));
+    assert_eq!(kept.lines().count(), 10);
+}
 
 #[test]
 fn nothing_prints_or_logs() {
-    let words = [
-        "println!",
-        "eprintln!",
-        "print!",
-        "eprint!",
-        "dbg!",
-        "log::",
-        "tracing::",
-        "std::io",
-    ];
-    for source in SOURCES {
-        // The tests at the end of a file may say what they like.
-        let code = source.split("#[cfg(test)]").next().unwrap();
-        for word in words {
-            assert!(!code.contains(word), "{word}");
-        }
-        // Whatever a failed check would print is fixed text too: no value
-        // is ever formatted into a message.
-        for word in ["format!", "panic!", "unwrap()", "expect(", "assert"] {
-            assert!(!code.contains(word), "{word}");
+    let package = env!("CARGO_MANIFEST_DIR").replace('\\', "/");
+    let mut found = Vec::new();
+    sources(&format!("{package}/src"), &mut found);
+    sources(&format!("{package}/reader/src"), &mut found);
+    // The contract, the codec and the reader: none of them was missed.
+    for name in [
+        "/src/lib.rs",
+        "/src/kdbx/library.rs",
+        "/src/kdbx/compare.rs",
+        "/reader/src/lib.rs",
+        "/reader/src/name.rs",
+        "/reader/src/xml.rs",
+    ] {
+        assert!(found.iter().any(|(path, _)| path.ends_with(name)), "{name}");
+    }
+    assert!(found.len() >= 18, "{}", found.len());
+    for (name, source) in &found {
+        let code = production(source);
+        for word in PRINTS.iter().chain(&FORMATS) {
+            assert!(!code.contains(word), "{name}: {word}");
         }
     }
+    let library = found.iter().find(|(path, _)| path.ends_with("/library.rs"));
+    let library = production(&library.unwrap().1);
+    assert!(library.contains("#[cfg(test)]") && library.contains("pub(super) fn trial("));
+    assert!(!library.contains("mod tests"));
 }
 
 #[test]
