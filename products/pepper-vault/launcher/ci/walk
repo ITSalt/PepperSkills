@@ -31,6 +31,7 @@ lines() {
 limited() { perl -e 'alarm 60; exec @ARGV' "$@"; }
 agent() { limited "$launcher" session "$@" </dev/null | tr -d '\r'; }
 agent_processes() { ps -A -o uid=,pid=,args= | awk -v uid="$uid" '$1 == uid'; }
+none() { [[ -z $(agent_processes) ]]; }
 until_true() {
     for _ in $(seq 60); do ! "$@" || return 0; sleep 0.25; done
     fail "never true: $*"
@@ -64,6 +65,10 @@ lines "$(agent -- claude --version)" '^[0-9.]+ \(Claude Code\)$'
 answer=$(agent -- claude -p hello || true)
 echo "$answer"
 grep -qi 'log.*in' <<<"$answer" || fail 'Claude Code did not get as far as the login'
+
+echo 'In a terminal, closed while Claude Code runs:'
+limited "${PYTHON:-python3}" ci/terminal.py "$launcher"
+until_true none
 
 step 'A copy of a project, with Git, and the work back to the owner'
 project=$place/demo
@@ -148,7 +153,6 @@ found=$(limited sudo grep -rlF -D skip "$mark" "$base" /private/tmp /private/var
 echo none
 
 step 'AC-4: nothing outlives a session'
-none() { [[ -z $(agent_processes) ]]; }
 agent -- /bin/bash -c 'nohup sleep 9871 >/dev/null 2>&1 & (set -m; sleep 9872 &) ; sleep 0.5'
 until_true none
 echo 'The terminal of the owner is closed:'
