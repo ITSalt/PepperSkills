@@ -280,13 +280,21 @@ fn derive(
 
 /// The file that `encode` gives out, or a refusal: what the own reader read
 /// in it, `saved`, must have a salt, a seed, an IV and an inner key of its
-/// own and must hold exactly the snapshot.
+/// own and must hold exactly the snapshot, and every attachment of it, one
+/// that no entry names too.
 fn accept(snapshot: &Snapshot, file: Vec<u8>, saved: &Document) -> Result<Vec<u8>, Refusal> {
     let randoms = [&snapshot.origin, &snapshot.document.randoms];
     if randoms.iter().any(|known| library::reused(known, saved)) {
         return Err(refusal("written-randomness"));
     }
-    match compare::compare(&snapshot.document, saved)?.is_empty() {
+    // The comparison sees an attachment where an entry names it. Here each
+    // one is held by its place: its content and whether it is protected.
+    let (held, written) = (&snapshot.document.pool, &saved.pool);
+    let pool = held.len() == written.len()
+        && held.iter().zip(written).all(|(held, written)| {
+            held.content[..] == written.content[..] && (held.flags ^ written.flags) & 1 == 0
+        });
+    match pool && compare::compare(&snapshot.document, saved)?.is_empty() {
         true => Ok(file),
         false => Err(refusal("written-mismatch")),
     }
@@ -474,6 +482,12 @@ mod tests {
         ("the settings change", |l| l.meta.database_name.push('x')),
         ("a deletion mark is lost", |l| {
             l.deleted_objects.pop().unwrap();
+        }),
+        ("an attachment that no entry names comes", |l| {
+            l.binaries.push(model::Binary {
+                data: b"synthetic-marker-unnamed".to_vec().into(),
+                protected: true,
+            })
         }),
     ];
 
