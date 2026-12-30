@@ -72,9 +72,11 @@ class Case(unittest.TestCase):
         works = TemporaryDirectory()
         self.addCleanup(works.cleanup)
         self.works = Path(works.name).resolve()
-        patched = patch.object(tempfile, "tempdir", str(self.works))
-        patched.start()
-        self.addCleanup(patched.stop)
+        self.told = []  # The lines that name a working directory, as a person reads them.
+        for patched in (patch.object(tempfile, "tempdir", str(self.works)),
+                        patch.object(proof, "told", self.told.append)):
+            patched.start()
+            self.addCleanup(patched.stop)
 
     def main(self, *arguments, fails=False):
         text = io.StringIO()
@@ -97,6 +99,34 @@ class BuildTests(Case):
         self.assertEqual(os.listdir(self.works), [])
         self.assertEqual(self.main("--remove", self.place), (0, ""))
         self.assertEqual(self.tree(), {})
+
+    def test_the_working_directory_of_the_compiler_is_named_before_it_starts(self):
+        """F-15. A build that is killed in the compiler has said where the compiler worked."""
+        said = []
+
+        def run(command, **options):
+            said.append((command[command.index("--target-dir") + 1], list(self.told)))
+            raise KeyboardInterrupt
+        with patch.object(build.subprocess, "run", run), self.assertRaises(KeyboardInterrupt):
+            build.build(self.place)
+        (target, told), = said
+        self.assertEqual(told, [proof.NAMED["work"].format(target)])
+        self.assertEqual(Path(target).parent, self.works)
+        # The command for that line, and then the removal of the build by its note.
+        self.assertEqual(proof.main(["discard", target]), 0)
+        self.assertEqual(self.main("--remove", self.place), (0, ""))
+        self.assertEqual((self.tree(), os.listdir(self.works)), ({}, []))
+
+    def test_a_build_in_a_working_directory_works_inside_it(self):
+        """F-15. The compiler gets a directory in the one that the caller made and named."""
+        outer = proof.new("work", said=self.told.append)
+        named = list(self.told)
+        self.assertEqual(self.main(outer / "build")[0], 0)
+        self.assertEqual([target.parent for target in TARGETS], [outer])
+        self.assertEqual(self.told, named)  # No second line: the first one covers it.
+        self.assertEqual(os.listdir(outer), ["build"])
+        self.assertEqual(proof.discard(outer), [])
+        self.assertEqual(os.listdir(self.works), [])
 
     def replaced(self, name, data):
         """Another file under the name of a program, and the program of the build beside it."""

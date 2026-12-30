@@ -24,8 +24,10 @@ from the creation on, and Windows keeps the name of a directory that is held ope
 program and each note is made in that very directory under a name that nothing has. A note
 replaces only the note that this build wrote before: another file under its name stays and
 ends the build. The compiler works in a directory of its own, which the build makes under a
-random name where the account keeps its temporary files, and which goes with all that is in
-it. It works for long and by names, so the names are looked at again after it. What stays open
+random name and which goes with all that is in it: inside the working directory from `proof
+new` that the build is told to build in, or else where the account keeps its temporary files,
+and then one line names it first, `Working in PATH`. It works for long and by names, so the
+names are looked at again after it. What stays open
 is the instant between such a look and the call that follows it, and the one between the
 creation of an empty program file and the note about it: a build that is killed right there
 leaves an empty file, which a removal names and does not delete.
@@ -107,7 +109,11 @@ def build(destination, robot=False):
 def fill(place, made, robot):
     check(place)
     # The working directory of the compiler: private, under a random name, for nothing else.
-    with proof.Directory.work("pv-build-") as target:
+    # It is named before the compiler starts. A build into a working directory from `proof`
+    # works inside that very one, which its maker named and deletes: no line then. Otherwise
+    # `new` says `Working in PATH` here.
+    path = proof.new("work", place.path, proof.told)
+    with proof.Directory.known(path, proof.carried(path), whole=True) as target:
         made["target"] = {"path": str(target.path), "mark": target.mark}
         note(place, made)
         # The programs run under accounts that may lack the runtime library of Visual C++.

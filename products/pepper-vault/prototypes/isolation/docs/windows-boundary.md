@@ -124,9 +124,11 @@ could not be read, and an access probe that was seen to clean up.
   bytes. The note is replaced by a rename, which has no handle of that kind: it is looked at
   right before, and that instant stays open. Nothing is built against it. After the compiler the
   build asks again whether its directory and its note are still its own. The compiler works in a
-  directory of its own, which the build makes under a random name where the account keeps its
-  temporary files. It goes as a whole once it is proven: what the compiler put below it is not
-  compared one by one, and a link below it goes as a link.
+  directory of its own, which the build makes under a random name: in the working directory
+  of the run, which one line names before anything works in it, or else where the account
+  keeps its temporary files, with a line of its own. It goes as a whole once it is proven:
+  what the compiler put below it is not compared one by one, and a link below it goes as a
+  link. The working directory of a run goes the same way, with the build that is in it.
 - **What a program of the owner made is noted by what that program says.** The first stand and
   its probe run as other accounts and make `markers.json` and the directory of results. They
   read the volume and number from the handle of their exclusive creation and report them: the

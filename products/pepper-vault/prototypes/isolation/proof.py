@@ -17,9 +17,10 @@ name that was looked at earlier.
   `Directory.directories` note the volume and the number of every object when it is created.
   Whatever else lies there stays, is named, and the directory stays with it. A look during
   the clean-up proves nothing.
-- The one exception is the working directory of a compiler (`work`, `new`): the stand makes
+- The one exception is the working directory of a compiler (`new`): the stand makes
   it under a random name for its own account, a compiler fills it, and nothing else is put
-  there. Its content goes with it. Results, snapshots and notes never go into one.
+  there. Its content goes with it. Results and snapshots never go into one. What a build
+  publishes for a run may lie in the one of that run, and goes with it.
 - A later process learns the list from a file in the directory (`Directory.listed`,
   `Directory.recorded`), which names the volume and number of that directory and its own.
   A process that makes a file for the stand reports its volume and number over its own pipe,
@@ -40,9 +41,13 @@ somebody deletes and makes anew can have the number of the old one there.
 For scripts and for the owner, `python3 -B -m proof` with one of these:
 
 - `new` makes the working directory of a compiler and prints its path, whose last name
-  carries its volume and number. `discard PATH` deletes it with all that is in it, but only
-  while the path still leads to that very directory. `inside PATH` tells a script that has
-  entered it whether it stands in that very one.
+  carries its volume and number. Before that it names the directory in a line of its own, on
+  the other output: `Working in PATH`. `discard PATH` deletes it with all that is in it, but
+  only while the path still leads to that very directory. `inside PATH` tells a script that
+  has entered it whether it stands in that very one.
+- `new DESTINATION` is for a build that was told to make `DESTINATION` in a directory from
+  `new`: its working directory is made in that very directory, which was named and goes with
+  all that is in it. So a run that is killed leaves one directory, and one line names it.
 - `publish WORK NEW_DIRECTORY NAME...` makes a new directory and copies the named files of a
   working directory into it. A new directory in one from `new` or `place` is made in that
   very one, which is opened by the volume and number in its name first. Tools like `cp` and
@@ -50,8 +55,9 @@ For scripts and for the owner, `python3 -B -m proof` with one of these:
   directories that are held open, each file under a name that nothing has, and every
   directory on the way is looked at again afterwards.
 - `place` makes a private directory for something that is not from a compiler and prints its
-  path, which carries its volume and number as well. `leave PATH` deletes it if it is that
-  very directory and empty. Otherwise it names what is in it, and all of it stays.
+  path, which carries its volume and number as well, after a line `Made PATH`. `leave PATH`
+  deletes it if it is that very directory and empty. Otherwise it names what is in it, and
+  all of it stays.
 - `still PATH` tells whether a path from `new` or `place` leads to that very directory now,
   for a script that is about to use what was built in it.
 - `clear PATH DIRECTORY LIST` deletes what the list in a directory names, then the list and
@@ -409,7 +415,7 @@ def move(name, target, at, known):
 def empty(descriptor, path):
     """Delete all that is in the open working directory of a compiler. Return what stays.
 
-    Only for such a directory, see `Directory.work`: what a compiler put there goes with it.
+    Only for such a directory, see `new`: what a compiler put there goes with it.
     A link is deleted and never followed, and what is mounted there from another volume
     stays.
     """
@@ -479,7 +485,7 @@ class Directory:
         return cls(path, make(path, mode, noted=made.append), known=made[0])
 
     @classmethod
-    def temporary(cls, prefix="pv-", where=None, whole=False):
+    def temporary(cls, prefix="pv-", where=None):
         """A new directory for this account alone, where the system keeps temporary files.
 
         Or in the directory `where`.
@@ -499,7 +505,7 @@ class Directory:
             with contextlib.suppress(OSError):
                 os.rmdir(path)
             raise
-        made = cls(path, descriptor, known=known, whole=whole)
+        made = cls(path, descriptor, known=known)
         try:
             if os.listdir(path):
                 raise NotOurs(f"{path} is not the directory that was just made. It stays")
@@ -510,11 +516,6 @@ class Directory:
                     rmdir(path, None, made.mark)
             raise
         return made
-
-    @classmethod
-    def work(cls, prefix="pv-work-"):
-        """The working directory of a compiler: its content goes with it, see the module."""
-        return cls.temporary(prefix, whole=True)
 
     @classmethod
     def known(cls, path, known, whole=False):
@@ -1115,36 +1116,50 @@ def temporary(prefix="pv-"):
             raise NotOurs("; ".join(kept))
 
 
-@contextlib.contextmanager
-def work(prefix="pv-work-"):
-    """The working directory of a compiler for the time of a block. It goes with its content."""
-    place = Directory.work(prefix)
-    try:
-        yield place
-    finally:
-        kept = place.clear()
-        if kept:
-            raise NotOurs("; ".join(kept))
-
-
 # For the shell: directories whose path carries their own mark.
 
 
-def new(kind="work"):
+# What names a new directory for whoever has to clean up after a kill. The guides quote it.
+NAMED = {"work": "Working in {}, which is deleted at the end",
+         "place": "Made {}. It stays until `proof leave` finds it empty"}
+
+
+def new(kind="work", near=None, said=None):
     """Make a private directory and return its path. The last name ends with its mark.
 
-    `work` is the working directory of a compiler, `place` one for anything else.
+    `work` is the working directory of a compiler, `place` one for anything else. It is
+    named before anything works in it: `said` gets one line with its path.
+
+    With `near`, a path in a working directory from `new`, the new one is made in that very
+    directory and no line is said: its maker has named the outer one, and that goes with all
+    that is in it. Any other `near` changes nothing.
     """
-    place = Directory.temporary(f"pv-{kind}-")
+    where = None if near is None else Path(os.path.abspath(near)).parent
+    if where is not None and not carried(where, "work"):
+        where = None
+    gone = NotOurs(f"{where} does not lead to the directory that its name carries. Nothing "
+                   "is made in it")
+    if where is not None and not still(where):
+        raise gone
+    place = Directory.temporary(f"pv-{kind}-", where and str(where))
     place.close()  # Windows renames no directory that is held open.
-    carried = place.path.with_name(f"{place.path.name}-{place.mark[0]}-{place.mark[1]}")
+    path = place.path.with_name(f"{place.path.name}-{place.mark[0]}-{place.mark[1]}")
     try:
+        if where is not None and not still(where):
+            raise gone
         # The name is as random as the first one, and it is taken only if nothing has it.
-        move(str(place.path), str(carried), None, place.mark)
+        move(str(place.path), str(path), None, place.mark)
     except BaseException:
         place.discard()
         raise
-    return carried
+    if where is None and said is not None:
+        said(NAMED[kind].format(path))
+    return path
+
+
+def told(line):
+    """Say a line where a person reads it, and at once: the next step may be killed."""
+    print(line, file=sys.stderr, flush=True)
 
 
 def carried(path, kind=None):
@@ -1256,7 +1271,7 @@ def checked(place):
         checked(below)
 
 
-COMMANDS = {"new": 0, "place": 0, "discard": 1, "leave": 1, "inside": 1, "still": 1, "clear": 3}
+COMMANDS = {"place": 0, "discard": 1, "leave": 1, "inside": 1, "still": 1, "clear": 3}
 
 
 def main(arguments):
@@ -1269,13 +1284,17 @@ def main(arguments):
                   file=sys.stderr)
             return 1
         return 0
-    if COMMANDS.get(verb) != len(rest):
+    if COMMANDS.get(verb) != len(rest) and (verb != "new" or len(rest) > 1):
         print(__doc__, file=sys.stderr)
         return 2
     if verb in ("new", "place"):
+        try:
+            made = new("work" if verb == "new" else "place", rest[0] if rest else None, told)
+        except NotOurs as error:
+            print(error, file=sys.stderr)
+            return 1
         # For a shell on any system: forward slashes, and a line end without a carriage return.
-        sys.stdout.buffer.write(new("work" if verb == "new" else "place").as_posix().encode()
-                                + b"\n")
+        sys.stdout.buffer.write(made.as_posix().encode() + b"\n")
         return 0
     if verb == "inside":
         if inside(rest[0]):
@@ -1304,7 +1323,8 @@ def main(arguments):
             kept = [str(error)]
     else:
         kept = (discard if verb == "discard" else leave)(rest[0])
-    print("\n".join(kept), file=sys.stderr)
+    if kept:
+        print("\n".join(kept), file=sys.stderr)
     return 1 if kept else 0
 
 

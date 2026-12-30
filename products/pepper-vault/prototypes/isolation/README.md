@@ -302,12 +302,13 @@ What they leave is compared again before it is used.
 
 | Command | What it does |
 | --- | --- |
-| `new` | Makes the working directory of a compiler and prints its path. The last name ends with its volume and number |
+| `new` | Makes the working directory of a compiler and prints its path. The last name ends with its volume and number. Before that it says one line to the person at the terminal, on the error output: `Working in PATH, which is deleted at the end`. Whoever has to clean up after a kill goes by that line |
+| `new DESTINATION` | The same for a build that was told to make `DESTINATION`. If that lies in a directory from `new`, the working directory is made in that very one and no line is said: its maker has named the outer one, which goes with all that is in it. So a run that is killed leaves one directory, and one line names it. `macos/build`, `ci/macos-tools` and `windows.build` ask this way |
 | `inside PATH` | Tells a script that has entered such a directory whether it stands in that very one |
 | `publish WORK NEW_DIRECTORY NAME...` | Makes a new directory and in it a copy of the named files of a working directory. The name must be free, every directory is held open, every file takes a name that nothing has, and every directory is looked at again afterwards. If one is another by then, what was made is taken back and the command ends with 1. A new directory inside one from `new` or `place` is made in that very one: it is opened by the volume and number in its name first, and another directory under that name gets nothing |
 | `still PATH` | Tells whether a path from `new` or `place` leads to that very directory now, for a script that is about to use what was built in it. Otherwise it says so and ends with 1 |
 | `discard PATH` | Deletes a working directory with all that is in it, only while the path still leads to that very directory. Otherwise it names what is there, changes nothing and ends with 1. If nothing has the name, it says that as well and ends with 1: nothing was deleted, and a directory that was moved is where it was moved to |
-| `place` | Makes a private directory for what is no product of a compiler: results, a snapshot |
+| `place` | Makes a private directory for what is no product of a compiler: results, a snapshot. It says a line as well, which begins with `Made PATH` |
 | `leave PATH` | Deletes such a directory if it is that very one and empty. Otherwise it names what is in it, and all of it stays. A name that nothing has ends with 1 as for `discard` |
 | `clear PATH DIRECTORY LIST` | Deletes what the list `made.json` in a directory names, then the list and the directory. `DIRECTORY` and `LIST` are the volume and number of the directory and of its list, as `VOLUME:NUMBER`, from whoever made them: another directory under the name stays, also one with a valid list of its own. What is not on the list stays and is named |
 

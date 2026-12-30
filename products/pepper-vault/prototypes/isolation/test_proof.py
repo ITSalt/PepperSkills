@@ -844,10 +844,10 @@ class Way(unittest.TestCase):
         self.assertEqual((self.path / "below" / "theirs").read_bytes(), b"foreign")
 
     def test_a_working_directory_of_a_compiler_goes_with_all_that_is_in_it(self):
-        with proof.work("pv-test-") as place:
-            where = place.path
-            (where / "target" / "deep").mkdir(parents=True)
-            (where / "target" / "deep" / "program").write_bytes(b"built")
+        where = proof.new()
+        (where / "target" / "deep").mkdir(parents=True)
+        (where / "target" / "deep" / "program").write_bytes(b"built")
+        self.assertEqual(proof.discard(where), [])
         self.assertFalse(where.exists())
 
     @unittest.skipIf(WINDOWS, "A link needs a right of its own there")
@@ -855,9 +855,11 @@ class Way(unittest.TestCase):
         outside = self.root / "outside"
         outside.mkdir()
         (outside / "theirs").write_bytes(b"foreign")
-        with proof.work("pv-test-") as place:
-            os.symlink(outside, place.path / "leads-out")
-            os.symlink(outside / "theirs", place.path / "to-a-file")
+        where = proof.new()
+        os.symlink(outside, where / "leads-out")
+        os.symlink(outside / "theirs", where / "to-a-file")
+        self.assertEqual(proof.discard(where), [])
+        self.assertFalse(where.exists())
         self.assertEqual((outside / "theirs").read_bytes(), b"foreign")
         # In any other directory a link that the stand did not make stays like all the rest.
         os.symlink(outside, self.path / "leads-out")
@@ -1097,8 +1099,66 @@ class Shell(unittest.TestCase):
         finally:
             self.assertEqual(command("discard", str(work)).returncode, 0)
 
+    def test_a_new_directory_is_named_before_anything_works_in_it(self):
+        """F-15. One line with the path, where a person reads it, from the command itself.
+
+        So no script that makes a directory can leave the line out, and a run that is killed
+        an instant later has said where its directory is.
+        """
+        for verb, kind, remove in (("new", "work", "discard"), ("place", "place", "leave")):
+            with self.subTest(verb=verb):
+                answer = command(verb)
+                made = Path(answer.stdout.rstrip("\n"))
+                self.assertEqual(answer.stderr.rstrip("\r\n"), proof.NAMED[kind].format(made))
+                self.assertEqual(answer.stderr.count("\n"), 1)
+                self.assertIn(("Working in ", "Made ")[kind == "place"], answer.stderr)
+                # The command that the line stands for takes that very path.
+                answer = command(remove, str(made))
+                self.assertEqual((answer.returncode, answer.stderr), (0, ""))
+                self.assertFalse(made.exists())
+
+    def test_a_build_works_inside_the_directory_of_its_caller(self):
+        """F-15. A build that is told to build in a directory from `new` leaves nothing else.
+
+        Its working directory is made in that very directory, which was named and goes with
+        all that is in it. Elsewhere it is made where temporary files are, and named.
+        """
+        outer = self.made()
+        answer = command("new", str(outer / "build"))
+        inner = Path(answer.stdout.rstrip("\n"))
+        self.assertEqual((answer.returncode, answer.stderr), (0, ""))
+        self.assertEqual(inner.parent, outer)
+        self.assertEqual(proof.carried(inner, "work"), proof.mark(proof.look(str(inner))))
+        (inner / "closed").mkdir()
+        (inner / "closed" / "service").write_bytes(b"built")
+        self.assertEqual(command("inside", str(inner), cwd=inner).returncode, 0)
+        answer = command("discard", str(outer))
+        self.assertEqual((answer.returncode, answer.stderr), (0, ""))
+        self.assertFalse(outer.exists())
+        # Another directory under the name of the outer one gets nothing.
+        outer = self.made()
+        aside = outer.with_name(outer.name + "-aside")
+        os.rename(outer, aside)
+        outer.mkdir()
+        self.addCleanup(shutil.rmtree, aside)
+        self.addCleanup(shutil.rmtree, outer)
+        answer = command("new", str(outer / "build"))
+        self.assertEqual((answer.returncode, answer.stdout), (1, ""))
+        self.assertIn("does not lead to the directory that its name carries", answer.stderr)
+        self.assertEqual((os.listdir(outer), os.listdir(aside)), ([], []))
+        # A destination anywhere else: the working directory is not made beside it.
+        with TemporaryDirectory(prefix="pv-") as plain:
+            for near in (Path(plain) / "build", aside.with_name("pv-place-x-1-2") / "build"):
+                answer = command("new", str(near))
+                made = Path(answer.stdout.rstrip("\n"))
+                self.assertEqual(answer.stderr.rstrip("\r\n"),
+                                 proof.NAMED["work"].format(made))
+                self.assertNotEqual(made.parent, near.parent)
+                self.assertEqual(command("discard", str(made)).returncode, 0)
+                self.assertEqual(os.listdir(plain), [])
+
     def test_anything_else_is_a_usage_error(self):
-        for arguments in ((), ("remove", "x"), ("discard",), ("new", "a"), ("place", "a"),
+        for arguments in ((), ("remove", "x"), ("discard",), ("new", "a", "b"), ("place", "a"),
                           ("leave",), ("clear",), ("clear", "a"), ("clear", "a", "1:2"),
                           ("clear", "a", "1:2", "x"), ("still",), ("publish", "a", "b")):
             self.assertEqual(command(*arguments).returncode, 2, arguments)
@@ -1529,9 +1589,13 @@ class Scripts(unittest.TestCase):
             STREAM / "macos" / "build", outer / "build",
             during=f"mv '{outer}' '{aside}' && /bin/mkdir '{outer}'\n")
         self.assertEqual(answer.returncode, 1, answer.stderr)
-        self.assertIn(f"Nothing was published: {outer} is not the directory that the stand "
-                      "made", answer.stderr)
-        self.assertEqual((os.listdir(outer), os.listdir(aside)), ([], []))
+        self.assertRegex(answer.stderr, rf"Nothing was published: {re.escape(str(outer))}\S* is "
+                                        "not the directory that the stand made")
+        # The build works inside the outer directory, and went with it. The one under the
+        # name got nothing, and nothing was made anywhere else.
+        self.assertEqual(os.listdir(outer), [])
+        (inner,) = os.listdir(aside)
+        self.assertTrue(proof.carried(inner, "work"))
         self.assertEqual(sorted(os.listdir(self.temporary)), [outer.name, aside.name])
         # Without that, the build is in the directory that the name carries.
         os.rmdir(outer)

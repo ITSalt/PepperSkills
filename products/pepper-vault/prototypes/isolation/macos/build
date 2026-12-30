@@ -23,7 +23,9 @@ python=${PYTHON:-python3}
 # the end with all that is in it, but only while its name still leads to that very directory.
 # What others use is made at the very end by `proof publish`, in a new directory that is held
 # open: the name must be free, and each program is made under a name that nothing has.
-work=$("$python" -B "$proof" new)
+# A destination in a directory from `proof new` puts this working directory into that very
+# one, which its maker named and deletes. Otherwise `new` names it here: `Working in PATH`.
+work=$("$python" -B "$proof" new "$destination")
 trap '"$python" -B "$proof" discard "$work" || exit 1' EXIT
 cd "$work"
 "$python" -B "$proof" inside "$work"

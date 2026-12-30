@@ -13,8 +13,10 @@ cargo build --locked --bins
 # see proof.py: new, private, entered here after a look that it is that very directory, and
 # deleted at the end with all that is in it. What others use is made by `proof publish` after
 # the build and the signing: a new directory under a name that nothing has, held open, with
-# each helper made in it under a name that nothing has.
-work=$("$python" -B "$proof" new)
+# each helper made in it under a name that nothing has. A destination in a directory from
+# `proof new` puts this working directory into that very one, which its maker named and
+# deletes. Otherwise `new` names it here: `Working in PATH`.
+work=$("$python" -B "$proof" new "$destination")
 trap '"$python" -B "$proof" discard "$work" || exit 1' EXIT
 cd "$work"
 "$python" -B "$proof" inside "$work"
