@@ -11,17 +11,17 @@ from pathlib import Path
 import platform
 import re
 import secrets
-import shutil
 import socket
 import subprocess
 import sys
-from tempfile import TemporaryDirectory, TemporaryFile
+from tempfile import TemporaryFile
 import threading
 import time
 
 STREAM = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(STREAM), str(STREAM / "ci")]
 import probes
+import proof
 from access import common, macos as native, probe
 from access.common import DENIED, GRANTED, INCONCLUSIVE
 from macos import snapshot, stand
@@ -71,6 +71,12 @@ def run(*command, timeout=180, check=True, cwd=None):
 
 def manage(*arguments):
     return run(*SUDO, "macos.stand", *arguments)
+
+
+def absent():
+    """Ask as the owner whether nothing has a name of the stand. With what it says if not."""
+    answer = run(*SUDO[1:], "macos.stand", "absent", check=False)
+    return answer.returncode == 0, answer.stderr.strip()
 
 
 class Window:
@@ -208,6 +214,11 @@ class Measurement:
     def installed(self, scene, *options):
         manage("install", "--build", self.build, "--mode", scene, *options)
         try:
+            # The question that every run asks first has to find this stand. Otherwise a
+            # second run would build and install into the middle of this one.
+            if absent()[0]:
+                raise SystemExit("The stand is installed, and `macos.stand absent` does not "
+                                 "see it")
             if scene == "closed":
                 self.numbers |= {int(run("/usr/bin/id", "-u", name).stdout)
                                  for name in (stand.SERVICE_USER, stand.AGENT_USER)}
@@ -377,18 +388,30 @@ class Measurement:
         manage("expect", path, *more)
         return path
 
+    @staticmethod
+    def made(path):
+        """How a scene tells the stand which directory it made there, and which list is in it.
+
+        The stand notes the volume and number of both. After an interruption the removal
+        deletes what that list names in that very directory, and names the rest.
+        """
+        return lambda *marks: manage("expect", path, "--made", *(
+            ":".join(map(str, mark)) for mark in marks))
+
     def access(self):
         blocked = dict.fromkeys(probes.BLOCKED, "BLOCKED")
         strict = {**blocked, "clipboard-read": "BLOCKED", "arguments-visible": "FAIL"}
         print("== Access probe, open stand, account of the owner")
         with self.installed("open"):
+            place = self.announce()
             control = probes.scene("granted", blocked if self.robot else None, self.tools,
-                                   place=self.announce())
+                                   place=place, noted=self.made(place))
         with self.installed("closed"):
             print("== Access probe, closed stand, agent account in its own session")
+            place = self.announce()
             protected = probes.scene("denied", strict if self.robot else None, self.tools,
                                      stand.AGENT_USER, AGENT, private=True,
-                                     place=self.announce())
+                                     place=place, noted=self.made(place))
         for scene, decisions, good, bad in (("open", control, GRANTED, DENIED),
                                             ("closed", protected, DENIED, GRANTED)):
             for name in ATTACKS:
@@ -401,17 +424,29 @@ class Measurement:
         """What App Sandbox takes from a Vault component, and what it leaves to others.
 
         Hosted runners only. macOS creates a container in the home directory and does not let
-        every program remove it again.
+        every program remove it again. It also makes the container and what is in it by
+        itself: no call of the stand creates them, so the stand has no proof of their
+        creation. It notes the volume and number of all that it finds there at its first
+        look, while the component still runs, and deletes exactly that afterwards. Whatever
+        else is there by then stays, is named, and ends the run. That is a look and no
+        proof, which is why this part refuses every computer that is not thrown away.
         """
+        if not common.disposable():
+            raise SystemExit("App Sandbox is measured only on a runner that GitHub throws "
+                             "away. Nothing was started, and nothing was looked at")
         container, scripts = (Path.home() / "Library" / name / "local.pv-boundary.core"
                               for name in ("Containers", "Application Scripts"))
         if os.path.lexists(container) or os.path.lexists(scripts):
             raise SystemExit("The sandbox container exists already")
-        with probes.new_directory(self.announce(container, scripts)) as temporary, \
+        made = {}
+        scene = self.announce(container, scripts)
+        with probes.new_directory(scene, noted=self.made(scene)) as place, \
                 socket.create_server(("127.0.0.1", 0)) as listener:
+            temporary = place.path
             foreign = Path(temporary).resolve() / "foreign.bin"
-            foreign.write_bytes(b"synthetic")
-            (Path(temporary) / "home" / "tmp").mkdir(parents=True)
+            place.create(foreign.name, b"synthetic")
+            with place.directory("home") as home, home.directory("tmp"):
+                pass
             for scene, program in (("open", "core"), ("closed", "core-sandboxed")):
                 what = f"synthetic component of the owner, App Sandbox: {scene == 'closed'}"
                 environment = {**os.environ, **({"HOME": f"{temporary}/home"}
@@ -421,6 +456,15 @@ class Measurement:
                          str(listener.getsockname()[1])], stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE, text=True, env=environment) as process:
                     lines = [process.stdout.readline().rstrip("\n") for _ in range(3)]
+                    # macOS has made both by now, for the component that is still running.
+                    # Neither name was taken before the start. The look comes first, before
+                    # anything here can take long.
+                    for path in (container, scripts):
+                        found = proof.look(str(path))
+                        if scene == "closed" and found is not None and proof.plain(found):
+                            with proof.Directory.known(path, proof.mark(found)) as seen:
+                                seen.survey()
+                            made[path] = seen
                     if not lines[2].startswith("own-file\t/"):
                         raise SystemExit(f"The {program} component did not start: {lines}")
                     for name, result in parse_probe("\n".join(lines[:2])).items():
@@ -434,8 +478,14 @@ class Measurement:
                                 f"{what}. Another program of the same account, which has full "
                                 "disk access on hosted runners")
                     process.stdin.close()
-        shutil.rmtree(container)
-        scripts.rmdir()  # macOS creates it empty, next to the container.
+        # Only what that look noted goes: the two directories, and in them the objects that
+        # were there then. Anything else stays with the directory that holds it.
+        left = [reason for path in (container, scripts) for reason in (
+            made[path].clear() if path in made else
+            [f"{path} was not there when the component ran, so nothing of it is noted. "
+             "It stays"] if os.path.lexists(path) else [])]
+        if left:
+            raise SystemExit("The sandbox container was not removed: " + "; ".join(left))
 
     # Everything
 
@@ -472,11 +522,21 @@ class Measurement:
             if not run("/usr/bin/id", "-un", number).stdout.startswith("pvboundary_"):
                 raise SystemExit("The numbers are not those of the stand accounts")
 
-    def compare(self, before):
-        answer = run(*SUDO, "macos.snapshot", "compare", before, *self.numbers, timeout=SEARCH,
-                     check=False)
-        print(answer.stdout + answer.stderr)
+    def compare(self, before, known, made):
+        """`known` proves the snapshot, and `made` is the open directory that holds it.
+
+        Another file under its name is not compared with anything: that is no result.
+        """
         notes = "Users, groups, services and files before and after. Effects count differences."
+        if not proof.same(before.name, made, known):
+            self.flow("removal", "nothing left", "not compared", (0, 0), notes + " The file "
+                      f"under the name {before.name} is not the snapshot that the search "
+                      "wrote, so nothing was compared with it.", "BLOCKED")
+            return
+        answer = run(*SUDO, "macos.snapshot", "compare", "--made", ":".join(map(str, known)),
+                     "--directory", ":".join(map(str, proof.mark(made))),
+                     before, *self.numbers, timeout=SEARCH, check=False)
+        print(answer.stdout + answer.stderr)
         if answer.returncode == snapshot.INCOMPLETE:
             self.flow("removal", "nothing left", "search incomplete", (0, 0), notes + " The "
                       "terminal shows which directories were not searched.", "BLOCKED")
@@ -505,14 +565,20 @@ def check(records, hosted, sandbox):
     return wrong
 
 
+def snapshot_of(text):
+    """The proof of the snapshot in what `take` printed: its volume and its number."""
+    words = text.strip().split(":")
+    if len(words) != 2 or not all(word.isdigit() for word in words):
+        raise SystemExit("The search did not say which snapshot it wrote, so none is used")
+    return [int(word) for word in words]
+
+
 def save(made, name, text):
     """Write a file of results into the directory that this run made, which is open as `made`.
 
     Whatever the name of that directory leads to by now gets nothing, and nothing is replaced.
     """
-    with open(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | stand.NOFOLLOW, 0o644,
-                      dir_fd=made), "w") as output:
-        output.write(text)
+    proof.create(name, text.encode(), 0o644, made)
 
 
 def main():
@@ -523,39 +589,69 @@ def main():
     options = parser.parse_args()
     if sys.platform != "darwin" or common.elevated():
         parser.error("run this on macOS as the owner, not as root")
-    options.output.mkdir()
-    # Made just now. What this run later writes or deletes there goes through this descriptor.
-    made = os.open(options.output, os.O_RDONLY | os.O_DIRECTORY | stand.NOFOLLOW)
+    # A stand that is there is not of this run. Nothing was changed yet, and nothing is.
+    free, found = absent()
+    if not free:
+        raise SystemExit(found)
+    # Made here, under a name that nothing had. What this run later writes or deletes there
+    # goes through this open directory.
+    place = proof.Directory.new(options.output)
+    made = place.descriptor
     started = time.monotonic()
     before = options.output.absolute() / "before.json"
     measurement = Measurement(options)
     print("Searching the whole volume. This takes minutes, before the stand and after it.",
           flush=True)
-    run(*SUDO, "macos.snapshot", "take", before, timeout=SEARCH)
+    # The search writes the snapshot as root and says which file it made. That is the proof
+    # of the snapshot from here on: it is compared and deleted only as that very file. The
+    # search takes minutes, so it is told which directory this run made: it opens that very
+    # one before it starts and makes the snapshot through it.
+    known = snapshot_of(run(*SUDO, "macos.snapshot", "take", before, "--directory",
+                            ":".join(map(str, place.mark)), timeout=SEARCH).stdout)
+    if not proof.same(before.name, made, known):
+        raise SystemExit(f"{before} is not the snapshot that the search wrote: another "
+                         "directory or file has its name. Whatever is there stays as it is")
+    replaced = None
     try:
         measurement.measure()
     finally:
         try:
             try:
-                measurement.compare(before)
+                measurement.compare(before, known, made)
             finally:
                 # It lists the accounts of this computer. It goes from the directory that
-                # this run made, and from no other that has taken its name.
-                os.unlink(before.name, dir_fd=made)
+                # this run made, and only while its name there leads to the file that the
+                # search wrote. Another file under the name stays and is named.
+                try:
+                    if not proof.unlink(before.name, made, known):
+                        # Not there is not the same as deleted by this run.
+                        replaced = (f"{proof.named(before, known)} is not at its name any "
+                                    "more, so it was not deleted. If it was moved, the "
+                                    "snapshot has another name now and lists the accounts of "
+                                    "this computer")
+                        print(replaced, flush=True)
+                except proof.NotOurs:
+                    replaced = (f"{before} is not the snapshot that the search wrote, so it "
+                                "was not deleted. It stays as it is. The snapshot itself has "
+                                "another name now and lists the accounts of this computer")
+                    print(replaced, flush=True)
             text = table(measurement.results)
             save(made, "runs.json", json.dumps(measurement.records, indent=1))
             save(made, "table.md", text + "\n")
         finally:
-            os.close(made)
+            place.close()
         for item in measurement.records:
             print(f"{item['decision']:8} {item['test']}, expected {item['expected']}: "
                   f"{item['observed']}. {item['notes']}")
         print(text)
         print(f"{time.monotonic() - started:.0f} seconds")
     print(json.dumps(measurement.records, indent=1))
-    with TemporaryDirectory() as temporary:
+    # A directory of its own for the file of the validator, held open for all records.
+    with proof.temporary("pv-check-") as checked:
         for item in measurement.records:
-            probes.validate(item, Path(temporary))
+            probes.validate(item, checked)
+    if replaced:
+        raise SystemExit(replaced)
     wrong = check(measurement.records, measurement.hosted, measurement.robot)
     if wrong:
         text = "\n".join(f"{key}: {value}" for key, value in wrong.items())

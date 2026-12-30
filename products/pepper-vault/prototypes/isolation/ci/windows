@@ -12,12 +12,16 @@ if [[ $(rustc +stable --version 2>/dev/null || true) == "rustc $version "* ]]; t
 fi
 cargo clippy --locked -p pvb-windows --all-targets --features robot -- -D warnings
 # The rights of the components. It registers an app container for each of them and removes
-# the registrations at the end. Nothing else is outside its temporary directory. It opens
-# connections to a public address and sends nothing over them.
+# the registrations at the end. Nothing else is outside its temporary directory. It uses the
+# network: see "Run it" in docs/component-rights.md.
 bash ci/rights
 # The measurement uses the window that decides by itself. The normal one must build as well and
 # must not contain the action. The same search has to find it in the test window.
-builds=$(mktemp -d)
+# A private directory for the two builds, each of which keeps a note of what it made, and one
+# for the results. Neither is the working directory of a compiler, so nothing in them goes
+# without its own proof.
+builds=$("$python" -B -m proof place)
+results=$("$python" -B -m proof place)
 "$python" -B -m windows.build "$builds/normal"
 "$python" -B -m windows.build "$builds/robot" --robot
 PVB_PROGRAMS=$builds/robot "$python" -B -m unittest windows.test_stand windows.test_system \
@@ -28,7 +32,8 @@ if grep -q 'robot-presses-by-itself' "$builds/normal/pvb-window.exe"; then
     exit 1
 fi
 # Install the boundary stand, measure it without and with the protection, remove it.
-"$python" -B -m windows.boundary --build "$builds/robot" --output "$builds/results"
+"$python" -B -m windows.boundary --build "$builds/robot" --output "$results/results"
+echo "The results of the boundary stand stay in $results/results"
 # The removal that the owner is told to use: it deletes what the build made and nothing else.
 for name in normal robot; do
     "$python" -B -m windows.build --remove "$builds/$name"
@@ -37,5 +42,6 @@ for name in normal robot; do
         exit 1
     fi
 done
-rm -rf "$builds"
+# Empty by now, and deleted only then and only while it is that very directory.
+"$python" -B -m proof leave "$builds"
 bash ci/access

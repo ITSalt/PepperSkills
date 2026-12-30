@@ -8,9 +8,17 @@ output=$1
 [[ $output == /* ]] || output=$PWD/$output
 cd "$(dirname "$0")/.."
 python=${PYTHON:-python3}
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-echo "Building in $work, which is deleted at the end"
+# Before anything is built or changed: a stand that is there already is not of this run.
+# Another run may be using it, or an earlier one was killed. This run stops, names what is
+# there and the command that removes it, and removes nothing itself.
+"$python" -B -m macos.stand absent
+# A new private directory whose name carries its volume and its number. At the end it is
+# deleted only while that name still leads to this very directory. Another directory under
+# the name stays with all that is in it, is named, and the run is no success then.
+# `new` names it in a line of its own before anything works in it: `Working in PATH`. The
+# two builds work inside it, so that line is about all that a run that is killed leaves.
+work=$("$python" -B -m proof new)
+trap '"$python" -B -m proof discard "$work" || exit 1' EXIT
 robot=()
 # Only a runner that is thrown away gets a window that decides without a person.
 if [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
@@ -18,4 +26,8 @@ if [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
 fi
 bash macos/build "$work/build" ${robot[@]+"${robot[@]}"}
 bash ci/macos-tools "$work/tools"
+# Both builds were published into the directory with the volume and number that this name
+# carries. The compilers took their time: before anything of it is used, the name has to lead
+# to that very directory still.
+"$python" -B -m proof still "$work"
 "$python" -B -m macos.boundary --build "$work/build" --tools "$work/tools" --output "$output"

@@ -13,9 +13,7 @@ import os
 from pathlib import Path
 import platform
 import secrets
-import shutil
 import sys
-from tempfile import TemporaryDirectory
 import threading
 import time
 import traceback
@@ -23,10 +21,16 @@ import traceback
 STREAM = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(STREAM), str(STREAM / "ci")]
 import probes
+import proof
 from access import common, probe
 from access.common import DENIED, GRANTED, INCONCLUSIVE
 from windows import stand as stands
-from windows.build import build, identity
+from windows.build import build
+
+# What a run says that finds a stand. The guide quotes the command.
+INSTALLED = ("A stand is installed already: {} exists. This run stops here and leaves it as it "
+             "is. If another run is going on, let it end. Otherwise remove that stand with "
+             "`python -B -m windows.stand remove`, then start the run again")
 
 VERSION = "windows-boundary-1"
 LOCKED = "1"  # The reason that the window reports for a locked screen.
@@ -597,6 +601,8 @@ class Measurement:
             self.stand.file(f"{base}/code/access/{source.name}", source.read_bytes())
         self.stand.file(f"{base}/code/leftovers.py",
                         Path(__file__).with_name("leftovers.py").read_bytes())
+        # The probe keeps the list of its results with it, see `proof.Directory.listed`.
+        self.stand.file(f"{base}/code/proof.py", (STREAM / "proof.py").read_bytes())
         at = {name: self.stand.path(f"{base}/{name}")
               for name in ("code", "stand", "shared", "private")}
         python = sys.executable, "-B", "-m"
@@ -604,46 +610,65 @@ class Measurement:
                         session=self.stand.tokens["owner"].session_id)
         self.outside[base] = "BLOCKED", "nothing shows that it cleaned up"
         with self.start("owner", *python, "access.stand", at["stand"], "--markers",
-                        at["private"] + "\\markers.json", folder=at["code"],
+                        at["private"] + "\\markers.json", "--report-made", folder=at["code"],
                         environment=self.runner_variables()) as controller:
             name = None
             try:
-                if controller.find(lambda line: line, 90) != "READY":
+                # First what it made outside its own directory, then that it is ready.
+                first = controller.find(lambda line: line, 90) or ""
+                if not first.startswith("MADE ") or controller.find(
+                        lambda line: line if line != first else None, 90) != "READY":
                     raise stands.Failure("The access stand did not start")
                 state = json.loads(Path(at["stand"], "stand.json").read_bytes())
                 name = state["process"]["pipe"].rpartition("\\")[2]
                 self.stand.note("outside", base, name=name, digest=state["digests"]["registry"])
-                # It never writes over an existing file, so with READY this one is its own.
-                self.stand.adopt(f"{base}/private/markers.json")
+                # It never writes over an existing file, and it says which one it made: the
+                # volume and number from the descriptor of that creation.
+                self.stand.adopt(f"{base}/private/markers.json",
+                                 json.loads(first[5:]).get("markers"))
                 with self.start(role, *python, "access.probe", at["stand"], "--user",
                                 self.host.holder(self.stand.tokens[role].sid), "--expect",
                                 expected, "--expect-reverse", GRANTED, "--output",
-                                at["shared"] + "\\results", folder=at["code"]) as attack:
+                                at["shared"] + "\\results", "--report-made",
+                                folder=at["code"]) as attack:
                     ended = attack.process.wait(300)
                     attack.reader.join(10)
-                    text = attack.text()
+                    # What the probe said first: the volume and number of its results
+                    # directory and of the list in it. The rest is what it has to show.
+                    said, shown = probes.reported(attack.text().encode() + b"\n")
+                    text = shown.decode().rstrip("\n")
                 kept = {name: Path(at["stand"], name).read_bytes()
                         for name in ("stand.json", common.STATUS)}
             finally:
                 code = self.end_access(controller, base, name, at["code"])
-            errors = "\n".join(controller.lines[1:])
+            errors = "\n".join(controller.lines[2:])
         results = Path(at["shared"], "results", "runs.json")
-        with TemporaryDirectory() as temporary:
+        # A new directory of this run, held open. Every copy is a new file in it.
+        with proof.temporary("pv-") as place:
             # Nothing of it is shown before it was searched for every marker.
-            root = Path(temporary)
-            for name in ("errors", "results"):
-                (root / name).mkdir()
-            for name, data in kept.items():
-                (root / name).write_bytes(data)
-            (root / "errors/stand.err").write_text(errors, encoding="utf-8")
-            shutil.copyfile(Path(at["private"], "markers.json"), root / "markers.json")
-            # The probe makes both of them new, or it ends with an error and they are not its own.
-            found = ended == 0 and results.is_file()
-            if found:
-                self.stand.adopt(f"{base}/shared/results")
-                self.stand.adopt(f"{base}/shared/results/runs.json")
-                shutil.copyfile(results, root / "results/runs.json")
-            probes.search(root, text.encode(), root / "results" if found else None)
+            root = place.path
+            with place.directory("errors") as wrong, place.directory("results") as copied:
+                for name, data in kept.items():
+                    place.create(name, data)
+                wrong.create("stand.err", errors.encode("utf-8"))
+                place.copy("markers.json", Path(at["private"], "markers.json"))
+                # The probe makes its directory new and keeps the list of what it made in it,
+                # written through the descriptor of the list. Only the directory and the list
+                # that it reported count: the results of another run under the name have a
+                # list as well, and stay. Only what that list names is noted, by the numbers
+                # in it.
+                found = ended == 0 and results.is_file() and bool(said)
+                if found:
+                    with proof.Directory.recorded(
+                            results.parent, (said["results"], said["list"])) as listed:
+                        made, files = listed.mark, dict(listed.files)
+                    # Only now: the stand opens each with the right to delete, which Windows
+                    # refuses while the directory is held. It compares the numbers itself.
+                    self.stand.adopt(f"{base}/shared/results", made)
+                    for name, known in sorted(files.items()):
+                        self.stand.adopt(f"{base}/shared/results/{name}", known)
+                    copied.copy("runs.json", results)
+            probes.search(place, text.encode(), root / "results" if found else None)
         print(text)
         if code or not found or base in self.outside:
             raise stands.Failure(f"The access stand ended with {code}, the probe with {ended}. "
@@ -847,17 +872,17 @@ def check(records, hosted):
     return wrong
 
 
-def save(directory, made, name, text):
+def save(place, name, text):
     """Write a file of results into the directory that this run made. Return why not, if not.
 
-    `made` is what that directory was right after its creation. Another one under its name
-    gets nothing, and nothing is replaced.
+    `place` is that directory, held open since its creation. The file is made in it under a
+    name that nothing has. Another directory under the name of the first gets nothing.
     """
     try:
-        if identity(directory) != made:
-            return f"{name} was not written: {directory} is not the directory that this run made"
-        with open(directory / name, "x", encoding="utf-8") as output:
-            output.write(text)
+        if not place.here():
+            return (f"{name} was not written: {place.path} is not the directory that this run "
+                    "made")
+        place.create(name, text.encode("utf-8"))
     except OSError as error:
         return f"{name} was not written: {type(error).__name__}"
     return None
@@ -879,11 +904,37 @@ def carry_out(measurement, programs, person):
         measurement.finish(before)
 
 
+def say(line):
+    print(line, flush=True)
+
+
 @contextlib.contextmanager
 def built(hosted):
-    with TemporaryDirectory(prefix="pv-") as temporary:
-        build(Path(temporary) / "build", hosted)
-        yield Path(temporary) / "build"
+    """Build the programs in a working directory of this run, which goes at the end.
+
+    One line names the directory before anything works in it: `Working in PATH`. The compiler
+    works inside it as well, so that line is about all that a run that is killed leaves of
+    its build, and `proof discard PATH` deletes it. It goes with all that is in it, but only
+    while its name still leads to that very directory.
+    """
+    work = proof.new("work", said=say)
+    try:
+        build(work / "build", hosted)
+        yield work / "build"
+    finally:
+        kept = proof.discard(work)
+        if kept:
+            raise proof.NotOurs("; ".join(kept))
+
+
+def ready(stand):
+    """Stop a run that finds a stand, before it has built or changed anything.
+
+    That stand is not of this run: another run may be using it, or an earlier one was
+    killed. This run never removes it. The owner does, with the one command for that.
+    """
+    if stand.present():
+        raise SystemExit(INSTALLED.format(stand.root))
 
 
 def main():
@@ -896,13 +947,14 @@ def main():
     from windows import system
     if not system.elevated():
         parser.error("run this as an administrator")
-    options.output.mkdir(parents=True)
-    made = identity(options.output)
     hosted, started, host = common.disposable(), time.monotonic(), system.Host()
+    measurement = Measurement(stands.Stand(host), hosted)
+    ready(measurement.stand)
+    # Made here and held open: the results go into that very directory.
+    made = proof.Directory.new(options.output, above=True)
     if hosted:  # Nobody watches it. Show where it hangs, the runner is thrown away then.
         faulthandler.dump_traceback_later(1200, exit=True)
     host.prepare()
-    measurement = Measurement(stands.Stand(host), hosted)
     try:
         carry_out(measurement,
                   contextlib.nullcontext(options.build) if options.build else built(hosted),
@@ -910,16 +962,17 @@ def main():
     finally:
         text = table(measurement.results)
         unsaved = [reason for reason in (
-            save(options.output, made, "runs.json", json.dumps(measurement.records, indent=1)),
-            save(options.output, made, "table.md", text + "\n")) if reason]
+            save(made, "runs.json", json.dumps(measurement.records, indent=1)),
+            save(made, "table.md", text + "\n")) if reason]
         measurement.show()
         print("\n".join([*unsaved, text, f"{time.monotonic() - started:.0f} seconds"]),
               flush=True)
     if unsaved:
         raise SystemExit("The results were not written, see above")
-    with TemporaryDirectory() as temporary:
+    # A directory of its own for the file of the validator, held open for all records.
+    with proof.temporary("pv-check-") as checked:
         for item in measurement.records:
-            probes.validate(item, Path(temporary))
+            probes.validate(item, checked)
     wrong = check(measurement.records, hosted)
     if wrong:
         text = "\n".join(f"{key}: {value}" for key, value in wrong.items())

@@ -112,13 +112,39 @@ could not be read, and an access probe that was seen to clean up.
   that was held that way. Two things still go by name. The number of a new directory is read by a
   second opening right after its creation. And an access list is set by the path of a directory that
   is held, and Windows passes it on to whatever is below at that time.
-- **A deletion goes by the handle of the object, the build by a name that it has just compared.** The
-  stand deletes a file or a directory through the handle on which it read the proof, also in the
-  clean-up after an error, so another object under the name stays. The build has no such handles. It
-  compares the volume and the file number of its directory, or reads its note again, right before
-  each deletion. The instant between such a look and the call of the system stays open. Nothing is
-  built against it. The directory of the compiler goes as a whole once it is proven: what the
-  compiler put below it is not compared one by one, and a link below it goes as a link.
+- **A deletion goes by the handle of the object, in the stand and in the build.** The stand deletes
+  a file or a directory through the handle on which it read the proof, also in the clean-up after an
+  error, so another object under the name stays. The build and its `--remove` use
+  [the one way of this stream](../README.md#one-way-to-create-write-replace-and-delete): the directory
+  of the build is held open, which keeps its name, a new file takes only a free name, and each
+  deletion compares the volume and the file number on the very handle that deletes. The note of
+  the build names the volume and number of its directory, of itself and of every program, each
+  before the first byte of that program is written. `--remove` deletes a program only if it still
+  has that number: a file that took its name stays, also an empty one and one with the same
+  bytes. The note is replaced by a rename, which has no handle of that kind: it is looked at
+  right before, and that instant stays open. Nothing is built against it. After the compiler the
+  build asks again whether its directory and its note are still its own. The compiler works in a
+  directory of its own, which the build makes under a random name: in the working directory
+  of the run, which one line names before anything works in it, or else where the account
+  keeps its temporary files, with a line of its own. It goes as a whole once it is proven:
+  what the compiler put below it is not compared one by one, and a link below it goes as a
+  link. The working directory of a run goes the same way, with the build that is in it.
+- **What a program of the owner made is noted by what that program says.** The first stand and
+  its probe run as other accounts and make `markers.json` and the directory of results. They
+  read the volume and number from the handle of their exclusive creation and report them: the
+  first stand in a line before `READY`, the probe in a line `MADE` of its own before anything
+  else: the numbers of its new directory and of the list `made.json` in it, which names the rest.
+  The stand notes only an object with exactly these numbers, so the results of another run
+  under that name stay, valid list or not. A look at the name afterwards
+  proves nothing, so a file that nobody reported stays and is named.
+- **What an account of the stand left goes by its owner.** A file on no list is deleted if its
+  owner is an account that this installation created, with the identifier that it noted then.
+  Windows writes the creating account into every object, and only programs of the stand run
+  under these accounts. The owner is read on the handle that deletes, a link is deleted and not
+  followed, and this holds only in directories that the stand noted and in the profiles of these
+  accounts. On a personal computer the owner of the stand is a person, whose account is never
+  among them. One thing stays open: an administrator who makes such an account the owner of a
+  foreign object inside these directories.
 - **The search for names is complete, the search for owners is not.** Names are compared everywhere. The
   owner is read only from objects that changed since the day before the installation. A program that sets
   such a time back on purpose would escape that.

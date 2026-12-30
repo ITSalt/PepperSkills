@@ -14,6 +14,7 @@ import sys
 import time
 
 from access import common
+import proof
 from access.common import DENIED, GRANTED, INCONCLUSIVE, SYSTEM
 
 if SYSTEM == "windows":
@@ -410,21 +411,32 @@ def main():
     parser.add_argument("--expect-reverse", choices=(GRANTED, DENIED),
                         help="expected outcome inside the vault, by default as --expect")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--report-made", action="store_true",
+                        help="print the volume and number of the new directory and of its "
+                        "list, as the first line")
     options = parser.parse_args()
     try:
         stand = Stand(options.stand)
         if common.user_name().casefold() != options.user.casefold():
             raise common.Refused("The probe is not running as the requested account")
         drop_privileges()
-        options.output.mkdir()
+        # New, and with the list of what is made in it: whoever deletes the results later,
+        # another account perhaps, deletes by that list and nothing else. See proof.py.
+        results = proof.Directory.new(options.output).listed()
+        if options.report_made:
+            # Read from the descriptors of the two creations, and said before anything else:
+            # a directory with a list proves itself only to whoever knows these numbers.
+            print("MADE " + json.dumps({"results": results.mark,
+                                        "list": results.files[proof.LIST]}), flush=True)
         records = measure(stand, options.expect, options.expect_reverse or options.expect)
         common.open_stand(options.stand)  # A stand that died midway proves nothing.
     except (common.Refused, OSError) as error:
         print(f"Refused: {error if isinstance(error, common.Refused) else type(error).__name__}",
               file=sys.stderr)
         return 2
-    with (options.output / "runs.json").open("x", encoding="utf-8") as output:
-        json.dump(records, output, indent=2)  # Never over a file that someone else put there.
+    # Never over a file that someone else put there.
+    results.create("runs.json", json.dumps(records, indent=2).encode("utf-8"))
+    results.release()
     for record in records:
         print(f"{record['decision']:8} {record['test']}: {record['notes']}")
     return 0

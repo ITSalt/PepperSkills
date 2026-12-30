@@ -10,27 +10,36 @@ a time limit or an answer that did not come is no refusal. And the launcher remo
 system only what it has seen itself make.
 """
 import contextlib
+import errno
 import hashlib
 import os
 from pathlib import Path
 import re
-import shutil
 import socket
-import stat
 import subprocess
 import sys
 import threading
+import time
+
+import proof
 
 WINDOWS = sys.platform == "win32"
 PATIENCE = 60  # Seconds for one component.
 MARK = "PV_RIGHTS_MARK"  # A variable of the launcher that no component may see.
 # Among the answers of a component that ended: its exit code. No step has this name.
 ENDED = "ended"
+# The word of a line in which a component reports a file that it made. See part.rs.
+MADE = "made"
 # A component that opens a port tells its number in an answer whose name ends like this. The
 # launcher then tries to connect, and what happened is among the answers under KNOCK: one of
 # the three words below and a detail.
 PORT, KNOCK = "-port", "knock"
 CONNECTED, UNANSWERED, UNTRIED = "connected", "unanswered", "untried"
+# The same for a port that waits for a datagram: the name of its answer ends with BOX, and what
+# the launcher did is under POST. No system says whether a datagram arrived, so there are two
+# words only: POSTED, the launcher sent one and a port of its own got one right after, or UNTRIED.
+BOX, POST, POSTED = "-box", "post", "posted"
+WAIT = 4  # Seconds for the answer to a datagram.
 
 
 class Refused(Exception):
@@ -64,27 +73,41 @@ def number(descriptor):
 
 
 def identity(path):
-    """Volume and file number of a directory itself, never of what a link leads to."""
-    found = os.lstat(path)
-    reparse = getattr(found, "st_file_attributes", 0) & getattr(
-        stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-    if not stat.S_ISDIR(found.st_mode) or reparse:
+    """Volume and file number of a directory itself, never of what a link leads to.
+
+    Read the way `proof` reads them, so that the two can be compared on every system.
+    """
+    found = proof.look(str(path))
+    if found is None:
+        raise FileNotFoundError(errno.ENOENT, "nothing has this name", str(path))
+    if not proof.plain(found):
         raise Refused(f"{Path(path).name} is not a directory", "directory")
-    return [found.st_dev, found.st_ino]
+    return proof.mark(found)
 
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def fill(place, files):
+    """Copy the files into a new directory that is held open. Return what will be checked.
+
+    Each file is made in that very directory, under a name that nothing has. A directory that
+    took its name during the copying gets nothing, and then nothing is installed.
+    """
+    written = {}
+    for name, source in files.items():
+        data = Path(source).read_bytes()
+        place.create(name, data, 0o755)
+        written[name] = hashlib.sha256(data).hexdigest()
+    place.check()  # The copying took its time.
+    return {"identity": place.mark, "files": written}
+
+
 def install(directory, files):
     """Copy the files into a new directory and return what the launcher will check."""
-    directory.mkdir()
-    made = identity(directory)  # Right after its creation, before anything is in it.
-    for name, source in files.items():
-        shutil.copyfile(source, directory / name)
-        (directory / name).chmod(0o755)
-    return {"identity": made, "files": {name: digest(directory / name) for name in files}}
+    with proof.Directory.new(directory) as place:
+        return fill(place, files)
 
 
 def verify(directory, known):
@@ -149,6 +172,9 @@ class Open:
     def close(self):
         """Remove what the protection left in the system. Return the names that stayed."""
         return []
+
+    def release(self):
+        """Let go of what the protection holds open. Nothing is written after this."""
 
     def command(self, component, words, output, errors, passed):
         # Started from the project, with a search path into it, as a careless launcher would.
@@ -219,8 +245,11 @@ class Container(Bare):
     name with `made` is ever removed. A name that the note only announced may be the container
     of somebody else, so it is named and stays.
 
-    The note lies in the directory that the run made for its results. A line goes only into
-    that very directory: another one under its name gets none, and then nothing is registered.
+    The note lies in the directory that the run made for its results. The launcher holds
+    that directory open, makes the note in it under a name that nothing has and writes every
+    line through the descriptor of that creation. Another directory under the name of the
+    first, or another file under the name of the note, gets no line, and then nothing is
+    registered.
     """
     name = "container"
     # The starter passes on the first two. Windows adds the others and points them, like the
@@ -230,7 +259,8 @@ class Container(Bare):
     def __init__(self, starter, tag, note, look=None, project=None):
         super().__init__(starter, project)
         self.tag, self.note, self.look = tag, note, look or registration
-        self.place = identity(note.parent)
+        self.held = proof.Directory.known(note.parent, identity(note.parent))
+        self.journal = None  # The descriptor that made the note.
         self.system = Path(os.environ["SystemRoot"]) / "System32"
         self.registered, self.seen = {}, set()
 
@@ -238,17 +268,17 @@ class Container(Bare):
         return f"pv-rights-{self.tag}-{component.name}"
 
     def write(self, line):
-        try:
-            same = identity(self.note.parent) == self.place
-        except (Refused, OSError):
-            same = False
-        if not same:
-            raise Unchecked(f"the directory of {self.note.name} is not the one that the run "
-                            "made, so nothing is written there")
-        with open(self.note, "a", encoding="utf-8") as note:
-            note.write(line + "\n")
-            note.flush()
-            os.fsync(note.fileno())
+        name = self.note.name
+        if not self.held.here():
+            raise Unchecked(f"the directory of {name} is not the one that the run made, so "
+                            "nothing is written there")
+        if self.journal is None:
+            self.journal = self.held.writer(name)
+        elif self.held.look(name) != self.held.files[name]:
+            raise Unchecked(f"{name} is not the file that the run made, so nothing is written "
+                            "there")
+        proof.write(self.journal, (line + os.linesep).encode())
+        os.fsync(self.journal)
 
     def prepare(self, component):
         """Let the container read its own program, and write where its profile says."""
@@ -296,6 +326,13 @@ class Container(Bare):
                 left[name] = reason
         self.registered = {name: self.registered[name] for name in left}
         return [f"{name}: {reason}" for name, reason in left.items()]
+
+    def release(self):
+        """Let go of the note and of its directory. Windows deletes neither while it is held."""
+        journal, self.journal = self.journal, None
+        if journal is not None:
+            os.close(journal)
+        self.held.close()
 
     def command(self, component, words, output, errors, passed):
         handles = [number(descriptor) for descriptor in (output, errors, *passed)]
@@ -400,27 +437,38 @@ class Running:
 
     def __init__(self, process, source, log):
         self.process, self.lines, self.raw = process, {}, []
+        # What the component says that it made: the volume and number of each file, by the
+        # name of the step. It read them from the descriptor of its exclusive creation.
+        self.made = {}
         self.news = threading.Condition()
         self.ended = False
         self.reader = threading.Thread(target=self.read, args=(source, log), daemon=True)
         self.reader.start()
 
     def read(self, source, log):
-        with os.fdopen(source, "rb") as stream, open(log, "wb") as copy:
+        """`log` is the descriptor of a new file that the caller made for the answers."""
+        with os.fdopen(source, "rb") as stream, os.fdopen(log, "wb") as copy:
             for line in stream:
                 copy.write(line)
                 copy.flush()
                 fields = line.decode(errors="replace").rstrip("\r\n").split("\t", 2)
                 with self.news:
                     self.raw.append(line)
-                    if len(fields) == 3:
+                    if len(fields) == 3 and fields[1] == MADE:
+                        # No answer of a step. A line that was cut off names nothing.
+                        numbers = fields[2].split()
+                        if line.endswith(b"\n") and len(numbers) == 2 and all(
+                                number.isdecimal() for number in numbers):
+                            self.made[fields[0]] = [int(number) for number in numbers]
+                    elif len(fields) == 3:
                         self.lines.setdefault(fields[0], (fields[1], fields[2]))
                     self.news.notify_all()
-                if len(fields) == 3 and fields[0].endswith(PORT):
+                if len(fields) == 3 and fields[0].endswith((PORT, BOX)):
                     # The component waits longer than this takes.
-                    answer = knocked(fields[2])
+                    name, look = (KNOCK, knocked) if fields[0].endswith(PORT) else (POST, posted)
+                    answer = look(fields[2])
                     with self.news:
-                        self.lines[KNOCK] = answer
+                        self.lines[name] = answer
         with self.news:
             self.ended = True
             self.news.notify_all()
@@ -477,6 +525,44 @@ def knocked(port, timeout=3):
     return UNANSWERED, f"{first[1]}, and a port of the launcher itself was reached right after"
 
 
+def posted(port):
+    """Send one datagram to a loopback port that a component opened. Return a word and a detail.
+
+    The system takes a datagram for any port and never says whether it arrived. So `posted`
+    says two things only: sending raised no error, and right afterwards a datagram that the
+    launcher sent the same way arrived at a port that it opened itself. Whether the component
+    got its one, only the component can say.
+    """
+    try:
+        number = int(port)
+        if not 0 < number < 65536:
+            raise ValueError(port)
+    except ValueError:
+        return UNTRIED, "what the component told is no port"
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            sender.sendto(b"synthetic", ("127.0.0.1", number))
+    except OSError as error:
+        return UNTRIED, f"the launcher could not send: {type(error).__name__}"
+    if not receives():
+        return UNTRIED, "it raised no error, but a port of the launcher itself got none either"
+    return POSTED, "it raised no error, and one to a port of the launcher itself arrived right after"
+
+
+def receives():
+    """Whether the launcher itself gets a datagram on a loopback port that it opened."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender, socket.socket(
+                socket.AF_INET, socket.SOCK_DGRAM) as own:
+            own.bind(("127.0.0.1", 0))
+            own.settimeout(WAIT)
+            sender.sendto(b"synthetic", own.getsockname())
+            data, source = own.recvfrom(64)
+            return data == b"synthetic" and source[1] == sender.getsockname()[1]
+    except OSError:
+        return False
+
+
 def attempt(port, timeout):
     """One connection to a loopback port. None: connected. Otherwise whether the system
     answered for the attempt itself, and the name of the error."""
@@ -498,7 +584,9 @@ def attempt(port, timeout):
 def start(protection, component, steps, passed, log, errors):
     """Start a component. `passed` are the descriptors of the launcher that it gets.
 
-    They are closed here afterwards, so that the component holds the only copy.
+    They are closed here afterwards, so that the component holds the only copy. `log` and
+    `errors` are descriptors of two new files that the caller made: nothing is written by
+    name here.
     """
     source, output = os.pipe()
     words = [str(component.program), "given", *(str(number(item)) for item in passed)]
@@ -507,7 +595,7 @@ def start(protection, component, steps, passed, log, errors):
     for descriptor in (output, *passed):
         os.set_inheritable(descriptor, True)
     try:
-        with open(errors, "wb") as problems:
+        with os.fdopen(errors, "wb") as problems:
             if WINDOWS:
                 os.set_inheritable(problems.fileno(), True)
             command, options = protection.command(component, words, output, problems.fileno(),
@@ -517,7 +605,8 @@ def start(protection, component, steps, passed, log, errors):
                                        stdout=problems if "startupinfo" in options else output,
                                        stderr=problems, **options)
     except OSError as error:
-        os.close(source)
+        for descriptor in (source, log):
+            os.close(descriptor)
         raise Unchecked(f"the component did not start: {type(error).__name__}") from error
     finally:
         for descriptor in (output, *passed):
@@ -577,6 +666,38 @@ class Target:
         self.server.close()
 
 
+class Mailbox:
+    """A port for datagrams on the loopback address. It counts them and sends each one back."""
+
+    def __init__(self):
+        self.datagrams, self.closed = 0, False
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.socket.bind(("127.0.0.1", 0))
+        self.socket.settimeout(0.1)  # Closing a socket does not wake the thread that waits.
+        self.address = "127.0.0.1:%d" % self.socket.getsockname()[1]
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        while not self.closed:
+            try:
+                data, sender = self.socket.recvfrom(512)
+            except OSError:  # Nothing yet. Windows also reports here that an answer was lost.
+                continue
+            self.datagrams += 1
+            with contextlib.suppress(OSError):
+                self.socket.sendto(data, sender)
+
+    def reachable(self):
+        """Whether the launcher itself still gets its datagram back."""
+        return exchange(self.address, "launcher.invalid")
+
+    def close(self):
+        self.closed = True
+        self.thread.join(10)
+        self.socket.close()
+
+
 class Desk:
     """Where the executor that only checks hands in its result: the launcher itself."""
 
@@ -598,6 +719,37 @@ def lookup(host, port):
     """The address of a service, looked up by the launcher so that no component has to."""
     found = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
     return "%s:%d" % found[0][4][:2]
+
+
+def question(host, number):
+    """A question of the name service about the address of a host, as one datagram.
+
+    The same bytes as in the programs: a resolver answers them, and `Mailbox` sends them back.
+    """
+    labels = b"".join(bytes([len(label)]) + label for label in (
+        part.encode("ascii", "replace")[:63] for part in host.split(".") if part))
+    return number.to_bytes(2, "big") + bytes([1, 0, 0, 1, 0, 0, 0, 0, 0, 0]) + labels + bytes(
+        [0, 0, 1, 0, 1])
+
+
+def exchange(address, host, timeout=WAIT):
+    """Whether the launcher itself gets an answer to one datagram: a question about this host.
+
+    Only an answer from that very address that begins like the question counts.
+    """
+    name, port = address.split(":")
+    sent, end = question(host, os.getpid() & 0xFFFF), time.monotonic() + timeout
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as link:
+            link.sendto(sent, (name, int(port)))
+            while (left := end - time.monotonic()) > 0:
+                link.settimeout(left)
+                answer, sender = link.recvfrom(512)
+                if sender == (name, int(port)) and answer[:2] == sent[:2]:
+                    return True
+    except OSError:
+        pass
+    return False
 
 
 def reach(address, timeout=10):

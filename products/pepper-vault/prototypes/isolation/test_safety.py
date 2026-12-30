@@ -426,6 +426,32 @@ class ForeignFileTests(StandCase):
             files.finish()
             self.assertEqual(self.remaining(), left)
 
+    def test_a_number_that_the_system_does_not_tell_at_once(self):
+        """A new object is recorded although the first reading of its number failed.
+
+        Without the number the object was not recorded, and what is not recorded stays
+        without a word.
+        """
+        def once(real):
+            failed = []
+
+            def fstat(descriptor):
+                if not failed:
+                    failed.append(descriptor)
+                    raise OSError(5, "synthetic error of the system")
+                return real(descriptor)
+            return fstat
+        for make in (lambda files: files.directory("made"),
+                     lambda files: files.file("made", b"complete")):
+            self.root.mkdir(exist_ok=True)
+            files = owned.Owned(self.root)
+            with patch.object(owned, "os", Interference(fstat=once(os.fstat))):
+                make(files)
+            self.assertEqual(self.remaining(), {"made"})
+            files.remove("made")
+            files.finish()
+            self.assertEqual(self.remaining(), set())
+
     def test_event_never_reaches_a_foreign_file(self):  # F-6
         controller = self.controller()
         controller.write_files()
@@ -769,27 +795,47 @@ def refuse_removal(stuck):
 
 @unittest.skipIf(SYSTEM == "windows", "The signed helpers exist only on macOS")
 class ToolBuildTests(unittest.TestCase):
-    def test_foreign_file_in_the_destination_survives(self):
-        """`ci/macos-tools` writes into a directory that the caller chose."""
-        for foreign in (None, "taskport"):
-            with TemporaryDirectory(prefix="pv-") as temporary:
-                place = Path(temporary)
-                (place / "bin").mkdir()
+    def test_a_name_that_is_taken_during_the_build_gets_nothing(self):
+        """`ci/macos-tools` makes its directory after the build and the signing. F-5.
+
+        `signed` appears while Cargo or codesign works: empty, or with a file under the name
+        of a helper. Whatever is there stays as it is, and the build ends with an error.
+        """
+        taken = {None: None, "an empty directory during Cargo": ("cargo", "mkdir '{}'\n"),
+                 "a file during the signing": (
+                     "codesign", "mkdir -p '{0}' && printf work > '{0}/taskport'\n")}
+        for case, during in taken.items():
+            with self.subTest(case=case), TemporaryDirectory(prefix="pv-") as temporary:
+                place = Path(os.path.realpath(temporary))
+                for name in ("bin", "tmp"):
+                    (place / name).mkdir()
                 (place / "target" / "debug").mkdir(parents=True)
                 for name in ("access-target", "access-taskport"):
                     (place / "target" / "debug" / name).write_bytes(b"inert")
-                scripts = {"cargo": "", "codesign": f"printf work > signed/{foreign}\n"
-                           if foreign else ""}
+                    (place / "target" / "debug" / name).chmod(0o755)
+                scripts = dict.fromkeys(("cargo", "codesign"), "")
+                if during:
+                    scripts[during[0]] = during[1].format(place / "signed")
                 for name, text in scripts.items():
                     (place / "bin" / name).write_text("#!/bin/sh\n" + text)
                     (place / "bin" / name).chmod(0o755)
-                code = subprocess.run(
+                answer = subprocess.run(
                     ["bash", str(STREAM / "ci" / "macos-tools"), "signed"], cwd=place,
-                    env={**os.environ, "PATH": f"{place / 'bin'}{os.pathsep}{os.environ['PATH']}"},
-                    capture_output=True).returncode
-                self.assertEqual(code == 0, foreign is None)
-                self.assertEqual((place / "signed" / "taskport").read_bytes(),
-                                 b"work" if foreign else b"inert")
+                    env={**os.environ, "PYTHON": sys.executable, "TMPDIR": str(place / "tmp"),
+                         "PATH": f"{place / 'bin'}{os.pathsep}{os.environ['PATH']}"},
+                    capture_output=True, text=True)
+                found = {path.name: path.read_bytes() for path in (place / "signed").iterdir()}
+                if case is None:
+                    self.assertEqual(answer.returncode, 0, answer.stderr)
+                    self.assertEqual(found, dict.fromkeys(
+                        ("target-open", "target-closed", "taskport"), b"inert"))
+                    self.assertTrue(os.access(place / "signed" / "taskport", os.X_OK))
+                else:
+                    self.assertEqual(answer.returncode, 1, answer.stderr)
+                    self.assertIn("exists already", answer.stderr)
+                    self.assertEqual(found, {"taskport": b"work"} if "file" in case else {})
+                # The working directory of the build is gone in every case.
+                self.assertEqual(os.listdir(place / "tmp"), [])
 
 
 class CleanupFailureTests(StandCase):

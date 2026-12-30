@@ -11,8 +11,14 @@ version=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
 if [[ $(rustc +stable --version 2>/dev/null || true) == "rustc $version "* ]]; then
     export RUSTUP_TOOLCHAIN=stable  # As in check.sh.
 fi
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# The one way to create, write, replace and delete, and the search of the code of all three
+# stands for calls that go around it. Here, because this script runs on every system.
+"$python" -B -m unittest test_proof
+# The working directory of the compiler: only what was built goes into it. It is deleted at
+# the end with all that is in it, but only while its name still leads to this very directory,
+# see proof.py.
+work=$("$python" -B -m proof new)
+trap '"$python" -B -m proof discard "$work" || exit 1' EXIT
 "$python" -B -m rights.build "$work/build"
 # The core of a base of the owner is another program: it must not contain the code that
 # issues fields. The same search has to find that code in the core of a working base.
@@ -27,5 +33,9 @@ if grep -q 'issues-fields-to-a-channel' "$work/build/part$suffix"; then
 fi
 PV_RIGHTS_PROGRAMS=$work/build "$python" -B -m unittest rights.test_rights
 if [[ $(uname) != Linux ]]; then
-    "$python" -B -m rights.stand --build "$work/build" --output "$work/results"
+    # Results are no product of a compiler. They get a private directory of their own, which
+    # nothing deletes: it stays for whoever wants to read them.
+    results=$("$python" -B -m proof place)
+    "$python" -B -m rights.stand --build "$work/build" --output "$results/results"
+    echo "The results of the rights stand stay in $results/results"
 fi
