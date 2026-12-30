@@ -73,6 +73,16 @@ pub enum Part {
 }
 
 impl Part {
+    fn of(name: &Name) -> Self {
+        match name {
+            Name::Title => Self::Title,
+            Name::UserName => Self::Login,
+            Name::Password => Self::Password,
+            Name::Url => Self::Url,
+            Name::Custom(_) => Self::Own,
+        }
+    }
+
     fn name(self) -> Option<Name> {
         match self {
             Self::Title => Some(Name::Title),
@@ -135,6 +145,16 @@ pub struct Reply {
     titles: Vec<String>,
 }
 
+/// An answer that is not given yet, to see what it would do.
+#[derive(Deserialize)]
+pub struct Trying {
+    #[serde(flatten)]
+    reply: Reply,
+    /// The places that the owner has asked to show.
+    #[serde(default)]
+    shown: Vec<usize>,
+}
+
 /// A correction in the table.
 #[derive(Deserialize)]
 pub struct Correction {
@@ -143,18 +163,22 @@ pub struct Correction {
     title: Option<String>,
     /// The empty text says that there is none.
     environment: Option<String>,
-    /// A line of a field and what it is.
+    /// A line of a field, the name that it has now, and what it is.
     #[serde(default)]
-    parts: Vec<(usize, Part)>,
+    parts: Vec<(usize, String, Part)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ask {
     Lines,
+    /// Lines with two names in them, such as `login: a password: b`.
+    Labels,
     Value(Doubt),
     Environments,
     Repeated,
-    Untitled { above: bool },
+    Untitled {
+        above: bool,
+    },
     Same,
 }
 
@@ -167,6 +191,10 @@ struct Unit {
     name: Option<Name>,
     /// Into two and into three parts.
     cuts: [Option<Cut>; 2],
+    /// The parts of a line that is an entry of its own.
+    entry: Option<Vec<Part>>,
+    /// The line names its parts, and these are the names.
+    names: Vec<Option<Name>>,
     /// The rules of dotenv can read the value.
     readable: bool,
     /// Each of its lines has a name and a value.
@@ -190,11 +218,12 @@ struct Question {
 }
 
 /// What one answer has decided. Undo repeats all the others.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Answer {
     decisions: Vec<Decision>,
-    /// Lines that are cut, but lose nothing: their first part is the title.
-    clean: Vec<usize>,
+    /// Whether a line that is cut loses nothing, since its first part is the
+    /// title. The last word counts.
+    clean: Vec<(usize, bool)>,
 }
 
 struct Table {
@@ -213,6 +242,39 @@ pub struct Importing {
     stem: String,
     bytes: Secret,
     table: Option<Table>,
+    /// The groups of the attempts to save it.
+    tried: Vec<Uuid>,
+}
+
+/// These fields are not hidden in an entry.
+fn public(name: &Name) -> bool {
+    matches!(name, Name::Title | Name::UserName | Name::Url)
+}
+
+/// The protected field for what must not stand in such a one.
+fn hidden(name: &Name) -> Result<Name> {
+    let name = Name::new(&format!("{} (hidden)", name.as_str()));
+    name.ok_or(refused("no name for a field"))
+}
+
+/// Whether the import itself would take a value for this field without asking.
+/// It asks if there is more than one thing in a field that is not hidden.
+fn fits(name: &Name, value: &str) -> bool {
+    let (label, wanted) = match name {
+        Name::Title => ("title", Kind::Title),
+        Name::UserName => ("login", Kind::UserName),
+        Name::Url => ("url", Kind::Url),
+        _ => return true,
+    };
+    if *name == Name::UserName && shape::phone(value) {
+        return true;
+    }
+    let probe = Zeroizing::new(format!("{label}: {value}"));
+    let probe = Import::new(probe.as_bytes(), Format::Txt, Encoding::Utf8);
+    probe.is_ok_and(|probe| match &probe.report().lines[..] {
+        [line] => matches!(line.role, Role::Field { kind, .. } if kind == wanted),
+        _ => false,
+    })
 }
 
 fn refused(refused: impl std::fmt::Display) -> Failure {
@@ -244,12 +306,13 @@ impl Importing {
             stem: text(path.file_stem()),
             bytes: std::mem::take(&mut *bytes).into(),
             table: None,
+            tried: Vec::new(),
         })
     }
 
-    /// Read the bytes as the owner says. Every answer from before is dropped.
+    /// Read the bytes as the owner says. Every answer from before is dropped,
+    /// unless they cannot be read so.
     pub fn read(&mut self, kind: Kinds, letters: Letters) -> Result<()> {
-        self.table = None;
         let mut table = Table {
             kind,
             letters,
@@ -284,6 +347,22 @@ impl Importing {
         table.attempt(bytes, reply.step, |table, answer| {
             table.reply(bytes, reply, answer)
         })
+    }
+
+    /// What an answer would make of each of its places. Nothing is decided.
+    pub fn preview(&self, trying: &Trying) -> Result<Value> {
+        let table = self.table.as_ref().ok_or(Code::Internal)?;
+        table.preview(&self.bytes, trying)
+    }
+
+    /// This group is about to be saved.
+    pub fn attempt(&mut self, group: Uuid) {
+        self.tried.push(group);
+    }
+
+    /// Whether one of them is in this database.
+    pub fn saved_in(&self, groups: &[GroupInfo]) -> bool {
+        groups.iter().any(|group| self.tried.contains(&group.id))
     }
 
     pub fn correct(&mut self, correction: &Correction) -> Result<()> {
@@ -530,6 +609,11 @@ fn full_title(title: Option<&Secret>, environments: &[Option<Environment>]) -> S
     }
 }
 
+/// Characters of a line.
+fn part(line: &str, range: &Range<usize>) -> Zeroizing<String> {
+    Zeroizing::new(line.chars().skip(range.start).take(range.len()).collect())
+}
+
 fn lines_of(draft: &DraftInfo) -> Vec<usize> {
     let fields = draft.fields.iter().flat_map(|field| field.lines.iter());
     let lines: BTreeSet<usize> = fields.chain(&draft.notes).copied().collect();
@@ -576,10 +660,56 @@ impl Table {
         }
     }
 
-    fn decide(&mut self, answer: &mut Answer, decision: Decision) -> Result<()> {
+    /// Every decision goes through here. An address with a login in it never
+    /// gets into a field that is not hidden, whoever says so.
+    fn decide(&mut self, answer: &mut Answer, mut decision: Decision) -> Result<()> {
+        if let Decision::Two { line, fields, .. } = &mut decision {
+            for (name, range) in fields {
+                let text = part(self.import.text(*line).unwrap_or(""), range);
+                if public(name) && shape::credentials(&text) {
+                    *name = hidden(name)?;
+                }
+            }
+        }
         self.import.decide(&decision).map_err(refused)?;
+        let one = match &decision {
+            Decision::Field { lines, name, .. } => lines.iter().min().zip(Some(name)),
+            Decision::Rename { line, name } => Some((line, name)),
+            _ => None,
+        };
+        let open = one.filter(|(line, name)| {
+            let value = self.import.value_of(**line, name);
+            public(name) && value.is_some_and(shape::credentials)
+        });
+        let after = open.map(|(line, name)| Ok::<_, Failure>((*line, hidden(name)?)));
         answer.decisions.push(decision);
-        Ok(())
+        match after.transpose()? {
+            Some((line, name)) => self.decide(answer, Decision::Rename { line, name }),
+            None => Ok(()),
+        }
+    }
+
+    /// The name of a field comes from the file, not from the owner. So a value
+    /// that holds more than it should goes to a hidden field.
+    fn decide_named(&mut self, answer: &mut Answer, decision: Decision) -> Result<()> {
+        let named = match &decision {
+            Decision::Field { lines, name, .. } if public(name) => {
+                lines.iter().min().map(|line| (*line, name.clone()))
+            }
+            _ => None,
+        };
+        self.decide(answer, decision)?;
+        let Some((line, name)) = named else {
+            return Ok(());
+        };
+        let value = self.import.value_of(line, &name);
+        match value.is_none_or(|value| fits(&name, value)) {
+            true => Ok(()),
+            false => {
+                let name = hidden(&name)?;
+                self.decide(answer, Decision::Rename { line, name })
+            }
+        }
     }
 
     // ------------------------------------------------------------ the table
@@ -649,7 +779,9 @@ impl Table {
 
     fn clean(&self) -> BTreeSet<usize> {
         let clean = self.answers.iter().flat_map(|answer| &answer.clean);
-        clean.copied().collect()
+        let clean: BTreeMap<usize, bool> = clean.copied().collect();
+        let clean = clean.into_iter().filter(|(_, clean)| *clean);
+        clean.map(|(line, _)| line).collect()
     }
 
     fn counts(&self) -> Value {
@@ -732,20 +864,15 @@ impl Table {
             title.map(|title| String::from_utf8_lossy(title.expose()).into_owned())
         };
         let items = question.items.iter().map(|item| {
-            let units = item.units.iter().map(|unit| {
-                let cuts = unit.cuts.iter();
-                let cuts = cuts.map(|cut| cut.as_ref().map(|cut| pairs(&cut.parts)));
-                json!({ "lines": unit.lines, "cuts": cuts.collect::<Vec<_>>() })
-            });
             json!({
                 "lines": item.lines,
-                "units": units.collect::<Vec<_>>(),
                 "title": title(&item.draft),
                 "name": item.name.as_ref().map(Name::as_str),
             })
         });
         let (ask, doubt) = match question.ask {
             Ask::Lines => ("lines", None),
+            Ask::Labels => ("labels", None),
             Ask::Value(doubt) => ("value", Some(doubt)),
             Ask::Environments => ("environments", None),
             Ask::Repeated => ("repeated", None),
@@ -761,7 +888,15 @@ impl Table {
         });
         let places = question.proposed.iter().enumerate();
         let places = places.map(|(at, proposed)| {
-            json!({ "options": options(&question.items, at), "proposed": proposed })
+            let units = question.items.iter().filter_map(|item| item.units.get(at));
+            let units: Vec<&Unit> = units.collect();
+            json!({
+                "options": options(&units),
+                "proposed": proposed,
+                "wide": units.iter().all(|unit| unit.lines.len() > 1),
+                // Its parts can keep the names that the line gives them.
+                "named": units.iter().all(|unit| !unit.names.is_empty()),
+            })
         });
         let mut shown = json!({
             "ask": ask,
@@ -834,6 +969,8 @@ impl Table {
             Issue::NoTitle { .. } => 3,
             Issue::RepeatedTitle { .. } => 4,
         };
+        // Two lines with two fields each can repeat both names.
+        let mut asked: BTreeSet<(usize, Name)> = BTreeSet::new();
         let mut issues = report.issues;
         issues.sort_by_key(rank);
         for issue in issues {
@@ -855,7 +992,9 @@ impl Table {
                         let own = own.filter_map(|field| field.lines.first());
                         own.eq(lines.iter())
                     };
-                    let name = fields.find(|field| repeated(&field.name));
+                    let name = fields.find(|field| {
+                        repeated(&field.name) && asked.insert((id, field.name.clone()))
+                    });
                     let item = Item {
                         draft: id,
                         name: name.map(|field| field.name.clone()),
@@ -935,11 +1074,13 @@ impl Table {
                 bare: info.is_none(),
                 titled: info.is_some_and(|info| info.titled) || has(&Name::Title),
                 login: has(&Name::UserName),
+                url: has(&Name::Url),
                 password: has(&Name::Password),
                 first: first.get(&draft).copied().unwrap_or(0),
                 single: count.get(&draft) == Some(&1),
             };
-            let units = self.units(&run);
+            let mut units = self.units(&run);
+            self.list(&home, &mut units);
             let alone = self.apart(&home, &units);
             let mut block: Vec<Unit> = Vec::new();
             let end = |block: &mut Vec<Unit>, places: &mut Vec<_>| {
@@ -964,6 +1105,7 @@ impl Table {
                 );
                 let (ask, proposed) = match value && unit.name.is_some() {
                     true => (Ask::Value(unit.doubt), Vec::new()),
+                    false if !unit.names.is_empty() => (Ask::Labels, vec![named(&unit)]),
                     false => (Ask::Lines, vec![self.offer(&home, &unit)]),
                 };
                 let item = Item {
@@ -979,6 +1121,46 @@ impl Table {
         places
     }
 
+    /// Find the lines that are entries of their own, such as `Почта: ivan / Qw`
+    /// in a list, also if people use the name for a field.
+    fn list(&self, home: &Home, units: &mut [Unit]) {
+        if self.kind == Kinds::Dotenv {
+            return;
+        }
+        for unit in units.iter_mut() {
+            let main = unit.name.as_ref().is_none_or(public) || unit.name == Some(Name::Password);
+            if unit.label == Label::Usual && !main && unit.names.is_empty() {
+                let text = self.text(unit.lines.first().copied().unwrap_or(0));
+                let cut = shape::cut(text, Label::Unknown, 3).filter(|_| unit.lines.len() == 1);
+                unit.entry = self.entry(unit, cut.as_ref());
+                if unit.entry.is_some() {
+                    unit.cuts[1] = cut;
+                }
+            } else if unit.label != Label::Usual {
+                unit.entry = self.entry(unit, unit.cuts[1].as_ref());
+            }
+        }
+        let first = units.first();
+        let heading = first.is_some_and(|unit| {
+            let open = unit.lines.first() == Some(&home.first);
+            open && unit.label == Label::None && unit.entry.is_none()
+        });
+        let count = units.iter().filter(|unit| unit.entry.is_some()).count();
+        if (home.titled || heading) && count < 2 {
+            units.iter_mut().for_each(|unit| unit.entry = None);
+        }
+    }
+
+    /// A title, a login and a password in one line.
+    fn entry(&self, unit: &Unit, cut: Option<&Cut>) -> Option<Vec<Part>> {
+        let cut = cut?;
+        let line = self.text(unit.lines.first().copied().unwrap_or(0));
+        let title = part(line, cut.parts.first()?);
+        let clear = !shape::credentials(&title) && self.clear(unit, cut, 1);
+        let pair = self.pair(unit, cut, 1).filter(|_| clear)?;
+        Some([&[Part::Title][..], &pair].concat())
+    }
+
     /// Lines that follow each other without a name are one place: only
     /// together do they say what each of them is. This tells which are not.
     fn apart(&self, home: &Home, units: &[Unit]) -> Vec<bool> {
@@ -992,7 +1174,9 @@ impl Table {
         let of = |unit: &Unit| {
             let foreign = unit.label == Label::Unknown && (many || !home.bare || units.len() == 1);
             let below = unit.doubt == Doubt::NoValue && unit.lines.len() > 1;
-            self.kind == Kinds::Dotenv || table || foreign || below || unit.label == Label::Usual
+            let named = unit.label == Label::Usual || !unit.names.is_empty();
+            let entry = unit.entry.is_some();
+            self.kind == Kinds::Dotenv || table || foreign || below || named || entry
         };
         units.iter().map(of).collect()
     }
@@ -1036,11 +1220,33 @@ impl Table {
                 let pair = shape::pair(self.text(*line));
                 pair.is_some_and(|(label, _)| self.name(label).1.is_some())
             };
+            let mut cuts = match single {
+                true => [2, 3].map(|parts| shape::cut(text, label, parts)),
+                false => [None, None],
+            };
+            let mut names = Vec::new();
+            if single && matches!(doubt, Doubt::Unclear | Doubt::UnknownName) {
+                let (parts, own) = self.labels(text);
+                if parts.len() > 1 {
+                    names = own;
+                    // More than the import can take from one line fits no cut.
+                    let cut = Cut {
+                        parts,
+                        strong: true,
+                        more: false,
+                    };
+                    let count = names.iter().flatten().count();
+                    cuts = match (names.len(), count == names.len()) {
+                        (2, true) => [Some(cut), None],
+                        (3, true) if names.contains(&Some(Name::Title)) => [None, Some(cut)],
+                        _ => [None, None],
+                    };
+                }
+            }
             units.push(Unit {
-                cuts: match single {
-                    true => [2, 3].map(|parts| shape::cut(text, label, parts)),
-                    false => [None, None],
-                },
+                entry: None,
+                cuts,
+                names,
                 each: lines.iter().all(named),
                 lines,
                 doubt,
@@ -1050,6 +1256,84 @@ impl Table {
             });
         }
         units
+    }
+
+    /// The parts of a line with several names in it, such as `login: a, password:
+    /// b`, and what they are called. What stands before the first name is the
+    /// title. Nothing, if there are not at least two names.
+    fn labels(&self, text: &str) -> (Vec<Range<usize>>, Vec<Option<Name>>) {
+        const SIGNS: &str = ",;|/()";
+        let none = (Vec::new(), Vec::new());
+        if self.kind == Kinds::Dotenv {
+            return none;
+        }
+        // Where a name begins, where its value does, and the field.
+        let mut found: Vec<(usize, usize, Option<Name>)> = Vec::new();
+        let starts = text.char_indices().filter(|(at, letter)| {
+            let before = text[..*at].chars().next_back();
+            let apart = before.is_none_or(|c| c.is_whitespace() || ",;|(".contains(c));
+            apart && letter.is_alphanumeric()
+        });
+        // Enough for any line that a person has written.
+        for (at, _) in starts.take(BLOCK * 8) {
+            if found.last().is_some_and(|(_, value, _)| at < *value) {
+                continue;
+            }
+            let rest = &text[at..];
+            let signed = shape::pair(rest).filter(|(label, _)| {
+                label.split_whitespace().count() < 4 && !label.contains(|c| SIGNS.contains(c))
+            });
+            if let Some((label, value)) = signed
+                && let (Label::Usual, name) = self.name(label)
+            {
+                found.push((at, text.len() - value.len(), name));
+                continue;
+            }
+            // Without a sign only `login` and `password` count, and not in a
+            // password, which can have such a word in it.
+            let word = rest.split_whitespace().next().unwrap_or("");
+            let password = |(_, _, name): &(_, _, Option<Name>)| *name == Some(Name::Password);
+            if rest.trim() != word
+                && !found.iter().any(password)
+                && let (Label::Usual, Some(name @ (Name::UserName | Name::Password))) =
+                    self.name(word)
+            {
+                found.push((at, at + word.len(), Some(name)));
+            }
+        }
+        if found.len() < 2 {
+            return none;
+        }
+        let mut parts = Vec::new();
+        let mut names = Vec::new();
+        let first = found.first().map_or(0, |(at, ..)| *at);
+        let mut add = |from: usize, to: usize, name: Option<Name>| {
+            let value = text[from..to].trim_end_matches(|c: char| {
+                c.is_whitespace() || to < text.len() && SIGNS.contains(c)
+            });
+            let from = from + (value.len() - value.trim_start().len());
+            let count = |end: usize| text[..end].chars().count();
+            parts.push(count(from)..count(from + value.trim_start().len()));
+            // An empty value cannot be cut out.
+            names.push(name.filter(|_| !value.trim().is_empty()));
+        };
+        let before = text[..first].trim_end_matches(|c: char| {
+            c.is_whitespace() || ":=-–—".contains(c) || SIGNS.contains(c)
+        });
+        if !before.trim().is_empty() {
+            add(0, before.len(), Some(Name::Title));
+        }
+        let ends = found.iter().skip(1).map(|(at, ..)| *at);
+        let ends: Vec<usize> = ends.chain([text.len()]).collect();
+        for ((_, value, name), end) in found.into_iter().zip(ends) {
+            add(value, end, name);
+        }
+        // Two fields of one line cannot have the same name.
+        let unique: BTreeSet<&Name> = names.iter().flatten().collect();
+        if unique.len() < names.iter().flatten().count() {
+            names.iter_mut().for_each(|name| *name = None);
+        }
+        (parts, names)
     }
 
     /// Whether a name is one that people use, and the field for it. The import
@@ -1079,53 +1363,97 @@ impl Table {
         }
     }
 
-    /// What a line on its own probably is.
+    /// The login and the password of a cut from this part on, in their order. An
+    /// address takes the place of the login. `None` if nothing tells the
+    /// password from what is not hidden: then it is no offer.
+    fn pair(&self, unit: &Unit, cut: &Cut, first: usize) -> Option<[Part; 2]> {
+        use Part::{Login, Password, Url};
+        let line = self.text(unit.lines.first().copied().unwrap_or(0));
+        let one = part(line, cut.parts.get(first)?);
+        let two = part(line, cut.parts.get(first + 1)?);
+        let login = |text: &str| fits(&Name::UserName, text);
+        if cut.more {
+            return None;
+        }
+        Some(match () {
+            () if shape::address(&one) => [Url, Password],
+            () if two.contains("://") && login(&one) => [Login, Url],
+            // The address of mail is the login, wherever it stands.
+            () if shape::mail(&two) && !shape::mail(&one) => [Password, Login],
+            () if login(&one) => [Login, Password],
+            () if login(&two) => [Password, Login],
+            () => return None,
+        })
+    }
+
+    /// Whether the parts from this one on are two values for certain: by a sign
+    /// with a space, or by an address of mail.
+    fn clear(&self, unit: &Unit, cut: &Cut, first: usize) -> bool {
+        let line = self.text(unit.lines.first().copied().unwrap_or(0));
+        let mut parts = cut.parts.iter().skip(first);
+        cut.strong || parts.any(|range| shape::mail(&part(line, range)))
+    }
+
+    /// What a line on its own probably is. A title, a login or an address is
+    /// offered only for a text that can be one.
     fn offer(&self, home: &Home, unit: &Unit) -> Reading {
         use Part::{Login, Note, Own, Password, Title};
+        if let Some(entry) = &unit.entry {
+            return Reading::Cut(entry.clone());
+        }
         let [two, three] = &unit.cuts;
-        let text = |cut: &Cut, at: usize| {
-            let line = self.text(unit.lines.first().copied().unwrap_or(0));
-            let part = cut.parts.get(at).cloned().unwrap_or_default();
-            let part = line.chars().skip(part.start).take(part.len());
-            Zeroizing::new(part.collect::<String>())
-        };
-        // The address of mail is the login, wherever it stands.
-        let pair = |cut: &Cut, first: usize| match !shape::mail(&text(cut, first))
-            && shape::mail(&text(cut, first + 1))
+        let line = self.text(unit.lines.first().copied().unwrap_or(0));
+        let text = |cut: &Cut, at: usize| cut.parts.get(at).map(|range| part(line, range));
+        let titled = |cut: &Cut| text(cut, 0).is_some_and(|text| !shape::credentials(&text));
+        let entry = || self.entry(unit, three.as_ref()).map(Reading::Cut);
+        let whole = Reading::Whole;
+        // The value stands alone below its name.
+        if let (Label::Usual, Some(name), [_, below]) = (unit.label, &unit.name, &unit.lines[..])
+            && public(name)
+            && fits(name, self.text(*below))
         {
-            true => [Password, Login],
-            false => [Login, Password],
-        };
+            return whole(Part::of(name));
+        }
         match (unit.label, &unit.name) {
-            (Label::Usual, Some(Name::UserName)) => match two {
-                Some(cut) => Reading::Cut(pair(cut, 0).into()),
-                None => Reading::Whole(Own),
-            },
-            (Label::Usual, Some(Name::Title)) => match (three, two) {
-                (Some(cut), _) if cut.strong => {
-                    Reading::Cut([&[Title][..], &pair(cut, 1)].concat())
-                }
-                (_, Some(_)) => Reading::Cut(vec![Title, Password]),
-                _ => Reading::Whole(Own),
-            },
+            (Label::Usual, Some(Name::UserName)) => {
+                let pair = two.as_ref().and_then(|cut| self.pair(unit, cut, 0));
+                pair.map_or(whole(Note), |pair| Reading::Cut(pair.into()))
+            }
+            (Label::Usual, Some(Name::Title)) => {
+                let cut = two.as_ref().filter(|cut| cut.strong && titled(cut));
+                let more = three.as_ref().is_some_and(|cut| cut.strong);
+                let rest = cut.filter(|_| !more).map(|_| vec![Title, Password]);
+                entry().unwrap_or(rest.map_or(whole(Note), Reading::Cut))
+            }
             // This field is not hidden, and the line holds more than it should.
-            (Label::Usual, Some(Name::Url) | None) => Reading::Whole(Note),
-            (Label::Usual, Some(_)) => Reading::Whole(Own),
-            (Label::Unknown, _) if !home.bare => Reading::Whole(Own),
-            _ => match (three, two) {
-                (Some(cut), _) if cut.strong && !home.titled => {
-                    Reading::Cut([&[Title][..], &pair(cut, 1)].concat())
+            (Label::Usual, Some(Name::Url) | None) => whole(Note),
+            (Label::Usual, Some(_)) => whole(Own),
+            (Label::Unknown, _) if !home.bare => whole(Own),
+            _ => {
+                if !home.titled
+                    && let Some(entry) = entry()
+                {
+                    return entry;
                 }
-                (_, Some(cut)) if unit.label == Label::Unknown => {
-                    let first = match shape::mail(&text(cut, 0)) {
-                        true => Login,
-                        false => Title,
+                let Some(cut) = two else {
+                    return whole(Note);
+                };
+                if unit.label == Label::Unknown {
+                    // More than two values: the import takes two from a line.
+                    let more = three.as_ref().is_some_and(|cut| cut.strong);
+                    return match text(cut, 0) {
+                        _ if more => whole(Note),
+                        Some(name) if shape::mail(&name) => Reading::Cut(vec![Login, Password]),
+                        _ => Reading::Cut(vec![Title, Password]),
                     };
-                    Reading::Cut(vec![first, Password])
                 }
-                (_, Some(cut)) if cut.strong => Reading::Cut(pair(cut, 0).into()),
-                _ => Reading::Whole(Note),
-            },
+                match self.pair(unit, cut, 0).filter(|_| self.clear(unit, cut, 0)) {
+                    Some(pair) => Reading::Cut(pair.into()),
+                    // `Xk9;mP2qLr` is one word.
+                    None if line.split_whitespace().count() == 1 => whole(Password),
+                    None => whole(Note),
+                }
+            }
         }
     }
 
@@ -1145,6 +1473,8 @@ impl Table {
                 label: Label::None,
                 name: None,
                 cuts: [None, None],
+                entry: None,
+                names: Vec::new(),
                 readable: false,
                 each: false,
             }];
@@ -1154,53 +1484,69 @@ impl Table {
         let text = |unit: &Unit| self.text(unit.lines.first().copied().unwrap_or(0));
         let long =
             |unit: &Unit| unit.lines.len() > 1 || text(unit).split_whitespace().count() > BLOCK / 2;
-        let mut proposed: Vec<Reading> = Vec::new();
-        let mut rest = &units[..];
-        if let [unit] = rest
+        if let [unit] = &units[..]
             && home.single
         {
             let offer = self.offer(home, unit);
             return (Ask::Lines, vec![offer], item);
         }
-        let heading = rest.first().is_some_and(|unit| {
-            !home.titled && unit.lines.first() == Some(&home.first) && !shape::mail(text(unit))
+        let mut proposed = vec![Reading::Whole(Part::Note); units.len()];
+        let mut rest: Vec<usize> = (0..units.len()).collect();
+        let heading = units.first().is_some_and(|unit| {
+            let text = text(unit);
+            // One word with signs in it can be a password.
+            let title = fits(&Name::Title, text) || text.trim().contains(char::is_whitespace);
+            let first = !home.titled && unit.lines.first() == Some(&home.first);
+            first && title && !shape::mail(text) && !text.contains("://")
         });
         if heading {
-            proposed.push(Reading::Whole(Part::Title));
-            rest = &rest[1..];
+            proposed[0] = Reading::Whole(Part::Title);
+            rest.remove(0);
         }
-        let free: Vec<Part> = match (home.login, home.password) {
-            (false, false) => match rest {
-                [unit] if unit.cuts.iter().flatten().any(|cut| cut.strong) => {
-                    proposed.push(self.offer(
-                        &Home {
-                            titled: true,
-                            ..*home
-                        },
-                        unit,
-                    ));
-                    rest = &[];
-                    Vec::new()
-                }
-                [_] => vec![Part::Password],
-                [one, two, ..] if !shape::mail(text(one)) && shape::mail(text(two)) => {
-                    vec![Part::Password, Part::Login]
-                }
-                _ => vec![Part::Login, Part::Password],
-            },
-            (true, false) => vec![Part::Password],
-            (false, true) => vec![Part::Login],
-            (true, true) => Vec::new(),
-        };
-        let mut free = free.into_iter();
-        for unit in rest {
-            let part = match home.bare || !long(unit) {
-                true => free.next(),
-                false => None,
+        // An address would shift the login and the password.
+        let address = |at: &usize| shape::address(text(&units[*at]));
+        if !home.url
+            && let Some(at) = rest.iter().position(address)
+        {
+            proposed[rest.remove(at)] = Reading::Whole(Part::Url);
+        }
+        if let [at] = rest[..]
+            && !home.login
+            && !home.password
+            && self.clear_cut(&units[at])
+        {
+            let home = Home {
+                titled: true,
+                ..*home
             };
-            proposed.push(Reading::Whole(part.unwrap_or(Part::Note)));
+            proposed[at] = self.offer(&home, &units[at]);
+            return (Ask::Lines, proposed, item);
+        }
+        rest.retain(|at| home.bare || !long(&units[*at]));
+        let login = |at: usize| fits(&Name::UserName, text(&units[at]));
+        let mail = |at: usize| shape::mail(text(&units[at]));
+        let (name, password) = match (home.login, home.password, &rest[..]) {
+            (true, true, _) | (_, _, []) => (None, None),
+            (true, false, [one, ..]) | (false, false, [one]) => (None, Some(*one)),
+            (false, true, [one, ..]) => (Some(*one).filter(|at| login(*at)), None),
+            (false, false, [one, two, ..]) => match () {
+                () if mail(*two) && !mail(*one) => (Some(*two), Some(*one)),
+                () if login(*one) => (Some(*one), Some(*two)),
+                () if login(*two) => (Some(*two), Some(*one)),
+                () => (None, Some(*two)),
+            },
+        };
+        for (at, part) in [(name, Part::Login), (password, Part::Password)] {
+            if let Some(at) = at {
+                proposed[at] = Reading::Whole(part);
+            }
         }
         (Ask::Lines, proposed, item)
+    }
+
+    fn clear_cut(&self, unit: &Unit) -> bool {
+        let mut cuts = unit.cuts.iter().flatten();
+        cuts.any(|cut| self.clear(unit, cut, 0))
     }
 
     // ---------------------------------------------------------- the answers
@@ -1219,7 +1565,7 @@ impl Table {
         let items = question.items.into_iter().enumerate();
         let items = items.filter(|(at, _)| chosen.contains(at));
         let items: Vec<Item> = items.map(|(_, item)| item).collect();
-        if question.ask == Ask::Lines {
+        if matches!(question.ask, Ask::Lines | Ask::Labels) {
             return self.settle_lines(bytes, &items, &reply.readings, answer);
         }
         let choice = reply.choice.ok_or(refused("no choice"))?;
@@ -1227,7 +1573,7 @@ impl Table {
             return Err(refused("no such choice"));
         }
         match question.ask {
-            Ask::Lines => Ok(()),
+            Ask::Lines | Ask::Labels => Ok(()),
             Ask::Value(_) => {
                 let units = items.iter().flat_map(|item| {
                     let units = item.units.iter();
@@ -1292,15 +1638,19 @@ impl Table {
                 let cut = cut.ok_or(refused("the line has no such parts"))?;
                 let mut title = None;
                 let mut fields: Vec<(Name, Range<usize>)> = Vec::new();
-                for (part, range) in parts.iter().zip(&cut.parts) {
-                    match part.name() {
+                for (at, (one, range)) in parts.iter().zip(&cut.parts).enumerate() {
+                    let own = unit.names.get(at).cloned().flatten();
+                    let own = own.filter(|name| *one == Part::Own && !public(name));
+                    match one.name().or(own) {
                         Some(Name::Title) if title.is_none() => {
-                            let text = self.text(line).chars();
-                            let text = text.skip(range.start).take(range.len());
-                            title = Some(text.collect::<String>());
+                            let text = part(self.text(line), range);
+                            if shape::credentials(&text) {
+                                return Err(refused("a login in a title"));
+                            }
+                            title = Some(text.to_string());
                         }
                         Some(name) if name != Name::Title => fields.push((name, range.clone())),
-                        None if *part == Part::Skip => (),
+                        None if *one == Part::Skip => (),
                         _ => return Err(refused("a part cannot be that")),
                     }
                 }
@@ -1311,7 +1661,7 @@ impl Table {
                 let own = title.is_some() || fields.iter().any(known);
                 let draft = (!own).then_some(item.draft);
                 if title.is_some() && whole {
-                    answer.clean.push(line);
+                    answer.clean.push((line, true));
                 }
                 let title = title.or_else(|| {
                     let title = titles.get(&item.draft).filter(|_| own)?;
@@ -1368,11 +1718,19 @@ impl Table {
         let (name, take) = match part {
             Part::Note => return self.decide(answer, Decision::Note { lines, draft }),
             Part::Skip => return self.decide(answer, Decision::Skip { lines }),
-            Part::Own => (unit.name.clone(), Take::Value),
+            Part::Own => {
+                let decision = Decision::Field {
+                    lines,
+                    draft,
+                    name: unit.name.clone().ok_or(refused("no name for a field"))?,
+                    take: Take::Value,
+                };
+                return self.decide_named(answer, decision);
+            }
             // The name is only a name.
             _ if unit.label == Label::Usual => (part.name(), Take::Value),
             Part::Title if lines.len() == 1 => {
-                answer.clean.push(line);
+                answer.clean.push((line, true));
                 let heading = shape::heading(self.text(line));
                 (part.name(), heading.map_or(Take::Lines, Take::Part))
             }
@@ -1408,7 +1766,7 @@ impl Table {
                         name: name.ok_or(refused("no name for a field"))?,
                         take: Take::Value,
                     };
-                    self.decide(answer, decision)?;
+                    self.decide_named(answer, decision)?;
                 }
                 return Ok(());
             }
@@ -1422,38 +1780,50 @@ impl Table {
             name: unit.name.clone().ok_or(refused("no name for a field"))?,
             take,
         };
-        self.decide(answer, decision)
+        self.decide_named(answer, decision)
     }
 
     fn settle_name(&mut self, item: &Item, choice: Choice, answer: &mut Answer) -> Result<()> {
+        let name = item.name.as_ref().ok_or(refused("which name?"))?;
+        let drafts = self.import.drafts();
+        let own = drafts.iter().filter(|draft| draft.id == item.draft);
+        let own: Vec<_> = own.flat_map(|draft| &draft.fields).collect();
         let ends = match choice {
             Choice::First => item.lines.first(),
             Choice::Last => item.lines.last(),
             _ => None,
         };
         if let Some(line) = ends {
-            return self.decide(answer, Decision::Choose { line: *line });
+            // The choice for the other field of the same lines has settled it.
+            return match own.iter().filter(|field| field.name == *name).count() {
+                1 => Ok(()),
+                _ => self.decide(answer, Decision::Choose { line: *line }),
+            };
         }
-        let name = item.name.as_ref().ok_or(refused("which name?"))?;
-        let drafts = self.import.drafts();
-        let own = drafts.iter().filter(|draft| draft.id == item.draft);
-        let own: Vec<_> = own.flat_map(|draft| &draft.fields).collect();
         let mut names: BTreeSet<String> = own.iter().map(|one| one.name.as_str().into()).collect();
-        // A line with two fields cannot be renamed, so it keeps the name. If
-        // there is one line only, the title was entered.
         let two = |line: &&usize| {
             let on = own.iter().filter(|field| field.lines.contains(line));
             on.count() > 1
         };
-        let kept = item.lines.iter().find(two).or(item.lines.first());
-        let kept = kept.filter(|_| item.lines.len() > 1);
+        // If there is one line only, the title was entered.
+        let kept = item.lines.first().filter(|_| item.lines.len() > 1);
+        let halves: Vec<usize> = item.lines.iter().filter(two).copied().collect();
         for line in item.lines.iter().filter(|line| Some(*line) != kept) {
             let numbers = (2..).map(|number| format!("{} {number}", name.as_str()));
             let free = numbers.into_iter().find(|name| !names.contains(name));
             let free = free.unwrap_or_default();
-            let name = Name::new(&free).ok_or(refused("no name for a field"))?;
+            let new = Name::new(&free).ok_or(refused("no name for a field"))?;
             names.insert(free);
-            self.decide(answer, Decision::Rename { line: *line, name })?;
+            if halves.contains(line) {
+                let other = |own: &Name| Ok(Some(if own == name { &new } else { own }.clone()));
+                self.cut_again(item.draft, *line, other, answer)?;
+                continue;
+            }
+            let decision = Decision::Rename {
+                line: *line,
+                name: new,
+            };
+            self.decide(answer, decision)?;
         }
         Ok(())
     }
@@ -1531,10 +1901,19 @@ impl Table {
             drafts.find(|draft| draft.id == id).ok_or(Code::NotFound)
         };
         let before = find(self)?;
-        for (line, part) in &wanted.parts {
-            let mut fields = before.fields.iter();
+        let mut halves: BTreeMap<usize, Vec<(&str, Part)>> = BTreeMap::new();
+        for (line, name, part) in &wanted.parts {
+            let mut fields = before
+                .fields
+                .iter()
+                .filter(|field| field.name.as_str() == name);
             let field = fields.find(|field| field.lines.first() == Some(line));
             let lines = field.ok_or(Code::NotFound)?.lines.clone();
+            let on = before.fields.iter().filter(|field| field.lines == lines);
+            if on.count() > 1 {
+                halves.entry(*line).or_default().push((name, *part));
+                continue;
+            }
             let draft = Some(id);
             let decision = match (part, part.name()) {
                 (_, Some(name)) => Decision::Rename { line: *line, name },
@@ -1543,6 +1922,18 @@ impl Table {
                 _ => return Err(refused("a field cannot be that")),
             };
             self.decide(answer, decision)?;
+        }
+        for (line, parts) in halves {
+            let change = |name: &Name| {
+                let part = parts.iter().find(|(own, _)| *own == name.as_str());
+                match part.map(|(_, part)| (part.name(), *part)) {
+                    None => Ok(Some(name.clone())),
+                    Some((Some(new), _)) if new != Name::Title => Ok(Some(new)),
+                    Some((None, Part::Skip)) => Ok(None),
+                    Some(_) => Err(refused("a half of a line cannot be that")),
+                }
+            };
+            self.cut_again(id, line, change, answer)?;
         }
         if let Some(title) = &wanted.title {
             let title = Title::new(title).ok_or(refused("an empty title"))?;
@@ -1571,17 +1962,141 @@ impl Table {
     }
 }
 
+impl Table {
+    /// The two fields of one line get other names, or one of them goes.
+    fn cut_again(
+        &mut self,
+        draft: usize,
+        line: usize,
+        change: impl Fn(&Name) -> Result<Option<Name>>,
+        answer: &mut Answer,
+    ) -> Result<()> {
+        // The last cut of this line says where its parts are.
+        let answers = self.answers.iter().chain([&*answer]);
+        let cuts = answers.flat_map(|answer| &answer.decisions);
+        let mut cuts = cuts.filter_map(|decision| match decision {
+            Decision::Two {
+                line: own, fields, ..
+            } if *own == line => Some(fields.clone()),
+            _ => None,
+        });
+        let found = cuts.next_back();
+        drop(cuts);
+        let mut left = Vec::new();
+        for (name, range) in found.ok_or(Code::NotFound)? {
+            match change(&name)? {
+                Some(name) => left.push((name, range)),
+                None => answer.clean.push((line, false)),
+            }
+        }
+        let draft = Some(draft);
+        let decision = match <[_; 2]>::try_from(left) {
+            Ok(fields) => Decision::Two {
+                line,
+                draft,
+                fields,
+            },
+            Err(mut left) => match left.pop() {
+                Some((name, range)) => Decision::Field {
+                    lines: vec![line],
+                    draft,
+                    name,
+                    take: Take::Part(range),
+                },
+                None => Decision::Skip { lines: vec![line] },
+            },
+        };
+        self.decide(answer, decision)
+    }
+
+    /// What an answer would do, by giving it to a copy. The title, the login and
+    /// the address are told, as an entry shows them. Everything else is `null`
+    /// unless the owner has asked for it.
+    fn preview(&self, bytes: &Secret, trying: &Trying) -> Result<Value> {
+        let Trying { reply, shown } = trying;
+        if reply.step != self.answers.len() {
+            return Err(refused("an answer to an older question"));
+        }
+        let mut copy = Self {
+            kind: self.kind,
+            letters: self.letters,
+            import: self.fresh(bytes)?,
+            offered: self.offered.clone(),
+            answers: self.answers.clone(),
+        };
+        let questions = copy.questions();
+        let items = &questions.first().ok_or(refused("no question"))?.items;
+        let mut answer = Answer::default();
+        copy.reply(bytes, reply, &mut answer)?;
+        copy.answers.push(answer);
+        let titles = copy.titles(bytes);
+        let report = copy.import.report();
+        let drafts = copy.import.drafts();
+        let drafts: BTreeMap<usize, &DraftInfo> =
+            drafts.iter().map(|draft| (draft.id, draft)).collect();
+        let mut places = BTreeMap::new();
+        for at in &reply.items {
+            let item = items.get(*at).ok_or(refused("which places?"))?;
+            let open = shown.contains(at);
+            let (mut title, mut parts) = (None, Vec::new());
+            for line in &item.lines {
+                let text = || open.then(|| copy.text(*line));
+                let home = match report.lines.get(line - 1).map(|line| line.role) {
+                    Some(Role::Field { draft, .. }) => {
+                        let info = drafts.get(&draft).into_iter();
+                        let fields = info.flat_map(|draft| &draft.fields);
+                        for field in fields.filter(|field| field.lines.first() == Some(line)) {
+                            // The title is told apart.
+                            if field.name == Name::Title {
+                                continue;
+                            }
+                            let value = copy.import.value_of(*line, &field.name);
+                            let value = value.filter(|_| open || public(&field.name));
+                            parts.push(json!({ "name": field.name.as_str(), "text": value }));
+                        }
+                        draft
+                    }
+                    Some(Role::Note { draft }) => {
+                        parts.push(json!({ "name": "Notes", "text": text() }));
+                        draft
+                    }
+                    Some(Role::Skipped) => {
+                        parts.push(json!({ "name": null, "text": text() }));
+                        continue;
+                    }
+                    _ => continue,
+                };
+                title = title.or(titles.get(&home));
+            }
+            let title = title.map(|title| String::from_utf8_lossy(title.expose()));
+            places.insert(at.to_string(), json!({ "title": title, "parts": parts }));
+        }
+        Ok(json!(places))
+    }
+}
+
 /// What is known about the draft that open lines stand in.
 struct Home {
     /// It has no field and no note yet.
     bare: bool,
     titled: bool,
     login: bool,
+    url: bool,
     password: bool,
     /// Its first line.
     first: usize,
     /// It has no other line.
     single: bool,
+}
+
+/// The names that a line gives its parts. If one of them has no place, the
+/// whole line is a note, where nothing of it is seen or lost.
+fn named(unit: &Unit) -> Reading {
+    if unit.cuts.iter().all(Option::is_none) {
+        return Reading::Whole(Part::Note);
+    }
+    let names = unit.names.iter().flatten();
+    Reading::Cut(names.map(Part::of).collect())
 }
 
 /// The entry that ends before this line.
@@ -1590,10 +2105,6 @@ fn above(homes: &BTreeMap<usize, usize>, line: usize, own: usize) -> Option<usiz
     before
         .find(|(_, draft)| **draft != own)
         .map(|(_, draft)| *draft)
-}
-
-fn pairs(parts: &[Range<usize>]) -> Vec<[usize; 2]> {
-    parts.iter().map(|part| [part.start, part.end]).collect()
 }
 
 /// What can be answered about a value, the offer first.
@@ -1611,8 +2122,7 @@ fn choices(doubt: Doubt, unit: &Unit) -> Vec<Choice> {
 }
 
 /// What the lines at this place can be, for every item alike.
-fn options(items: &[Item], at: usize) -> Vec<&'static str> {
-    let units: Vec<&Unit> = items.iter().filter_map(|item| item.units.get(at)).collect();
+fn options(units: &[&Unit]) -> Vec<&'static str> {
     let all = |test: fn(&Unit) -> bool| units.iter().all(|unit| test(unit));
     let single = all(|unit| unit.lines.len() == 1 || unit.label == Label::Usual);
     [
@@ -1620,7 +2130,12 @@ fn options(items: &[Item], at: usize) -> Vec<&'static str> {
         ("login", single),
         ("password", true),
         ("url", single),
-        ("own", all(|unit| unit.name.is_some())),
+        // A login or an address with more in it is not hidden there. The owner
+        // has to say what it is.
+        (
+            "own",
+            all(|unit| unit.name.as_ref().is_some_and(|name| !public(name))),
+        ),
         ("two", all(|unit| unit.cuts[0].is_some())),
         ("three", all(|unit| unit.cuts[1].is_some())),
         ("note", true),

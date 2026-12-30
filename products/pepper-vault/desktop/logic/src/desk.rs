@@ -4,7 +4,7 @@ use crate::clip::{Clip, Clipboard};
 use crate::dates::Dates;
 use crate::failure::{Code, Failure, Result, Saved, decidable};
 use crate::generator::{Recipe, generate};
-use crate::importing::{self, Correction, Importing, Kinds, Letters, Reply};
+use crate::importing::{self, Correction, Importing, Kinds, Letters, Reply, Trying};
 use crate::settings::{Language, Settings};
 use pepper_vault_codec::{
     Change, Difference, Edit, EntryInfo, FieldInfo, GroupInfo, Key, Outline, Place as Changed,
@@ -197,6 +197,8 @@ enum Request {
     },
     ImportLook,
     ImportReply(Reply),
+    /// What this answer would do. Nothing is decided.
+    ImportPreview(Trying),
     ImportCorrect(Correction),
     ImportUndo,
     /// Lines as they are written, or the value of the field of this name.
@@ -776,6 +778,9 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 imported(opened(inner)?)?.reply(&reply)?;
                 return look(opened(inner)?);
             }
+            Request::ImportPreview(trying) => {
+                return imported(opened(inner)?)?.preview(&trying);
+            }
             Request::ImportCorrect(correction) => {
                 imported(opened(inner)?)?.correct(&correction)?;
                 return look(opened(inner)?);
@@ -1119,43 +1124,70 @@ impl<E: Engine, H: Host> Desk<E, H> {
     }
 
     /// One save for the whole file. Then the database is opened anew and
-    /// compared with the table. If a value differs, the former version comes
-    /// back.
+    /// compared with the table. If it cannot be read or a value differs, the
+    /// former version comes back, unless somebody has replaced ours meanwhile.
     fn save_import(&self, inner: &mut Inner<E>, now: Moment) -> Result<Value> {
         let open = opened(inner)?;
         let (outline, root) = (&open.outline.groups, open.outline.root);
-        let importing = open.importing.as_ref().ok_or(Code::Internal)?;
+        let importing = open.importing.as_mut().ok_or(Code::Internal)?;
         let (group, edits) = importing.edits(outline, root)?;
         let counts = importing.counts();
+        importing.attempt(group);
         let former = open.accepted.id;
-        self.save(inner, &edits, now)?;
+        if let Err(failure) = self.save(inner, &edits, now) {
+            return Err(self.unfinished(inner, failure));
+        }
         let open = opened(inner)?;
-        let again = match open.vault.read(&open.key) {
-            Ok(again) => again,
-            // Another program was faster, or the disk fails. The import is in
-            // the file, or among the versions.
-            Err(error) => {
-                let mut failure = self.after(inner, error, now);
-                failure.code = Code::ImportUnchecked;
-                failure.saved = Saved::Yes;
-                return Err(failure);
-            }
+        let wrong = match open.vault.read(&open.key) {
+            Err(error) => Some(error.to_string()),
+            Ok(again) => match importing::holds(&self.engine, &again.snapshot, &edits) {
+                Ok(true) => None,
+                Ok(false) => Some(String::new()),
+                Err(failure) => Some(failure.detail),
+            },
         };
-        if !importing::holds(&self.engine, &again.snapshot, &edits).unwrap_or(false) {
-            return Err(match self.restore(inner, &former.to_string(), now) {
-                Ok(()) => Code::ImportMismatch.into(),
-                Err(failure) => Failure {
-                    code: Code::ImportUnchecked,
-                    saved: Saved::Yes,
-                    ..failure
-                },
+        if let Some(detail) = wrong {
+            let back = self.restore(inner, &former.to_string(), now);
+            // The database tells which of the two is there, not the attempt.
+            let there = opened(inner).is_ok_and(|open| holds_import(open));
+            return Err(match back {
+                Ok(()) => Failure::new(Code::ImportMismatch, detail),
+                Err(_) if opened(inner).is_ok() && !there => {
+                    Failure::new(Code::ImportMismatch, detail)
+                }
+                Err(failure) => self.unfinished(
+                    inner,
+                    Failure {
+                        code: match failure.code {
+                            Code::ChangedElsewhere => failure.code,
+                            _ => Code::ImportUnchecked,
+                        },
+                        saved: Saved::Yes,
+                        ..failure
+                    },
+                ),
             });
         }
-        open.importing = None;
+        opened(inner)?.importing = None;
         let mut state = self.state(inner);
         state["imported"] = counts;
         state["created"] = json!(hex(group));
         Ok(state)
+    }
+
+    /// A save that failed can have put the import into the database. Then it is
+    /// not offered for another one, and the failure says that it is there.
+    fn unfinished(&self, inner: &mut Inner<E>, mut failure: Failure) -> Failure {
+        if let Ok(open) = opened(inner)
+            && (failure.saved == Saved::Yes || holds_import(open))
+        {
+            open.importing = None;
+            failure.saved = Saved::Yes;
+            if failure.code != Code::SavedNotFinished {
+                failure.code = Code::ImportUnchecked;
+            }
+        }
+        failure
     }
 
     fn note_current(&self, inner: &Inner<E>, now: Moment) {
@@ -1408,6 +1440,10 @@ impl<E: Engine, H: Host> Desk<E, H> {
         } = *blocked;
         let mut open = Box::new(Open::new(&self.engine, vault, key, opened)?);
         open.importing = importing;
+        // The chosen version can be the one with the import in it.
+        if holds_import(&open) {
+            open.importing = None;
+        }
         self.opened(inner, file, open, now);
         Ok(())
     }
@@ -1498,6 +1534,12 @@ fn opened<E: Engine>(inner: &mut Inner<E>) -> Result<&mut Open<E>> {
 
 fn imported<E: Engine>(open: &mut Open<E>) -> Result<&mut Importing> {
     open.importing.as_mut().ok_or(Code::Internal.into())
+}
+
+/// The database has the group of an import that was tried to save.
+fn holds_import<E: Engine>(open: &Open<E>) -> bool {
+    let importing = open.importing.as_ref();
+    importing.is_some_and(|importing| importing.saved_in(&open.outline.groups))
 }
 
 /// The import as the page shows it.

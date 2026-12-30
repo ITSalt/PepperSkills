@@ -1,5 +1,6 @@
 //! The import of a file, from the dialog to the database that is opened anew.
 use super::*;
+use pepper_vault_codec::Browse;
 use std::collections::BTreeMap;
 
 /// Two environments, a repeated name, a block of several lines and a line that
@@ -259,7 +260,7 @@ fn ten_services_of_one_kind_take_few_answers() {
             services(|at, p| format!("Service {at}: ivan{at} / {p}\n\n")),
         ),
         (
-            2,
+            3,
             "names above",
             services(|at, p| format!("Service {at}\nЛогин:\nivan{at}\nПароль:\n{p}\n\n")),
         ),
@@ -368,7 +369,7 @@ fn a_title_a_field_and_an_environment_are_corrected_in_the_table() {
     assert_eq!(look["table"]["drafts"][1]["environments"], json!(["prod"]));
     let look = trial.ok(json!({
         "op": "import_correct", "step": 0, "draft": look["table"]["drafts"][0]["id"],
-        "parts": [[1, "password"], [3, "note"]], "title": "Shop", "environment": "stage",
+        "parts": [[1, "Title", "password"], [3, "URL", "note"]], "title": "Shop", "environment": "stage",
     }));
     let look = trial.ok(json!({
         "op": "import_correct", "step": 1, "draft": look["table"]["drafts"][1]["id"],
@@ -705,6 +706,584 @@ fn values_of_the_file_stay_out_of_answers_until_they_are_shown() {
     );
 }
 
+/// Save what the window offers for a file into a real database. Gives the number
+/// of answers and the entries of the group, read apart from the application.
+type Entries = BTreeMap<String, Vec<(String, String, bool)>>;
+
+fn accepted(name: &str, text: &str) -> (usize, Entries) {
+    let mut trial = Trial::<Kdbx>::created();
+    let look = trial.read(name, text);
+    let group = look["group"].as_str().unwrap().to_owned();
+    let (answers, _) = trial.settle(look);
+    trial.ok(json!({ "op": "import_save" }));
+    (answers, trial.group_on_disk(&group))
+}
+
+/// Each entry has exactly these fields, and only the title, the login and the
+/// address are in the open.
+#[track_caller]
+fn entries_are(found: &Entries, expected: &[(&str, &[(&str, &str)])]) {
+    assert_eq!(found.len(), expected.len(), "{:?}", found.keys());
+    for (title, fields) in expected {
+        let entry = filled(&found[*title]);
+        let wanted: Vec<_> = fields
+            .iter()
+            .map(|(name, value)| (*name, *value, !["UserName", "URL"].contains(name)))
+            .collect();
+        assert_eq!(entry, wanted, "{title}");
+    }
+}
+
+/// F-1 and F-2. A login line with a password in it, and an address with a login
+/// in it, among services with names for every field.
+#[test]
+fn a_password_next_to_a_login_or_in_an_address_stays_hidden() {
+    let text = "\
+Почта
+логин: ivan1
+пароль: Qw-1
+
+Shop
+login: ivan2 password: Qw-2
+https://shop.example.com
+кодовое слово: invented word
+
+Bank
+логин: ivan3; пароль: Qw-3
+
+Forum: login ivan4 password Qw-4
+
+Storage
+сайт: \"https://ivan5:Qw-5@example.org\"
+пароль: \"Qw 5\"
+
+Mirror
+сайт: \"https://mirror.example.org\"
+логин: \"ivan6 password: Qw-6\"
+
+Wiki
+https://ivan7:Qw-7@example.org
+логин: ivan7
+
+Server
+сервер: 10.0.0.1 порт: 2222
+login: root
+пароль: Qw-8
+
+Blog
+login: ivan9
+password: Qw-9
+url: https://blog.example.com
+
+Mail
+почта: ivan10@example.com
+пароль: Qw-10
+";
+    let (answers, found) = accepted("labels.txt", text);
+    let expected: [(&str, &[_]); 10] = [
+        ("Почта", &[("UserName", "ivan1"), ("Password", "Qw-1")]),
+        (
+            "Shop",
+            &[
+                ("UserName", "ivan2"),
+                ("Password", "Qw-2"),
+                ("URL", "https://shop.example.com"),
+                ("кодовое слово", "invented word"),
+            ],
+        ),
+        ("Bank", &[("UserName", "ivan3"), ("Password", "Qw-3")]),
+        ("Forum", &[("UserName", "ivan4"), ("Password", "Qw-4")]),
+        (
+            "Storage",
+            &[
+                ("Password", "Qw 5"),
+                ("URL (hidden)", "https://ivan5:Qw-5@example.org"),
+            ],
+        ),
+        (
+            "Mirror",
+            &[
+                ("URL", "https://mirror.example.org"),
+                ("UserName (hidden)", "ivan6 password: Qw-6"),
+            ],
+        ),
+        (
+            "Wiki",
+            &[
+                ("UserName", "ivan7"),
+                ("URL (hidden)", "https://ivan7:Qw-7@example.org"),
+            ],
+        ),
+        (
+            "Server",
+            &[
+                ("UserName", "root"),
+                ("Password", "Qw-8"),
+                ("сервер", "10.0.0.1"),
+                ("порт", "2222"),
+            ],
+        ),
+        (
+            "Blog",
+            &[
+                ("UserName", "ivan9"),
+                ("Password", "Qw-9"),
+                ("URL", "https://blog.example.com"),
+            ],
+        ),
+        (
+            "Mail",
+            &[("Password", "Qw-10"), ("почта", "ivan10@example.com")],
+        ),
+    ];
+    entries_are(&found, &expected);
+    println!("labels: {answers} answers");
+    assert!(answers <= 7, "{answers}");
+}
+
+/// S-1 and S-2. A password with a sign in it is one password, and the name of a
+/// host does not shift the login and the password.
+#[test]
+fn lines_without_names_keep_their_places() {
+    let text = "\
+Почта
+ivan1
+Qwerty1
+
+Shop
+www.ozon.ru
+ivan2
+Xk9;mP2qLr
+
+Bank
+ivan3@example.com
+a,b/c|d
+
+Forum
+Qwerty4
+ivan4@example.com
+
+Market
+market.example.com
+ivan.petrov
+Qwerty5
+
+Phone
++7 900 123-45-67
+Qwerty6
+
+Router
+login: admin
+Xk9;mP7qLr
+
+Wiki
+https://wiki.example.com
+ivan8
+Qwerty8
+
+Secret
+https://ivan9:Qw-9@example.org
+ivan9
+Qwerty9
+
+Old
+P@ss;1 word
+ivan10
+";
+    let (answers, found) = accepted("lines.txt", text);
+    let expected: [(&str, &[_]); 10] = [
+        ("Почта", &[("UserName", "ivan1"), ("Password", "Qwerty1")]),
+        (
+            "Shop",
+            &[
+                ("UserName", "ivan2"),
+                ("Password", "Xk9;mP2qLr"),
+                ("URL", "www.ozon.ru"),
+            ],
+        ),
+        (
+            "Bank",
+            &[("UserName", "ivan3@example.com"), ("Password", "a,b/c|d")],
+        ),
+        (
+            "Forum",
+            &[("UserName", "ivan4@example.com"), ("Password", "Qwerty4")],
+        ),
+        (
+            "Market",
+            &[
+                ("UserName", "ivan.petrov"),
+                ("Password", "Qwerty5"),
+                ("URL", "market.example.com"),
+            ],
+        ),
+        (
+            "Phone",
+            &[("UserName", "+7 900 123-45-67"), ("Password", "Qwerty6")],
+        ),
+        (
+            "Router",
+            &[("UserName", "admin"), ("Password", "Xk9;mP7qLr")],
+        ),
+        (
+            "Wiki",
+            &[
+                ("UserName", "ivan8"),
+                ("Password", "Qwerty8"),
+                ("URL", "https://wiki.example.com"),
+            ],
+        ),
+        (
+            "Secret",
+            &[
+                ("UserName", "ivan9"),
+                ("Password", "Qwerty9"),
+                ("URL (hidden)", "https://ivan9:Qw-9@example.org"),
+            ],
+        ),
+        (
+            "Old",
+            &[("UserName", "ivan10"), ("Password", "P@ss;1 word")],
+        ),
+    ];
+    entries_are(&found, &expected);
+    println!("lines: {answers} answers");
+    assert!(answers <= 7, "{answers}");
+}
+
+/// S-1, S-4 and S-5, with every service in one line.
+#[test]
+fn a_service_in_one_line_is_cut_only_where_it_is_certain() {
+    let text = "\
+Почта: ivan1 / Qwerty1
+Shop: ivan2 / Qw;er/ty2
+Bank: ivan3 / Qwerty3
+Forum: ivan4@example.com Qwerty4
+Router: Xk9;mP5qLr
+Market: www.ozon.ru / ivan6 / Qwerty6
+Wiki: Qw er7 / ivan7@example.com
+Blog / ivan8 / Qwerty8
+Phone 2: +7 900 123-45-67 / Qwerty9
+Hosting: https://ivan10:Qw-10@example.org / Qwerty10
+Gmail: ivan11@example.com/Qwerty11
+";
+    let (answers, found) = accepted("table.txt", text);
+    let pair =
+        |user: &'static str, password: &'static str| [("UserName", user), ("Password", password)];
+    let expected: [(&str, &[_]); 11] = [
+        ("Почта", &pair("ivan1", "Qwerty1")),
+        ("Shop", &pair("ivan2", "Qw;er/ty2")),
+        ("Bank", &pair("ivan3", "Qwerty3")),
+        ("Forum", &pair("ivan4@example.com", "Qwerty4")),
+        ("Router", &[("Password", "Xk9;mP5qLr")]),
+        // Three values do not fit. The whole line waits in a hidden note.
+        ("", &[("Notes", "Market: www.ozon.ru / ivan6 / Qwerty6")]),
+        ("Wiki", &pair("ivan7@example.com", "Qw er7")),
+        ("Blog", &pair("ivan8", "Qwerty8")),
+        ("Phone 2", &pair("+7 900 123-45-67", "Qwerty9")),
+        (
+            "Hosting",
+            &[
+                ("Password", "Qwerty10"),
+                ("URL (hidden)", "https://ivan10:Qw-10@example.org"),
+            ],
+        ),
+        ("Gmail", &pair("ivan11@example.com", "Qwerty11")),
+    ];
+    entries_are(&found, &expected);
+    println!("table: {answers} answers");
+    assert!(answers <= 7, "{answers}");
+}
+
+/// A dotenv file with two environments. F-4 is here too.
+#[test]
+fn variables_of_two_environments_keep_their_names_and_values() {
+    let text = "\
+# stage
+DB_USER=stage_user
+DB_PASSWORD='Qw stage'
+SITE=\"https://ivan:Qw-1@stage.example.org\"
+export TOKEN=one
+# prod
+DB_USER=prod_user
+DB_PASSWORD=Qw#prod
+SITE=https://ivan:Qw-2@example.org
+exporter=\"a\\tb\"
+";
+    let (answers, found) = accepted("app.env", text);
+    let expected: [(&str, &[_]); 2] = [
+        (
+            "app.env (stage)",
+            &[
+                ("DB_USER", "stage_user"),
+                ("DB_PASSWORD", "Qw stage"),
+                ("SITE", "https://ivan:Qw-1@stage.example.org"),
+                ("TOKEN", "one"),
+            ],
+        ),
+        (
+            "app.env (prod)",
+            &[
+                ("DB_USER", "prod_user"),
+                ("DB_PASSWORD", "Qw#prod"),
+                ("SITE", "https://ivan:Qw-2@example.org"),
+                ("exporter", "a\\tb"),
+            ],
+        ),
+    ];
+    entries_are(&found, &expected);
+    println!("variables: {answers} answers");
+}
+
+/// F-1 and point 5: such a line is a question of its own, and before the answer
+/// the owner sees the login, but not the password.
+#[test]
+fn a_question_shows_what_becomes_of_each_place_and_hides_the_password() {
+    let mut trial = Trial::<Standin>::created();
+    let text = "Shop\nlogin: ivan password: Qw-1\nword: Qw-2\n\nBank\nlogin: petr password: Qw-3\n";
+    let look = trial.read("list.txt", text);
+    let look = trial.agree(&look);
+    let question = &look["table"]["question"];
+    assert_eq!(question["ask"], "labels");
+    assert_eq!(
+        question["items"].as_array().unwrap().len(),
+        2,
+        "without the other field"
+    );
+    let mut trying = agreed(&look["table"]);
+    trying["op"] = json!("import_preview");
+    trying["shown"] = json!([1]);
+    let fields = |user: &str, password: Value| json!([{ "name": "UserName", "text": user }, { "name": "Password", "text": password }]);
+    let expected = json!({
+        "0": { "title": "Shop", "parts": fields("ivan", Value::Null) },
+        "1": { "title": "Bank", "parts": fields("petr", json!("Qw-3")) },
+    });
+    assert_eq!(trial.ok(trying.clone()), expected);
+    // Nothing is decided by looking, and another choice shows at once.
+    assert_eq!(trial.ok(json!({ "op": "import_look" })), look);
+    trying["readings"] = json!(["note"]);
+    trying["shown"] = json!([]);
+    let noted = trial.ok(trying.clone());
+    assert_eq!(
+        noted["0"]["parts"],
+        json!([{ "name": "Notes", "text": null }])
+    );
+    trying["readings"] = json!([["login", "login"]]);
+    trial.refused(trying, "import_answer");
+    assert_eq!(trial.ok(json!({ "op": "import_look" })), look);
+}
+
+/// S-3, and F-2 for a correction.
+#[test]
+fn both_halves_of_a_line_can_be_corrected() {
+    let mut trial = Trial::<Standin>::created();
+    let text = "Shop: ivan / Qw1\nBank: petr / Qw2\nWiki: olga / Qw3\n\nSite\nlogin: a\nkey: https://ivan:Qw4@example.org\n";
+    let look = trial.read("list.txt", text);
+    let (_, look) = trial.settle(look);
+    let draft = |title: &str| {
+        let mut drafts = look["table"]["drafts"].as_array().unwrap().iter();
+        drafts.find(|draft| draft["title"] == title).unwrap()["id"].clone()
+    };
+    let mut step = look["table"]["step"].as_u64().unwrap();
+    let mut correct = |title: &str, parts: Value| {
+        let request =
+            json!({ "op": "import_correct", "step": step, "draft": draft(title), "parts": parts });
+        let answer = trial.call(request);
+        step += u64::from(answer.get("ok").is_some());
+        answer
+    };
+    let swapped = json!([[1, "UserName", "password"], [1, "Password", "login"]]);
+    assert!(correct("Shop", swapped).get("ok").is_some());
+    let skipped = correct("Bank", json!([[2, "UserName", "skip"]]));
+    assert_eq!(skipped["ok"]["table"]["counts"]["partial"], json!([2]));
+    assert!(
+        correct("Wiki", json!([[3, "UserName", "url"]]))
+            .get("ok")
+            .is_some()
+    );
+    let wrong = correct("Wiki", json!([[3, "URL", "password"]]));
+    assert_eq!(wrong["failure"]["code"], "import_answer");
+    assert!(
+        correct("Site", json!([[7, "key", "url"]]))
+            .get("ok")
+            .is_some()
+    );
+    trial.ok(json!({ "op": "import_save" }));
+    let found = trial.group_on_disk("list");
+    assert_eq!(
+        filled(&found["Shop"]),
+        [("UserName", "Qw1", false), ("Password", "ivan", true)]
+    );
+    assert_eq!(filled(&found["Bank"]), [("Password", "Qw2", true)]);
+    assert_eq!(
+        filled(&found["Wiki"]),
+        [("Password", "Qw3", true), ("URL", "olga", false)]
+    );
+    let hidden = ("URL (hidden)", "https://ivan:Qw4@example.org", true);
+    assert_eq!(filled(&found["Site"]), [("UserName", "a", false), hidden]);
+}
+
+/// F-5: the table stays if the file cannot be read in another encoding.
+#[test]
+fn a_reading_that_fails_leaves_the_former_table() {
+    let mut trial = Trial::<Standin>::created();
+    let look = trial.read("list.txt", "Shop\nivan\nQw12\n");
+    let look = trial.agree(&look);
+    let read = json!({ "op": "import_read", "kind": "txt", "letters": "utf16le" });
+    trial.refused(read, "import_encoding");
+    assert_eq!(trial.ok(json!({ "op": "import_look" })), look);
+}
+
+/// A codec that cannot open the database for some time after a save, or during
+/// whose work another program writes the file.
+#[derive(Clone, Default)]
+struct Flaky {
+    /// How often opening fails after the next change.
+    failures: std::sync::Arc<AtomicUsize>,
+    /// How far the save has come: 1 after the change, 2 when it is written.
+    stage: std::sync::Arc<AtomicUsize>,
+    other: std::sync::Arc<Mutex<Option<Foreign>>>,
+}
+
+/// Where another program writes, and what.
+type Foreign = (PathBuf, Vec<u8>);
+type Checked<T> = std::result::Result<T, pepper_vault_codec::Refusal>;
+type Database = <Standin as Codec>::Snapshot;
+
+impl Codec for Flaky {
+    type Snapshot = Database;
+
+    fn open(&self, file: &[u8], key: &Key) -> Checked<Database> {
+        let left = self.failures.load(Ordering::SeqCst);
+        if self.stage.load(Ordering::SeqCst) == 2 && left > 0 {
+            self.failures.store(left - 1, Ordering::SeqCst);
+            let reason = pepper_vault_codec::Reason::Failed;
+            return Err(pepper_vault_codec::Refusal::new(reason, "invented failure"));
+        }
+        Standin.open(file, key)
+    }
+
+    fn read_only(&self, snapshot: &Database) -> Option<pepper_vault_codec::ReadOnly> {
+        Standin.read_only(snapshot)
+    }
+
+    fn read(&self, snapshot: &Database, entry: Uuid, field: &str) -> Checked<Secret> {
+        Standin.read(snapshot, entry, field)
+    }
+
+    fn edit(&self, snapshot: &Database, edits: &[Edit], now: i64) -> Checked<Database> {
+        self.stage.store(1, Ordering::SeqCst);
+        Standin.edit(snapshot, edits, now)
+    }
+
+    fn encode(&self, snapshot: &Database, key: &Key) -> Checked<Vec<u8>> {
+        Standin.encode(snapshot, key)
+    }
+
+    fn check(&self, file: &[u8], key: &Key, expected: &Database) -> Checked<()> {
+        Standin.check(file, key, expected)
+    }
+
+    fn compare(&self, one: &Database, two: &Database) -> Checked<Vec<Difference>> {
+        Standin.compare(one, two)
+    }
+}
+
+impl Browse for Flaky {
+    /// The application asks for this right after a save.
+    fn outline(&self, snapshot: &Database) -> Checked<Outline> {
+        if self.stage.load(Ordering::SeqCst) == 1 {
+            self.stage.store(2, Ordering::SeqCst);
+            if let Some((file, bytes)) = self.other.lock().unwrap().take() {
+                fs::write(file, bytes).unwrap();
+            }
+        }
+        Standin.outline(snapshot)
+    }
+
+    fn former_groups(&self, snapshot: &Database) -> Checked<Vec<pepper_vault_codec::FormerGroup>> {
+        Standin.former_groups(snapshot)
+    }
+}
+
+impl Engine for Flaky {
+    fn create(&self, key: &Key, name: &str, now: i64) -> Checked<Vec<u8>> {
+        Standin.create(key, name, now)
+    }
+}
+
+fn ready(trial: &mut Trial<Flaky>) -> Vec<u8> {
+    trial.add("Mail");
+    let look = trial.read("passwords.txt", MIXED);
+    trial.settle(look);
+    trial.desk.engine.stage.store(0, Ordering::SeqCst);
+    fs::read(trial.file()).unwrap()
+}
+
+/// F-3. The database was written and could not be read once: the former version
+/// is back, the import can be saved again, and it is there once.
+#[test]
+fn an_import_that_cannot_be_checked_is_taken_back() {
+    let mut trial = Trial::<Flaky>::created();
+    let before = ready(&mut trial);
+    trial.desk.engine.failures.store(1, Ordering::SeqCst);
+    let failure = trial.refused(json!({ "op": "import_save" }), "import_mismatch");
+    assert_eq!(failure["saved"], "no");
+    assert_eq!(fs::read(trial.file()).unwrap(), before);
+    assert_eq!(trial.titles(None, ""), ["Mail"]);
+    assert_eq!(trial.ok(json!({ "op": "state" }))["importing"], true);
+    trial.ok(json!({ "op": "import_save" }));
+    assert_eq!(trial.titles(None, "").len(), 5);
+    assert_eq!(trial.groups().len(), 3);
+}
+
+/// F-3 and S-6. The former version cannot be brought back either: the owner is
+/// told that the import is there, and it is not offered again.
+#[test]
+fn an_import_that_stays_in_the_database_is_not_saved_twice() {
+    let mut trial = Trial::<Flaky>::created();
+    let before = ready(&mut trial);
+    trial.desk.engine.failures.store(100, Ordering::SeqCst);
+    let failure = trial.refused(json!({ "op": "import_save" }), "import_unchecked");
+    assert_eq!(failure["saved"], "yes");
+    assert_ne!(fs::read(trial.file()).unwrap(), before);
+    assert_eq!(trial.ok(json!({ "op": "state" }))["importing"], false);
+    trial.refused(json!({ "op": "import_save" }), "internal");
+    trial.desk.engine.failures.store(0, Ordering::SeqCst);
+    trial.ok(json!({ "op": "lock" }));
+    unlock(&mut trial);
+    assert_eq!(trial.titles(None, "").len(), 5);
+    assert_eq!(trial.groups().len(), 3);
+}
+
+/// F-3 and S-6. Another program was faster than the check. Its version is not
+/// written over, and the import goes on only if the chosen version lacks it.
+#[test]
+fn a_change_by_another_program_after_the_save_is_left_alone() {
+    for ours in [true, false] {
+        let mut trial = Trial::<Flaky>::created();
+        ready(&mut trial);
+        let own = fs::read(trial.file()).unwrap();
+        trial.foreign("from another program");
+        let theirs = fs::read(trial.file()).unwrap();
+        fs::write(trial.file(), own).unwrap();
+        *trial.desk.engine.other.lock().unwrap() = Some((trial.file(), theirs.clone()));
+        let failure = trial.refused(json!({ "op": "import_save" }), "changed_elsewhere");
+        assert_eq!(failure["saved"], "yes");
+        assert_eq!(fs::read(trial.file()).unwrap(), theirs);
+        let versions = trial.ok(json!({ "op": "versions" }));
+        let mut versions = versions.as_array().unwrap().iter();
+        let chosen = versions.find(|row| row["accepted"] == ours).unwrap();
+        let state = trial.ok(json!({ "op": "decide", "version": chosen["id"] }));
+        assert_eq!(state["importing"], !ours);
+        if !ours {
+            trial.ok(json!({ "op": "import_save" }));
+        }
+        assert_eq!(trial.titles(None, "").len(), 5, "{ours}");
+        assert_eq!(trial.groups().len(), 3, "{ours}");
+    }
+}
+
 /// SplitMix64, so that every run makes the same files.
 fn random(state: &mut u64, below: usize) -> usize {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -764,6 +1343,16 @@ fn what_is_offered_always_leads_to_a_saved_import() {
         ": x",
         "Gmail:",
         "ivan@example.com",
+        "login: a password: b",
+        "login: \"a password: b\"",
+        "сайт: \"https://a:b@example.com\"",
+        "url: https://a:b@example.com",
+        "https://a:b@example.com",
+        "www.example.com",
+        "Mail: a@b.com c",
+        "Xk9;mP2",
+        "Shop login a password b",
+        "Mail: a.ru / b / c",
     ];
     let mut state = 7319;
     let mut trial = Trial::<Standin>::created();
@@ -784,6 +1373,10 @@ fn what_is_offered_always_leads_to_a_saved_import() {
             if !choices.is_empty() && random(&mut state, 3) == 0 {
                 reply["choice"] = choices[random(&mut state, choices.len())].clone();
             }
+            let mut trying = reply.clone();
+            trying["op"] = json!("import_preview");
+            let shown = trial.call(trying);
+            assert!(shown.get("ok").is_some(), "{shown}\n{question}\n{text:?}");
             let answer = trial.call(reply);
             assert!(answer.get("ok").is_some(), "{answer}\n{question}\n{text:?}");
             look = answer["ok"].clone();
@@ -808,6 +1401,21 @@ fn what_is_offered_always_leads_to_a_saved_import() {
         let groups = &open.outline.groups;
         let importing = open.importing.as_ref().unwrap();
         let (_, edits) = importing.edits(groups, open.outline.root).unwrap();
+        // Whatever is accepted, no field in the open holds what it should not.
+        for edit in &edits {
+            if let Edit::AddEntry {
+                title,
+                username,
+                url,
+                ..
+            } = edit
+            {
+                for value in [title, username, url].map(shown) {
+                    assert!(!value.contains("a:b@"), "{value}: {text:?}");
+                }
+                assert!(!shown(username).contains("password"), "{text:?}");
+            }
+        }
         let new = Standin.edit(&open.snapshot, &edits, 1).unwrap();
         assert!(crate::importing::holds(&Standin, &new, &edits).unwrap());
         assert!(!crate::importing::holds(&Standin, &open.snapshot, &edits).unwrap());

@@ -14,14 +14,19 @@ pub enum Label {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cut {
     pub parts: Vec<Range<usize>>,
-    /// There is a sign between the parts, not only a space.
+    /// There is a sign between the parts with a space next to it. A sign alone,
+    /// as in `Xk9;mP2`, can belong to a password as well.
     pub strong: bool,
+    /// The last part is divided in the same way: there are more values.
+    pub more: bool,
 }
 
 /// `NAME=value`, `name: value` or `name - value`, as the import reads them.
 pub fn pair(line: &str) -> Option<(&str, &str)> {
     let line = line.trim_start();
-    let plain = line.strip_prefix("export").map(str::trim_start);
+    let plain = line.strip_prefix("export");
+    let plain = plain.filter(|rest| rest.starts_with(char::is_whitespace));
+    let plain = plain.map(str::trim_start);
     for line in [plain, Some(line)].into_iter().flatten() {
         let name = |c: char| c.is_ascii_alphanumeric() || "_.-".contains(c);
         let end = line.find(|c| !name(c)).unwrap_or(line.len());
@@ -46,7 +51,9 @@ pub fn pair(line: &str) -> Option<(&str, &str)> {
         };
         if splits {
             let label = line[..at].trim();
-            return (!label.is_empty()).then_some((label, after));
+            // `https://ivan:secret@example.org` has no name.
+            let name = !label.is_empty() && !label.contains("://");
+            return name.then_some((label, after));
         }
     }
     None
@@ -109,6 +116,57 @@ pub fn mail(text: &str) -> bool {
     !name.is_empty() && word && name.chars().all(usual) && host.chars().all(usual)
 }
 
+/// Endings of the names of hosts that are written without `https://`. A login
+/// such as `ivan.petrov` has none of them.
+const ENDINGS: &[&str] = &[
+    "ru", "su", "рф", "com", "net", "org", "info", "biz", "io", "app", "dev", "pro", "online",
+    "shop", "store", "site", "cloud", "tech", "club", "xyz", "ai", "me", "tv", "cc", "co", "eu",
+    "de", "uk", "fr", "us", "by", "kz", "ua", "edu", "gov",
+];
+
+/// A web address and nothing else, also one without `https://`: `www.ozon.ru`.
+pub fn address(text: &str) -> bool {
+    let text = text.trim().to_lowercase();
+    if text.contains(char::is_whitespace) {
+        return false;
+    }
+    if text.contains("://") {
+        return true;
+    }
+    let host = text.split(['/', '?', '#']).next().unwrap_or("");
+    let (host, port) = host.split_once(':').unwrap_or((host, "0"));
+    let usual =
+        |part: &str| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '-');
+    let end = host.rsplit_once('.').map_or("", |(_, end)| end);
+    host.contains('.')
+        && host.split('.').all(usual)
+        && port.chars().all(|c| c.is_ascii_digit())
+        && (ENDINGS.contains(&end) || host.starts_with("www."))
+}
+
+/// Whether an address in this text holds a login or a password, such as
+/// `https://ivan:secret@example.org`.
+pub fn credentials(text: &str) -> bool {
+    text.match_indices("://").any(|(at, sign)| {
+        let rest = text[at + sign.len()..].split(char::is_whitespace);
+        let rest = rest.into_iter().next().unwrap_or("");
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        // What follows the colon of a host is a number. Otherwise it is a
+        // password with one of these signs in it.
+        let port = host.rsplit_once(':').filter(|_| !host.ends_with(']'));
+        host.contains('@')
+            || rest.contains('@')
+                && port.is_some_and(|(_, port)| !port.chars().all(|c| c.is_ascii_digit()))
+    })
+}
+
+/// The number of a telephone, which is a usual login.
+pub fn phone(text: &str) -> bool {
+    let digits = text.chars().filter(char::is_ascii_digit).count();
+    let usual = |c: char| c.is_ascii_digit() || " +-()".contains(c);
+    (10..=15).contains(&digits) && text.trim().chars().all(usual)
+}
+
 /// A heading without the signs around it, in characters. `None` if there are
 /// none.
 pub fn heading(line: &str) -> Option<Range<usize>> {
@@ -165,6 +223,14 @@ fn sign(text: &str) -> Option<Range<usize>> {
     tight
 }
 
+/// A tab, or a sign with a space next to it.
+fn beside(text: &str, sign: &Range<usize>) -> bool {
+    let blank = text[sign.clone()].trim().is_empty();
+    let before = text[..sign.start].ends_with(char::is_whitespace);
+    let after = text[sign.end..].starts_with(char::is_whitespace);
+    &text[sign.clone()] == "\t" || !blank && (before || after)
+}
+
 /// Whether a text is divided by a sign. Then it is no name of a field.
 pub fn divided(text: &str) -> bool {
     sign(text).is_some_and(|at| text[at].trim() != "" || text.contains('\t'))
@@ -192,8 +258,8 @@ pub fn cut(line: &str, label: Label, parts: usize) -> Option<Cut> {
             None => sign(text),
         }?;
         let word = &text[sign.clone()];
+        strong &= beside(text, &sign);
         if word.trim().is_empty() && word != "\t" {
-            strong = false;
             // More words than parts: a sentence, not a list.
             if text.split_whitespace().count() > parts - found.len() {
                 return None;
@@ -203,11 +269,17 @@ pub fn cut(line: &str, label: Label, parts: usize) -> Option<Cut> {
         found.push(trimmed(line, rest.start..rest.start + sign.start)?);
         rest = trimmed(line, rest.start + sign.end..rest.end)?;
     }
+    let text = &line[rest.clone()];
+    let more = last.is_some_and(|sign| {
+        let mut again = text.match_indices(&*sign);
+        again.any(|(at, _)| beside(text, &(at..at + sign.len())))
+    });
     found.push(rest);
     let parts = found.iter().map(|part| characters(line, part));
     Some(Cut {
         parts: parts.collect(),
         strong,
+        more,
     })
 }
 
@@ -252,8 +324,70 @@ mod tests {
     }
 
     #[test]
+    fn a_sign_without_a_space_does_not_say_that_there_are_two_values() {
+        let of = |line| cut(line, Label::None, 2).map(|cut| (cut.strong, cut.more));
+        for line in [
+            "ivan / Qw",
+            "ivan, Qw",
+            "ivan; Q/w",
+            "ivan\tQw",
+            "ivan | Q;w",
+        ] {
+            assert_eq!(of(line), Some((true, false)), "{line}");
+        }
+        for line in ["Xk9;mP2qLr", "a/b", "a,b", "a|b", "ivan Qw"] {
+            assert_eq!(of(line), Some((false, false)), "{line}");
+        }
+        assert_eq!(of("example.com / ivan / Qw"), Some((true, true)));
+        assert_eq!(of("example.com\tivan\tQw"), Some((true, true)));
+    }
+
+    #[test]
+    fn an_address_is_known_with_and_without_its_beginning() {
+        for text in [
+            "www.ozon.ru",
+            "ozon.ru",
+            "Ozon.ru/my",
+            "a.b.com:8080",
+            "почта.рф",
+            "https://a",
+        ] {
+            assert!(address(text), "{text}");
+        }
+        for text in [
+            "ivan.petrov",
+            "ivan@mail.ru",
+            "Qwerty.1",
+            "ozon",
+            "a b.ru",
+            ".ru",
+            "a.ru:x",
+        ] {
+            assert!(!address(text), "{text}");
+        }
+        for text in [
+            "https://ivan:Q1@example.org",
+            "\"https://ivan@example.org\"",
+            "see postgres://ivan:Q1@db/x",
+            "https://ivan:Q/1@example.org",
+        ] {
+            assert!(credentials(text), "{text}");
+        }
+        for text in [
+            "https://example.org:80/@ivan",
+            "https://example.org/a?b=c@d",
+            "ivan@a.ru",
+            "[::1]",
+        ] {
+            assert!(!credentials(text), "{text}");
+        }
+        assert!(phone("+7 (900) 123-45-67") && !phone("12345") && !phone("Qw 9001234567"));
+    }
+
+    #[test]
     fn names_quotes_and_blocks_end_where_the_import_says() {
         assert_eq!(pair("export A_B = 'c'"), Some(("A_B", " 'c'")));
+        assert_eq!(pair("exporter=1"), Some(("exporter", "1")));
         assert_eq!(pair("ключ api - c:d"), Some(("ключ api", " c:d")));
         assert_eq!(pair("https://example.com"), None);
         assert_eq!(quoted(&["A=\"b\\\"c", "D=e\" # f", "G=h"]), (2, true));
