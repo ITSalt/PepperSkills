@@ -73,7 +73,7 @@ impl Remote {
         fs::copy(path("key.pub"), path("authorized")).unwrap();
         let sshd = format!(
             "HostKey {}\nAuthorizedKeysFile {}\nStrictModes no\nUsePAM no\nPidFile none\n\
-             PasswordAuthentication no\nKbdInteractiveAuthentication no\nSetEnv HOME={}\n",
+             PasswordAuthentication no\nKbdInteractiveAuthentication no\nLogLevel DEBUG1\nSetEnv HOME={}\n",
             path("host"),
             path("authorized"),
             path("home")
@@ -191,6 +191,25 @@ impl Remote {
         let channel = Channel::start(self.host.clone(), world.controller.clone());
         connected(&channel);
         channel
+    }
+}
+
+/// What both sides of SSH say, if a test has failed.
+impl Drop for Remote {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let log = fs::read(self.path("log")).unwrap_or_default();
+        let log = String::from_utf8_lossy(&log);
+        eprintln!("sshd before:\n{log}");
+        let mut again = Command::new("ssh");
+        again.arg("-vF").arg(self.path("ssh.conf"));
+        let settings = self.path("sshd.conf");
+        let proxy = format!("/usr/sbin/sshd -i -e -d -f {}", settings.display());
+        again.arg("-o").arg(format!("ProxyCommand={proxy}"));
+        let output = feed(again.args(["-oBatchMode=yes", "server", "true"]), "");
+        eprintln!("once more:\n{}", String::from_utf8_lossy(&output.stderr));
     }
 }
 
