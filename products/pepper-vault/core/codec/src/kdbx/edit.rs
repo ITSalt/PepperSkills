@@ -491,11 +491,24 @@ fn versions(former: &Entry, history: &[Entry], limits: (i32, i64), pool: &[usize
     same && !over(history.len(), bytes) && !spared
 }
 
-fn named<'a>(entry: &'a Entry, name: &'a str) -> impl Iterator<Item = &'a BinaryRef> {
-    entry
-        .binaries
-        .iter()
-        .filter(move |named| named.name == name)
+/// A field or an attachment that an entry has to have: one that it had
+/// before the call, as it was, or one that an edit set, as the edit said.
+enum Word<'a, Was, Set> {
+    Was(&'a Was),
+    Set(Set),
+}
+
+/// The fields or the attachments that an entry has to have, by their names
+/// and in their order.
+type Words<'a, Was, Set> = Vec<(&'a str, Word<'a, Was, Set>)>;
+
+/// What setting does to such a list: the first of this name gets the word
+/// and keeps its place, and a name that is not there stands at the end.
+fn put<'a, Was, Set>(list: &mut Words<'a, Was, Set>, name: &'a str, set: Set) {
+    match list.iter_mut().find(|(known, _)| *known == name) {
+        Some(found) => found.1 = Word::Set(set),
+        None => list.push((name, Word::Set(set))),
+    }
 }
 
 /// What the edits of one call say of one entry, read from the edits and from
@@ -509,11 +522,14 @@ struct Said<'a> {
     moved: Option<model::Uuid>,
     /// The group that holds it, or none once it is removed for good.
     lies: Option<model::Uuid>,
-    /// The last word on a field: its value and whether it is protected, or
-    /// none for a field that was removed.
-    fields: HashMap<&'a str, Option<(&'a [u8], bool)>>,
-    /// The last word on an attachment: its content, or none.
-    attachments: HashMap<&'a str, Option<&'a [u8]>>,
+    /// Its fields, in the order that follows from the entry before and from
+    /// the edits in theirs: a field that is set keeps its place, a new one
+    /// stands at the end, a removed one is gone. A field that was set has
+    /// the last value that was said, and whether it is protected.
+    fields: Words<'a, StringField, (&'a [u8], bool)>,
+    /// Its attachments in the same way, each that was set with its content.
+    /// A removal takes every attachment of the name.
+    attachments: Words<'a, BinaryRef, &'a [u8]>,
 }
 
 impl Said<'_> {
@@ -554,42 +570,32 @@ impl Said<'_> {
             return false;
         }
 
-        // A field that no edit names is as it was, and where it was among
-        // those. A named one has the last value that was said, once.
-        let free = |field: &&StringField| !self.fields.contains_key(field.key.as_str());
-        let (is, was) = (entry.strings.iter(), base.strings.iter());
-        if !is.filter(free).eq(was.filter(free)) {
+        // The fields and the attachments one by one, in their order: each
+        // name where it has to stand, with what it has to hold.
+        let field = |is: &StringField, word: &Word<StringField, (&[u8], bool)>| match word {
+            Word::Was(was) => is == *was,
+            Word::Set((value, protected)) => {
+                is.value.as_bytes() == *value && is.protected == *protected
+            }
+        };
+        let mut fields = entry.strings.iter().zip(&self.fields);
+        if entry.strings.len() != self.fields.len()
+            || !fields.all(|(is, (name, word))| is.key == *name && field(is, word))
+        {
             return false;
         }
-        for (name, word) in &self.fields {
-            let mut found = entry.strings.iter().filter(|field| field.key == *name);
-            let is = found.next();
-            let is = is.map(|field| (field.value.as_bytes(), field.protected));
-            if is != *word || found.next().is_some() {
-                return false;
+        let attachment = |is: &BinaryRef, word: &Word<BinaryRef, &[u8]>| match word {
+            Word::Was(was) => is.index == was.index,
+            Word::Set(content) => {
+                let set = pool.get(is.index as usize);
+                set.is_some_and(|set| set.data[..] == **content)
             }
-        }
-
-        // The same for the attachments. Where a name stood more than once,
-        // the first one gets the content and the others stay.
-        let free = |named: &&BinaryRef| !self.attachments.contains_key(named.name.as_str());
-        let (is, was) = (entry.binaries.iter(), base.binaries.iter());
-        if !is.filter(free).eq(was.filter(free)) {
+        };
+        let mut attachments = entry.binaries.iter().zip(&self.attachments);
+        if entry.binaries.len() != self.attachments.len()
+            || !attachments.all(|(is, (name, word))| is.name == *name && attachment(is, word))
+        {
             return false;
-        }
-        for (name, word) in &self.attachments {
-            let (mut is, mut was) = (named(entry, name), named(base, name));
-            let kept = match word {
-                Some(content) => {
-                    was.next();
-                    let set = is.next().and_then(|named| pool.get(named.index as usize));
-                    set.is_some_and(|set| set.data[..] == **content) && is.eq(was)
-                }
-                None => is.next().is_none(),
-            };
-            if !kept {
-                return false;
-            }
         }
 
         match former.filter(|_| self.changed) {
@@ -610,7 +616,12 @@ impl Said<'_> {
 /// from the edits, and nothing from the code that made the edits or from
 /// what that code says it did. What no edit names is held to the snapshot
 /// before by the comparison of the two readings.
-pub(super) fn held(before: &Database, after: &Database, edits: &[Edit], now: i64) -> bool {
+pub(super) fn held<'a>(
+    before: &'a Database,
+    after: &Database,
+    edits: &'a [Edit],
+    now: i64,
+) -> bool {
     let named_bin = before.meta.recycle_bin_uuid;
     let bin = named_bin.and_then(|bin| group(&before.root, bin));
     let mut said: HashMap<Uuid, Said> = HashMap::new();
@@ -635,13 +646,22 @@ pub(super) fn held(before: &Database, after: &Database, edits: &[Edit], now: i64
                     (None, Some(holder)) => holder,
                     _ => return false,
                 };
+                let former = entry(&before.root, theirs(identity));
+                let fields = former.map(|former| former.strings.iter());
+                let fields = fields.into_iter().flatten();
+                let attachments = former.map(|former| former.binaries.iter());
+                let attachments = attachments.into_iter().flatten();
                 place.insert(Said {
                     new: into.is_some(),
                     changed: false,
                     moved: None,
                     lies: Some(lies),
-                    fields: HashMap::new(),
-                    attachments: HashMap::new(),
+                    fields: fields
+                        .map(|field| (field.key.as_str(), Word::Was(field)))
+                        .collect(),
+                    attachments: attachments
+                        .map(|named| (named.name.as_str(), Word::Was(named)))
+                        .collect(),
                 })
             }
         };
@@ -660,8 +680,7 @@ pub(super) fn held(before: &Database, after: &Database, edits: &[Edit], now: i64
             } => {
                 let values = [title, username, password, url, notes];
                 for (name, value) in model::STANDARD_FIELDS.iter().zip(values) {
-                    let word = (value.expose(), *name == "Password");
-                    one.fields.insert(*name, Some(word));
+                    put(&mut one.fields, name, (value.expose(), *name == "Password"));
                 }
             }
             Edit::SetField {
@@ -671,19 +690,19 @@ pub(super) fn held(before: &Database, after: &Database, edits: &[Edit], now: i64
                 ..
             } => {
                 one.changed = true;
-                one.fields.insert(name, Some((value.expose(), *protected)));
+                put(&mut one.fields, name, (value.expose(), *protected));
             }
             Edit::RemoveField { name, .. } => {
                 one.changed = true;
-                one.fields.insert(name, None);
+                one.fields.retain(|(known, _)| *known != name.as_str());
             }
             Edit::SetAttachment { name, content, .. } => {
                 one.changed = true;
-                one.attachments.insert(name, Some(content.expose()));
+                put(&mut one.attachments, name, content.expose());
             }
             Edit::RemoveAttachment { name, .. } => {
                 one.changed = true;
-                one.attachments.insert(name, None);
+                one.attachments.retain(|(known, _)| *known != name.as_str());
             }
             Edit::RemoveEntry { .. } => {
                 let recycled = bin.is_some_and(|bin| group(bin, lies).is_some());
@@ -885,6 +904,103 @@ mod tests {
             assert_eq!(moved.history[0].times, before.root.entries[0].times);
             assert_eq!(moved.history[0].previous_parent_group, None);
             assert!(held(&before, &after, &edits, 9));
+        }
+    }
+
+    #[test]
+    fn fields_and_attachments_stand_where_the_entry_before_and_the_edits_put_them() {
+        let (root, entry) = ([1; 16], Uuid([3; 16]));
+        let mut before = fresh("synthetic", 0, root, [2; 16]).unwrap();
+        apply(&mut before, &[add(entry, root)], 5).unwrap();
+        // One name stands twice among the attachments, as another program
+        // may leave it.
+        for content in ["one", "two", "three"] {
+            before.binaries.push(Binary {
+                data: content.as_bytes().to_vec().into(),
+                protected: true,
+            });
+        }
+        let name = |name: &str, index| BinaryRef {
+            name: name.into(),
+            index,
+        };
+        before.root.entries[0].binaries = vec![name("a", 0), name("b", 1), name("a", 2)];
+        let field = |name: &str| Edit::SetField {
+            entry,
+            name: name.into(),
+            value: Secret::from(String::from("synthetic")),
+            protected: false,
+        };
+        let attach = |name: &str| Edit::SetAttachment {
+            entry,
+            name: name.into(),
+            content: Secret::from(String::from("four")),
+        };
+        let detach = |name: &str| Edit::RemoveAttachment {
+            entry,
+            name: name.into(),
+        };
+        let lost = |name: &str| Edit::RemoveField {
+            entry,
+            name: name.into(),
+        };
+        let names = |after: &Database| {
+            let entry = &after.root.entries[0];
+            let fields = entry.strings.iter().map(|field| field.key.clone());
+            let attachments = entry.binaries.iter().map(|named| named.name.clone());
+            (fields.collect::<Vec<_>>(), attachments.collect::<Vec<_>>())
+        };
+
+        // A field that is set keeps its place, a new one stands at the end,
+        // and one that is removed and set again is a new one. A removal
+        // takes every attachment of the name, and a set after it adds one.
+        let edits = [
+            field("UserName"),
+            field("More"),
+            lost("Title"),
+            field("Title"),
+            detach("a"),
+            attach("a"),
+        ];
+        let mut after = before.clone();
+        apply(&mut after, &edits, 9).unwrap();
+        let fields = ["UserName", "Password", "URL", "Notes", "More", "Title"];
+        assert_eq!(
+            names(&after),
+            (
+                fields.map(String::from).to_vec(),
+                vec!["b".to_owned(), "a".to_owned()]
+            )
+        );
+        assert!(held(&before, &after, &edits, 9));
+
+        // Set alone, the first of the name gets the content and the other
+        // one stays.
+        let edits = [attach("a")];
+        let mut after = before.clone();
+        apply(&mut after, &edits, 9).unwrap();
+        let indexes = after.root.entries[0].binaries.iter();
+        assert_eq!(
+            indexes.map(|named| named.index).collect::<Vec<_>>(),
+            [3, 1, 2]
+        );
+        assert!(held(&before, &after, &edits, 9));
+
+        // The same content at another place is not what the edits made.
+        let mut moved = after.clone();
+        moved.root.entries[0].binaries.swap(0, 1);
+        assert!(!held(&before, &moved, &edits, 9));
+        let mut moved = after.clone();
+        moved.root.entries[0].binaries.swap(0, 2);
+        assert!(!held(&before, &moved, &edits, 9));
+        let edits = [field("Notes")];
+        let mut after = before.clone();
+        apply(&mut after, &edits, 9).unwrap();
+        assert!(held(&before, &after, &edits, 9));
+        for to in [0, 1, 2, 4] {
+            let mut moved = after.clone();
+            moved.root.entries[0].strings.swap(3, to);
+            assert!(!held(&before, &moved, &edits, 9), "{to}");
         }
     }
 

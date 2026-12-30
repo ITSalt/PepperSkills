@@ -502,6 +502,13 @@ mod tests {
         ("the edited field gets another protection", |l| {
             field(edited(l), "Title").protected ^= true
         }),
+        ("the edited field stands at another place", |l| {
+            let fields = &mut edited(l).strings;
+            let at = fields.iter().position(|field| field.key == "Title");
+            let moved = fields.remove(at.unwrap());
+            // To the front, or from there to the end.
+            fields.insert(if at == Some(0) { fields.len() } else { 0 }, moved)
+        }),
         ("the earlier versions of the edited entry are lost", |l| {
             edited(l).history.clear()
         }),

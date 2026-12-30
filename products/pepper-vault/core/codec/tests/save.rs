@@ -710,6 +710,47 @@ fn content_that_one_call_sets_and_gives_up_is_not_stored() {
 }
 
 #[test]
+fn an_attachment_whose_name_stands_twice_is_removed_and_set_in_one_call() {
+    // Another program may leave one name twice in an entry.
+    let (file, key) = remade(|model| {
+        model.binaries.push(ov_kdbx::model::Binary {
+            data: zeroize::Zeroizing::new(b"synthetic-marker-twice".to_vec()),
+            protected: true,
+        });
+        let entry = &mut model.root.entries[0];
+        let name = entry.binaries[0].name.clone();
+        entry
+            .binaries
+            .push(ov_kdbx::model::BinaryRef { name, index: 2 });
+    });
+    let base = open(&file, &key);
+    let outline = Kdbx.outline(&base).unwrap();
+    let found = outline.entries.iter().find(|entry| !entry.in_bin).unwrap();
+    let (entry, name) = (found.id, found.attachments[0].clone());
+    assert_eq!(found.attachments, [name.clone(), name.clone()]);
+    // The removal takes both, and the set after it adds one.
+    let edits = [
+        Edit::RemoveAttachment {
+            entry,
+            name: name.clone(),
+        },
+        Edit::SetAttachment {
+            entry,
+            name: name.clone(),
+            content: Secret::from(b"synthetic-marker-once".to_vec()),
+        },
+    ];
+    let edited = saved(&Kdbx.edit(&base, &edits, NOW).unwrap(), &key);
+    let outline = Kdbx.outline(&edited).unwrap();
+    let found = outline.entries.iter().find(|found| found.id == entry);
+    assert_eq!(found.unwrap().attachments, std::slice::from_ref(&name));
+    assert_eq!(
+        sorted(Kdbx.compare(&base, &edited).unwrap()),
+        touched(entry, vec![changed(place(entry, &name, true))])
+    );
+}
+
+#[test]
 fn every_writable_file_of_the_corpus_is_edited_and_saved() {
     // Files of two versions, with a key file, without a recycle bin, with
     // empty values, sparse settings and whatever else opens for writing: an
