@@ -589,7 +589,8 @@ fn an_event_of_the_system_locks_and_clears_like_the_button() {
     assert!(trial.desk.lock_now(), "nothing is open, and nothing breaks");
 }
 
-/// On a real file, where each of these requests takes long enough.
+/// On a real file. The request stops where it needs the session, until the
+/// event has come.
 #[test]
 fn an_event_during_a_request_waits_for_its_end_and_locks_then() {
     let mut trial = Trial::<Kdbx>::created();
@@ -597,11 +598,13 @@ fn an_event_during_a_request_waits_for_its_end_and_locks_then() {
     let during = |trial: &mut Trial<Kdbx>, request: Value| {
         let (desk, now) = (&trial.desk, trial.now);
         let answer = std::thread::scope(|scope| {
+            let session = desk.inner();
             let work = scope.spawn(|| desk.call(request, now));
             while !desk.working() {
                 std::thread::yield_now();
             }
             assert!(!desk.lock_now(), "it must not wait for the request");
+            drop(session);
             work.join().unwrap()
         });
         assert_eq!(trial.session(), "locked");
