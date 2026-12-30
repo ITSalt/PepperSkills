@@ -1,18 +1,79 @@
-//! A server that is only a directory. The real SSH client starts the real sshd
-//! for each connection and talks to it over a pipe, so this needs no port and no
-//! rights. `HOME` on the server is the directory `home`.
+//! A server that is only a directory. The real SSH client connects to the real
+//! sshd, which this process starts for each connection, as inetd would. The
+//! system picks a port of the loopback interface. `HOME` on the server is the
+//! directory `home`.
 use super::*;
 use std::fs;
 use std::io::Write;
+use std::net::{TcpListener, TcpStream};
+use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::AtomicU32;
 use std::time::Instant;
 
 pub const COMMAND: &str = env!("CARGO_BIN_EXE_pepper-vault");
 
+/// The sshd of macOS gives each session an audit session, which takes root and a
+/// connection over the network. Elsewhere sshd runs as this account.
+const RIGHTS: &[&str] = match cfg!(target_os = "macos") {
+    true => &["sudo", "-n"],
+    false => &["env"],
+};
+
 pub struct Remote {
     pub directory: Directory,
     pub host: Host,
+    door: Arc<Door>,
+}
+
+/// Where the connections come in.
+#[derive(Default)]
+struct Door {
+    open: AtomicBool,
+    closed: AtomicBool,
+    port: u16,
+    /// What was started for the last connection.
+    last: AtomicU32,
+}
+
+impl Door {
+    fn new(settings: PathBuf, log: PathBuf) -> Arc<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let door = Arc::new(Self {
+            port: listener.local_addr().unwrap().port(),
+            ..Self::default()
+        });
+        let inside = door.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if inside.closed.load(Ordering::SeqCst) {
+                    break;
+                }
+                if inside.open.load(Ordering::SeqCst) {
+                    inside.serve(stream.unwrap(), &settings, &log);
+                }
+            }
+        });
+        door
+    }
+
+    fn serve(&self, stream: TcpStream, settings: &Path, log: &Path) {
+        let input = OwnedFd::from(stream.try_clone().unwrap());
+        let mut child = Command::new(RIGHTS[0])
+            .args(&RIGHTS[1..])
+            .args(["/usr/sbin/sshd", "-i", "-f"])
+            .arg(settings)
+            .arg("-E")
+            .arg(log)
+            .stdin(input)
+            .stdout(OwnedFd::from(stream))
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.last.store(child.id(), Ordering::SeqCst);
+        std::thread::spawn(move || child.wait());
+    }
 }
 
 /// Run a program that has to succeed. Returns what it prints.
@@ -79,21 +140,15 @@ impl Remote {
             path("home")
         );
         fs::write(path("sshd.conf"), sshd).unwrap();
-        let proxy = format!(
-            "#!/bin/sh\ntest -e {} || exit 1\necho $$ > {}\nexec /usr/sbin/sshd -i -f {} -E {}\n",
-            path("up"),
-            path("pid"),
-            path("sshd.conf"),
-            path("log")
-        );
-        fs::write(path("script"), proxy).unwrap();
-        copy(path("script").as_ref(), path("proxy").as_ref());
+        // Root must not become its owner.
+        fs::write(path("log"), "").unwrap();
+        let door = Door::new(path("sshd.conf").into(), path("log").into());
         // An owner whose settings are more careless than the channel may be.
         let settings = format!(
-            "Host server\nProxyCommand {}\nIdentityFile {}\nIdentitiesOnly yes\n\
+            "Host server\nHostName 127.0.0.1\nPort {}\nHostKeyAlias server\nIdentityFile {}\nIdentitiesOnly yes\n\
              IdentityAgent {}\nUserKnownHostsFile {}\nGlobalKnownHostsFile /dev/null\n\
              StrictHostKeyChecking no\nForwardAgent yes\nRemoteForward {} {}\n",
-            path("proxy"),
+            door.port,
             path("key"),
             path("agent"),
             path("known"),
@@ -109,7 +164,11 @@ impl Remote {
             actions: caller().actions,
             settings: Some(path("ssh.conf").into()),
         };
-        let remote = Self { directory, host };
+        let remote = Self {
+            directory,
+            host,
+            door,
+        };
         remote.know("host");
         remote.up(true);
         remote
@@ -127,20 +186,23 @@ impl Remote {
 
     /// Whether the server can be reached from now on.
     pub fn up(&self, up: bool) {
-        match up {
-            true => fs::write(self.path("up"), "").unwrap(),
-            false => fs::remove_file(self.path("up")).unwrap(),
-        }
+        self.door.open.store(up, Ordering::SeqCst);
     }
 
-    /// To the sshd of the present connection: the process that was started, and
-    /// the one that it keeps for the session.
+    /// To every sshd of the last connection, and not to what they have started.
     pub fn signal(&self, signal: &str) {
-        let pid = fs::read_to_string(self.path("pid")).unwrap();
-        let session = run("pgrep", &["-P", pid.trim()]);
-        let mut arguments = vec![signal, pid.trim()];
-        arguments.extend(session.lines());
-        run("kill", &arguments);
+        let mut all = vec![self.door.last.load(Ordering::SeqCst).to_string()];
+        let mut next = 0;
+        while next < all.len() {
+            let mut children = Command::new("pgrep");
+            let children = children.args(["-P", &all[next], "sshd"]).output().unwrap();
+            let children = String::from_utf8(children.stdout).unwrap();
+            all.extend(children.lines().map(String::from));
+            next += 1;
+        }
+        let mut arguments = [&RIGHTS[1..], &["kill", signal]].concat();
+        arguments.extend(all.iter().map(String::as_str));
+        run(RIGHTS[0], &arguments);
     }
 
     pub fn install(&self) {
@@ -194,22 +256,20 @@ impl Remote {
     }
 }
 
-/// What both sides of SSH say, if a test has failed.
+/// If a test has failed, print what both sides of SSH say.
 impl Drop for Remote {
     fn drop(&mut self) {
-        if !std::thread::panicking() {
-            return;
+        if std::thread::panicking() {
+            let mut again = Command::new("ssh");
+            again.arg("-vF").arg(self.path("ssh.conf"));
+            let output = feed(again.args(["-oBatchMode=yes", "server", "true"]), "");
+            eprintln!("ssh:\n{}", String::from_utf8_lossy(&output.stderr));
+            let log = fs::read(self.path("log")).unwrap_or_default();
+            eprintln!("sshd:\n{}", String::from_utf8_lossy(&log));
         }
-        let log = fs::read(self.path("log")).unwrap_or_default();
-        let log = String::from_utf8_lossy(&log);
-        eprintln!("sshd before:\n{log}");
-        let mut again = Command::new("ssh");
-        again.arg("-vF").arg(self.path("ssh.conf"));
-        let settings = self.path("sshd.conf");
-        let proxy = format!("/usr/sbin/sshd -i -e -d -f {}", settings.display());
-        again.arg("-o").arg(format!("ProxyCommand={proxy}"));
-        let output = feed(again.args(["-oBatchMode=yes", "server", "true"]), "");
-        eprintln!("once more:\n{}", String::from_utf8_lossy(&output.stderr));
+        self.door.closed.store(true, Ordering::SeqCst);
+        // It looks at that when somebody comes.
+        let _ = TcpStream::connect(("127.0.0.1", self.door.port));
     }
 }
 
