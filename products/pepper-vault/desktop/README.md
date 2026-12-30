@@ -95,6 +95,38 @@ only, not signed.** Instructions for trying a build are in
   entry in the form. If the chosen version does not have the group, the form says so
   and saving makes a new one.
 
+## Two versions of one database
+
+The comparison is in [choosing.rs](./logic/src/choosing.rs), the way to it and from it
+in [versions.rs](./logic/src/desk/versions.rs) and the screen in
+[choose.js](./page/choose.js).
+
+- A new version is one of the two, its foundation, with edits that bring values of the
+  other one. The program tries the edits in memory, checks that each answer holds, and
+  shows what comes of them. Only that plan can be written: the store accepts the
+  foundation, then saves the edits as any other change.
+- **The common version.** It tells which side has changed what. The store knows it after
+  a conflict. If another program has changed the file, it is the version that this
+  program accepted last, unless an earlier one is closer to the file. For a copy next to
+  the database it is an earlier version that is closer to the copy than the present one.
+  An entry that both sides have or have deleted for good rules out versions from before
+  it. If several are equally close, the changes since any of them count. No time is
+  looked at. Up to 24 versions are tried, the latest first.
+- A difference that one side has changed is proposed. One that both have, a deletion
+  against a change and everything without a common version is open, and nothing is
+  written before the owner has answered.
+- No edit brings over an attachment, the earlier values of an entry, its icon and tags,
+  and none removes or moves a group. They stay as they are in the foundation, which the
+  screen says before the answer. Each attachment that the new version would lose needs a
+  yes of its own, also when one version is taken as a whole.
+- An entry that the foundation has deleted for good comes back with a new identity.
+- Both versions stay in the store. Until the choice is carried out they are on a list
+  next to the state directory, so that a lock, a failure or a copy that was moved away
+  does not hide one of them. More than two versions come one pair after another.
+- The program never changes a copy next to the database. The store refuses to write as
+  long as it is there. **Not covered:** a database that is opened here for the first time
+  with a copy next to it. The copy has to be moved first and is not compared.
+
 ## After a crash
 
 | System | Turned off | Not covered |
@@ -121,6 +153,10 @@ CI builds the application on macOS and Windows and starts it with `--probe FOLDE
 The window then walks through its own page with invented data in that folder, and
 `probe-report.json` in the archive says what it saw and how long each step took. It
 fails unless the file is KDBX 4 without the texts of the walk in the open.
+
+In the middle of the walk [another program](./tests/another.rs) changes the file, then
+leaves a copy next to it, and the walk takes one version whole and the next one field by
+field.
 
 The walk also makes each event happen. On macOS it posts the notification, which
 comes back only through the subscription. On Windows it puts the message into the
