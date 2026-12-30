@@ -1,11 +1,13 @@
 //! The contract between the store and the codec of a database file.
 //!
 //! The codec knows the format and works on bytes in memory. The store knows
-//! files and revisions and sees a database only through [`Codec`]. There is
-//! no codec for KDBX here yet. See ../README.md.
+//! files and revisions and sees a database only through [`Codec`]. The codec
+//! for KDBX is [`kdbx`], behind the feature of that name. See README.md.
 #![forbid(clippy::disallowed_methods, clippy::disallowed_types)]
 
 mod difference;
+#[cfg(feature = "kdbx")]
+pub mod kdbx;
 mod refusal;
 mod secret;
 
