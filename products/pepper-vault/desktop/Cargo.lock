@@ -2371,6 +2371,7 @@ name = "pepper-vault-desktop-logic"
 version = "0.0.0"
 dependencies = [
  "getrandom 0.4.4",
+ "openvireo-kdbx",
  "pepper-vault-codec",
  "pepper-vault-import",
  "pepper-vault-store",

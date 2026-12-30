@@ -757,6 +757,89 @@ fn one_save_of_the_phone_stays_a_proposal() {
     assert_eq!(meet::<Standin>([nothing, Made::Recycled], false, false), 1);
 }
 
+/// How much a database keeps of the earlier values of its entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Keeps {
+    Usual,
+    /// `HistoryMaxItems` is 0.
+    Nothing,
+    /// An attachment of 7 MB is larger than `HistoryMaxSize`. The values from
+    /// before it are kept until the next change.
+    NoneSoLarge,
+}
+
+/// A real file with one entry that this program has accepted.
+fn keeping(keeps: Keeps) -> (Trial<Kdbx>, String) {
+    let mut trial = Trial::<Kdbx>::created();
+    let id = trial.add("Mail");
+    trial.edit(&id, "Notes", "own notes");
+    match keeps {
+        Keeps::Usual => return (trial, id),
+        Keeps::Nothing => {
+            let key = ov_kdbx::CompositeKey::new().with_password(PHRASE);
+            let mut database = ov_kdbx::read(&fs::read(trial.file()).unwrap(), &key).unwrap();
+            database.meta.history_max_items = 0;
+            ov_kdbx::entries::apply_history_rules(&mut database);
+            fs::write(trial.file(), ov_kdbx::write(&database, &key).unwrap()).unwrap();
+        }
+        Keeps::NoneSoLarge => trial.foreign_edits(|outline| {
+            vec![Edit::SetAttachment {
+                entry: find(outline, "Mail"),
+                name: "scan.pdf".into(),
+                content: vec![b'7'; 7 << 20].into(),
+            }]
+        }),
+    }
+    let choice = trial.reopened();
+    trial.ok(json!({ "op": "decide", "version": choice["sides"][0]["id"] }));
+    (trial, id)
+}
+
+/// WP-APP-17 F-7. Two empty histories are alike and prove nothing.
+#[test]
+fn a_password_changed_twice_is_open_if_the_database_keeps_no_earlier_values() {
+    for keeps in [Keeps::Usual, Keeps::Nothing, Keeps::NoneSoLarge] {
+        let (mut trial, id) = keeping(keeps);
+        let common = fs::read(trial.file()).unwrap();
+        assert_eq!(trial.edit(&id, "Password", "computer")["ok"], id);
+        trial.elsewhere(&common, &trial.file(), |outline| {
+            vec![set(find(outline, "Mail"), "Password", "phone")]
+        });
+        let theirs = fs::read(trial.file()).unwrap();
+        let choice = trial.reopened();
+        let open = [item("field", "Mail", "Password", Value::Null)];
+        assert_eq!(items(&choice), open, "{keeps:?}");
+        assert_eq!(choice["only"], Value::Null, "{keeps:?}");
+        for foundation in [0, 1] {
+            let offers = offers(&choice);
+            let plan = json!({ "op": "choice_plan", "foundation": foundation, "answers": offers });
+            trial.refused(plan, "choice_open");
+        }
+        assert_eq!(fs::read(trial.file()).unwrap(), theirs);
+        let plan = trial.plan(0, &[json!(1)]);
+        assert_eq!(trial.write(&plan, &[])["ok"]["session"], "open");
+        let entries = read::<Kdbx>(&trial.file());
+        assert_eq!(named(&entries, "Mail").value("Password"), "computer");
+    }
+}
+
+/// The other half: a change that the history proves takes one answer.
+#[test]
+fn a_change_of_the_phone_alone_is_proposed_only_if_the_history_proves_it() {
+    for keeps in [Keeps::Usual, Keeps::Nothing, Keeps::NoneSoLarge] {
+        let (mut trial, _) = keeping(keeps);
+        trial.foreign_edits(|outline| vec![set(find(outline, "Mail"), "Password", "phone")]);
+        let choice = trial.reopened();
+        let proved = match keeps {
+            Keeps::Usual => json!(0),
+            _ => Value::Null,
+        };
+        let expected = [item("field", "Mail", "Password", proved.clone())];
+        assert_eq!(items(&choice), expected, "{keeps:?}");
+        assert_eq!(choice["only"], proved, "{keeps:?}");
+    }
+}
+
 /// AC-3. The phone has deleted the entry for good. Its file does not tell which
 /// state of it that was, so the owner is asked.
 #[test]

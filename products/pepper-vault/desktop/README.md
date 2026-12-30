@@ -120,7 +120,8 @@ in [versions.rs](./logic/src/desk/versions.rs) and the screen in
   that one side has changed is proposed.
 - **Without a proof it is a question.** So these are open: an entry that the other program
   has saved twice, deleted for good or moved outside the recycle bin, a group that it has
-  renamed, and all that it has changed if it writes no earlier values. Open are also what
+  renamed, and all that it has changed if it writes no earlier values, or if the settings of
+  the database keep none or none as large as the entry. Open are also what
   both have changed, a deletion against a change, a value that this program has had before
   and that the other one has put back, and everything without a common version. Nothing is
   written before the owner has answered.

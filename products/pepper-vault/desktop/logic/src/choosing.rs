@@ -8,7 +8,8 @@
 use crate::Engine;
 use crate::failure::{Code, Failure, Result};
 use pepper_vault_codec::{
-    Change, Difference, Edit, EntryInfo, FormerGroup, GroupInfo, Outline, Place, Secret, Uuid,
+    Change, Difference, Edit, EntryInfo, FormerGroup, GroupInfo, Outline, Place, Refusal, Secret,
+    Uuid,
 };
 use pepper_vault_store::Digest;
 use serde_json::{Value, json};
@@ -189,6 +190,34 @@ impl Apart {
     }
 }
 
+/// The entries whose earlier values differ.
+fn histories(found: &[Difference]) -> HashSet<Uuid> {
+    let entry = |one: &Difference| match &one.place {
+        Place::History { entry } => Some(*entry),
+        _ => None,
+    };
+    found.iter().filter_map(entry).collect()
+}
+
+/// The database after one change, and the entries whose state from before a
+/// change stays among their earlier values. The settings of the database can keep
+/// none, or none as large as this one. Two empty histories are alike and prove
+/// nothing. The history cannot be read, so it is tried: after two changes the
+/// state between them is kept or not, and only its time tells two trials apart.
+fn simulated<E: Engine>(
+    engine: &E,
+    base: &E::Snapshot,
+    edits: &[Edit],
+) -> std::result::Result<(E::Snapshot, HashSet<Uuid>), Refusal> {
+    const TIME: i64 = 1_000_000_000;
+    let once = engine.edit(base, edits, TIME)?;
+    let other = engine.edit(base, edits, TIME + 1)?;
+    let twice = [&once, &other].map(|one| engine.edit(one, edits, TIME + 2));
+    let [one, two] = twice;
+    let kept = histories(&engine.compare(&one?, &two?)?);
+    Ok((once, kept))
+}
+
 /// The parts for which this version of another program proves that it was made
 /// on top of `base`, with one change of an entry at most: that one has put the
 /// state of `base`, and no other, behind the earlier values. A move proves it by
@@ -223,22 +252,21 @@ fn proven<E: Engine>(
     });
     changed.extend(later.map(|one| one.id));
     changed.retain(|id| both(*id).is_some());
-    // Any change does: only what it leaves in the history counts.
-    let touch = |id: &Uuid| Edit::SetField {
-        entry: *id,
+    // The same title again: only what the change leaves in the history counts.
+    let touch = |one: &EntryInfo| Edit::SetField {
+        entry: one.id,
         name: "Title".into(),
-        value: String::new().into(),
-        protected: false,
+        value: Secret::from(one.title.expose().to_vec()),
+        protected: one.fields.iter().any(|f| f.name == "Title" && f.protected),
     };
-    let edits: Vec<_> = changed.iter().map(touch).collect();
-    if !edits.is_empty() {
-        let once = engine.edit(&base.snapshot, &edits, 1_000_000_000);
-        if let Ok(found) = once.and_then(|once| engine.compare(&once, &version.snapshot)) {
-            changed.retain(|id| {
-                let mut found = found.iter();
-                found.any(|one| matches!(&one.place, Place::History { entry } if entry == id))
-            });
-        }
+    let touched = old.entries.iter().filter(|one| changed.contains(&one.id));
+    let edits: Vec<_> = touched.map(touch).collect();
+    if !edits.is_empty()
+        && let Ok((once, keeps)) = simulated(engine, &base.snapshot, &edits)
+        && let Ok(found) = engine.compare(&once, &version.snapshot)
+    {
+        let differ = histories(&found);
+        changed.retain(|id| differ.contains(id) || !keeps.contains(id));
     }
     let unmarked = |id| !deleted(engine, base, id) && !deleted(engine, version, id);
     let came = engine.former_groups(&version.snapshot)?;
