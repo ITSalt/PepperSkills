@@ -153,8 +153,10 @@ lines "$(cat "$place/server.log")" '^open$' "^agent $uid session [0-9]+ attempt 
 [[ $(grep '^agent' "$place/server.log" | sort -u | wc -l) -eq 2 ]] || fail 'sessions look the same'
 
 echo 'Without the profile of the system the same check does not pass:'
-! TOKEN=$(cat "$place/secret") "$place/program" check < "$place/secret" 2>/dev/null \
-    >/dev/null || fail 'the check does not notice a missing profile'
+# With the same environment, or it would stop before it tries what the profile refuses.
+answer=$(env -i TOKEN="$(cat "$place/secret")" "$place/program" check \
+    < "$place/secret" 2>&1 >/dev/null) && fail 'the check does not notice a missing profile'
+grep -o 'not refused: .*' <<<"$answer" || fail 'the check stopped before the restrictions'
 
 echo 'Another program in its place:'
 cp "$stand" "$place/pinned"
