@@ -147,6 +147,22 @@ function button(text, action, attributes = {}) {
   return h('button', { type: 'button', tabindex: 0, onclick: action, ...attributes }, text);
 }
 
+/** For how long a question takes no answer, in milliseconds: longer than the
+ *  usual time between the clicks of a double click. */
+const PAUSE = 700;
+
+/** The answer to a question. It needs a gesture of its own, wherever it comes to
+ *  lie: not the rest of a multiple click, and nothing right after the question
+ *  has appeared. It can have the focus meanwhile. */
+function answerButton(text, action, attributes) {
+  const from = performance.now() + PAUSE;
+  const answer = button(text, (event) => {
+    if (event.detail <= 1 && event.timeStamp >= from) action();
+  }, { class: 'primary', 'data-waiting': 'yes', ...attributes });
+  setTimeout(() => answer.removeAttribute('data-waiting'), PAUSE + 20);
+  return answer;
+}
+
 /** No input of this page is remembered, corrected or suggested. */
 const PLAIN = { autocomplete: 'off', autocorrect: 'off', autocapitalize: 'off', spellcheck: 'false' };
 
@@ -635,7 +651,7 @@ document.addEventListener('drop', takeLines, true);
 /** Ask in the place of the buttons before the action of this name begins. */
 function ask(name, content, action, first = `${name}-yes`) {
   byId('entry-actions').replaceChildren(...content,
-    button(t(`${name}_yes`), action, { class: 'primary', id: `${name}-yes` }),
+    answerButton(t(`${name}_yes`), action, { id: `${name}-yes` }),
     button(t('cancel'), () => {
       drawCard();
       byId(name).focus();
@@ -1085,7 +1101,7 @@ function historyScreen() {
       !found.opens ? null : asking
         ? h('div', { class: 'actions' },
           h('p', { role: 'alert' }, t('restore_ask')),
-          button(t('restore_yes'), restore, { class: 'primary', id: 'restore-yes' }),
+          answerButton(t('restore_yes'), restore, { id: 'restore-yes' }),
           button(t('cancel'), ask(false, 'restore')))
         : button(t('restore'), ask(true, 'restore-yes'), { id: 'restore' }));
   };
@@ -1175,6 +1191,11 @@ function touch() {
 for (const event of ['keydown', 'pointerdown', 'wheel']) {
   window.addEventListener(event, touch, { passive: true, capture: true });
 }
+// A key that is held down presses a button once: the next one can be the answer
+// to the question that the first press has asked.
+window.addEventListener('keydown', (event) => {
+  if (event.repeat && event.key === 'Enter' && event.target.closest?.('button')) event.preventDefault();
+}, true);
 window.addEventListener('blur', concealAll);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
 

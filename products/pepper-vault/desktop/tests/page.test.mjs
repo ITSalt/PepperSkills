@@ -86,7 +86,20 @@ async function open(language = 'ru', codec = ['standin']) {
     }
     assert.fail(`${expression}: ${await page.run('document.body.innerText')}`);
   };
-  page.press = (selector) => page.run(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  page.press = async (selector) => {
+    // A question takes no answer in its first moment.
+    if (selector.endsWith('-yes')) await page.until(`!document.querySelector('${selector}').dataset.waiting`);
+    await page.run(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  };
+  /** Real clicks at one place, each with its number in a multiple click. */
+  page.click = async ({ x, y }, ...counts) => {
+    for (const clickCount of counts) {
+      for (const type of ['mousePressed', 'mouseReleased']) {
+        await send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 75));
+    }
+  };
   page.type = (selector, text) => page.run(`{ const input = document.querySelector(${JSON.stringify(selector)});
     input.value = ${JSON.stringify(text)}; input.dispatchEvent(new Event('input', { bubbles: true })); }`);
   page.key = async (key, code, modifiers = 0) => {
@@ -1186,6 +1199,141 @@ test('a refused save and an event lose no new action silently', async () => {
   }
 });
 
+const middle = (page, selector) => page.run(`(() => { const box = document.querySelector('${selector}').getBoundingClientRect();
+  return { x: box.x + box.width / 2, y: box.y + box.height / 2 }; })()`);
+
+test('a double click on Delete for good only asks, at any scroll position (F-1)', async () => {
+  const page = await open('en');
+  const file = join(page.folder, 'base/demo.kdbx');
+  try {
+    await page.create();
+    const { status, go, rows, enter } = grouped(page);
+    await page.press('#add');
+    await page.type('#Title', 'Mail');
+    await page.type('#Notes', Array.from({ length: 12 }, (_, number) => `line ${number + 1}`).join('\n'));
+    await page.saved();
+    await page.press('#remove');
+    await page.press('#remove-yes');
+    await status('The entry is in the recycle bin');
+    await go('Recycle bin');
+    const before = readFileSync(file);
+    const untouched = async (what) => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      await page.until(`!document.body.classList.contains('working')`);
+      assert.ok(readFileSync(file).equals(before), what);
+      assert.deepEqual(await rows(), ['Mail'], what);
+      assert.notEqual(await page.run(`document.querySelector('#purge-yes')`), null, `${what}: it still asks`);
+    };
+    for (const [width, height] of [[1080, 720], [960, 540]]) {
+      const what = `${width}x${height}`;
+      await page.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+      const bottom = async () => {
+        await enter('Mail');
+        await page.run(`document.querySelector('#card').scrollTop = 1e6`);
+      };
+      // Where the answer comes to lie over the question, if there is such a place.
+      await bottom();
+      const places = await page.run(`(() => { const { left, right, top, bottom } = document.querySelector('#purge').getBoundingClientRect();
+        const found = []; for (let x = left + 3; x < right; x += 6) for (let y = top + 3; y < bottom; y += 4) found.push({ x, y }); return found; })()`);
+      await page.click(await middle(page, '#purge'), 1);
+      const over = await page.run(`${JSON.stringify(places)}.filter(({ x, y }) => document.elementFromPoint(x, y)?.id === 'purge-yes')`);
+      const place = over[over.length >> 1] ?? places[places.length >> 1];
+      await bottom();
+      await page.click(place, 1, 2);
+      await untouched(`${what}, ${over.length} common places`);
+    }
+    // The same place by force, whatever the layout is.
+    await page.run(`document.styleSheets[0].insertRule('#purge, #purge-yes { position: fixed; left: 600px; top: 300px; width: 200px; height: 40px }')`);
+    const place = { x: 700, y: 320 };
+    for (const [what, ...counts] of [['a double click', 1, 2], ['a triple click', 1, 2, 3], ['two clicks that the system does not join', 1, 1]]) {
+      await enter('Mail');
+      await page.click(place, ...counts);
+      await untouched(what);
+    }
+    // A system can be set to a slow double click.
+    await page.until(`!document.querySelector('#purge-yes').dataset.waiting`);
+    await page.click(place, 2);
+    await untouched('a slow double click');
+    // A click of its own is an answer.
+    await page.click(place, 1);
+    await status('The entry is deleted from the current database. The earlier versions still hold it');
+    assert.deepEqual(await rows(), []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('no other question is answered by the gesture that asked it (F-1)', async () => {
+  const page = await open('en');
+  const file = join(page.folder, 'base/demo.kdbx');
+  try {
+    await page.create();
+    const { status, go, add, enter, choose } = grouped(page);
+    await add('Banks');
+    await page.add('Mail');
+    await page.run(`for (const name of ['remove', 'move', 'return', 'restore', 'purge']) {
+      document.styleSheets[0].insertRule('#' + name + ', #' + name + '-yes { position: fixed; left: 600px; top: 300px; width: 200px; height: 40px; z-index: 1 }'); }`);
+    const front = (name) => page.run(`document.styleSheets[0].insertRule('#${name}, #${name}-yes { z-index: 2 }', document.styleSheets[0].cssRules.length)`);
+    const twice = async (name) => {
+      const before = readFileSync(file);
+      for (const counts of [[1, 2], [1, 1]]) {
+        await front(name);
+        await page.click({ x: 700, y: 320 }, ...counts);
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        await page.until(`!document.body.classList.contains('working')`);
+        assert.ok(readFileSync(file).equals(before), name);
+        assert.notEqual(await page.run(`document.querySelector('#${name}-yes')`), null, name);
+        if (counts[1] === 2) await page.run(`document.querySelector('#${name}-yes').nextElementSibling.click()`);
+      }
+      await page.until(`!document.querySelector('#${name}-yes').dataset.waiting`);
+      // The only other group is chosen already.
+      await page.click({ x: 700, y: 320 }, 1);
+    };
+    await twice('move');
+    await status('The entry was moved. Group: Top level of the database');
+    // A key that is held down asks and does not answer.
+    const before = readFileSync(file);
+    await page.run(`document.querySelector('#remove').focus()`);
+    const enterKey = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' };
+    for (let count = 0; count < 25; count += 1) {
+      await page.send('Input.dispatchKeyEvent', { type: 'keyDown', ...enterKey, autoRepeat: count > 0 });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    await page.send('Input.dispatchKeyEvent', { type: 'keyUp', ...enterKey });
+    assert.ok(readFileSync(file).equals(before), 'a held key');
+    assert.equal(await page.run('document.activeElement.id'), 'remove-yes');
+    await page.key('Enter', 'Enter');
+    await status('The entry is in the recycle bin');
+    // Twice in a row is no answer either.
+    await go('Recycle bin');
+    await enter('Mail');
+    await page.press('#return');
+    await choose('Banks');
+    await page.press('#ask-cancel');
+    await twice('return');
+    await page.until(`document.getElementById('status').textContent.startsWith('The entry was restored')`);
+    await page.run(`document.querySelector('#remove').focus()`);
+    const kept = readFileSync(file);
+    await page.key('Enter', 'Enter');
+    await page.key('Enter', 'Enter');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.ok(readFileSync(file).equals(kept), 'Return twice');
+    await page.press('#ask-cancel');
+    await twice('remove');
+    await status('The entry is in the recycle bin');
+
+    await page.press('#history');
+    await page.at('history');
+    await page.press('[data-kept]');
+    await page.until(`document.querySelector('#restore') !== null && !document.body.classList.contains('working')`);
+    await twice('restore');
+    await page.at('open');
+    await status('The earlier version is back');
+  } finally {
+    await page.close();
+  }
+});
+
 test('a new group, a move and the way back need no mouse', async () => {
   const page = await open('en');
   const at = (id) => page.until(`document.activeElement.id === '${id}' && !document.body.classList.contains('working')`);
@@ -1223,6 +1371,7 @@ test('a new group, a move and the way back need no mouse', async () => {
     await enter();
     await at('target');
     await tab('move-yes');
+    await page.until(`!document.activeElement.dataset.waiting`);
     await enter();
     await page.until(`document.querySelector('#entry-group')?.textContent === 'Group: Banks'`);
     await at('entry-title');

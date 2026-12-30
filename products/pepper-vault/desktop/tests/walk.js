@@ -13,6 +13,11 @@ async function walk(event) {
     if (!button) throw new Error(`no ${selector}`);
     button.click();
   };
+  /** A question takes no answer in its first moment. */
+  const answer = async (selector) => {
+    while (get(selector)?.dataset.waiting) await new Promise((resolve) => setTimeout(resolve, 50));
+    press(selector);
+  };
   const type = (selector, text) => {
     const input = get(selector);
     if (!input) throw new Error(`no ${selector}`);
@@ -141,7 +146,7 @@ async function walk(event) {
       press('[data-kept]');
       await until(`what differs: ${text}`, () => idle() && get('#restore'));
       press('#restore');
-      press('#restore-yes');
+      await answer('#restore-yes');
       await until(`the database: ${text}`, () => at('open') && get('#entries li button'));
       press('#entries li button');
       await until(`the entry: ${text}`, () => card().includes(text));
@@ -161,7 +166,7 @@ async function walk(event) {
     press('#entries li button');
     await until('the entry before the move', () => get('#move'));
     press('#move');
-    press('#move-yes');
+    await answer('#move-yes');
     await until('the entry in the group', () => idle() && get('#entry-group').textContent.includes(GROUP));
     press('#lock');
     await until('locked with a group', () => at('locked'));
@@ -174,7 +179,7 @@ async function walk(event) {
     // Into the recycle bin and back, then there again and gone for good.
     const recycle = async (time) => {
       press('#remove');
-      press('#remove-yes');
+      await answer('#remove-yes');
       await until(`the entry in the recycle bin, ${time}`, () => idle() && get('#entries p') && !get('#entries li'));
       press('#groups li:last-child button');
       await until(`the recycle bin, ${time}`, () => get('#entries li button'));
@@ -184,7 +189,7 @@ async function walk(event) {
     await recycle('first');
     press('#return');
     if (get('#target').selectedOptions[0].textContent !== GROUP) throw new Error('the former group is not offered');
-    press('#return-yes');
+    await answer('#return-yes');
     await until('the returned entry', () => idle() && get('#entry-group').textContent.includes(GROUP) && card().includes('third line'));
     press('#groups li button');
     await until('all entries again', () => get('#entries li button') && !get('#entry-group'));
@@ -195,7 +200,7 @@ async function walk(event) {
     press('#ask-cancel');
     if (!get('#entries li button') || !get('#purge')) throw new Error('a refused deletion has changed something');
     press('#purge');
-    press('#purge-yes');
+    await answer('#purge-yes');
     await until('the entry gone for good', () => idle() && get('#entries p') && !get('#entries li'));
     report.purged = status();
     press('#lock');

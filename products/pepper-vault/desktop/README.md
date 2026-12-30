@@ -63,6 +63,10 @@ only, not signed.** Instructions for trying a build are in
 - An entry returns from the bin to its former group if the file names one that is
   still there. Otherwise the owner chooses. No entry is moved into the bin and no
   group is made in it. The window renames neither the bin nor the root group.
+- The answer to a question needs a gesture of its own: the button ignores the rest of a
+  multiple click and everything in the first 0.7 seconds, and a held key presses a
+  button only once. This holds for deleting, moving, returning and going back to an
+  earlier version, wherever the button comes to lie.
 - A name of a group that is not saved yet waits for the choice of a version, like an
   entry in the form. If the chosen version does not have the group, the form says so
   and saving makes a new one.
