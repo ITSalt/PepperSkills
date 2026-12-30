@@ -2,12 +2,16 @@
 //!
 //! Nothing here reads or writes a file. An edit changes the entry that it
 //! names and nothing else, and says which places it changed. The codec then
-//! reads the changed model back through a file and refuses unless a
-//! comparison with the snapshot before finds those places only.
+//! holds the changed model to two things. `held` judges what it became: from
+//! the model before and the edits alone it says what every entry that an
+//! edit names, the settings, the deletion marks and the attachments have to
+//! be, and anything else is a refusal. Then the codec reads the changed model
+//! back through a file and refuses unless a comparison with the snapshot
+//! before finds the places of the edits only.
 use super::library::EPOCH;
 use crate::{Difference, Edit, Place, Uuid};
 use ov_kdbx::model::{self, Binary, BinaryRef, Database, DeletedObject, Entry, Group, StringField};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map};
 use zeroize::Zeroizing;
 
 /// What the edits of one call did to one entry.
@@ -32,9 +36,15 @@ pub(super) struct Touched {
 }
 
 impl Touched {
-    /// Whether an edit of this call accounts for a difference. A group is
-    /// never changed by an edit, and the rest of the file only by a deletion
-    /// mark.
+    /// Whether an entry was removed for good. Then the rest of the file may
+    /// differ, and only in its deletion marks: the caller holds it to that.
+    pub(super) fn purged(&self) -> bool {
+        self.purged
+    }
+
+    /// Whether an edit of this call accounts for the place of a difference.
+    /// A group is never changed by an edit, and the rest of the file only by
+    /// a deletion mark. What the place became is for `held` to judge.
     pub(super) fn allows(&self, difference: &Difference) -> bool {
         let of = |entry: &Uuid| self.entries.get(entry);
         match &difference.place {
@@ -70,6 +80,11 @@ fn group_mut(root: &mut Group, identity: model::Uuid) -> Option<&mut Group> {
     }
     let mut inner = root.groups.iter_mut();
     inner.find_map(|inner| group_mut(inner, identity))
+}
+
+fn entry(root: &Group, identity: model::Uuid) -> Option<&Entry> {
+    let own = root.entries.iter().find(|entry| entry.uuid == identity);
+    own.or_else(|| root.groups.iter().find_map(|inner| entry(inner, identity)))
 }
 
 fn entry_mut(root: &mut Group, identity: model::Uuid) -> Option<&mut Entry> {
@@ -388,6 +403,332 @@ pub(super) fn apply(
     Ok(touched)
 }
 
+/// An entry apart from what an edit changes: its fields, its attachments,
+/// its earlier versions, its times and the group that it came from. Every
+/// part of an entry is named here, so that one which the library adds is not
+/// left out unseen.
+fn frame(entry: &Entry) -> impl PartialEq + '_ {
+    let Entry {
+        uuid,
+        icon_id,
+        custom_icon,
+        foreground_color,
+        background_color,
+        override_url,
+        tags,
+        times: _,
+        strings: _,
+        binaries: _,
+        auto_type,
+        history: _,
+        custom_data,
+        quality_check,
+        previous_parent_group: _,
+        unknown,
+    } = entry;
+    (
+        uuid,
+        icon_id,
+        custom_icon,
+        foreground_color,
+        background_color,
+        override_url,
+        tags,
+        auto_type,
+        custom_data,
+        quality_check,
+        unknown,
+    )
+}
+
+/// Whether `history` is what the first change of a call leaves of the earlier
+/// versions of an entry: those that `former`, its state before the call, had,
+/// then that state itself without versions of its own, less the oldest ones
+/// that the limits of the settings take away, and not one more than they
+/// take. `limits` are the most versions and the most bytes, `pool` the sizes
+/// of the attachments.
+fn versions(former: &Entry, history: &[Entry], limits: (i32, i64), pool: &[usize]) -> bool {
+    let Some(taken) = (former.history.len() + 1).checked_sub(history.len()) else {
+        return false;
+    };
+    let same = match history.split_last() {
+        Some((last, earlier)) => {
+            former.history.get(taken..) == Some(earlier)
+                && last.history.is_empty()
+                && last.times == former.times
+                && last.strings == former.strings
+                && last.binaries == former.binaries
+                && last.previous_parent_group == former.previous_parent_group
+                && frame(last) == frame(former)
+        }
+        // The limits took the former state too.
+        None => true,
+    };
+    let over = |count: usize, bytes: usize| {
+        usize::try_from(limits.0).is_ok_and(|most| count > most)
+            || usize::try_from(limits.1).is_ok_and(|most| bytes > most)
+    };
+    let bytes: usize = history.iter().map(|version| weight(pool, version)).sum();
+    // With the latest of those that were taken the limits would not hold.
+    let more = taken.checked_sub(1);
+    let more = more.map(|at| former.history.get(at).unwrap_or(former));
+    let spared =
+        more.is_some_and(|more| !over(history.len() + 1, bytes.saturating_add(weight(pool, more))));
+    same && !over(history.len(), bytes) && !spared
+}
+
+fn named<'a>(entry: &'a Entry, name: &'a str) -> impl Iterator<Item = &'a BinaryRef> {
+    entry
+        .binaries
+        .iter()
+        .filter(move |named| named.name == name)
+}
+
+/// What the edits of one call say of one entry, read from the edits and from
+/// the database before the call.
+struct Said<'a> {
+    /// The call added it.
+    new: bool,
+    /// A field or an attachment of it was set or removed.
+    changed: bool,
+    /// The group that it was moved out of, into the recycle bin.
+    moved: Option<model::Uuid>,
+    /// The group that holds it, or none once it is removed for good.
+    lies: Option<model::Uuid>,
+    /// The last word on a field: its value and whether it is protected, or
+    /// none for a field that was removed.
+    fields: HashMap<&'a str, Option<(&'a [u8], bool)>>,
+    /// The last word on an attachment: its content, or none.
+    attachments: HashMap<&'a str, Option<&'a [u8]>>,
+}
+
+impl Said<'_> {
+    /// Whether `entry` is what the edits make of `former`, the state of the
+    /// entry before the call, and nothing else. `pool` holds the attachments
+    /// after the call.
+    fn holds(
+        &self,
+        before: &Database,
+        former: Option<&Entry>,
+        entry: &Entry,
+        pool: &[Binary],
+        now: i64,
+    ) -> bool {
+        let fresh;
+        let base = match former {
+            Some(former) => former,
+            None => {
+                fresh = Entry::new(entry.uuid, now);
+                &fresh
+            }
+        };
+        // Of what has no place of its own only the times change, and the
+        // group that a recycled entry came from.
+        let mut times = base.times;
+        if self.changed && !self.new {
+            times.last_modification = now;
+            times.last_access = now;
+        }
+        if self.moved.is_some() {
+            times.location_changed = now;
+        }
+        let from = self.moved.or(base.previous_parent_group);
+        if entry.times != times
+            || entry.previous_parent_group != from
+            || frame(entry) != frame(base)
+        {
+            return false;
+        }
+
+        // A field that no edit names is as it was, and where it was among
+        // those. A named one has the last value that was said, once.
+        let free = |field: &&StringField| !self.fields.contains_key(field.key.as_str());
+        let (is, was) = (entry.strings.iter(), base.strings.iter());
+        if !is.filter(free).eq(was.filter(free)) {
+            return false;
+        }
+        for (name, word) in &self.fields {
+            let mut found = entry.strings.iter().filter(|field| field.key == *name);
+            let is = found.next();
+            let is = is.map(|field| (field.value.as_bytes(), field.protected));
+            if is != *word || found.next().is_some() {
+                return false;
+            }
+        }
+
+        // The same for the attachments. Where a name stood more than once,
+        // the first one gets the content and the others stay.
+        let free = |named: &&BinaryRef| !self.attachments.contains_key(named.name.as_str());
+        let (is, was) = (entry.binaries.iter(), base.binaries.iter());
+        if !is.filter(free).eq(was.filter(free)) {
+            return false;
+        }
+        for (name, word) in &self.attachments {
+            let (mut is, mut was) = (named(entry, name), named(base, name));
+            let kept = match word {
+                Some(content) => {
+                    was.next();
+                    let set = is.next().and_then(|named| pool.get(named.index as usize));
+                    set.is_some_and(|set| set.data[..] == **content) && is.eq(was)
+                }
+                None => is.next().is_none(),
+            };
+            if !kept {
+                return false;
+            }
+        }
+
+        match former.filter(|_| self.changed) {
+            Some(former) => {
+                let limits = (before.meta.history_max_items, before.meta.history_max_size);
+                let pool: Vec<usize> = before.binaries.iter().map(|one| one.data.len()).collect();
+                versions(former, &entry.history, limits, &pool)
+            }
+            None => entry.history == base.history,
+        }
+    }
+}
+
+/// Whether `after` is `before` with these edits and with nothing else, as far
+/// as the edits reach: every entry that an edit names, the settings, the
+/// deletion marks and the attachments. This is a judgment of its own. It
+/// takes what each of them has to be from the database before the call and
+/// from the edits, and nothing from the code that made the edits or from
+/// what that code says it did. What no edit names is held to the snapshot
+/// before by the comparison of the two readings.
+pub(super) fn held(before: &Database, after: &Database, edits: &[Edit], now: i64) -> bool {
+    let named_bin = before.meta.recycle_bin_uuid;
+    let bin = named_bin.and_then(|bin| group(&before.root, bin));
+    let mut said: HashMap<Uuid, Said> = HashMap::new();
+    let mut marks = before.deleted_objects.clone();
+    for edit in edits {
+        let (identity, into) = match edit {
+            Edit::AddEntry { entry, group, .. } => (*entry, Some(theirs(*group))),
+            Edit::SetField { entry, .. }
+            | Edit::RemoveField { entry, .. }
+            | Edit::RemoveEntry { entry }
+            | Edit::SetAttachment { entry, .. }
+            | Edit::RemoveAttachment { entry, .. } => (*entry, None),
+        };
+        let one = match said.entry(identity) {
+            hash_map::Entry::Occupied(_) if into.is_some() => return false,
+            hash_map::Entry::Occupied(one) => one.into_mut(),
+            hash_map::Entry::Vacant(place) => {
+                // An entry is added once, and only if there is none of its
+                // identity. Any other edit names one that is there.
+                let lies = match (into, holder(&before.root, theirs(identity))) {
+                    (Some(into), None) => into,
+                    (None, Some(holder)) => holder,
+                    _ => return false,
+                };
+                place.insert(Said {
+                    new: into.is_some(),
+                    changed: false,
+                    moved: None,
+                    lies: Some(lies),
+                    fields: HashMap::new(),
+                    attachments: HashMap::new(),
+                })
+            }
+        };
+        // Nothing is done to an entry that is removed for good.
+        let Some(lies) = one.lies else {
+            return false;
+        };
+        match edit {
+            Edit::AddEntry {
+                title,
+                username,
+                password,
+                url,
+                notes,
+                ..
+            } => {
+                let values = [title, username, password, url, notes];
+                for (name, value) in model::STANDARD_FIELDS.iter().zip(values) {
+                    let word = (value.expose(), *name == "Password");
+                    one.fields.insert(*name, Some(word));
+                }
+            }
+            Edit::SetField {
+                name,
+                value,
+                protected,
+                ..
+            } => {
+                one.changed = true;
+                one.fields.insert(name, Some((value.expose(), *protected)));
+            }
+            Edit::RemoveField { name, .. } => {
+                one.changed = true;
+                one.fields.insert(name, None);
+            }
+            Edit::SetAttachment { name, content, .. } => {
+                one.changed = true;
+                one.attachments.insert(name, Some(content.expose()));
+            }
+            Edit::RemoveAttachment { name, .. } => {
+                one.changed = true;
+                one.attachments.insert(name, None);
+            }
+            Edit::RemoveEntry { .. } => {
+                let recycled = bin.is_some_and(|bin| group(bin, lies).is_some());
+                match bin.filter(|_| before.meta.recycle_bin_enabled && !recycled) {
+                    Some(bin) => {
+                        one.moved = Some(lies);
+                        one.lies = Some(bin.uuid);
+                    }
+                    None => {
+                        one.lies = None;
+                        marks.push(DeletedObject {
+                            uuid: theirs(identity),
+                            deletion_time: now,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // No setting changes, and the deletion marks are those before and one
+    // for each entry that was removed for good.
+    if after.meta != before.meta || after.deleted_objects != marks {
+        return false;
+    }
+    // The attachments before the call stay as they are, named or not.
+    let first = before.binaries.len();
+    if !after.binaries.starts_with(&before.binaries) {
+        return false;
+    }
+    let mut brought = vec![false; after.binaries.len() - first];
+    for (identity, one) in &said {
+        let identity = theirs(*identity);
+        let found = entry(&after.root, identity);
+        let (Some(lies), Some(found)) = (one.lies, found) else {
+            if one.lies.is_some() || found.is_some() {
+                return false;
+            }
+            continue;
+        };
+        let former = entry(&before.root, identity);
+        if holder(&after.root, identity) != Some(lies)
+            || !one.holds(before, former, found, &after.binaries, now)
+        {
+            return false;
+        }
+        for name in &found.binaries {
+            let at = (name.index as usize).checked_sub(first);
+            if let Some(named) = at.and_then(|at| brought.get_mut(at)) {
+                *named = true;
+            }
+        }
+    }
+    // What the call brought in is protected and is named by an entry of the
+    // call.
+    let protected = after.binaries.iter().skip(first).all(|one| one.protected);
+    protected && brought.iter().all(|named| *named)
+}
+
 /// A new, empty database: the root group named as the database, and in it
 /// the recycle bin, so that the first removal has where to go. The header is
 /// set when the file is written. `None` if the time does not fit the format.
@@ -439,6 +780,61 @@ mod tests {
     use super::*;
     use crate::Secret;
 
+    fn version(title: &str) -> Entry {
+        let mut entry = Entry::new(model::Uuid::from_bytes([7; 16]), 0);
+        set(&mut entry, "Title", title, false);
+        entry
+    }
+
+    #[test]
+    fn the_earlier_versions_are_held_to_the_limits_and_to_nothing_less() {
+        // Three earlier versions and the state before the edit: four, each
+        // of the same weight.
+        let mut former = version("d");
+        former.history = vec![version("a"), version("b"), version("c")];
+        let latest = |count: usize| {
+            let mut all = former.history.clone();
+            all.push(version("d"));
+            all.split_off(4 - count)
+        };
+        let one = i64::try_from(weight(&[], &former)).unwrap();
+        // The limits of versions and of bytes, a negative one is none, and
+        // how many of the four they leave.
+        let cases = [
+            ((-1, -1), 4),
+            ((4, -1), 4),
+            ((3, -1), 3),
+            ((1, -1), 1),
+            ((0, -1), 0),
+            ((-1, 4 * one), 4),
+            ((-1, 4 * one - 1), 3),
+            ((-1, one), 1),
+            ((-1, one - 1), 0),
+            ((2, 3 * one), 2),
+            ((3, 2 * one), 2),
+        ];
+        for (limits, left) in cases {
+            for count in 0..=4 {
+                let held = versions(&former, &latest(count), limits, &[]);
+                assert_eq!(held, count == left, "{limits:?} {count}");
+            }
+        }
+
+        let free = (-1, -1);
+        let mut changed = latest(4);
+        set(&mut changed[1], "Title", "x", false);
+        assert!(!versions(&former, &changed, free, &[]));
+        let mut nested = latest(4);
+        nested[3].history.push(version("a"));
+        assert!(!versions(&former, &nested, free, &[]));
+        let mut more = latest(4);
+        more.insert(0, version("a"));
+        assert!(!versions(&former, &more, free, &[]));
+        let mut swapped = latest(4);
+        swapped.swap(0, 1);
+        assert!(!versions(&former, &swapped, free, &[]));
+    }
+
     #[test]
     fn content_that_a_call_brought_in_and_nothing_names_any_more_is_dropped() {
         let (root, entry) = ([1; 16], Uuid([3; 16]));
@@ -483,5 +879,20 @@ mod tests {
             .map(|name| (&name.name[..], name.index))
             .collect();
         assert_eq!(names, [("a", 2), ("c", 1)]);
+        assert!(held(&before, &after, &edits, 5));
+
+        // The judgment asks the same of any result: content that the call
+        // brought in and no entry names is a refusal, and so is the loss of
+        // what the pool held before.
+        let mut left = after.clone();
+        left.binaries.push(Binary {
+            data: b"second".to_vec().into(),
+            protected: true,
+        });
+        assert!(!held(&before, &left, &edits, 5));
+        let mut lost = after.clone();
+        lost.binaries.remove(0);
+        lost.root.entries[0].binaries.clear();
+        assert!(!held(&before, &lost, &edits, 5));
     }
 }

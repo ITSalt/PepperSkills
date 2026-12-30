@@ -237,16 +237,27 @@ impl Kdbx {
     }
 }
 
-/// The snapshot of a changed model, or a refusal. The model is read back
-/// through a file by the own reader, and that reading is held to the model
-/// and to the snapshot before: it must hold what the model holds, and it may
-/// differ from the snapshot before only at the places that the edits
-/// changed.
+/// The snapshot of a changed model, or a refusal. First the model is judged
+/// for what it became: the model before and the edits say what every entry
+/// that an edit names, the settings, the deletion marks and the attachments
+/// have to be. Then the model is read back through a file by the own reader,
+/// and that reading is held to the model and to the snapshot before: it must
+/// hold what the model holds, it may differ from the snapshot before only at
+/// the places that the edits changed, and in the rest of the file only by
+/// the deletion marks.
 fn derive(
     before: &Snapshot,
     mut model: library::Database,
+    edits: &[Edit],
+    now: i64,
     touched: &edit::Touched,
 ) -> Result<Snapshot, Refusal> {
+    let former = before.writable()?;
+    let held = edit::held(&former, &model, edits, now);
+    drop(former);
+    if !held {
+        return Err(refusal("edit-mismatch"));
+    }
     let rendered = library::render(&mut model);
     let document = rendered.map_err(|stopped| refusal(stopped.edited()))?;
     let shape = shape::shape(&document.root).map_err(|_| refusal("edit-lost"))?;
@@ -254,7 +265,8 @@ fn derive(
         return Err(refusal("edit-lost"));
     }
     let differences = compare::compare(&before.document, &document)?;
-    if !differences.iter().all(|found| touched.allows(found)) {
+    let rest = !touched.purged() || compare::rest_but_marks(&before.document, &document);
+    if !rest || !differences.iter().all(|found| touched.allows(found)) {
         return Err(refusal("edit-mismatch"));
     }
     Ok(Snapshot {
@@ -312,7 +324,7 @@ impl Codec for Kdbx {
         // A copy: the snapshot before stays as it is, whatever happens.
         let mut model = snapshot.writable()?.clone();
         let touched = edit::apply(&mut model, edits, now).map_err(refusal)?;
-        derive(snapshot, model, &touched)
+        derive(snapshot, model, edits, now, &touched)
     }
 
     fn encode(&self, snapshot: &Snapshot, key: &Key) -> Result<Vec<u8>, Refusal> {
@@ -376,11 +388,12 @@ mod tests {
     // The guard of a save, tested with a save that goes wrong. The reference
     // that KeePassXC wrote has an entry in the root group with three earlier
     // versions and an attachment, and an entry in the recycle bin. One field
-    // of the first is edited. Then the result is damaged, one thing at a
-    // time, as a defect of the library or of the codec would damage it, and
-    // each time nothing may come out.
+    // of the first is edited, or the second is removed for good. Then the
+    // result is damaged, one thing at a time, as a defect of the library or
+    // of the codec would damage it, and each time nothing may come out.
     const FILE: &[u8] = include_bytes!("../../tests/corpus/ref-keepassxc.kdbx");
     const PASSPHRASE: &str = "synthetic-marker-passphrase-keepassxc";
+    const NOW: i64 = 1_800_000_000;
 
     fn code(refusal: &Refusal) -> &'static str {
         let cause = CAUSES.iter().find(|cause| cause.detail == refusal.detail);
@@ -398,6 +411,12 @@ mod tests {
     fn field<'a>(entry: &'a mut model::Entry, name: &str) -> &'a mut model::StringField {
         let found = entry.strings.iter_mut().find(|field| field.key == name);
         found.expect("the reference holds this field")
+    }
+
+    fn below<'a>(element: &'a mut Element, name: &str) -> &'a mut Element {
+        let mut children = element.children.iter_mut();
+        let found = children.find(|child| child.name == name);
+        found.expect("the reference holds this element")
     }
 
     type Damage = fn(&mut library::Database);
@@ -458,17 +477,73 @@ mod tests {
         }),
     ];
 
-    /// What goes wrong at the places that the edit did name. `edit` cannot
-    /// tell these from the edit, `encode` holds the file to the snapshot.
+    /// What goes wrong at the places that the edit did name: the field, the
+    /// earlier versions and what else the entry holds. A comparison by
+    /// places cannot tell these from the edit. `edit` judges what each place
+    /// became, `encode` holds the file to the snapshot.
     const WITHIN: &[(&str, Damage)] = &[
         ("the edited field gets another value", |l| {
             field(edited(l), "Title").value.push('x')
         }),
+        ("the edited field gets another protection", |l| {
+            field(edited(l), "Title").protected ^= true
+        }),
         ("the earlier versions of the edited entry are lost", |l| {
             edited(l).history.clear()
         }),
+        ("the oldest earlier version is lost", |l| {
+            edited(l).history.remove(0);
+        }),
+        ("the state before the edit is not kept", |l| {
+            edited(l).history.pop().unwrap();
+        }),
+        ("an earlier version gets another value", |l| {
+            field(&mut edited(l).history[0], "Title").value.push('x')
+        }),
+        (
+            "the state before the edit is kept with another value",
+            |l| {
+                let kept = edited(l).history.last_mut().unwrap();
+                field(kept, "Notes").value.push('x')
+            },
+        ),
+        ("an earlier version comes twice", |l| {
+            let copy = edited(l).history[0].clone();
+            edited(l).history.insert(0, copy)
+        }),
         ("the edited entry gets another time", |l| {
             edited(l).times.last_modification += 1
+        }),
+        ("the edited entry counts another use", |l| {
+            edited(l).times.usage_count += 1
+        }),
+        ("the edited entry gets another colour", |l| {
+            edited(l).foreground_color.push_str("#000000")
+        }),
+    ];
+
+    /// What goes wrong in the rest of the file when an entry is removed for
+    /// good. Only its deletion mark may come.
+    const BESIDE: &[(&str, Damage)] = &[
+        ("the name of the database changes", |l| {
+            l.meta.database_name.push('x')
+        }),
+        ("a setting changes", |l| l.meta.history_max_items += 1),
+        ("an earlier deletion mark is lost", |l| {
+            l.deleted_objects.remove(0);
+        }),
+        ("the deletion mark is not left", |l| {
+            l.deleted_objects.pop().unwrap();
+        }),
+        ("the deletion mark gets another time", |l| {
+            l.deleted_objects.last_mut().unwrap().deletion_time += 1
+        }),
+        ("the deletion mark names another entry", |l| {
+            l.deleted_objects.last_mut().unwrap().uuid = model::Uuid::from_bytes([0xA5; 16])
+        }),
+        ("the deletion mark comes twice", |l| {
+            let copy = *l.deleted_objects.last().unwrap();
+            l.deleted_objects.push(copy)
         }),
     ];
 
@@ -496,19 +571,16 @@ mod tests {
         let base = open(FILE, &key(), true).unwrap();
         let attempt = |damage: Option<Damage>| {
             let mut model = base.writable().unwrap().clone();
-            let touched = edit::apply(&mut model, &title(&base), 1_800_000_000).unwrap();
+            let edits = title(&base);
+            let touched = edit::apply(&mut model, &edits, NOW).unwrap();
             if let Some(damage) = damage {
                 damage(&mut model);
             }
-            derive(&base, model, &touched)
+            derive(&base, model, &edits, NOW, &touched)
         };
-        // The control: the edit as it is goes through, and so does what
-        // stays inside the places that it names.
+        // The control: the edit as it is goes through.
         attempt(None).unwrap();
-        for (name, damage) in WITHIN {
-            assert!(attempt(Some(*damage)).is_ok(), "{name}");
-        }
-        for (name, damage) in BEYOND {
+        for (name, damage) in BEYOND.iter().chain(WITHIN) {
             let refusal = attempt(Some(*damage)).unwrap_err();
             assert_eq!(code(&refusal), "edit-mismatch", "{name}");
             assert_eq!(refusal.reason, Reason::Mismatch, "{name}");
@@ -516,10 +588,46 @@ mod tests {
     }
 
     #[test]
+    fn a_removal_for_good_leaves_its_deletion_mark_and_nothing_else() {
+        let base = open(FILE, &key(), true).unwrap();
+        let outline = Kdbx.outline(&base).unwrap();
+        let recycled = outline.entries.iter().find(|entry| entry.in_bin).unwrap();
+        let edits = [Edit::RemoveEntry { entry: recycled.id }];
+        let attempt = |damage: Option<Damage>| {
+            let mut model = base.writable().unwrap().clone();
+            let touched = edit::apply(&mut model, &edits, NOW).unwrap();
+            if let Some(damage) = damage {
+                damage(&mut model);
+            }
+            derive(&base, model, &edits, NOW, &touched)
+        };
+        // The control: the entry is gone, and the rest of the file differs.
+        let removed = attempt(None).unwrap();
+        let found = Kdbx.compare(&base, &removed).unwrap();
+        let rest = |found: &&Difference| found.place == crate::Place::Database;
+        assert_eq!((found.len(), found.iter().filter(rest).count()), (2, 1));
+        for (name, damage) in BESIDE {
+            let refusal = attempt(Some(*damage)).unwrap_err();
+            assert_eq!(code(&refusal), "edit-mismatch", "{name}");
+            assert_eq!(refusal.reason, Reason::Mismatch, "{name}");
+        }
+
+        // The same rule on the two readings, without the model: a mark more
+        // or less is no difference of the rest, a setting is one.
+        let mut other = base.document.clone();
+        let marks = below(below(&mut other.root, "Root"), "DeletedObjects");
+        marks.children.pop().unwrap();
+        assert!(compare::rest_but_marks(&base.document, &other));
+        let name = below(below(&mut other.root, "Meta"), "DatabaseName");
+        name.text.push('x');
+        assert!(!compare::rest_but_marks(&base.document, &other));
+    }
+
+    #[test]
     fn a_file_that_does_not_hold_the_snapshot_is_not_given_out() {
         let key = key();
         let base = open(FILE, &key, true).unwrap();
-        let snapshot = Kdbx.edit(&base, &title(&base), 1_800_000_000).unwrap();
+        let snapshot = Kdbx.edit(&base, &title(&base), NOW).unwrap();
         let (passphrase, text, key_file) = parts(&key).unwrap();
         let theirs = library::Key::new(text, key_file);
         let written = |damage: Option<Damage>| {
@@ -544,7 +652,7 @@ mod tests {
         // from, or of the copy that the edit was read back from.
         for at in 0..4 {
             for origin in [true, false] {
-                let mut stale = Kdbx.edit(&base, &title(&base), 1_800_000_000).unwrap();
+                let mut stale = Kdbx.edit(&base, &title(&base), NOW).unwrap();
                 match origin {
                     true => stale.origin[at] = saved.randoms[at],
                     false => stale.document.randoms[at] = saved.randoms[at],

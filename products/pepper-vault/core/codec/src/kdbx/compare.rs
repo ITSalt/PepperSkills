@@ -461,6 +461,14 @@ pub(super) fn compare(before: &Document, after: &Document) -> Result<Vec<Differe
     Ok(found.list)
 }
 
+/// Whether the rest of two files, what is no group and no entry, differs in
+/// nothing but the deletion marks. Those are for the caller to judge.
+pub(super) fn rest_but_marks(before: &Document, after: &Document) -> bool {
+    let stamps = (Stamps::of(before), Stamps::of(after));
+    let (old, new) = (Source::of(before, &stamps.0), Source::of(after, &stamps.1));
+    old.rest().unmarked() == new.rest().unmarked()
+}
+
 /// Whether a trial save kept a document: what the own reader read back,
 /// `saved`, is what a save is foretold to make of `source`, or is `source`
 /// as it is. The version of the file is the caller's to check.
