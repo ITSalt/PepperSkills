@@ -2028,8 +2028,11 @@ async function twoPlaces(page) {
   const store = (database, path = file) => writeFileSync(path, JSON.stringify(database));
   const value = (title, name) => entry(load(), title).fields.find((one) => one.name === name).value;
   const enter = async (title) => {
+    const there = `document.querySelector('#card h2')?.textContent === '${title}' && document.querySelector('#edit') !== null`;
+    // A second click on an open entry would draw its card anew under the form.
+    if (await page.run(there)) return;
     await page.run(`[...document.querySelectorAll('#entries li button')].find((one) => one.textContent.includes('${title}')).click()`);
-    await page.until(`document.querySelector('#card h2')?.textContent === '${title}' && document.querySelector('#edit') !== null`);
+    await page.until(there);
   };
   const change = async (title, fields) => {
     await enter(title);
