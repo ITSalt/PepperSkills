@@ -40,7 +40,7 @@ that none is left.
 | `Door` | Opens this socket. `accept` or `admit` tells who is there, from the kernel only |
 | `Peer` | The account, the audit session and the attempt. Every session is a new attempt, and the agent has its number in `PEPPER_VAULT_ATTEMPT` and the task in `PEPPER_VAULT_TASK` |
 | `open_session` | The session and the attempt that are open now, or none |
-| `Stranger` | Somebody else, or the agent outside the open session. Drop the connection |
+| `Stranger` | Somebody else, or the agent outside the open session. Refuse it |
 | `run` | Starts a pinned program once with the values and returns `Passed`, `Failed` or `TimedOut` |
 
 `run` compares the SHA-256 of the program, refuses one that others may replace, passes the values

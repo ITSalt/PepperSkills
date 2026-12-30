@@ -173,21 +173,10 @@ agent -- /bin/bash -c 'nohup sleep 9874 >/dev/null 2>&1 & sleep 0.5
 ((code == 125)) || fail "the lost session ended with $code"
 until_true none
 
-step 'PROBE'
-agent -- /bin/bash -c 'cat > ~/stay.plist <<END
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>Label</key><string>stay</string><key>KeepAlive</key><true/>
-<key>ThrottleInterval</key><integer>1</integer>
-<key>ProgramArguments</key><array><string>/bin/sleep</string><string>9876</string></array></dict></plist>
-END
-launchctl bootstrap user/$UID ~/stay.plist; echo "bootstrap $?"
-launchctl submit -l stay2 -- /bin/sleep 9877; echo "submit $?"; sleep 2; ps -U $UID -o pid,ppid,args
-launchctl bootout user/$UID; echo "bootout $?"; sleep 1; ps -U $UID -o pid,ppid,args
-echo "* * * * * /bin/sleep 9878" | crontab -; echo "crontab $?"' || echo "probe ended with $?"
-sleep 3; ps -A -o uid,pid,ppid,args | awk -v uid="$uid" '$1 == uid'
-
 step 'Remove'
+tasks=/usr/lib/cron/tabs/pepperagent
+agent -- /bin/bash -c 'echo "0 0 1 1 * /usr/bin/true" | crontab -'
+sudo test -e "$tasks" || fail 'the agent has no task to remove'
 ! "$launcher" remove || fail 'the work of the agent was removed without a question'
 "$base/bin/pepper-vault-launcher" remove --with-work
 ! id pepperagent 2>/dev/null || fail 'the account is there'
@@ -195,6 +184,7 @@ sudo dscl . -list /Users | diff "$place/users-before" -
 sudo dscl . -list /Groups | diff "$place/groups-before" -
 ! sudo launchctl print system/pepper-vault-agent-session >/dev/null 2>&1 || fail 'the job is there'
 [[ ! -e $base && ! -e /Library/LaunchDaemons/pepper-vault-agent-session.plist ]] || fail 'files stay'
+! sudo test -e "$tasks" || fail 'a task of the agent stays'
 none || fail "processes stay: $(agent_processes)"
 # Every place outside the system volume that the agent could have written to, at the same
 # time. Some are closed even to root.

@@ -135,7 +135,7 @@ fn job() -> PathBuf {
 }
 
 /// Where an account can leave files outside its home, and where macOS keeps some for it: the
-/// temporary directories, the tasks of cron, the state of the certificate services.
+/// temporary directories, the state of the certificate services.
 fn common() -> [PathBuf; 3] {
     let shared = Path::new("/Users").join("Shared");
     ["/private".into(), "/Library/Caches".into(), shared]
@@ -366,6 +366,12 @@ pub fn remove_as_root() -> Result<u8> {
     }
     let mut left = String::new();
     if user.is_some() {
+        // The table of cron belongs to root. There may be none.
+        let _ = system("/usr/bin/crontab", &["-u", ACCOUNT, "-r"]);
+        let table = Path::new("/usr/lib/cron/tabs").join(ACCOUNT);
+        if table.symlink_metadata().is_ok() {
+            return Err(format!("{} does not go away. Try again", table.display()));
+        }
         end_processes(agent)?;
         files(agent, "-delete")?;
         left = files(agent, "-print")?;

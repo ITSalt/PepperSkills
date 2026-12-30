@@ -152,7 +152,7 @@ impl Door {
         })
     }
 
-    /// Wait for the next connection. One that is refused must be dropped without an answer.
+    /// Wait for the next connection. One that is refused may learn that and nothing else.
     pub fn accept(&self) -> io::Result<(UnixStream, Result<Peer, Stranger>)> {
         let (stream, _) = self.listener.accept()?;
         let peer = self.admit(&stream);
