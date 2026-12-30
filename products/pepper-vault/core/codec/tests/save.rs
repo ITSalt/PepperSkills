@@ -662,3 +662,39 @@ fn an_attachment_that_no_entry_names_is_kept_as_it_is() {
     let edited = saved(&Kdbx.edit(&base, &edits, NOW).unwrap(), &key);
     assert!(pool(&Kdbx.encode(&edited, &key).unwrap(), &key).contains(&orphan));
 }
+
+#[test]
+fn every_writable_file_of_the_corpus_is_edited_and_saved() {
+    // Files of two versions, with a key file, without a recycle bin, with
+    // empty values, sparse settings and whatever else opens for writing: an
+    // edit and a save go through for each, and `encode` has held the file to
+    // the snapshot before it gave it out.
+    let mut count = 0;
+    for case in support::CASES {
+        if case.verdict != "writable" {
+            continue;
+        }
+        count += 1;
+        let key = case.key();
+        let base = open(case.file, &key);
+        let outline = Kdbx.outline(&base).unwrap();
+        let mut edits = vec![add(NEW, outline.root)];
+        if let Some(entry) = outline.entries.first() {
+            edits.push(set(entry.id, "Title", "synthetic renamed", false));
+            edits.push(set(entry.id, "Extra", "synthetic extra", true));
+        }
+        let edited = Kdbx.edit(&base, &edits, NOW);
+        let edited = edited.unwrap_or_else(|refusal| panic!("{}: {refusal}", case.name));
+        let listed = Kdbx.compare(&base, &edited).unwrap();
+        assert!(!listed.is_empty(), "{}", case.name);
+        let file = Kdbx.encode(&edited, &key);
+        let file = file.unwrap_or_else(|refusal| panic!("{}: {refusal}", case.name));
+        assert_eq!(inspect(&file).unwrap().version, 0x40001, "{}", case.name);
+        // The references as they are, saved without an edit, too.
+        if case.name.starts_with("ref-") {
+            let plain = Kdbx.encode(&base, &key);
+            plain.unwrap_or_else(|refusal| panic!("{}: {refusal}", case.name));
+        }
+    }
+    assert!(count >= 40, "{count}");
+}
