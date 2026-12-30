@@ -7,6 +7,10 @@
 //! `/test/import` names for an import. The clipboard is a variable, and
 //! `/test/…` moves the clock, reads the clipboard, locks as the system does and
 //! writes the database as another program would.
+#[path = "../../tests/another.rs"]
+mod another;
+
+use another::Another;
 use pepper_vault_codec::{Edit, Key, Uuid};
 use pepper_vault_desktop_logic::{
     Clipboard, Desk, Engine, Host, Kdbx, Language, Moment, Pick, Standin,
@@ -60,6 +64,7 @@ struct Server<E: Engine> {
     start: Instant,
     /// Seconds that a test has added to the clock.
     later: AtomicU64,
+    another: Another,
     folder: PathBuf,
     page: PathBuf,
     policy: String,
@@ -131,13 +136,21 @@ impl<E: Engine> Server<E> {
                 *old = name.map(|name| self.folder.join("old").join(name));
                 json(json!(null))
             }
-            "/test/event" => json(json!(self.desk.lock_now())),
+            "/test/event" => {
+                let name: Option<String> = serde_json::from_slice(body).unwrap_or_default();
+                let (file, old) = (&self.desk.host().file, self.folder.join("old"));
+                let name = name.unwrap_or_default();
+                match self.another.act(&self.engine, &name, file, &old) {
+                    Some(done) => json(json!(done.err())),
+                    None => json(json!(self.desk.lock_now())),
+                }
+            }
             "/test/foreign" => json(json!(self.foreign(&serde_json::from_slice(body).ok()?)?)),
             "/test/clipboard" => json(json!(self.desk.host().get().ok()?)),
             _ => {
                 let kind = match path {
                     "/style.css" => "text/css",
-                    "/app.js" | "/import.js" | "/texts.js" => "text/javascript",
+                    "/app.js" | "/choose.js" | "/import.js" | "/texts.js" => "text/javascript",
                     _ => return None,
                 };
                 Some((kind, std::fs::read(self.page.join(&path[1..])).ok()?))
@@ -209,6 +222,7 @@ fn run<E: Engine + Sync>(engine: E) -> Result<(), Box<dyn std::error::Error>> {
         desk: Desk::new(engine, browser, folder.join("data"), Moment::now(start))?,
         start,
         later: AtomicU64::new(0),
+        another: Another::default(),
         page: desktop.join("page"),
         folder,
         policy: policy.replace("connect-src", "connect-src 'self'"),

@@ -160,7 +160,7 @@ function tableScreen(look) {
 
 /** A hidden value with its Show button. Leaving the window hides it, as it does
  *  on a card. */
-function hidden(label, read, name) {
+export function hidden(label, read, name) {
   const shown = h('span', { class: 'secret', 'data-value': label, 'aria-label': t('hidden') }, '••••••••');
   const toggle = button(t('show'), () => act(async () => {
     if (shown.dataset.open) return conceal(shown, toggle);

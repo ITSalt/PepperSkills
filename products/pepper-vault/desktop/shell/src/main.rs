@@ -190,6 +190,7 @@ fn main() {
             probe::probe_event
         ])
         .manage(probe::Trial(trial))
+        .manage(probe::Other::default())
         .setup(move |app| {
             let data = match &folder {
                 Some(folder) => folder.clone(),

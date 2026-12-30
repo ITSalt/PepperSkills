@@ -244,6 +244,45 @@ async function walk(event) {
     press('[data-show=Password]');
     await until('an imported password', () => card().includes('invented-import-one'));
 
+    // Another device has changed the file: one answer takes its version.
+    const shop = async (time, text) => {
+      [...document.querySelectorAll('#entries li button')].find((one) => one.textContent.includes('Example shop')).click();
+      await until(`the entry of the other device, ${time}`, () => card().includes(text));
+    };
+    press('#lock');
+    await until('locked before the other device', () => at('locked'));
+    await event('phone');
+    await unlock(PHRASE);
+    await until('the change of the other device', () => at('blocked') && get('#accept-yes'));
+    if (document.querySelectorAll('[data-item]').length !== 1) throw new Error('another change than that of the other device');
+    if (document.body.textContent.includes('phone-user')) throw new Error('a value of the other device is shown unasked');
+    press('[data-show="0-0"]');
+    await until('the value of the other device', () => get('[data-item]').textContent.includes('phone-user'));
+    await answer('#accept-yes');
+    await until('the version of the other device', () => at('open') && get('#entries li button'));
+    await shop('in the file', 'phone-user');
+    // Both sides have changed: a synchronization has left a copy.
+    press('#edit');
+    type('#Title', 'Example shop, own title');
+    press('#save');
+    await until('the own change', () => idle() && card().includes('own title'));
+    press('#lock');
+    await until('locked before the copy', () => at('locked'));
+    await event('copy');
+    await unlock(PHRASE);
+    await until('the choice by field', () => at('blocked') && get('#choice-sum'));
+    if (document.querySelectorAll('[data-item] input:checked').length !== 2) throw new Error('the changes of one side are not proposed');
+    press('#choice-sum');
+    await until('the result before writing', () => idle() && get('#choice-write-yes'));
+    await answer('#choice-write-yes');
+    await until('the copy that is in the way', () => idle() && get('#failure p'));
+    await event('moved');
+    await answer('#choice-write-yes');
+    await until('the new version of both', () => at('open') && get('#entries li button'));
+    report.chosen = status();
+    await shop('and of this one', 'phone.example.com');
+    if (!card().includes('own title') || !card().includes('phone-user')) throw new Error('a change is lost by the choice');
+
     press('#lock');
     await until('the end', () => at('locked'));
     report.failed = null;

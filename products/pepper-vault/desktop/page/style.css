@@ -50,7 +50,7 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 button[data-waiting], button[aria-disabled=true], .places[aria-busy=true] dd { opacity: .55; }
 button.quiet { background: none; border-color: transparent; color: var(--soft); }
 button.quiet:hover { color: var(--ink); text-decoration: underline; }
-input:not([type=checkbox]), textarea {
+input:not([type=checkbox], [type=radio]), textarea {
   width: 100%; padding: .5rem .6rem; border: 1px solid var(--soft); border-radius: 7px; background: var(--raised);
 }
 textarea { resize: vertical; }
@@ -82,6 +82,19 @@ label { font-weight: 600; }
 .start .recent { flex: 1; text-align: left; overflow-wrap: anywhere; }
 form { display: grid; gap: .9rem; }
 .blocked li, .history li { display: grid; gap: .5rem; justify-items: start; padding: 1rem 0; border-top: 1px solid var(--line); }
+
+.blocked { width: min(52rem, 100%); }
+.blocked #sides li, .blocked .sum li, .blocked fieldset li, .question li { display: list-item; padding: .15rem 0; border: 0; }
+.blocked #sides, .blocked .sum { padding: .6rem 1rem; border: 1px solid var(--line); border-radius: 7px; }
+.about { display: grid; gap: .6rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+.difference { display: grid; gap: .4rem; min-width: 0; margin: 0; padding: .6rem 1rem; border: 1px solid var(--line); border-radius: 7px; }
+.difference legend, .question legend { padding: 0 .3rem; font-weight: 600; }
+fieldset.question { margin: 0; min-width: 0; }
+.difference .row { grid-template-columns: minmax(9rem, 17rem) 1fr auto; }
+.difference .row dt { grid-column: auto; color: var(--ink); overflow-wrap: anywhere; }
+.blocked summary { cursor: pointer; }
+#copies { display: grid; gap: .5rem; }
+#copies button { color: var(--ink); }
 
 .history li { padding: .5rem 0; }
 .found { display: grid; gap: .5rem; justify-items: start; }
@@ -135,4 +148,5 @@ textarea#Password { overflow-wrap: anywhere; }
 .generator { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; margin: 0; border: 1px solid var(--line); border-radius: 7px; }
 .generator input[type=number] { width: 5rem; }
 @media (max-width: 900px) { .row { grid-template-columns: 1fr auto; } dt { grid-column: 1 / -1; padding: 0; } }
+@media (max-width: 600px) { .difference .row { grid-template-columns: 1fr auto; } .difference .row dt { grid-column: 1 / -1; } }
 @media (prefers-reduced-motion: no-preference) { #screen { transition: opacity .15s; } }
