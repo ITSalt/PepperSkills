@@ -3,8 +3,8 @@
 //! encrypts nothing.
 use crate::Engine;
 use pepper_vault_codec::{
-    Browse, Change, Codec, Difference, Edit, EntryInfo, FieldInfo, GroupInfo, Key, Outline, Parent,
-    Place, ReadOnly, Reason, Refusal, Secret, Uuid, ZeroizeOnDrop,
+    Browse, Change, Codec, Difference, Edit, EntryInfo, FieldInfo, FormerGroup, GroupInfo, Key,
+    Outline, Parent, Place, ReadOnly, Reason, Refusal, Secret, Uuid, ZeroizeOnDrop,
 };
 use pepper_vault_store::Digest;
 use serde::{Deserialize, Serialize};
@@ -33,13 +33,25 @@ impl Drop for Field {
 struct Entry {
     id: [u8; 16],
     group: [u8; 16],
+    /// The group that it was moved from last.
+    former: Option<[u8; 16]>,
     modified: i64,
     fields: Vec<Field>,
+}
+
+/// A group besides the root and the recycle bin, which are always there.
+#[derive(Clone, Serialize, Deserialize)]
+struct Group {
+    id: [u8; 16],
+    parent: [u8; 16],
+    name: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Database {
     name: String,
+    /// A parent before the groups in it.
+    groups: Vec<Group>,
     entries: Vec<Entry>,
 }
 
@@ -58,9 +70,39 @@ impl Database {
     fn entry(&self, id: Uuid) -> Option<&Entry> {
         self.entries.iter().find(|entry| entry.id == id.0)
     }
-}
 
-impl Database {
+    fn group(&self, id: [u8; 16]) -> Option<&Group> {
+        self.groups.iter().find(|group| group.id == id)
+    }
+
+    /// The recycle bin, or a group in it at any depth.
+    fn recycled(&self, id: [u8; 16]) -> bool {
+        id == BIN || self.group(id).is_some_and(|g| self.recycled(g.parent))
+    }
+
+    fn parent(&self, id: [u8; 16]) -> Option<Parent> {
+        Some(Parent {
+            group: Uuid(id),
+            recycled: self.recycled(id),
+        })
+    }
+
+    fn holds(&self, group: &Uuid) -> Result<[u8; 16], Refusal> {
+        match [ROOT, BIN].contains(&group.0) || self.group(group.0).is_some() {
+            true => Ok(group.0),
+            false => Err(Refusal::new(Reason::NotFound, "group")),
+        }
+    }
+
+    fn carry(&mut self, entry: &Uuid, group: [u8; 16]) -> Result<(), Refusal> {
+        let entry = self.find(entry)?;
+        if entry.group != group {
+            entry.former = Some(entry.group);
+            entry.group = group;
+        }
+        Ok(())
+    }
+
     fn find(&mut self, id: &Uuid) -> Result<&mut Entry, Refusal> {
         let entry = self.entries.iter_mut().find(|entry| entry.id == id.0);
         entry.ok_or(Refusal::new(Reason::NotFound, "entry"))
@@ -71,18 +113,18 @@ impl Entry {
     fn field(&self, name: &str) -> Option<&Field> {
         self.fields.iter().find(|field| field.name == name)
     }
-
-    fn parent(&self) -> Option<Parent> {
-        Some(Parent {
-            group: Uuid(self.group),
-            recycled: self.group == BIN,
-        })
-    }
 }
 
 fn string(secret: &Secret) -> Result<String, Refusal> {
     let invalid = |_| Refusal::new(Reason::InvalidEdit, "not UTF-8");
     String::from_utf8(secret.expose().to_vec()).map_err(invalid)
+}
+
+fn title(name: &Secret) -> Result<String, Refusal> {
+    match string(name)? {
+        name if name.is_empty() => Err(Refusal::new(Reason::InvalidEdit, "no name")),
+        name => Ok(name),
+    }
 }
 
 fn mark(random: &[u8], key: &Key) -> String {
@@ -139,14 +181,34 @@ impl Codec for Standin {
                         None => entry.fields.push(field),
                     }
                 }
-                // A database that keeps no recycle bin.
-                Edit::RemoveEntry { entry } if new.name == "no-bin" => {
-                    new.entries.retain(|known| known.id != entry.0);
-                }
                 Edit::RemoveEntry { entry } => {
-                    let entry = new.find(entry)?;
-                    entry.group = BIN;
-                    entry.modified = now;
+                    let group = new.find(entry)?.group;
+                    // For good from the bin, or if the database keeps none.
+                    match new.recycled(group) || new.name == "no-bin" {
+                        true => new.entries.retain(|known| known.id != entry.0),
+                        false => new.carry(entry, BIN)?,
+                    }
+                }
+                Edit::MoveEntry { entry, group } => {
+                    let group = new.holds(group)?;
+                    new.carry(entry, group)?;
+                }
+                Edit::AddGroup {
+                    group,
+                    parent,
+                    name,
+                } => {
+                    let group = Group {
+                        id: group.0,
+                        parent: new.holds(parent)?,
+                        name: title(name)?,
+                    };
+                    new.groups.push(group);
+                }
+                Edit::RenameGroup { group, name } => {
+                    let mut groups = new.groups.iter_mut();
+                    let known = groups.find(|known| known.id == group.0);
+                    known.ok_or(Refusal::new(Reason::NotFound, "group"))?.name = title(name)?;
                 }
                 Edit::AddEntry {
                     entry,
@@ -157,9 +219,7 @@ impl Codec for Standin {
                     url,
                     notes,
                 } => {
-                    if ![ROOT, BIN].contains(&group.0) {
-                        return Err(Refusal::new(Reason::NotFound, "group"));
-                    }
+                    let group = new.holds(group)?;
                     let mut fields = Vec::new();
                     for (name, value) in [
                         ("Title", title),
@@ -176,7 +236,8 @@ impl Codec for Standin {
                     }
                     new.entries.push(Entry {
                         id: entry.0,
-                        group: group.0,
+                        group,
+                        former: None,
                         modified: now,
                         fields,
                     });
@@ -210,13 +271,42 @@ impl Codec for Standin {
 
     fn compare(&self, before: &Database, after: &Database) -> Result<Vec<Difference>, Refusal> {
         let mut found = Vec::new();
+        for (one, other, change) in [
+            (after, before, Change::Added),
+            (before, after, Change::Removed),
+        ] {
+            for new in &one.groups {
+                let (group, parent) = (Uuid(new.id), one.parent(new.parent));
+                let place = match (other.group(new.id), change) {
+                    (Some(old), Change::Added) if old.name != new.name => {
+                        found.push(Difference {
+                            change: Change::Changed,
+                            place: Place::Metadata(group),
+                        });
+                        continue;
+                    }
+                    (Some(_), _) => continue,
+                    (None, Change::Added) => Place::Group {
+                        group,
+                        from: None,
+                        to: parent,
+                    },
+                    (None, _) => Place::Group {
+                        group,
+                        from: parent,
+                        to: None,
+                    },
+                };
+                found.push(Difference { change, place });
+            }
+        }
         for new in &after.entries {
             let entry = Uuid(new.id);
             let Some(old) = before.entry(entry) else {
                 let place = Place::Entry {
                     entry,
                     from: None,
-                    to: new.parent(),
+                    to: after.parent(new.group),
                 };
                 found.push(Difference {
                     change: Change::Added,
@@ -227,8 +317,8 @@ impl Codec for Standin {
             if old.group != new.group {
                 let place = Place::Entry {
                     entry,
-                    from: old.parent(),
-                    to: new.parent(),
+                    from: before.parent(old.group),
+                    to: after.parent(new.group),
                 };
                 found.push(Difference {
                     change: Change::Changed,
@@ -246,7 +336,7 @@ impl Codec for Standin {
                     });
                 }
             }
-            if old.modified != new.modified {
+            if (old.modified, old.former) != (new.modified, new.former) {
                 found.push(Difference {
                     change: Change::Changed,
                     place: Place::Metadata(entry),
@@ -258,7 +348,7 @@ impl Codec for Standin {
             if after.entry(entry).is_none() {
                 let place = Place::Entry {
                     entry,
-                    from: old.parent(),
+                    from: before.parent(old.group),
                     to: None,
                 };
                 found.push(Difference {
@@ -284,7 +374,7 @@ impl Browse for Standin {
             username: value(entry, "UserName"),
             url: value(entry, "URL"),
             modified: entry.modified,
-            in_bin: entry.group == BIN,
+            in_bin: snapshot.recycled(entry.group),
             fields: entry
                 .fields
                 .iter()
@@ -301,14 +391,28 @@ impl Browse for Standin {
             name: name.to_owned().into(),
             bin,
         };
+        let mut groups = vec![
+            group(ROOT, None, &snapshot.name, false),
+            group(BIN, Some(Uuid(ROOT)), "Recycle Bin", true),
+        ];
+        let own = snapshot.groups.iter();
+        groups.extend(own.map(|own| group(own.id, Some(Uuid(own.parent)), &own.name, false)));
         Ok(Outline {
             root: Uuid(ROOT),
-            groups: vec![
-                group(ROOT, None, &snapshot.name, false),
-                group(BIN, Some(Uuid(ROOT)), "Recycle Bin", true),
-            ],
+            groups,
             entries: snapshot.entries.iter().map(entry).collect(),
         })
+    }
+
+    fn former_groups(&self, snapshot: &Database) -> Result<Vec<FormerGroup>, Refusal> {
+        let former = |entry: &Entry| {
+            let group = snapshot.holds(&Uuid(entry.former?)).ok()?;
+            (snapshot.recycled(entry.group) && !snapshot.recycled(group)).then_some(FormerGroup {
+                entry: Uuid(entry.id),
+                group: Uuid(group),
+            })
+        };
+        Ok(snapshot.entries.iter().filter_map(former).collect())
     }
 }
 
@@ -316,6 +420,7 @@ impl Engine for Standin {
     fn create(&self, key: &Key, name: &str, _now: i64) -> Result<Vec<u8>, Refusal> {
         let database = Database {
             name: name.into(),
+            groups: Vec::new(),
             entries: Vec::new(),
         };
         self.encode(&database, key)
