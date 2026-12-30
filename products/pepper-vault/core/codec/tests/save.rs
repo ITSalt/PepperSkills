@@ -306,3 +306,359 @@ fn an_edit_that_cannot_be_made_says_what_to_do() {
     let edits = [set(entry, "Title", "synthetic renamed", false)];
     saved(&Kdbx.edit(&waiting, &edits, NOW).unwrap(), &reference.key());
 }
+
+fn place(entry: Uuid, name: &str, attachment: bool) -> Place {
+    let name = name.into();
+    match attachment {
+        true => Place::Attachment { entry, name },
+        false => Place::Field { entry, name },
+    }
+}
+
+/// What every change of an entry that was there before brings along.
+fn touched(entry: Uuid, mut more: Vec<Difference>) -> Vec<String> {
+    more.push(changed(Place::History { entry }));
+    more.push(changed(Place::Metadata(entry)));
+    sorted(more)
+}
+
+/// The content of the attachments that a file holds, by the own reader.
+fn pool(file: &[u8], key: &Key) -> Vec<Vec<u8>> {
+    let key_file = key.key_file.as_ref().map(Secret::expose);
+    let document = pepper_vault_kdbx_reader::read(file, key.passphrase.expose(), key_file);
+    let pool = document.unwrap().pool;
+    pool.iter().map(|one| one.content.to_vec()).collect()
+}
+
+#[test]
+fn fields_and_attachments_are_set_and_removed() {
+    for (name, file, key) in bases() {
+        // An entry that was there before the edits, with its own history:
+        // the one of the reference, and one that is saved first.
+        let mut base = open(&file, &key);
+        let outline = Kdbx.outline(&base).unwrap();
+        let entry = match outline.entries.iter().find(|entry| !entry.in_bin) {
+            Some(entry) => entry.id,
+            None => {
+                let added = Kdbx.edit(&base, &[add(NEW, outline.root)], NOW).unwrap();
+                base = saved(&added, &key);
+                NEW
+            }
+        };
+        let step = |before: &Snapshot, edits: &[Edit], at: i64| {
+            let after = saved(&Kdbx.edit(before, edits, at).unwrap(), &key);
+            let found = sorted(Kdbx.compare(before, &after).unwrap());
+            (after, found)
+        };
+        let difference = |change, name: &str, attachment| Difference {
+            change,
+            place: place(entry, name, attachment),
+        };
+
+        // The protection of a field alone, with its value as it was.
+        let user = Kdbx.read(&base, entry, "UserName").unwrap();
+        let edits = [set(entry, "UserName", text(&user), true)];
+        let (protected, found) = step(&base, &edits, NOW + 1);
+        let name_of = |name: &str| name.to_owned();
+        let protection = changed(Place::Protection {
+            entry,
+            name: name_of("UserName"),
+        });
+        assert_eq!(found, touched(entry, vec![protection]), "{name}");
+        assert_eq!(
+            Kdbx.read(&protected, entry, "UserName").unwrap().expose(),
+            user.expose()
+        );
+
+        // A field is removed.
+        let edits = [Edit::RemoveField {
+            entry,
+            name: "URL".into(),
+        }];
+        let (removed, found) = step(&protected, &edits, NOW + 2);
+        assert_eq!(
+            found,
+            touched(entry, vec![difference(Change::Removed, "URL", false)]),
+            "{name}"
+        );
+        let gone = Kdbx.read(&removed, entry, "URL").unwrap_err();
+        assert_eq!(gone.reason, Reason::NotFound);
+        let again = Kdbx.edit(&removed, &edits, NOW + 3).unwrap_err();
+        assert_eq!((again.reason, code(&again)), (Reason::NotFound, "no-field"));
+
+        // An attachment comes, gets another content and goes.
+        let attach = |content: &[u8]| Edit::SetAttachment {
+            entry,
+            name: "synthetic.bin".into(),
+            content: Secret::from(content.to_vec()),
+        };
+        let first = b"synthetic-marker-attachment-one\x00\xff".to_vec();
+        let second = b"synthetic-marker-attachment-two".to_vec();
+        let (attached, found) = step(&removed, &[attach(&first)], NOW + 4);
+        assert_eq!(
+            found,
+            touched(
+                entry,
+                vec![difference(Change::Added, "synthetic.bin", true)]
+            ),
+            "{name}"
+        );
+        let listed = Kdbx.outline(&attached).unwrap();
+        let listed = listed.entries.iter().find(|one| one.id == entry).unwrap();
+        assert!(listed.attachments.contains(&name_of("synthetic.bin")));
+        assert!(pool(&Kdbx.encode(&attached, &key).unwrap(), &key).contains(&first));
+
+        let (replaced, found) = step(&attached, &[attach(&second)], NOW + 5);
+        assert_eq!(
+            found,
+            touched(
+                entry,
+                vec![difference(Change::Changed, "synthetic.bin", true)]
+            ),
+            "{name}"
+        );
+        // The earlier version still names the first content.
+        let held = pool(&Kdbx.encode(&replaced, &key).unwrap(), &key);
+        assert!(held.contains(&first) && held.contains(&second));
+
+        let edits = [Edit::RemoveAttachment {
+            entry,
+            name: "synthetic.bin".into(),
+        }];
+        let (detached, found) = step(&replaced, &edits, NOW + 6);
+        assert_eq!(
+            found,
+            touched(
+                entry,
+                vec![difference(Change::Removed, "synthetic.bin", true)]
+            ),
+            "{name}"
+        );
+        let again = Kdbx.edit(&detached, &edits, NOW + 7).unwrap_err();
+        assert_eq!(
+            (again.reason, code(&again)),
+            (Reason::NotFound, "no-attachment")
+        );
+
+        // Several edits of one entry in one call keep one earlier version,
+        // and from the first snapshot to the last everything is listed once.
+        let edits = [
+            set(entry, "Title", "synthetic first", false),
+            set(entry, "Title", "synthetic second", false),
+            set(entry, "Extra", "synthetic extra", true),
+        ];
+        let (last, found) = step(&detached, &edits, NOW + 8);
+        assert_eq!(
+            found,
+            touched(
+                entry,
+                vec![
+                    difference(Change::Changed, "Title", false),
+                    difference(Change::Added, "Extra", false),
+                ]
+            ),
+            "{name}"
+        );
+        assert_eq!(
+            text(&Kdbx.read(&last, entry, "Title").unwrap()),
+            "synthetic second"
+        );
+        assert_eq!(
+            sorted(Kdbx.compare(&base, &last).unwrap()),
+            touched(
+                entry,
+                vec![
+                    protection_of(entry, "UserName"),
+                    difference(Change::Removed, "URL", false),
+                    difference(Change::Changed, "Title", false),
+                    difference(Change::Added, "Extra", false),
+                ]
+            ),
+            "{name}"
+        );
+    }
+}
+
+fn protection_of(entry: Uuid, name: &str) -> Difference {
+    let name = name.into();
+    changed(Place::Protection { entry, name })
+}
+
+#[test]
+fn the_outline_shows_the_groups_and_entries() {
+    // The reference that KeePassXC wrote.
+    let reference = case("ref-keepassxc");
+    let outline = Kdbx
+        .outline(&open(reference.file, &reference.key()))
+        .unwrap();
+    let groups: Vec<_> = outline.groups.iter().collect();
+    let [root, trash] = groups[..] else {
+        panic!("{}", groups.len());
+    };
+    assert_eq!(
+        (root.id, root.parent, text(&root.name), root.bin),
+        (outline.root, None, "marker-root", false)
+    );
+    assert_eq!(
+        (trash.parent, text(&trash.name), trash.bin),
+        (Some(root.id), "marker-trash", true)
+    );
+    let entries: Vec<_> = outline.entries.iter().collect();
+    let [live, discarded] = entries[..] else {
+        panic!("{}", entries.len());
+    };
+    assert_eq!(
+        (
+            live.group,
+            text(&live.title),
+            text(&live.username),
+            text(&live.url),
+            live.in_bin
+        ),
+        (
+            root.id,
+            "marker-title",
+            "marker-xc-user",
+            "urn:marker:url",
+            false
+        )
+    );
+    assert_eq!(live.modified, 1_798_451_735);
+    assert_eq!(live.attachments, ["marker-current.bin"]);
+    let field = |name: &str, protected| pepper_vault_codec::FieldInfo {
+        name: name.into(),
+        protected,
+    };
+    assert_eq!(
+        live.fields,
+        [
+            field("Empty", false),
+            field("EmptyProtected", true),
+            field("Multiline", true),
+            field("Notes", false),
+            field("Password", true),
+            field("PlainLines", false),
+            field("Title", false),
+            field("URL", false),
+            field("UserName", false),
+        ]
+    );
+    assert_eq!(
+        (
+            discarded.group,
+            text(&discarded.title),
+            discarded.in_bin,
+            discarded.attachments.len()
+        ),
+        (trash.id, "marker-discarded", true, 0)
+    );
+    // Every value that the outline shows is the one that `read` gives.
+    let snapshot = open(reference.file, &reference.key());
+    for entry in &outline.entries {
+        for (name, shown) in [
+            ("Title", &entry.title),
+            ("UserName", &entry.username),
+            ("URL", &entry.url),
+        ] {
+            let read = Kdbx.read(&snapshot, entry.id, name).unwrap();
+            assert_eq!(read.expose(), shown.expose(), "{name}");
+        }
+    }
+
+    // A created database: the root group named as the database, and the
+    // recycle bin in it.
+    let key = key(PASSPHRASE, None);
+    let file = Kdbx.create(&key, "synthetic name", NOW).unwrap();
+    let outline = Kdbx.outline(&open(&file, &key)).unwrap();
+    let groups: Vec<_> = outline.groups.iter().collect();
+    let [root, trash] = groups[..] else {
+        panic!("{}", groups.len());
+    };
+    assert_eq!(
+        (root.id, root.parent, text(&root.name), root.bin),
+        (outline.root, None, "synthetic name", false)
+    );
+    assert_eq!((trash.parent, trash.bin), (Some(root.id), true));
+    assert!(outline.entries.is_empty());
+    // Two created databases share no identity and no file.
+    let other = Kdbx.create(&key, "synthetic name", NOW).unwrap();
+    let other = Kdbx.outline(&open(&other, &key)).unwrap();
+    assert_ne!(other.root, outline.root);
+    assert_ne!(other.groups[1].id, trash.id);
+
+    // A read-only database is listed too.
+    let reference = case("ref-rich");
+    let snapshot = reference.open().unwrap();
+    assert!(Kdbx.read_only(&snapshot).is_some());
+    assert!(!Kdbx.outline(&snapshot).unwrap().entries.is_empty());
+}
+
+/// The reference as the library reads it, changed and written again in the
+/// profile, for a state that no file of the corpus has.
+fn remade(change: impl FnOnce(&mut ov_kdbx::model::Database)) -> (Vec<u8>, Key) {
+    let reference = case("ref-keepassxc");
+    let theirs = ov_kdbx::CompositeKey::new().with_password(reference.passphrase);
+    let mut model = ov_kdbx::read(reference.file, &theirs).unwrap();
+    change(&mut model);
+    (ov_kdbx::write(&model, &theirs).unwrap(), reference.key())
+}
+
+#[test]
+fn the_history_limit_is_held_for_the_edited_entry_alone() {
+    // The settings keep one earlier version, and the entry in the root
+    // group has three: more than the limit, and not this program's doing.
+    let (file, key) = remade(|model| {
+        assert_eq!(model.root.entries[0].history.len(), 3);
+        model.meta.history_max_items = 1;
+    });
+    let base = open(&file, &key);
+    let outline = Kdbx.outline(&base).unwrap();
+    let long = outline.entries.iter().find(|entry| !entry.in_bin).unwrap();
+    let other = outline.entries.iter().find(|entry| entry.in_bin).unwrap();
+
+    // An edit of the other entry says nothing about this one, and the three
+    // versions are still there after the save.
+    let edits = [set(other.id, "Title", "synthetic renamed", false)];
+    let edited = saved(&Kdbx.edit(&base, &edits, NOW).unwrap(), &key);
+    assert_eq!(
+        sorted(Kdbx.compare(&base, &edited).unwrap()),
+        touched(other.id, vec![field(other.id, "Title", Change::Changed)])
+    );
+    let theirs = ov_kdbx::CompositeKey::new().with_password(case("ref-keepassxc").passphrase);
+    let written = Kdbx.encode(&edited, &key).unwrap();
+    let model = ov_kdbx::read(&written, &theirs).unwrap();
+    assert_eq!(model.root.entries[0].history.len(), 3);
+    assert_eq!(model.root.groups[0].entries[0].history.len(), 1);
+
+    // An edit of the long entry itself holds it to the limit.
+    let edits = [set(long.id, "Title", "synthetic renamed", false)];
+    let edited = saved(&Kdbx.edit(&edited, &edits, NOW + 1).unwrap(), &key);
+    let written = Kdbx.encode(&edited, &key).unwrap();
+    let model = ov_kdbx::read(&written, &theirs).unwrap();
+    assert_eq!(model.root.entries[0].history.len(), 1);
+    assert_eq!(
+        *model.root.entries[0].history[0]
+            .field("Title")
+            .unwrap()
+            .value,
+        "marker-title"
+    );
+}
+
+#[test]
+fn an_attachment_that_no_entry_names_is_kept_as_it_is() {
+    let orphan = b"synthetic-marker-orphan".to_vec();
+    let (file, key) = remade(|model| {
+        model.binaries.push(ov_kdbx::model::Binary {
+            data: zeroize::Zeroizing::new(b"synthetic-marker-orphan".to_vec()),
+            protected: true,
+        });
+    });
+    assert!(pool(&file, &key).contains(&orphan));
+    // Such a database opens for writing, and a save keeps the attachment.
+    let base = open(&file, &key);
+    let entry = Kdbx.outline(&base).unwrap().entries[0].id;
+    let edits = [set(entry, "Title", "synthetic renamed", false)];
+    let edited = saved(&Kdbx.edit(&base, &edits, NOW).unwrap(), &key);
+    assert!(pool(&Kdbx.encode(&edited, &key).unwrap(), &key).contains(&orphan));
+}
