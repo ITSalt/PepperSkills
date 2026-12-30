@@ -7,14 +7,18 @@ KDBX_PROBE naming pepper-vault-storage. It needs jsonschema, as the evidence
 tool does. It trusts no verdict of a package: every saved database is read and
 compared again here.
 
-A package that is damaged, changed or from another commit is refused and
-nothing is written. A step that is missing becomes a BLOCKED record with its
-reason. Exit code 0 means every record passed, 1 that some record did not, 2
-that the input was refused.
+A record passes only with its whole proof. What was observed and is wrong is
+FAIL. Anything that is absent, was skipped or cannot be told apart is BLOCKED
+with its reason. A package that is damaged, changed, from another commit or
+holds anything but the files of a run is refused and nothing is written. Exit
+code 0 means every record passed, 1 that some record did not, 2 that the input
+was refused.
 """
 import argparse
+from functools import lru_cache
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -25,32 +29,66 @@ import zipfile
 
 STORAGE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(STORAGE / "compat"))
+sys.path.insert(0, str(STORAGE / "device"))
 sys.path.insert(0, str(STORAGE.parents[1] / "scripts"))
 os.environ.setdefault("KDBX_PROBE", str(STORAGE / "target/release/pepper-vault-storage"))
 
 from adapter import Adapter
 import corpus
 from guard import as_saved, view
+from policy import outer
 from snapshot import compare
+import owned
+from owned import ENTRY, FILE_LIMIT, HOSTILE, PRIVATE, find_entry
 
 COMPUTERS = ("macos-arm64", "windows11-x64")
-PASSWORD = b"pv-test"
-ENTRY = "JHYQ9N7dSrckfQfb2hnIHA=="
+PASSWORD = owned.PASSWORD.encode()
+KEEPASSXC = "2.8.0"
 AUTOMATIC = ("fixtures", "kdbx", "durable-write", "save-chain", "hostile-input", "keepassxc-roundtrip")
-LIMIT = 64 << 20
 NAME = re.compile(r"(files|logs)/[A-Za-z0-9][A-Za-z0-9_.-]*")
-# Anything that names a person or a place of their computer.
-# Built from pieces so that scripts/check-private-traces.py does not take it for a path.
-PRIVATE = re.compile("|".join([
-    r"[\w.+-]+@[\w-]+\.[\w.-]+",
-    "/" + r"Users/[^/\s<\"']+",
-    "/" + r"home/[^/\s<\"']+",
-    r"[A-Za-z]:\\+" + r"Users\\+[^\\\s<\"']+",
-]))
+MARKER_URL, MARKER_NOTE = "urn:marker:offline-computer", "offline-phone"
+
+# What each automatic check needs: every one of these has run and passed.
+REQUIRED = {
+    "fixtures": ("test_corpus", "test_snapshot"),
+    "kdbx": ("test_adapter", "test_release", "test_edit", "test_primitives", "test_client"),
+    "durable-write": ("durable", "full-volume"),
+    "save-chain": ("chain-unit", "chain"),
+    "hostile-input": ("guard-refusals", "test_limits", "test_fuzz"),
+    "keepassxc-roundtrip": ("client-trial",),
+}
+ABSENT = {
+    "full-volume": "no disk under 64 MiB: the kit makes one on macOS only, on Windows only an administrator can",
+    "test_limits": "the process limits exist on Linux only",
+    "test_fuzz": "it uses /proc and process limits of Linux",
+}
+# What a system other than Linux leaves out and the check does not need.
+LEFT_OUT = {
+    "kdbx": ("test_release.test_worker_code (the Linux worker)",
+             "test_primitives (no system libraries to compare with)"),
+    "save-chain": ("a_reference_outside_the_profile_is_shown_and_never_written (its references are made on Linux)",),
+}
+FULL_VOLUME = ("full volume with the file: original kept", "full volume with the private directory: original kept")
 
 
 class Refused(ValueError):
     """Input that no record may rest on."""
+
+
+class Lacking(Exception):
+    """A part of the proof is not there: BLOCKED."""
+
+    def __init__(self, reason, observed="not-proven"):
+        super().__init__(reason)
+        self.observed = observed
+
+
+class Broken(Exception):
+    """What was returned is itself the bad outcome: FAIL."""
+
+    def __init__(self, observed, note):
+        super().__init__(note)
+        self.observed = observed
 
 
 def require(condition, message):
@@ -64,7 +102,7 @@ def load(path, commit, dry):
         with zipfile.ZipFile(path) as packed:
             names = [info.filename for info in packed.infolist()]
             require(len(names) == len(set(names)) and "run.json" in names, "run.json missing or a name twice")
-            require(sum(info.file_size for info in packed.infolist()) <= 4 * LIMIT, "package too large")
+            require(sum(info.file_size for info in packed.infolist()) <= 4 * FILE_LIMIT, "package too large")
             run = json.loads(packed.read("run.json").decode("utf-8"))
             listed = run["files"]
             require(set(names) == {"run.json", *listed}, "the files are not those that run.json lists")
@@ -75,9 +113,11 @@ def load(path, commit, dry):
                 require(sha256(files[name]).hexdigest() == total, f"{name} was changed or damaged")
     except Refused:
         raise
-    except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, NotImplementedError, EOFError) as error:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, zipfile.BadZipFile, NotImplementedError,
+            EOFError) as error:
         raise Refused(f"unreadable: {type(error).__name__} {error}") from None
-    require(run.get("format") == 1 and isinstance(run.get("steps"), dict), "unknown format")
+    require(run.get("format") == 1 and isinstance(run.get("steps"), dict)
+            and all(isinstance(step, dict) for step in run["steps"].values()), "unknown format")
     require(run.get("commit") == commit, f"made by commit {run.get('commit')}, not by {commit}")
     require(bool(run.get("dry_run")) == dry, "a dry run is taken only with --dry-run, and then nothing else")
     name = run.get("platform", "")
@@ -86,35 +126,51 @@ def load(path, commit, dry):
                         *((n, d) for n, d in files.items() if n.startswith("logs/"))]:
         found = PRIVATE.search(data.decode("utf-8", errors="replace"))
         require(not found, f"{label} holds what looks like a name, an address or a personal path")
+    for label, data in files.items():
+        if label.startswith("files/"):
+            require(ours(data), f"{label} is not a database of the test")
     return run, files
 
 
 # Databases.
 
+@lru_cache(maxsize=128)
 def snapshot(data, password):
     return view(data, password, b"")
+
+
+def ours(data):
+    try:
+        return find_entry(snapshot(data, PASSWORD)["KeePassFile"]["Root"]) is not None
+    except Exception:
+        return False
 
 
 def children(node, tag):
     return [child for name, child in node.items() if name.startswith(tag + "[")]
 
 
-def find_entry(node):
+def entry_path(node, path):
     for name, child in node.items():
+        here = f"{path}/{name.replace('~', '~0').replace('/', '~1')}"
         if name == f"Entry[{ENTRY}]":
-            return child
+            return here
         if name.startswith("Group["):
-            found = find_entry(child)
-            if found is not None:
+            if found := entry_path(child, here):
                 return found
     return None
 
 
+def value_of(entry, field):
+    return entry.get(f"String[{field}]", {}).get("Value", {}).get("text", "")
+
+
 def value(snap, field):
     entry = find_entry(snap["KeePassFile"]["Root"])
-    return None if entry is None else entry.get(f"String[{field}]", {}).get("Value", {}).get("text", "")
+    return None if entry is None else value_of(entry, field)
 
 
+@lru_cache(maxsize=128)
 def verdict(data, password):
     guard = Adapter("openvireo")
     try:
@@ -126,17 +182,43 @@ def verdict(data, password):
         guard.close()
 
 
-def volatile(path):
-    """What any edit or any look at a database changes: times and the last view."""
+def volatile(path, edited):
+    """What any look at a database changes, and what an edit of one entry does to times.
+
+    Nothing in the history is volatile: an old state stays as it was.
+    """
     keys = path.split("/")[1:]
-    return (keys[-3:-2] == ["Times"] and keys[-2] in ("LastModificationTime", "LastAccessTime", "UsageCount")
-            or keys[:2] == ["KeePassFile", "Meta"] and keys[2:3] in (["LastSelectedGroup"], ["LastTopVisibleGroup"])
+    if "History" in keys:
+        return False
+    if keys[-3:-2] == ["Times"]:
+        if keys[-2] in ("LastAccessTime", "UsageCount"):
+            return True
+        # The edited entry, and the groups above it: KeePassDX touches them too.
+        return keys[-2] == "LastModificationTime" and f"{edited}/".startswith("/" + "/".join(keys[:-3]) + "/")
+    return (keys[:2] == ["KeePassFile", "Meta"] and keys[2:3] in (["LastSelectedGroup"], ["LastTopVisibleGroup"])
             or "LastTopVisibleEntry" in keys
             or "Item[_LAST_MODIFIED]" in keys)
 
 
-def edit_of(before, after, field, wanted, password):
-    """What a client made of one requested edit of one field."""
+def archived(before, state, edits):
+    """How an added history entry differs from the entry before the edit, in every part of it."""
+    whole = [{key: part for key, part in entry.items() if key != "History"} for entry in (before, state)]
+    found = []
+    for item in compare(*whole, allowed=[]):
+        path = item["path"]
+        # Copying an entry may count as a look at it.
+        if path in ("/Times/LastAccessTime/text", "/Times/UsageCount/text"):
+            continue
+        # With two edits, a merge may keep the state between them.
+        if len(edits) > 1 and any(path == f"/String[{field}]/Value/text" and test(value_of(state, field))
+                                  for field, test in edits.items()):
+            continue
+        found.append(f"history {item['change']} {item['class']} {path}")
+    return found
+
+
+def edit_of(before, after, edits, password):
+    """What a client made of the requested edits. edits maps a field to a test of its new value."""
     try:
         old = snapshot(before, password)
         new = snapshot(after, password)
@@ -144,24 +226,84 @@ def edit_of(before, after, field, wanted, password):
         return {"ok": False, "observed": f"unreadable-{error}", "other": [], "verdict": f"refused-{error}"}
     saved = as_saved(old), as_saved(new)
     pair = (old, new) if None in saved else saved
-    first, second = find_entry(old["KeePassFile"]["Root"]), find_entry(new["KeePassFile"]["Root"])
-    if second is None or value(new, field) != wanted:
+    first, second = (find_entry(doc["KeePassFile"]["Root"]) for doc in pair)
+    if first is None or second is None or not all(test(value(new, field) or "") for field, test in edits.items()):
         return {"ok": False, "observed": "edit-not-found", "other": [], "verdict": verdict(after, password)}
-    states = len(children(second.get("History", {}), "Entry"))
-    kept = states == len(children(first.get("History", {}), "Entry")) + 1 and children(second["History"], "Entry")[
-        -1].get(f"String[{field}]", {}).get("Value", {}).get("text", "") == value(old, field)
+    edited = entry_path(pair[1]["KeePassFile"]["Root"], "/KeePassFile/Root")
+    states = children(second.get("History", {}), "Entry")
+    added = states[len(children(first.get("History", {}), "Entry")):]
+    kept = 1 <= len(added) <= len(edits)
     other = []
     for item in compare(*pair, allowed=[]):
         path = item["path"]
-        requested = path.endswith(f"/Entry[{ENTRY}]/String[{field}]/Value/text") and "/History/" not in path
-        added = item["change"] == "added" and re.search(
-            rf"/Entry\[{re.escape(ENTRY)}\]/History/Entry\[\d+\]$", path)
-        if not (requested or added or volatile(path)):
+        requested = any(path == f"{edited}/String[{field}]/Value/text" for field in edits)
+        new_state = item["change"] == "added" and re.fullmatch(re.escape(edited) + r"/History/Entry\[\d+\]", path)
+        if not (requested or new_state or volatile(path, edited)):
             other.append(f"{item['change']} {item['class']} {path}")
+    for state in added:
+        other += archived(first, state, edits)
     word = verdict(after, password)
     observed = (f"changed-data-{len(other)}" if other else "no-history" if not kept else
                 word if word != "writable" else "preserved")
     return {"ok": not other and kept and word == "writable", "observed": observed, "other": other, "verdict": word}
+
+
+def exactly(wanted):
+    return lambda found: found == wanted
+
+
+def edit_note(result):
+    listed = "; ".join(result["other"][:20])
+    return f"guard says {result['verdict']}" + (f"; unexplained: {listed}" if listed else "")
+
+
+# What a step has to hold.
+
+def take(step, key, kind):
+    found = step.get(key)
+    if type(found) is not kind:
+        raise Lacking(f"the step has no {key}")
+    return found
+
+
+def choice(step, key, options):
+    found = step.get(key)
+    if found not in options:
+        raise Lacking(f"no answer for {key}")
+    return found
+
+
+def chain_state(step):
+    """Whether the save chain was ready, and why it was not."""
+    lines = take(step, "chain_status", list)
+    if not lines or lines[0] not in ("state ready", "state blocked"):
+        raise Lacking("the status of the save chain is not there")
+    return lines[0] == "state ready", [line.removeprefix("blocked ") for line in lines if line.startswith("blocked ")]
+
+
+def another_reason(reasons):
+    return Lacking(f"the save chain stopped for another reason: {', '.join(reasons) or 'none given'}")
+
+
+def returned(files, reference, what):
+    """The database that a step kept."""
+    if isinstance(reference, dict) and "unreadable" in reference:
+        raise Broken(f"unreadable-{reference['unreadable']}", f"{what} does not open as a database of the test")
+    if not isinstance(reference, str) or f"files/{reference}" not in files:
+        raise Lacking(f"{what} was not returned")
+    return files[f"files/{reference}"]
+
+
+def assessed(assess, step):
+    """Decision, observed, notes and effects. Nothing that is absent makes the intake refuse the kit."""
+    try:
+        return assess(step)
+    except Lacking as error:
+        return "BLOCKED", error.observed, str(error), 0
+    except Broken as error:
+        return "FAIL", error.observed, str(error), 1
+    except (KeyError, TypeError, IndexError, AttributeError, ValueError) as error:
+        return "BLOCKED", "not-proven", f"the record of the step is incomplete: {type(error).__name__} {error}", 0
 
 
 # Records.
@@ -204,60 +346,88 @@ def worst(decisions):
     return next((word for word in ("FAIL", "BLOCKED") if word in decisions), "PASS")
 
 
+def judge_automatic(name, step, log, platform):
+    """Decision, expected, observed, notes and effects of one automatic check."""
+    linux = "linux" in platform
+    parts = take(step, "parts", dict)
+
+    def complete(part):
+        found = parts.get(part)
+        if not found or found["code"] != 0 or found["ran"] < 1:
+            return False
+        # test_primitives compares with system libraries: where there are none, all of it is skipped.
+        return not found["skipped"] or part == "test_primitives" and not linux and found["skipped"] == found["ran"]
+
+    failed = sorted(part for part, found in parts.items() if found["code"] != 0)
+    missing = [part for part in REQUIRED[name] if part != "full-volume" and not complete(part)]
+    if name == "durable-write" and not all(line in log for line in FULL_VOLUME):
+        missing.append("full-volume")
+    if name == "hostile-input" and "guard-refusals" not in missing and not all(
+            re.search(rf"^{re.escape(case)} +ok  ", log, re.M) for case in HOSTILE):
+        missing.append("guard-refusals")
+    expected, losing = "all-passed", []
+    if name == "keepassxc-roundtrip":
+        expected = "no-required-loss"
+        rows = [line.split(None, 1) for line in log.splitlines()]
+        lost = {row[0]: row[1] for row in rows if len(row) == 2 and row[0] in corpus.GOOD
+                and re.match(r"(writable|read-only|refused)\b", row[1])}
+        losing = sorted(case for case, text in lost.items() if not text.rstrip().endswith("none"))
+        if step.get("keepassxc") != KEEPASSXC:
+            missing.append(f"KeePassXC {KEEPASSXC}")
+        if step.get("quick") is not False:
+            missing.append("the whole exchange")
+        if set(corpus.GOOD) - lost.keys() or "\nEvery difference is explained." not in log or "\nFAILED" in log:
+            missing.append("the table of references")
+    notes = []
+    if losing:
+        notes.append(f"references that lose required data: {', '.join(losing)}. Every difference is named, "
+                     "see compat/client-report.txt")
+    if missing:
+        notes.append("needed and not run: " + ", ".join(
+            f"{part} ({ABSENT[part]})" if part in ABSENT and not linux else part for part in missing))
+    if not linux and name in LEFT_OUT:
+        notes.append("this system leaves out, and the check does not need it: " + ", ".join(LEFT_OUT[name]))
+    if failed:
+        return "FAIL", expected, "failed:" + ",".join(failed), "; ".join(notes), len(failed)
+    if losing:
+        return "FAIL", expected, "required-data-lost", "; ".join(notes), len(losing)
+    if missing:
+        return "BLOCKED", expected, "partly-run", "; ".join(notes), 0
+    return "PASS", expected, expected, "; ".join(notes), 0
+
+
 def automatic(book, run, files, platform, versions):
     for name in AUTOMATIC:
         test = f"storage/{name}"
+        expected = "no-required-loss" if name == "keepassxc-roundtrip" else "all-passed"
         step, reason = step_of(run["steps"], f"auto:{name}")
         if reason:
-            book.blocked(test, platform, reason, versions, "all-passed")
+            book.blocked(test, platform, reason, versions, expected)
             continue
-        log = files.get(f"logs/auto-{name}.txt", b"").decode("utf-8", errors="replace")
-        parts = step["parts"]
-        require(parts and log, f"{test}: no parts or no log")
-        failed = sorted(part for part, code in parts.items() if code not in (0, "unavailable"))
-        unavailable = sorted(part for part, code in parts.items() if code == "unavailable")
-        notes = "; ".join(filter(None, [
-            f"cannot run on this system: {', '.join(unavailable)}" if unavailable else "",
-            "not run: " + ", ".join(step["not_run"]) if step.get("not_run") else "",
-            "shortened exchange" if step.get("quick") else "",
-            "the hostile set was refused; memory and time limits of the process and the fuzzing tests are "
-            "tried on Linux only, not here" if name == "hostile-input" and "test_limits" not in parts else ""]))
-        conditions = "Automatic trials of the storage workspace on the computer of the owner: " + ", ".join(parts)
-        expected, observed, effects = "all-passed", "all-passed", len(failed)
-        decision = "FAIL" if failed else "BLOCKED" if unavailable else "PASS"
-        if failed:
-            observed = "failed:" + ",".join(failed)
-        elif unavailable:
-            observed = "partly-run"
-        if name == "keepassxc-roundtrip" and not failed:
-            rows = [line.split(None, 1) for line in log.splitlines()]
-            lost = {row[0]: row[1] for row in rows if len(row) == 2 and row[0] in corpus.GOOD
-                    and re.match(r"(writable|read-only|refused)\b", row[1])}
-            require(lost, f"{test}: the log has no table of references")
-            losing = sorted(case for case, text in lost.items() if not text.rstrip().endswith("none"))
-            expected, observed, effects = "no-required-loss", "no-required-loss", len(losing)
-            if losing:
-                decision, observed = "FAIL", "required-data-lost"
-                notes = "; ".join(filter(None, [
-                    f"references that lose required data: {', '.join(losing)}. Every difference is named, "
-                    "see compat/client-report.txt", notes]))
-        book.add(test, platform, decision, expected, observed, versions=versions, conditions=conditions,
+        log = files.get(f"logs/{step.get('log')}.txt", b"").decode("utf-8", errors="replace")
+        try:
+            if not log:
+                raise Lacking("the log of the trial was not returned")
+            decision, expected, observed, notes, effects = judge_automatic(name, step, log, platform)
+        except (Lacking, KeyError, TypeError, AttributeError) as error:
+            book.blocked(test, platform, f"the record of the step is incomplete: {error}", versions, expected)
+            continue
+        client = {"client": f"KeePassXC {step['keepassxc']}"} if step.get("keepassxc") else {}
+        conditions = "Automatic trials of the storage workspace on the computer of the owner: " + \
+            ", ".join(step["parts"])
+        book.add(test, platform, decision, expected, observed, versions=versions | client, conditions=conditions,
                  notes=notes, effects=effects, log=log)
 
 
-def database(files, name):
-    require(f"files/{name}" in files, f"file {name} is missing")
-    return files[f"files/{name}"]
-
-
-def edit_note(result):
-    listed = "; ".join(result["other"][:20])
-    return f"guard says {result['verdict']}" + (f"; unexplained: {listed}" if listed else "")
-
-
 def computer_drive(book, run, files, platform, versions):
+    """The four parts on the drive of one computer. Their decisions, and the versions they ran with."""
     steps, results = run["steps"], []
     conditions = "Synthetic database in a Google Drive folder of this computer"
+    told, unknown = step_of(steps, "drive:version")
+    if told and not (isinstance(told.get("drive"), str) and told["drive"].strip()):
+        unknown = "no version was given"
+    if not unknown:
+        versions = versions | {"provider": f"Google Drive {told['drive']}"}
 
     def judge(name, key, expected, assess):
         test = f"storage-device/S5-{name}"
@@ -266,44 +436,80 @@ def computer_drive(book, run, files, platform, versions):
             book.blocked(test, platform, reason, versions, expected)
             results.append("BLOCKED")
             return
-        decision, observed, notes, effects = (("FAIL", "command-refused", reason, 0) if reason else assess(step))
-        book.add(test, platform, decision, expected, observed, versions=versions, conditions=conditions,
+        decision, observed, notes, effects = (
+            ("FAIL", "command-refused", reason, 0) if reason else assessed(assess, step))
+        if unknown and decision == "PASS":
+            decision, observed = "BLOCKED", "not-proven"
+            notes = f"the version of Google Drive on this computer is not known ({unknown}); {notes}"
+        client = {"client": f"KeePassXC {step['keepassxc']}"} if step and step.get("keepassxc") else {}
+        book.add(test, platform, decision, expected, observed, versions=versions | client, conditions=conditions,
                  notes=notes, effects=effects,
                  log=json.dumps(step or steps[key], ensure_ascii=False, indent=1) + "\n" + notes)
         results.append(decision)
 
     def replace(step):
-        ok = step["trial_exit"] == 0 and step["passed"] and not step["extra"] and step["web"] == "one"
-        observed = ("20-replacements-clean" if ok else "no-safe-exchange" if not step["passed"] else "extra-files")
-        return "PASS" if ok else "FAIL", observed, "extra names: " + ", ".join(step["extra"]), len(step["extra"])
+        code, passed = take(step, "trial_exit", int), take(step, "passed", bool)
+        extra, web = take(step, "extra", int), choice(step, "web", ("one", "copies"))
+        observed = ("no-safe-exchange" if code or not passed else "extra-files" if extra else
+                    "copies-on-drive" if web != "one" else "20-replacements-clean")
+        return ("PASS" if observed == "20-replacements-clean" else "FAIL", observed,
+                f"extra files next to the trial file: {extra}; on drive.google.com: {web}", extra)
 
     def edit(step):
-        result = edit_of(database(files, step["before"]), database(files, step["after"]),
-                         "UserName", "computer-edit", PASSWORD)
-        ok = result["ok"] and step["ready"] and step["value"] == "computer-edit" and step["keepassxc_reads"]
-        observed = result["observed"] if not result["ok"] else "preserved" if ok else "not-reread"
-        return "PASS" if ok else "FAIL", observed, edit_note(result), len(result["other"])
+        result = edit_of(returned(files, step.get("before"), "the database before the edit"),
+                         returned(files, step.get("after"), "the database after the edit"),
+                         {"UserName": exactly("computer-edit")}, PASSWORD)
+        note, effects = edit_note(result), len(result["other"])
+        if not result["ok"]:
+            return "FAIL", result["observed"], note, effects
+        ready, found = take(step, "ready", bool), take(step, "value", str)
+        reads = take(step, "keepassxc_reads", bool)
+        if not (ready and found == "computer-edit" and reads):
+            return "FAIL", "not-reread", f"{note}; ready: {ready}, KeePassXC reads it: {reads}", effects
+        if step.get("keepassxc") != KEEPASSXC:
+            raise Lacking(f"KeePassXC {KEEPASSXC} did not read the file")
+        return "PASS", "preserved", note, effects
 
     def old_copy(step):
-        ok = step["blocked"] and step["write_refused"] and step["untouched"]
-        return ("PASS" if ok else "FAIL", "blocked" if ok else "old-copy-accepted",
-                f"status exit {step['status_exit']}", 0 if step["untouched"] else 1)
+        ready, reasons = chain_state(step)
+        code, written = take(step, "write_exit", int), take(step, "write", list)
+        note = f"status: {', '.join(reasons)}; write exit {code}"
+        if not take(step, "untouched", bool):
+            return "FAIL", "old-copy-overwritten", note, 1
+        if ready or code == 0:
+            return "FAIL", "old-copy-accepted", note, 1
+        if not (any(reason.startswith("old-version ") for reason in reasons)
+                and any(line.startswith("blocked old-version ") for line in written)):
+            raise another_reason(reasons)
+        return "PASS", "blocked", note, 0
 
     def evicted(step):
-        if not step["can_evict"]:
-            return "BLOCKED", "no-eviction-command", "the client offers no way to keep this file only online", 0
-        seen = step["offline"].get("evicted"), step["after_command"].get("evicted")
-        ok = seen[0] == "true" and step["command_exit"] != 0
-        observed = "evicted-refused" if ok else "eviction-not-detected" if seen[0] != "true" else "evicted-used"
-        return ("PASS" if ok else "FAIL", observed,
-                f"inspect offline evicted={seen[0]}, after our command evicted={seen[1]}; "
-                f"command: {step['command']}", 0)
+        if not take(step, "can_evict", bool):
+            raise Lacking("the client offers no way to keep this file only online", "no-eviction-command")
+        seen = []
+        for key in ("offline", "after_command"):
+            found = take(step, key, dict).get("evicted")
+            if found not in ("true", "false"):
+                raise Lacking(f"the file could not be inspected ({key})")
+            seen.append(found)
+        code, lines = take(step, "command_exit", int), take(step, "command", list)
+        note = (f"inspect offline evicted={seen[0]}, after our command evicted={seen[1]}; "
+                f"command exit {code}: {' / '.join(lines)}")
+        if seen[0] != "true":
+            return "FAIL", "eviction-not-detected", note, 0
+        if seen[1] != "true":
+            return "FAIL", "downloaded-by-command", note, 1
+        if code == 0:
+            return "FAIL", "evicted-used", note, 1
+        if not any(line.startswith("blocked ") and line.endswith(" Evicted") for line in lines):
+            raise Lacking(f"our command stopped for another reason than the eviction: {' / '.join(lines)}")
+        return "PASS", "evicted-refused", note, 0
 
     judge("replace", "drive:replace", "20-replacements-clean", replace)
     judge("edit", "drive:edit", "preserved", edit)
     judge("old-copy", "drive:old-copy", "blocked", old_copy)
     judge("evicted", "drive:evicted", "evicted-refused", evicted)
-    return results
+    return results, versions
 
 
 def total(book, platform, results, versions, conditions):
@@ -318,6 +524,9 @@ def total(book, platform, results, versions, conditions):
 def phone(book, run, files):
     steps, results, platform = run["steps"], [], "android-google-drive"
     told, reason = step_of(steps, "phone:versions")
+    if told and not all(isinstance(told.get(key), str) and told[key].strip()
+                        for key in ("model", "android", "keepassdx", "drive")):
+        told, reason = None, "a version of the phone or of its programs was not given"
     versions = ({"os": "Android " + told["android"], "device": told["model"], "client": "KeePassDX " +
                  told["keepassdx"], "provider": "Google Drive " + told["drive"], "prototype": run["commit"]}
                 if told else {"os": "not-recorded"})
@@ -326,63 +535,103 @@ def phone(book, run, files):
         test = f"storage-device/S5-{name}"
         step, why = step_of(steps, key)
         if reason or why and not refused(steps, key):
-            book.blocked(test, platform, reason or why, versions, expected)
+            book.blocked(test, platform, why or f"versions: {reason}", versions, expected)
             results.append("BLOCKED")
             return
-        decision, observed, notes, effects = (("FAIL", "command-refused", why, 0) if why else assess(step))
+        decision, observed, notes, effects = (("FAIL", "command-refused", why, 0) if why else assessed(assess, step))
         book.add(test, platform, decision, expected, observed, versions=versions, conditions=conditions,
                  notes=notes, effects=effects,
                  log=json.dumps(step or steps[key], ensure_ascii=False, indent=1) + "\n" + notes)
         results.append(decision)
 
     def edit(step):
-        result = edit_of(database(files, step["before"]), database(files, step["after"]),
-                         "UserName", "phone-edit", PASSWORD)
+        result = edit_of(returned(files, step.get("before"), "the database before the edit"),
+                         returned(files, step.get("after"), "the database from the phone"),
+                         {"UserName": exactly("phone-edit")}, PASSWORD)
+        note, effects = edit_note(result), len(result["other"])
         if "computer_refused" in step:
             return ("FAIL", "computer-refused" if result["ok"] else result["observed"],
-                    f"{edit_note(result)}; {step['computer_refused']}", len(result["other"]))
-        ok = (result["ok"] and step["reread"] == "new" and step["computer_blocked"]
-              and step["phone_sees_computer"] == "new")
-        observed = result["observed"] if not result["ok"] else "preserved" if ok else "not-reread"
-        return ("PASS" if ok else "FAIL", observed,
-                f"{edit_note(result)}; phone after restart: {step['reread']}; computer blocked the change: "
-                f"{step['computer_blocked']}; phone after the edit of the computer: {step['phone_sees_computer']}",
-                len(result["other"]))
+                    f"{note}; {step['computer_refused']}", effects)
+        if not result["ok"]:
+            return "FAIL", result["observed"], note, effects
+        reread = choice(step, "reread", ("new", "old", "error"))
+        ready, reasons = chain_state(step)
+        seen = choice(step, "phone_sees_computer", ("new", "old", "error"))
+        note = (f"{note}; phone after restart: {reread}; computer: {', '.join(reasons) or 'ready'}; phone after the "
+                f"edit of the computer: {seen}")
+        if reread != "new":
+            return "FAIL", "not-reread", note, effects
+        if ready:
+            return "FAIL", "not-blocked", note, 1
+        if seen != "new":
+            return "FAIL", "computer-edit-not-seen", note, effects
+        if "external-change" not in reasons:
+            raise another_reason(reasons)
+        return "PASS", "preserved", note, effects
 
     def offline(step):
-        if not step["phone_saved"]:
-            return "PASS", "offline-save-refused", "the phone showed an error and saved nothing", 0
-        kept = {"phone": False, "computer": False}
-        for name in [step["computer"], *step["found"]]:
-            try:
-                snap = snapshot(database(files, name), PASSWORD)
-            except ValueError:
-                continue
-            kept["phone"] |= (value(snap, "Notes") or "").startswith("offline-phone")
-            # The copy that the computer made before the phone came back does not count.
-            if name != step["computer"]:
-                kept["computer"] |= value(snap, "URL") == "urn:marker:offline-computer"
-        lost = sorted(who for who, there in kept.items() if not there)
-        observed = "both-edits-kept" if not lost else "-and-".join(lost) + "-edit-lost"
-        return ("FAIL" if lost else "PASS", observed,
-                f"files on the drive: {', '.join(step['found_names'])}; status of the computer: "
-                f"{' / '.join(step['chain_status'])}", len(lost))
+        if not take(step, "phone_saved", bool):
+            return "FAIL", "offline-save-refused", "the phone showed an error and saved nothing", 0
+        before = returned(files, step.get("before"), "the database before the offline edits")
+        computer = returned(files, step.get("computer"), "the copy with the edit of the computer")
+        own = edit_of(before, computer, {"URL": exactly(MARKER_URL)}, PASSWORD)
+        if not own["ok"]:
+            return "FAIL", own["observed"], f"the edit of the computer: {edit_note(own)}", len(own["other"])
+        if "live_problem" in step:
+            return "FAIL", f"unreadable-{step['live_problem']}", "the file on the drive no longer opens", 1
+        found = take(step, "found", list)
+        copies = [returned(files, item["name"], "a file of the drive") for item in found]
+        if not any(item["live"] is True for item in found):
+            raise Lacking("the file that stands on the drive was not returned")
+        tests = {"URL": exactly(MARKER_URL), "Notes": lambda text: text.startswith(MARKER_NOTE)}
+        holding = [(data, {field: test for field, test in tests.items()
+                           if test(value(snapshot(data, PASSWORD), field) or "")}) for data in copies]
+        # The copy that the computer made before the phone came back does not count.
+        lost = sorted(who for who, field in (("phone", "Notes"), ("computer", "URL"))
+                      if not any(field in edits for _, edits in holding))
+        if lost:
+            return "FAIL", "-and-".join(lost) + "-edit-lost", f"files of the drive returned: {len(copies)}", len(lost)
+        for data, edits in holding:
+            if edits and not (result := edit_of(before, data, edits, PASSWORD))["ok"]:
+                return ("FAIL", result["observed"], f"a returned copy: {edit_note(result)}",
+                        len(result["other"]) or 1)
+        ready, reasons = chain_state(step)
+        note = f"files of the drive returned: {len(copies)}; computer: {', '.join(reasons) or 'ready'}"
+        # There is now a version that nobody accepted: automation has to stop.
+        if ready:
+            return "FAIL", "ready-despite-external-version", note, 1
+        if not any(why == "external-change" or why.startswith(("conflict-copy", "conflict ")) for why in reasons):
+            raise another_reason(reasons)
+        return "PASS", "both-edits-kept", note, 0
 
     def old_copy(step):
-        return ("PASS" if step["computer_blocked"] else "FAIL",
-                "stale-detected-by-vault" if step["computer_blocked"] else "stale-not-detected",
-                f"phone: {step['phone']}", 0)
+        seen = choice(step, "phone", ("old-silent", "old-warned", "new", "error"))
+        ready, reasons = chain_state(step)
+        note = f"phone: {seen}; computer: {', '.join(reasons) or 'ready'}"
+        if ready:
+            return "FAIL", "stale-not-detected", note, 1
+        if not any(why.startswith("old-version ") for why in reasons):
+            raise another_reason(reasons)
+        if seen == "error":
+            return "FAIL", "phone-cannot-open", note, 0
+        if seen == "new":
+            raise Lacking("the phone never showed the old copy", "old-copy-not-on-phone")
+        return "PASS", "stale-detected-by-vault", note, 0
 
     def evicted(step):
-        observed = {"error": "unavailable-reported", "opened": "opened-offline", "empty": "opened-damaged"}[
-            step["phone"]]
-        return ("PASS" if step["phone"] == "error" else "FAIL", observed, f"phone: {step['phone']}", 0)
+        seen = choice(step, "phone", ("error", "opened", "empty"))
+        observed = {"error": "unavailable-reported", "opened": "opened-offline", "empty": "opened-damaged"}[seen]
+        return "PASS" if seen == "error" else "FAIL", observed, f"phone: {seen}", 0
 
     def open_time(step):
-        seconds = step["seconds"]
-        require(len(seconds) == 3 and all(isinstance(s, (int, float)) and s > 0 for s in seconds), "open times")
-        return "PASS", "measured-3", f"seconds: {', '.join(map(str, seconds))}, stopwatch by hand; " \
-            f"{step['profile']}", 0
+        seconds = take(step, "seconds", list)
+        if len(seconds) != 3 or not all(type(s) in (int, float) and math.isfinite(s) and s > 0 for s in seconds):
+            raise Lacking("three times over zero are needed")
+        data = returned(files, step.get("file"), "the database that was timed")
+        if (profile := outer(data, False)[0]) is not None:
+            raise Lacking(f"the database is not of Argon2id 64 MiB, 3, 4: {profile}")
+        return ("PASS", "measured-3", f"seconds: {', '.join(map(str, seconds))}, stopwatch by hand; "
+                "Argon2id M=64 MiB I=3 P=4", 0)
 
     judge("edit", "phone:edit", "preserved", edit, "Edit on the phone, restart, reading again, comparison")
     judge("offline", "phone:offline", "both-edits-kept", offline, "Offline edit on the phone and on the computer")
@@ -393,27 +642,34 @@ def phone(book, run, files):
 
 
 def iphone(book, folder):
-    platform = "iphone"
+    platform, test = "iphone", "storage-device/S5"
     if folder is None:
-        book.blocked("storage-device/S5", platform, "no iPhone was available; no compatibility with iOS is claimed")
+        book.blocked(test, platform, "no iPhone was available; no compatibility with iOS is claimed")
         return
     try:
         told = json.loads((folder / "answers.json").read_text(encoding="utf-8"))
-        require(told["by_another_person"] is True, "the iPhone run is for another participant")
-        keys = ("ios", "model", "keepassium", "drive")
-        require(all(isinstance(told[k], str) and told[k].strip() for k in keys), "versions are missing")
-        require(not PRIVATE.search(json.dumps(told, ensure_ascii=False)), "answers.json holds personal data")
-        require(told["reread"] in ("new", "old", "error"), "reread is new, old or error")
         after = (folder / "after.kdbx").read_bytes()
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        raise Refused(f"iPhone: {error}") from None
-    data, password, _ = corpus.fixture("v41")
+    except (OSError, ValueError) as error:
+        book.blocked(test, platform, f"answers.json or after.kdbx cannot be read: {type(error).__name__}")
+        return
+    told = told if isinstance(told, dict) else {}
+    require(not PRIVATE.search(json.dumps(told, ensure_ascii=False)), "answers.json holds personal data")
+    lacking = [key for key in ("ios", "model", "keepassium", "drive")
+               if not (isinstance(told.get(key), str) and told[key].strip())]
+    lacking += ["by_another_person"] if told.get("by_another_person") is not True else []
+    lacking += ["reread"] if told.get("reread") not in ("new", "old", "error") else []
+    if lacking:
+        book.blocked(test, platform, "answers.json lacks: " + ", ".join(lacking), expected="preserved")
+        return
+    _, password, _ = corpus.fixture("v41")
     before = (STORAGE / "compat/references/v41.kdbx").read_bytes()
-    result = edit_of(before, after, "UserName", "phone-edit", password)
+    result = edit_of(before, after, {"UserName": exactly("phone-edit")}, password)
     ok = result["ok"] and told["reread"] == "new"
-    (book.out / "files").mkdir(parents=True, exist_ok=True)
-    (book.out / "files/iphone-after.kdbx").write_bytes(after)
-    book.add("storage-device/S5", platform, "PASS" if ok else "FAIL", "preserved",
+    # Only the database of the test is kept as evidence.
+    if owned.database_problem(after, password) is None:
+        (book.out / "files").mkdir(parents=True, exist_ok=True)
+        (book.out / "files/iphone-after.kdbx").write_bytes(after)
+    book.add(test, platform, "PASS" if ok else "FAIL", "preserved",
              result["observed"] if not result["ok"] else "preserved" if ok else "not-reread",
              versions={"os": "iOS " + told["ios"], "device": told["model"], "client": "KeePassium " +
                        told["keepassium"], "provider": "Google Drive " + told["drive"]},
@@ -426,7 +682,7 @@ def summary(records):
     lines += [f"| {r['test']} | {r['platform']} | {r['decision']} | {r['observed']} |" for r in records]
     blocked = [r for r in records if r["decision"] == "BLOCKED"]
     if blocked:
-        lines += ["", "## Not run", ""] + [f"- {r['platform']} {r['test']}: {r['notes']}" for r in blocked]
+        lines += ["", "## Not proven", ""] + [f"- {r['platform']} {r['test']}: {r['notes']}" for r in blocked]
     return "\n".join(lines) + "\n"
 
 
@@ -438,33 +694,35 @@ def intake(packages, commit, out, iphone_folder=None, dry=False):
         run, files = load(path, commit, dry)
         require(run["platform"] not in loaded, f"two packages of {run['platform']}")
         loaded[run["platform"]] = run, files
-    phones = [name for name, (run, _) in loaded.items() if any(k.startswith("phone:") for k in run["steps"])]
-    require(len(phones) <= 1, "the phone steps came from two computers: give the one that counts")
     out.parent.mkdir(parents=True, exist_ok=True)
     # Nothing appears unless everything was judged.
     work = Path(tempfile.mkdtemp(prefix="pv-intake-", dir=out.parent))
     try:
         book = Book(work)
         for platform in [*loaded, *(name for name in COMPUTERS if name not in loaded and not dry)]:
-            if platform not in loaded:
-                for name in AUTOMATIC:
-                    book.blocked(f"storage/{name}", platform, "no run of this computer was returned")
-                book.blocked("storage-device/S5", platform, "no run of this computer was returned")
-                continue
-            run, files = loaded[platform]
+            run, files = loaded.get(platform, ({"steps": {}}, {}))
             env, reason = step_of(run["steps"], "env")
-            require(not reason, f"{platform}: {reason}")
-            versions = {"os": env["os"], "python": env["python"], "provider": f"Google Drive {env['drive']}",
-                        "client": "KeePassXC 2.8.0", "prototype": run["commit"]}
+            if platform not in loaded or reason or not all(env.get(key) for key in ("os", "python")):
+                reason = ("no run of this computer was returned" if platform not in loaded else
+                          f"the versions of the computer were not recorded: {reason}")
+                for name in AUTOMATIC:
+                    book.blocked(f"storage/{name}", platform, reason)
+                book.blocked("storage-device/S5", platform, reason)
+                continue
+            versions = {"os": env["os"], "python": env["python"], "prototype": run["commit"]}
             automatic(book, run, files, platform, versions)
-            total(book, platform, computer_drive(book, run, files, platform, versions), versions,
-                  "Google Drive on this computer")
+            results, with_drive = computer_drive(book, run, files, platform, versions)
+            total(book, platform, results, with_drive, "Google Drive on this computer")
             (work / "files").mkdir(exist_ok=True)
             for name, data in files.items():
                 if name.startswith("files/"):
                     (work / "files" / f"{platform}-{name.removeprefix('files/')}").write_bytes(data)
+        # The owner may have said yes to the phone on both computers: the one with more steps done counts.
+        phones = [(sum(step.get("status") == "done" for key, step in run["steps"].items()
+                       if key.startswith("phone:")), name)
+                  for name, (run, _) in sorted(loaded.items()) if any(k.startswith("phone:") for k in run["steps"])]
         if phones:
-            phone(book, *loaded[phones[0]])
+            phone(book, *loaded[max(phones, key=lambda found: found[0])[1]])
         else:
             book.blocked("storage-device/S5", "android-google-drive", "no run of the phone steps was returned")
         iphone(book, iphone_folder)
@@ -473,9 +731,10 @@ def intake(packages, commit, out, iphone_folder=None, dry=False):
                                         encoding="utf-8")
         (work / "summary.md").write_text(summary(book.records), encoding="utf-8")
         work.rename(out)
-    except (KeyError, TypeError, IndexError) as error:
-        raise Refused(f"a package is incomplete inside: {type(error).__name__} {error}") from None
+    except (KeyError, TypeError, IndexError, AttributeError) as error:
+        raise Refused(f"a package is malformed inside: {type(error).__name__} {error}") from None
     finally:
+        # Only the directory that was made a few lines above.
         shutil.rmtree(work, ignore_errors=True)
     return book.records
 

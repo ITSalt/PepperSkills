@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Build the kit that the owner runs on a computer (device/instruction.ru.md):
 # the programs, the tests and a Python, so that nothing is installed there.
-# The tests carry the paths of their sources, so the kit is built and run in
-# one fixed folder that says nothing about anyone. Then dry-run the kit.
-# The workflow uploads target/bundle.
+# The programs carry the paths they were built at, so the kit is built in a new
+# folder that says nothing about anyone, and runs wherever it is unpacked.
+# Then dry-run it the owner's way. The workflow uploads target/bundle.
 set -euo pipefail
 platform=$1
 if ! command -v cargo >/dev/null; then
@@ -18,15 +18,15 @@ release=20261215
 suffix=
 case $platform in
     linux)
-        kit=/tmp/pv-device-kit
+        parent=/tmp
         triple=x86_64-unknown-linux-gnu
         sum=482ab7e324d42b0701f9ae88a8a86e9591b84a9a89d69e91d760796474609aad ;;
     macos)
-        kit=/var/tmp/pv-device-kit
+        parent=/var/tmp
         triple=aarch64-apple-darwin
         sum=608715a9847420a9928bdf8d2fb8138b85fdd688880a5f957c25513160597255 ;;
     windows)
-        kit=$(cygpath -u 'C:\pv-device-kit')
+        parent=$(cygpath -u 'C:\')
         triple=x86_64-pc-windows-msvc
         sum=51ce1061f62891598a63d3adefd55d4e6381ac82f2d2dbc7fe352511789831da
         suffix=.exe ;;
@@ -43,13 +43,11 @@ if [[ -n ${GITHUB_EVENT_PATH:-} ]]; then
     commit=${head:-$commit}
 fi
 
-if [[ -e $kit && ! -f $kit/kit.json && ! -f $kit/.pv-kit ]]; then
-    echo "$kit exists and is not a kit: not touched" >&2
-    exit 1
-fi
-rm -rf "$kit"
+# A new folder of this build. It is the only one that is removed afterwards.
+made=$(mktemp -d "${parent%/}/pv-build.XXXXXX")
+trap 'cd /; rm -rf -- "$made" || true' EXIT
+kit=$made/pv-device-kit
 mkdir -p "$kit/prototypes/storage/ci" "$kit/prototypes/storage/durable" "$kit/scripts"
-touch "$kit/.pv-kit"
 cp -R Cargo.toml Cargo.lock rust-toolchain.toml src tests compat device "$kit/prototypes/storage/"
 cp -R durable/Cargo.toml durable/src "$kit/prototypes/storage/durable/"
 cp ci/keepassxc "$kit/prototypes/storage/ci/"
@@ -95,9 +93,9 @@ rm "$archive"
 printf '{"commit": "%s", "platform": "%s"}\n' "$commit" "$platform" > kit.json
 if [[ $platform == windows ]]; then
     # The Rust programs find the C runtime next to Python.
-    printf '@echo off\r\nchcp 65001 >nul\r\nset "PATH=%%~dp0python;%%PATH%%"\r\n"%%~dp0python\\python.exe" -B "%%~dp0prototypes\\storage\\device\\run.py" %%*\r\n' > pv.cmd
+    printf '@echo off\r\nchcp 65001 >nul\r\nset "PATH=%%~dp0python;%%PATH%%"\r\n"%%~dp0python\\python.exe" -E -s -B "%%~dp0prototypes\\storage\\device\\run.py" %%*\r\n' > pv.cmd
 else
-    printf '#!/bin/sh\ncd "$(dirname "$0")" || exit 1\nexec python/bin/python3 -B prototypes/storage/device/run.py "$@"\n' > pv.sh
+    printf '#!/bin/sh\ncd "$(dirname "$0")" || exit 1\nexec python/bin/python3 -E -s -B prototypes/storage/device/run.py "$@"\n' > pv.sh
     chmod +x pv.sh
 fi
 
@@ -113,10 +111,10 @@ bundle=$source/target/bundle/pepper-vault-device-$platform
 rm -rf "$bundle"
 mkdir -p "$bundle"
 # A tar keeps the permissions that the artifact of the workflow would drop.
-tar -C "$(dirname "$kit")" -czf "$bundle/pepper-vault-device-$platform.tar.gz" "$(basename "$kit")"
+tar -C "$made" -czf "$bundle/pepper-vault-device-$platform.tar.gz" "$(basename "$kit")"
 echo "kit for $platform: $(du -sh "$bundle" | cut -f 1), commit $commit"
 
-# The dry run, from the kit and with its own Python, as the owner starts it.
-python=$kit/python/bin/python3
-[[ $platform != windows ]] || python=$kit/python/python.exe
-env -u KEEPASSXC_CLI -u KDBX_PROBE "$python" -B "$kit/prototypes/storage/device/run.py" --self-test --quick
+# The dry runs: unpacked by the commands of the instruction, beside foreign files.
+cd "$source"
+"${PYTHON:-python3}" -B device/dry_runs.py "$platform" \
+    "$(native "$bundle/pepper-vault-device-$platform.tar.gz")" "$commit"

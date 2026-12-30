@@ -22,8 +22,22 @@ const WRITABLE: [&str; 7] = [
 /// A value with letters outside ASCII and with line ends of both kinds.
 const VALUE: &str = "marker-значение-値\r\nвторая строка\nthird";
 
+/// The path that the build saw, unless the environment names another: the kit
+/// of the device run is built in one folder and unpacked into a new one.
+fn placed(name: &str, built: &str) -> PathBuf {
+    std::env::var_os(name).map_or_else(|| built.into(), PathBuf::from)
+}
+
 fn manifest() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    placed("PV_STORAGE_DIR", env!("CARGO_MANIFEST_DIR"))
+}
+
+fn chain() -> PathBuf {
+    placed("PV_CHAIN", env!("CARGO_BIN_EXE_pepper-vault-chain"))
+}
+
+fn probe() -> PathBuf {
+    placed("PV_PROBE", env!("CARGO_BIN_EXE_pepper-vault-storage"))
 }
 
 fn python() -> std::ffi::OsString {
@@ -82,7 +96,7 @@ impl Vault {
 
     /// Run the command. The password is the first line of its input.
     fn run_as(&self, password: &str, command: &str, arguments: &[&str], rest: &[u8]) -> Output {
-        let mut run = Command::new(env!("CARGO_BIN_EXE_pepper-vault-chain"));
+        let mut run = Command::new(chain());
         run.arg(command)
             .arg("--state")
             .arg(self.state())
@@ -103,7 +117,7 @@ impl Vault {
                 "PEPPER_VAULT_GUARD",
                 manifest().join("compat").join("guard.py"),
             )
-            .env("KDBX_PROBE", env!("CARGO_BIN_EXE_pepper-vault-storage"))
+            .env("KDBX_PROBE", probe())
             .env("TMPDIR", &temp)
             .env("TEMP", &temp)
             .env("TMP", &temp)
@@ -1076,7 +1090,7 @@ fn a_reference_outside_the_profile_is_shown_and_never_written() {
         let program = "import sys, corpus; sys.stdout.buffer.write(corpus.fixture(sys.argv[1])[0])";
         let generated = Command::new(python())
             .args(["-B", "-c", program, case])
-            .env("KDBX_PROBE", env!("CARGO_BIN_EXE_pepper-vault-storage"))
+            .env("KDBX_PROBE", probe())
             .current_dir(manifest().join("compat"))
             .output()
             .unwrap();
