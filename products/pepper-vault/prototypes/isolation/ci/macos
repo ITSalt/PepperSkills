@@ -22,7 +22,9 @@ fi
 # Install the boundary stand, measure it without and with the protection, remove it.
 # Before ci/access, which ends with a request that macOS leaves unanswered. After it, macOS
 # answers no request for a task port any more.
-results=$("${PYTHON:-python3}" -B -m proof new)
+# Results are no product of a compiler: they get a private directory of their own, which
+# nothing deletes.
+results=$("${PYTHON:-python3}" -B -m proof place)
 bash macos/run "$results/results"
-"${PYTHON:-python3}" -B -m proof discard "$results"
+echo "The results of the boundary stand stay in $results/results"
 bash ci/access

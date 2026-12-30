@@ -14,7 +14,9 @@ fi
 # The one way to create, write, replace and delete, and the search of the code of all three
 # stands for calls that go around it. Here, because this script runs on every system.
 "$python" -B -m unittest test_proof
-# Deleted at the end only while its name still leads to this very directory, see proof.py.
+# The working directory of the compiler: only what was built goes into it. It is deleted at
+# the end with all that is in it, but only while its name still leads to this very directory,
+# see proof.py.
 work=$("$python" -B -m proof new)
 trap '"$python" -B -m proof discard "$work" || exit 1' EXIT
 "$python" -B -m rights.build "$work/build"
@@ -31,5 +33,9 @@ if grep -q 'issues-fields-to-a-channel' "$work/build/part$suffix"; then
 fi
 PV_RIGHTS_PROGRAMS=$work/build "$python" -B -m unittest rights.test_rights
 if [[ $(uname) != Linux ]]; then
-    "$python" -B -m rights.stand --build "$work/build" --output "$work/results"
+    # Results are no product of a compiler. They get a private directory of their own, which
+    # nothing deletes: it stays for whoever wants to read them.
+    results=$("$python" -B -m proof place)
+    "$python" -B -m rights.stand --build "$work/build" --output "$results/results"
+    echo "The results of the rights stand stay in $results/results"
 fi
