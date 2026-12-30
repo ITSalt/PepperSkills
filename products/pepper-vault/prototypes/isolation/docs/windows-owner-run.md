@@ -183,8 +183,11 @@ block has succeeded. A build that fails later, for example in the compiler, remo
 itself and says so.
 
 `--remove` never deletes by name: the build leaves a note in its directory, and `--remove` deletes
-only the programs and the directory that this note proves. The note proves that a build made the
-directory, not which one. **Do not run `--remove` after `exists already`**: what is under that
+only the programs and the directory that this note proves. The note names the volume and the file
+number of the directory, of itself and of every program that the build made. A file that took the
+name of a program has another number: it stays, also if it is empty or has the same bytes, the
+command names it and ends with 1. Move it away and run the command again. The note proves that a
+build made the directory, not which one. **Do not run `--remove` after `exists already`**: what is under that
 name is not from this build, and it may be an earlier build that you still need. For a directory
 without a note it says `has no note of a build` and touches nothing in it.
 
@@ -261,17 +264,22 @@ the account which took part in the run is not signed in.
 ### Temporary files
 
 A killed run can also leave a directory `pv-…` with the built programs in the temporary directory
-of the administrator. Other programs may use such names too. It is from the run if it holds
-nothing but a directory `build`. Do not delete it by name. Let the build remove what it made, with
-the full path of that directory:
+of the administrator, and beside it the working directory of the compiler, `pv-build-…`. Other
+programs may use such names too. The first is from the run if it holds nothing but a directory
+`build`. Do not delete either by name. Let the build remove what it made, with the full path of
+that directory:
 
 ```powershell
 python -B -m windows.build --remove PATH\build
 ```
 
-It deletes the programs, the directory of the compiler and its own note, and says what else it
-found. The directory of the compiler goes with all that the compiler put below it, once it is
-proven to be the directory that the build made. Nothing below it is compared one by one. The directory `pv-…` around it is empty then, and `Remove-Item` without `-Recurse` deletes it.
+It deletes the programs, the working directory of the compiler, which its note names with path,
+volume and number, and its own note, and says what else it found. The directory of the compiler
+goes with all that the compiler put below it, once it is proven to be the directory that the
+build made. Nothing below it is compared one by one. A build that was killed in the instant
+between the creation of an empty program file and the note about it leaves that empty file: the
+command names it and does not delete it. Look at it, delete it yourself and run the command again.
+The directory `pv-…` around it is empty then, and `Remove-Item` without `-Recurse` deletes it.
 
 ## What stays
 

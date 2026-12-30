@@ -117,12 +117,30 @@ could not be read, and an access probe that was seen to clean up.
   error, so another object under the name stays. The build and its `--remove` use
   [the one way of this stream](../README.md#one-way-to-create-write-replace-and-delete): the directory
   of the build is held open, which keeps its name, a new file takes only a free name, and each
-  deletion compares the volume and the file number on the very handle that deletes. The note is
-  replaced by a rename, which has no handle of that kind: it is looked at right before, and that
-  instant stays open. Nothing is built against it. After the compiler the build asks again whether
-  its directory and its note are still its own. The directory of the compiler goes as a whole once
-  it is proven: what the compiler put below it is not compared one by one, and a link below it goes
-  as a link.
+  deletion compares the volume and the file number on the very handle that deletes. The note of
+  the build names the volume and number of its directory, of itself and of every program, each
+  before the first byte of that program is written. `--remove` deletes a program only if it still
+  has that number: a file that took its name stays, also an empty one and one with the same
+  bytes. The note is replaced by a rename, which has no handle of that kind: it is looked at
+  right before, and that instant stays open. Nothing is built against it. After the compiler the
+  build asks again whether its directory and its note are still its own. The compiler works in a
+  directory of its own, which the build makes under a random name where the account keeps its
+  temporary files. It goes as a whole once it is proven: what the compiler put below it is not
+  compared one by one, and a link below it goes as a link.
+- **What a program of the owner made is noted by what that program says.** The first stand and
+  its probe run as other accounts and make `markers.json` and the directory of results. They
+  read the volume and number from the handle of their exclusive creation and report them: the
+  first stand in a line before `READY`, the probe in the list `made.json` of its new directory.
+  The stand notes only an object with exactly these numbers. A look at the name afterwards
+  proves nothing, so a file that nobody reported stays and is named.
+- **What an account of the stand left goes by its owner.** A file on no list is deleted if its
+  owner is an account that this installation created, with the identifier that it noted then.
+  Windows writes the creating account into every object, and only programs of the stand run
+  under these accounts. The owner is read on the handle that deletes, a link is deleted and not
+  followed, and this holds only in directories that the stand noted and in the profiles of these
+  accounts. On a personal computer the owner of the stand is a person, whose account is never
+  among them. One thing stays open: an administrator who makes such an account the owner of a
+  foreign object inside these directories.
 - **The search for names is complete, the search for owners is not.** Names are compared everywhere. The
   owner is read only from objects that changed since the day before the installation. A program that sets
   such a time back on purpose would escape that.
