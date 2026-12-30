@@ -330,10 +330,13 @@ with its reason. It knows these forms and no others:
   Windows that create, move or delete. The name of a program from the list below as a text,
   with or without a directory and `.exe`, and a text that is a command line with such a
   program, as for `shell=True`, `os.system` or `sh -c`. `install` is also a plain word, the
-  label of a command of the stands, so it counts only where a program is started: as the
-  first word of the command given to `subprocess.run`, `Popen`, `call`, `check_call`,
-  `check_output`, `getoutput`, `getstatusoutput`, `os.system`, `os.popen` or a function
-  whose name begins with `exec` or `spawn`, also after `sudo`.
+  label of a command of the stands, so it counts only in a call that starts a program:
+  `run`, `Popen`, `call`, `check_call`, `check_output`, `getoutput`, `getstatusoutput`,
+  `system`, `popen` or a function whose name begins with `exec` or `spawn`. There it counts
+  as any word of what the call is given, with or without a directory and `.exe`. The one
+  exception: the words before it start Python (`python`, `python3`, `py`, `sys.executable`
+  or a variable `python`) or name a module of a stand, like `macos.stand`. Then it is the
+  label.
 - **Shell, and commands in documents.** A line that starts a program of this list, also after
   `sudo`, `then`, `;`, `&&`, `|` or in `$( )`: `rm`, `rmdir`, `mv`, `cp`, `ln`, `chmod`,
   `chown`, `touch`, `tee`, `ditto`, `dd`, `mkdir`, `install`, `truncate`, `codesign`,

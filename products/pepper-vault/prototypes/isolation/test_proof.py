@@ -58,6 +58,9 @@ TOOLS = {"rm", "rmdir", "mv", "cp", "ln", "chmod", "chown", "touch", "tee", "dit
 # word counts only in what such a call is given.
 RUNNERS = {"system", "run", "Popen", "call", "check_call", "check_output", "popen", "getoutput",
            "getstatusoutput"}
+# Python, or a module of a stand of ours: after one of these `install` is the label.
+OURS = re.compile(r"^(?:python[\d.]*|py|executable|(?:macos|windows|rights|access)\.\w+)$",
+                  re.IGNORECASE)
 COMMAND = re.compile(
     r"(?:^|[;&|({'\"]|\b(?:sudo|then|do|else|if|while|exec|command)\s)\s*(?:\S*/)?("
     + "|".join(sorted(map(re.escape, TOOLS), key=len, reverse=True)) + r")(?:\.exe)?(?=\s|$)",
@@ -190,33 +193,29 @@ def calls(source):
                    or set(mode.value) & set("wax+") for mode in given)
 
     def installs(node):
-        """`install` in what a call that starts a program is given.
+        """`install` as a word of what a call that starts a program is given.
 
-        As the program of a command: the first argument, the first element of a list or a
-        tuple, also after `sudo` and its options, or the first word of a command line. As the
-        label of a sub-command or in a message it is one word among others, and not found.
+        Any word counts: an argument, an element of a list, a word of a command line, with or
+        without a directory and `.exe`. The one exception is a command that starts Python or
+        a stand of ours before that word, where it is the label of a sub-command.
         """
         name = getattr(node.func, "id", None) or getattr(node.func, "attr", "")
         if name not in RUNNERS and not name.startswith(("exec", "spawn")):
             return
-
-        def program(parts):
-            words = [part.value if isinstance(part, ast.Constant) and isinstance(
-                part.value, str) else None for part in parts]
-            if words[:1] == ["sudo"]:
-                words = [word for word in words[1:] if word is None or word[:1] != "-"]
-            return bool(words and words[0]) and re.split(r"[/\\]", words[0])[-1] == "install"
-        if program(node.args):
-            yield "tool install"
-        for given in (*node.args, *(word.value for word in node.keywords)):
-            for part in ast.walk(given):
-                if isinstance(part, (ast.List, ast.Tuple)) and program(part.elts):
-                    yield "tool install"
-                elif isinstance(part, ast.Constant) and isinstance(part.value, str) and (
-                        " " in part.value.strip()):
-                    tool = COMMAND.search(part.value.strip())
-                    if tool and tool[1] == "install":
-                        yield "command line with install"
+        parts = [part for given in (*node.args, *(word.value for word in node.keywords))
+                 for part in ast.walk(given) if hasattr(part, "col_offset")]
+        label = False
+        for part in sorted(parts, key=lambda part: (part.lineno, part.col_offset)):
+            if isinstance(part, (ast.Name, ast.Attribute)):
+                label = label or bool(OURS.search(ast.unparse(part).rsplit(".", 1)[-1]))
+            elif isinstance(part, ast.Constant) and isinstance(part.value, str):
+                line = len(part.value.split()) > 1
+                for word in re.split(r"[\s;&|()'\"]+", part.value):
+                    word = re.split(r"[/\\]", word)[-1].lower().removesuffix(".exe")
+                    label = label or bool(OURS.search(word))
+                    if word == "install" and not label:
+                        yield "command line with install" if line else "tool install"
+                        return  # Once for a call, however often the word stands in it.
 
     def visit(node, where):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -430,6 +429,13 @@ class Sources(unittest.TestCase):
             "run('/usr/bin/install', a, b)": "tool install",
             "subprocess.Popen(['sh', '-c', 'cd x && install a b'])": "command line with install",
             "os.execv(path, ['install', a, b])": "tool install",
+            # F-8 of the third review: any word of the command, whatever stands before it.
+            "subprocess.run(['install.exe', src, dst])": "tool install",
+            "os.spawnlp(os.P_WAIT, 'install', 'install', src, dst)": "tool install",
+            "os.system('sudo -n install file target')": "command line with install",
+            "subprocess.run(['sudo', '-u', 'root', 'install', src, dst])": "tool install",
+            "subprocess.run(['C:\\\\Tools\\\\Install.EXE', src, dst])": "tool install",
+            "subprocess.run(['env', 'A=1', 'install', sys.executable, dst])": "tool install",
             "kernel32.DeleteFileW(path)": "DeleteFileW",
             "kernel32.MoveFileExW(a, b, 1)": "MoveFileExW",
             "kernel32.CreateFileW(path, 0, 0, None, 2, 0, None)": "CreateFileW",
@@ -464,6 +470,9 @@ class Sources(unittest.TestCase):
             "manage('install', '--build', build)", "options.action == 'install'",
             "run([sys.executable, '-m', 'macos.stand', 'install', '--build', build])",
             "run(python, '-m', 'pip', 'install', 'jsonschema')", "choices=('install', 'remove')",
+            "run(*SUDO, 'macos.stand', 'install', '--build', build)",
+            "os.system('sudo python3 -B -m macos.stand install')",
+            "subprocess.run(['py.exe', '-3', '-m', 'windows.stand', 'install'])",
         )
         for text in through:
             with self.subTest(text=text):
