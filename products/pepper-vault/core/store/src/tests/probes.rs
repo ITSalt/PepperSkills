@@ -325,25 +325,33 @@ pub fn relative(mode: &str, twin: &Scratch) {
 /// displaced file cannot be found: for a moment, or for good.
 #[test]
 fn a_missing_displaced_file_is_no_success() {
-    // Unseen at the first look, gone from then on, or gone before it.
+    // Unseen at the first look, gone from then on, or gone before it. In its
+    // place, under a name with the same number, may be the expected version.
     for (mode, first_look, gone) in [
         ("save", "inspect", false),
         ("save", "inspect", true),
         ("save", "flush-entry", true),
+        ("save", "flush-entry, decoy", true),
         ("undo theirs", "inspect", false),
         ("undo theirs", "inspect", true),
         ("undo theirs", "flush-entry", true),
+        ("undo theirs", "flush-entry, decoy", true),
     ] {
         let at = format!("{mode}, from {first_look} on, gone: {gone}");
         let scratch = prepared(mode);
         let before = scratch.accepted();
         let (file, mut state) = (scratch.file(), 0);
+        let expected = scratch.live().unwrap();
         let hook = move |request: &Request| {
             let name = request.path.file_name().unwrap_or_default();
             let slot = name.to_string_lossy().starts_with(".pv-");
-            if state == 1 && first_look == "flush-entry" && request.name == first_look {
+            let flushes = request.name == "flush-entry" && first_look.starts_with("flush-entry");
+            if state == 1 && flushes {
                 state = 2;
                 let slot = races::temporary(&file).remove(0);
+                if first_look.ends_with("decoy") {
+                    fs::write(slot.with_extension("other"), &expected).unwrap();
+                }
                 fs::rename(slot, file.with_file_name("elsewhere")).unwrap();
             }
             if request.name == "exchange" {

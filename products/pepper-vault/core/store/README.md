@@ -34,7 +34,7 @@ then looks at the disk anew.
 | `verify` | Reads every copy and names the damaged and the missing ones |
 
 **`Ok` of a save or a decision means:** the new version is flushed, what it
-displaced was read and is kept, the registry holds the revision, and the last look
+displaced was read and is kept, no conflict was found, the registry holds the revision, and the last look
 found our version in the file. A displaced file that is missing is a failure, not
 a success. What is left can only be temporary files, and `unfinished` names them.
 Any other answer says what is known: nothing happened, written but not accepted
@@ -86,7 +86,7 @@ accepted with it.
 | --- | --- |
 | `registry.sqlite` | The accepted revision, the earlier ones, their fingerprints |
 | `store/` | A lock, the name of the file, markers of unfinished replacements, records of cleanups and of conflicts |
-| `copies/` | Accepted and displaced versions. Nothing removes one yet |
+| `copies/` | Accepted and displaced versions. Nothing removes one yet. A damaged copy that is made again stays as `*.damaged` |
 | `waiting/` | Up to four foreign versions that wait for a decision |
 
 Only the owner can open what is made here: mode 0600 and 0700 on Linux and
@@ -109,7 +109,7 @@ closed on Windows.
    the file went back to the old version, keep every version and record a conflict.
    If the displaced file is missing, the marker stays and nothing is accepted.
 10. Turn the marker into the record of a cleanup. Remove the displaced file with the
-    proof described below, or leave it. Remove the record with the last file.
+    proofs described below, or leave it. Remove the record with the last file.
 11. Keep a copy of the new version. Reread the file and `Codec::check` it.
 12. Record the replaced revision under its number, then the new one.
 13. Look at the file once more.
@@ -126,22 +126,31 @@ afterwards, when it has lost its name. That version must not disappear. So a
 displaced file is removed only with the proof that it is that file and that nobody
 can write to it, **never because time has passed**.
 
-Saves, decisions, recovery and every later look use one way for all files whose name
-begins with `.pv-<number>`, drafts included:
+**Nor does it go before its exact content was read again from a sound copy in
+`copies/`.** The record of a cleanup proves nothing about the copy. If that is missing
+or damaged, it is made again from the file first. If this fails, the file stays.
+
+Saves, decisions, recovery, `discard` and every later look use one way for all files
+whose name begins with `.pv-<number>`, drafts included:
 
 1. Claim the file, as in the table below.
 2. Give it a new random name. Nobody reaches it by the old one any more, and what
    somebody has put in its place is moved, not removed.
-3. Ask again who can write to it. This finds a program that asked for the old name
-   just before.
-4. Read it. A version that is not known yet is kept and is a conflict.
-5. Look once more: the name still means the claimed file, and the claim holds.
-6. Remove it.
+3. Read it and keep it: the copy is read back and compared with its fingerprint. A
+   version that is not known yet is a conflict.
+4. Ask again and in full who can write to it. This also finds a program that asked for
+   the old name just before, or opened the new one.
+5. Read the file again. If it is not what was kept, go back to 3.
+6. Compare the volume and the number of the claimed file with those of the name, and
+   remove it. Windows removes it through the handle that was compared.
+
+A step that fails leaves the file where it is. The cleanup goes on with the others, and
+a conflict that it has found counts whatever fails later.
 
 | System | How the store knows that nobody can write |
 | --- | --- |
 | Linux | A read lease. The system grants it only if nobody has the file open or mapped for writing. A program that waits in `open` breaks it |
-| Windows | A handle that shares no writing, and a probe for memory that is still mapped |
+| Windows | A handle that shares no writing. If a program still has the file mapped, step 6 fails and the file stays |
 | macOS | Every process of this account is asked for its open files and its mapped memory. One that does not answer counts as a writer |
 
 **Without a full answer the file stays, for as long as that takes.** This happens:
@@ -151,24 +160,35 @@ begins with `.pv-<number>`, drafts included:
   user. Only the local file systems listed in `os` count;
 - on macOS on every volume other than a local APFS or HFS+ one, for a file that other
   accounts can write to, and if a process of the account cannot be asked;
-- everywhere while a program has the file open.
+- everywhere while a program has the file open, and if the file cannot be read, moved,
+  copied or removed.
 
 Such a file lies **in the synchronized directory** under its temporary name.
-`unfinished` and `status` name it with its fingerprint, and it blocks nothing. Every
-operation reads it again: a new version in it is kept and is a conflict. It goes
-as soon as there is a proof. On a volume that never gives one, **each save leaves one
-more file**, and every operation reads all of them. The owner can `discard` one by its
-whole fingerprint. This takes the place of the proof: what a program writes to it
-later is lost. A file that a program is known to have open is not dropped.
+`unfinished` and `status` name it with its fingerprint and the reason, and it blocks
+nothing. Every operation reads it again: a new version in it is kept and is a conflict.
+It goes as soon as there is a proof. On a volume that never gives one, **each save
+leaves one more file**, and every operation reads all of them. The owner can `discard`
+one by its whole fingerprint. This takes the place of the proof about writers, not of
+the copy: what a program writes to it later is lost. A file that a program is known to
+have open is not dropped.
 
-A process that died while it wrote a draft leaves a part of the new version. Nothing
-tells it from another version, so recovery keeps it in `copies/` before the draft
-goes, without a conflict.
+A file that **cannot be read** has no fingerprint: its rights are gone, its content is in
+the cloud, or a link is in its place. It is named with the reason, it does not stop the
+others, and it is never removed. If `discard` finds nothing with the given
+fingerprint, it names such files, since one of them may hold it. A save or a decision
+that has displaced it is `Unconfirmed`.
 
-**What remains:** between the last look (5) and the removal (6) another program can
-open or replace the file, but only under the random name that it got a moment ago.
-Two more cases are not seen on macOS: a file that the system account has open, and one
-that is on its way from one process to another.
+Drafts are no exception. A part of the new version, or an empty file, also gets its copy
+before it goes, without a conflict.
+
+**What remains, and is accepted:**
+
+- between the last look (5, 6) and the removal another program can open or replace the
+  file, but only under the random name that it got a moment ago;
+- on macOS the store does not see a file that the system account has open, nor one that
+  is on its way from one process to another at that moment;
+- `ReplaceFile` on Windows writes over a file that has the name `.pv-<number>.old`. The
+  store looks for one right before the call, and the number is a moment old.
 
 ## Decisions
 
@@ -232,6 +252,8 @@ not wait for the disk. One test runs with real flushes.
 
 [claims](./src/tests/claims.rs) asks the real system who can write to a file: open and
 mapped, here and in another process, before and after a rename.
+[cleanup](./src/tests/cleanup.rs) looks for the copy right before each removal, refuses
+every request after a late write, and puts unreadable things in the place of a file.
 On macOS the tests at each request ask only their own process, since a question to
 all of them takes about 35 ms. `claims` and the single tests of a late writer ask all.
 

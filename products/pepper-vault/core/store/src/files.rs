@@ -89,8 +89,8 @@ pub enum Error {
     /// failed: the flush, or the look at the file or at what it displaced.
     /// Nothing is accepted.
     Unconfirmed(Box<Error>),
-    /// These replaced files stay under temporary names, because nothing proves
-    /// that nobody can write to them. Every operation looks at them again.
+    /// These temporary files stay, each for its own reason. Every operation
+    /// looks at them again.
     Resting(Vec<Resting>),
     /// The file was not changed. Temporary files may remain until the next
     /// operation.
@@ -129,7 +129,7 @@ impl fmt::Display for Error {
             Self::Damaged(id) => write!(f, "the copy {id} is damaged"),
             Self::Unconfirmed(cause) => write!(f, "replaced but not confirmed: {cause}"),
             Self::Resting(files) => {
-                write!(f, "{} replaced files are left", files.len())?;
+                write!(f, "{} temporary files are left", files.len())?;
                 for file in files {
                     write!(f, "; {file}")?;
                 }
@@ -165,23 +165,26 @@ impl fmt::Display for Conflict {
     }
 }
 
-/// A file that a replacement displaced and that is still next to the database.
+/// A file of a replacement, mostly the displaced one, that is still next to
+/// the database.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resting {
     pub name: String,
-    /// What it held at the last look.
-    pub id: Digest,
-    /// Another program has it open. Otherwise nobody can tell.
+    /// What it held at the last look. `None` if it could not be read.
+    pub id: Option<Digest>,
+    /// Another program is known to have it open.
     pub open: bool,
+    /// Why it stays.
+    pub reason: String,
 }
 
 impl fmt::Display for Resting {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let reason = match self.open {
-            true => "another program has it open",
-            false => "nobody can tell who has it open",
-        };
-        write!(f, "{} with {}: {reason}", self.name, self.id)
+        f.write_str(&self.name)?;
+        if let Some(id) = self.id {
+            write!(f, " with {id}")?;
+        }
+        write!(f, ": {}", self.reason)
     }
 }
 
@@ -219,6 +222,11 @@ fn listed(path: &Path) -> Result<Version> {
         Err(Error::Io(error)) => Err(error),
         found => Ok(found),
     })?
+}
+
+fn named(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
 }
 
 /// Incomplete new content.
@@ -293,16 +301,28 @@ impl Copies {
         }
     }
 
-    /// Keep a version, or make a missing or damaged copy good again.
+    /// Keep a version, or make a missing or damaged copy good again. `Ok`
+    /// means that the whole version was read again from its copy just now.
     pub fn keep(&self, version: &Version) -> Result<()> {
         match self.get(&version.id) {
             // An interrupted earlier attempt may not have flushed it.
-            Ok(Some(_)) => Ok(os::flush_again(&self.path(&version.id))?),
-            Ok(None) | Err(Error::Damaged(_)) => {
-                publish_in(&self.0, &format!("{}.kdbx", version.id), &version.bytes)
-            }
-            Err(error) => Err(error),
+            Ok(Some(_)) => return Ok(os::flush_again(&self.path(&version.id))?),
+            Ok(None) => (),
+            Err(Error::Damaged(_)) => self.put_aside(&version.id)?,
+            Err(error) => return Err(error),
         }
+        publish_in(&self.0, &format!("{}.kdbx", version.id), &version.bytes)?;
+        match self.get(&version.id)? {
+            Some(_) => Ok(()),
+            None => Err(ErrorKind::NotFound.into()),
+        }
+    }
+
+    /// Nobody knows what a damaged copy holds. So it only loses its name.
+    fn put_aside(&self, id: &Digest) -> Result<()> {
+        let number = hex(&os::random()?);
+        let place = self.0.join(format!("{id}-{number}.damaged"));
+        Ok(os::rename(&self.path(id), &place)?)
     }
 
     pub fn list(&self) -> Result<Vec<Digest>> {
@@ -311,8 +331,14 @@ impl Copies {
         Ok(ids.filter_map(Digest::parse).collect())
     }
 
+    /// Remove a version that has a sound copy elsewhere, or that the owner
+    /// has rejected.
     pub fn remove(&self, id: &Digest) -> Result<()> {
-        os::remove(&self.path(id))?;
+        match self.get(id) {
+            Ok(_) => os::remove(&self.path(id))?,
+            Err(Error::Damaged(_)) => self.put_aside(id)?,
+            Err(error) => return Err(error),
+        }
         Ok(os::flush_removal(&self.0)?)
     }
 }
@@ -365,8 +391,7 @@ struct Settled {
     /// The file, or why it cannot be read.
     live: Result<Option<Version>>,
     conflict: Option<Conflict>,
-    /// A cleanup failed, or displaced files stay.
-    unfinished: Option<Error>,
+    cleared: Cleared,
 }
 
 /// Temporary names next to the file. They do not depend on its name, which
@@ -380,12 +405,40 @@ struct Slots {
     displaced: PathBuf,
 }
 
-/// What a cleanup found and left.
+/// What a cleanup found and left. It goes on after a failure, so that each of
+/// its answers stays.
 #[derive(Default)]
 struct Cleared {
-    /// A version arrived in a displaced file. This is the whole conflict.
+    /// A version arrived in a temporary file. This is the whole conflict,
+    /// whether its record could be written or not.
     conflict: Option<Conflict>,
+    removed: Vec<Digest>,
     resting: Vec<Resting>,
+    /// The state directory does not hold what was found.
+    failed: Option<Error>,
+}
+
+impl Cleared {
+    fn fail(&mut self, error: Error) {
+        self.failed.get_or_insert(error);
+    }
+
+    fn unfinished(self) -> Option<Error> {
+        let resting = (!self.resting.is_empty()).then_some(Error::Resting(self.resting));
+        self.failed.or(resting)
+    }
+}
+
+/// One cleanup and what it knows.
+struct Cleanup<'a> {
+    id: &'a str,
+    /// Versions that need no decision, or are in the record of the conflict.
+    known: Vec<Digest>,
+    /// The version that this process wrote. Recovery does not know it.
+    ours: Option<&'a Version>,
+    /// The owner answers for the files with this content if nobody can tell
+    /// who writes to them.
+    dropped: Option<&'a Digest>,
 }
 
 /// In the record of a cleanup: the displaced file was not there to be read. It
@@ -571,10 +624,17 @@ impl Files {
             (_, Ok(settled)) if settled.conflict.is_some() => {
                 Err(settled.conflict.map_or(Error::Unsettled, Error::Conflict))
             }
+            // Nobody has seen what is in there now.
+            (Ok(()), Ok(settled))
+                if settled.cleared.resting.iter().any(|file| file.id.is_none()) =>
+            {
+                let files = settled.cleared.resting;
+                Err(Error::Unconfirmed(Box::new(Error::Resting(files))))
+            }
             (Ok(()), Ok(settled)) => match settled.live {
                 Ok(Some(version)) if version.id == save.ours => Ok(Written {
                     version,
-                    unfinished: settled.unfinished,
+                    unfinished: settled.cleared.unfinished(),
                 }),
                 // Only for a file that was brought back: otherwise both are
                 // a conflict.
@@ -648,31 +708,42 @@ impl Files {
         }
         // Not those that settle() is about to make.
         let records = self.records("rest-")?;
-        let mut resting = Vec::new();
-        for id in self.records("save-")? {
-            let (base, ours) = match self.record(&format!("save-{id}"))?.as_slice() {
-                [ours] => (None, *ours),
-                [base, ours, ..] => (Some(*base), *ours),
-                [] => return Err(ErrorKind::InvalidData.into()),
-            };
-            let settled = self.settle(&Save {
-                id,
-                base,
-                ours,
-                seen: Vec::new(),
-                conflict: false,
-                exchanged: false,
-            })?;
-            match settled.unfinished {
-                None => (),
-                Some(Error::Resting(files)) => resting.extend(files),
-                Some(error) => return Err(error),
+        let mut all = Cleared::default();
+        let mut add = |cleared: Result<Cleared>| match cleared {
+            Ok(cleared) => {
+                all.resting.extend(cleared.resting);
+                cleared.failed.into_iter().for_each(|error| all.fail(error));
             }
+            Err(error) => all.fail(error),
+        };
+        for id in self.records("save-")? {
+            add(self.interrupted(id));
         }
         for id in records {
-            resting.extend(self.clear(&id, None)?.resting);
+            add(Ok(self.clear(&id, None, None)));
         }
-        Ok(resting)
+        match all.failed {
+            None => Ok(all.resting),
+            Some(error) => Err(error),
+        }
+    }
+
+    /// Settle a replacement of which only the marker is known.
+    fn interrupted(&self, id: String) -> Result<Cleared> {
+        let (base, ours) = match self.record(&format!("save-{id}"))?.as_slice() {
+            [ours] => (None, *ours),
+            [base, ours, ..] => (Some(*base), *ours),
+            [] => return Err(ErrorKind::InvalidData.into()),
+        };
+        let settled = self.settle(&Save {
+            id,
+            base,
+            ours,
+            seen: Vec::new(),
+            conflict: false,
+            exchanged: false,
+        });
+        Ok(settled?.cleared)
     }
 
     /// Bring the directory to a state without our temporary files. Content
@@ -695,17 +766,35 @@ impl Files {
             }
             os::patient(|| os::flush_entry(&self.target))?;
         }
-        let held = self.hold(&save.id)?;
-        if save.exchanged && save.base.is_some() && held.is_empty() {
-            // The exchange put it there. Nobody has read what it was.
-            return Err(ErrorKind::NotFound.into());
+        let held = self.held(&save.id)?;
+        // The exchange put the old file there and nowhere else.
+        let slot = os::displaced(&slots.stage, &slots.displaced);
+        let replaced = held.iter().find(|(path, _)| path == slot);
+        let missing = replaced.is_none();
+        let lost = match replaced {
+            Some((_, Ok(_))) => None,
+            Some((_, Err(error))) => Some(error.to_string()),
+            None => Some("the replaced file is missing".to_owned()),
+        };
+        if let Some(reason) = &lost
+            && save.exchanged
+            && save.base.is_some()
+        {
+            // Nobody has read what was replaced.
+            return Err(Error::Resting(vec![Resting {
+                name: named(slot),
+                id: None,
+                open: false,
+                reason: reason.clone(),
+            }]));
         }
         let name = format!("conflict-{}", save.id);
         let recorded = os::exists(&self.private.join(&name))?;
         let mut conflict = save.conflict || recorded;
         let mut unseen = false;
         let mut found = save.seen.clone();
-        found.extend(held.iter().cloned());
+        // What cannot be read is named by the cleanup.
+        found.extend(held.into_iter().filter_map(|(_, version)| version.ok()));
         // After the slots: this is the last look before the file counts as
         // written.
         let live = self.live();
@@ -714,9 +803,9 @@ impl Files {
                 if live.id == save.ours && !save.exchanged {
                     // The process died before the flush of our content.
                     os::patient(|| os::flush_entry(&self.target))?;
-                    // It was exchanged, and what it displaced is not there.
+                    // It was exchanged, and nobody has read what was replaced.
                     // The cleanup did not take it: the marker goes first.
-                    unseen = held.is_empty() && save.base.is_some_and(|base| base != save.ours);
+                    unseen = lost.is_some() && save.base.is_some_and(|base| base != save.ours);
                 }
                 // Also if it went back to the base.
                 conflict |= unseen || save.exchanged && live.id != save.ours;
@@ -743,23 +832,19 @@ impl Files {
             known.extend(&conflict.theirs);
             outcome = Some(conflict);
         }
-        if unseen {
+        // One that is there and cannot be read keeps the record by itself.
+        if unseen && missing {
             known.push(UNSEEN);
         }
-        let cleaned = self
-            .begin_cleanup(&save.id, &known, marked)
-            .and_then(|()| self.clear(&save.id, save.seen.first()));
-        let unfinished = match cleaned {
-            Ok(cleared) => {
-                outcome = cleared.conflict.or(outcome);
-                (!cleared.resting.is_empty()).then_some(Error::Resting(cleared.resting))
-            }
-            Err(error) => Some(error),
-        };
+        let mut cleared = Cleared::default();
+        match self.begin_cleanup(&save.id, &known, marked) {
+            Ok(()) => cleared = self.clear(&save.id, save.seen.first(), None),
+            Err(error) => cleared.fail(error),
+        }
         Ok(Settled {
             live,
-            conflict: outcome,
-            unfinished,
+            conflict: cleared.conflict.take().or(outcome),
+            cleared,
         })
     }
 
@@ -789,27 +874,43 @@ impl Files {
     }
 
     /// Read what our temporary names hold. A draft is not a version yet.
-    fn hold(&self, id: &str) -> Result<Vec<Version>> {
+    fn held(&self, id: &str) -> Result<Vec<(PathBuf, Result<Version>)>> {
         let mut paths = self.temporary(id)?;
         paths.retain(|path| !is_draft(path));
-        paths.iter().map(|path| listed(path)).collect()
+        let read = |path: PathBuf| {
+            let version = listed(&path);
+            (path, version)
+        };
+        Ok(paths.into_iter().map(read).collect())
     }
 
-    /// Remove the temporary files of a replacement, each only with the proof
-    /// that `dispose` asks for, and its record with the last of them.
-    ///
-    /// This is the only way in which a file next to the database goes. `ours`
-    /// is the version that this process wrote. Recovery does not know it.
-    fn clear(&self, id: &str, ours: Option<&Version>) -> Result<Cleared> {
-        let record = format!("rest-{id}");
-        let mut known = self.record(&record)?;
+    /// Remove the temporary files of a replacement, each only with the proofs
+    /// that `dispose` asks for, and its record with the last of them. A file
+    /// that has to stay does not stop the others.
+    fn clear(&self, id: &str, ours: Option<&Version>, dropped: Option<&Digest>) -> Cleared {
         let mut cleared = Cleared::default();
+        let result = self.record(&format!("rest-{id}")).and_then(|known| {
+            let mut cleanup = Cleanup {
+                id,
+                known,
+                ours,
+                dropped,
+            };
+            self.clear_all(&mut cleanup, &mut cleared)
+        });
+        if let Err(error) = result {
+            cleared.fail(error);
+        }
+        cleared
+    }
+
+    fn clear_all(&self, cleanup: &mut Cleanup, cleared: &mut Cleared) -> Result<()> {
         // Again after a removal: something may have come into the place.
         for _ in 0..4 {
-            let paths = self.temporary(id)?;
+            let paths = self.temporary(cleanup.id)?;
             cleared.resting.clear();
             for path in &paths {
-                let left = self.dispose(id, path, &mut known, ours, &mut cleared.conflict)?;
+                let left = self.dispose(path, cleanup, cleared);
                 cleared.resting.extend(left);
             }
             if cleared.resting.len() == paths.len() {
@@ -818,89 +919,134 @@ impl Files {
         }
         if cleared.resting.is_empty() {
             os::flush_removal(self.directory())?;
-            let conflict = self.private.join(format!("conflict-{id}"));
-            if !known.contains(&UNSEEN) || !os::exists(&conflict)? {
-                os::remove(&self.private.join(&record))?;
+            let conflict = self.private.join(format!("conflict-{}", cleanup.id));
+            if !cleanup.known.contains(&UNSEEN) || !os::exists(&conflict)? {
+                os::remove(&self.private.join(format!("rest-{}", cleanup.id)))?;
                 os::flush_removal(&self.private)?;
             }
         }
-        Ok(cleared)
+        Ok(())
     }
 
-    /// Remove one temporary file if nobody can write to it any more, or say
-    /// why it stays. A version in it that is not `known` is kept first and is
-    /// a conflict.
+    /// Remove one temporary file, or say why it stays. This is the only way in
+    /// which a file next to the database goes, and it asks for two proofs:
+    ///
+    /// - nobody can write to the file any more, or the owner answers for that;
+    /// - `copies` holds exactly what is in it, read again from there.
     ///
     /// A claim is about a file and a removal is about a name. So the file gets
     /// a new random name in between. Nobody finds it by the old one any more,
     /// and what somebody has put there instead is moved, not removed.
     fn dispose(
         &self,
-        id: &str,
         path: &Path,
-        known: &mut Vec<Digest>,
-        ours: Option<&Version>,
-        conflict: &mut Option<Conflict>,
-    ) -> Result<Option<Resting>> {
+        cleanup: &mut Cleanup,
+        cleared: &mut Cleared,
+    ) -> Option<Resting> {
         let claim = os::claim(path);
-        let mut place = path.to_owned();
         let mut writers = claim.writers;
-        if writers == Writers::Nobody {
-            place = self.aside(id, path)?;
-            os::patient(|| os::rename_new(path, &place))?;
-            // Again: somebody may have asked for the old name just before.
-            writers = claim.ask(&place);
-        }
-        let mut version = listed(&place)?;
-        self.account(id, &place, &version, known, ours, conflict)?;
-        if writers == Writers::Nobody {
-            // The claim still holds, and for the file with this name.
-            if claim.still(&place) {
-                os::patient(|| os::remove(&place))?;
-                return Ok(None);
+        let mut place = path.to_owned();
+        let mut stays = None;
+        let holds = |id: &Digest| listed(path).is_ok_and(|version| version.id == *id);
+        let drops = writers == Writers::Unknown && cleanup.dropped.is_some_and(holds);
+        if writers == Writers::Nobody || drops {
+            let moved = self.aside(cleanup.id, path).and_then(|new| {
+                os::patient(|| os::rename_new(path, &new))?;
+                Ok(new)
+            });
+            match moved {
+                Ok(new) => place = new,
+                Err(error) => stays = Some(error.to_string()),
             }
-            writers = Writers::Unknown;
-            version = listed(&place)?;
-            self.account(id, &place, &version, known, ours, conflict)?;
         }
-        let name = place.file_name().unwrap_or_default().to_string_lossy();
-        Ok(Some(Resting {
-            name: name.into_owned(),
-            id: version.id,
+        let mut kept = None;
+        let reason = loop {
+            let version = match listed(&place) {
+                Ok(version) => version,
+                Err(error) => {
+                    kept = None;
+                    break error.to_string();
+                }
+            };
+            if kept == Some(version.id) {
+                // The same as in the copy, and nobody writes.
+                match claim.remove(&place) {
+                    Ok(()) => {
+                        cleared.removed.push(version.id);
+                        return None;
+                    }
+                    Err(error) => break error.to_string(),
+                }
+            }
+            kept = Some(version.id);
+            if let Err(reason) = self.account(&place, &version, cleanup, cleared) {
+                break reason;
+            }
+            if let Some(reason) = stays {
+                break reason;
+            }
+            // Once more and in full: somebody may have asked for the old name
+            // just before, or found the new one.
+            if writers != Writers::Somebody {
+                writers = claim.ask(&place);
+            }
+            match writers {
+                Writers::Nobody => (),
+                Writers::Unknown if cleanup.dropped == Some(&version.id) => (),
+                Writers::Unknown => break "nobody can tell who has it open".to_owned(),
+                Writers::Somebody => break "another program has it open".to_owned(),
+            }
+        };
+        Some(Resting {
+            name: named(&place),
+            id: kept,
             open: writers == Writers::Somebody,
-        }))
+            reason,
+        })
     }
 
-    /// Keep a version from a temporary file unless it is known, and record it.
+    /// Keep the version in a temporary file. If it is a new one, record it as
+    /// a conflict. An error is the reason why the file has to stay.
     fn account(
         &self,
-        id: &str,
         path: &Path,
         version: &Version,
-        known: &mut Vec<Digest>,
-        ours: Option<&Version>,
-        conflict: &mut Option<Conflict>,
-    ) -> Result<()> {
-        let part = |ours: &Version| ours.bytes.starts_with(&version.bytes);
-        let draft = is_draft(path);
-        if known.contains(&version.id)
-            || draft && (version.bytes.is_empty() || ours.is_some_and(part))
-        {
-            return Ok(());
-        }
-        self.copies.keep(version)?;
+        cleanup: &mut Cleanup,
+        cleared: &mut Cleared,
+    ) -> std::result::Result<(), String> {
         // After a crash a draft is a part of ours, most likely. Nothing says
-        // so, therefore it is kept, but there is nothing to decide.
-        if !draft || ours.is_some() {
-            let about = match known[..] {
-                [base, ours, ..] => [base, ours],
-                [ours] => [ours; 2],
-                [] => return Err(ErrorKind::InvalidData.into()),
-            };
-            *conflict = Some(self.record_conflict(id, &about, vec![version.id])?);
+        // so, but there is nothing to decide.
+        let part = |ours: &Version| ours.bytes.starts_with(&version.bytes);
+        if cleanup.known.contains(&version.id) || is_draft(path) && cleanup.ours.is_none_or(part) {
+            let kept = self.copies.keep(version);
+            return kept.map_err(|error| format!("no copy of it: {error}"));
         }
-        known.push(version.id);
-        self.write_record(&format!("rest-{id}"), known)
+        let about = match cleanup.known[..] {
+            [base, ours, ..] => [base, ours],
+            [ours] => [ours; 2],
+            [] => return Err("its record is empty".to_owned()),
+        };
+        // It is one from now on, whatever fails below.
+        cleared.conflict = Some(Conflict {
+            id: cleanup.id.to_owned(),
+            base: about[0],
+            ours: about[1],
+            theirs: vec![version.id],
+        });
+        let recorded = self
+            .copies
+            .keep(version)
+            .and_then(|()| self.record_conflict(cleanup.id, &about, vec![version.id]))
+            .and_then(|conflict| {
+                cleared.conflict = Some(conflict);
+                cleanup.known.push(version.id);
+                self.write_record(&format!("rest-{}", cleanup.id), &cleanup.known)
+            });
+        recorded.map_err(|error| {
+            let reason = format!("a new version, and no record of it: {error}");
+            cleared.fail(error);
+            reason
+        })
     }
 
     /// Remove the resting files with exactly this content. The owner takes the
@@ -908,32 +1054,25 @@ impl Files {
     /// known to have open stays. Returns whether there was any.
     pub fn discard(&self, version: &Digest) -> Result<bool> {
         let mut found = false;
+        let mut left = Vec::new();
+        let mut failed = None;
         for id in self.records("rest-")? {
-            for path in self.temporary(&id)? {
-                if listed(&path)?.id != *version {
-                    continue;
-                }
-                if os::claim(&path).writers == Writers::Somebody {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    return Err(Error::Resting(vec![Resting {
-                        name: name.into_owned(),
-                        id: *version,
-                        open: true,
-                    }]));
-                }
-                let place = self.aside(&id, &path)?;
-                os::patient(|| os::rename_new(&path, &place))?;
-                if listed(&place)?.id != *version {
-                    // Something else came into its place just now.
-                    let conflict = self.clear(&id, None)?.conflict;
-                    return Err(conflict.map_or(Error::Unsettled, Error::Conflict));
-                }
-                os::patient(|| os::remove(&place))?;
-                found = true;
-            }
-            self.clear(&id, None)?;
+            let cleared = self.clear(&id, None, Some(version));
+            found |= cleared.removed.contains(version);
+            left.extend(cleared.resting);
+            let conflict = cleared.conflict.map(Error::Conflict);
+            failed = failed.or(conflict).or(cleared.failed);
         }
-        Ok(found)
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        // Or else those that may hold it.
+        let named = left.iter().any(|file| file.id.as_ref() == Some(version));
+        left.retain(|file| file.id.as_ref() == named.then_some(version));
+        match found && !named || left.is_empty() {
+            true => Ok(found),
+            false => Err(Error::Resting(left)),
+        }
     }
 
     /// Write or extend the record of a conflict about `[base, ours]`.

@@ -159,6 +159,28 @@ pub fn is_asked(pid: u32) -> bool {
     pid == std::process::id() || EVERYBODY.load(Ordering::SeqCst) > 0
 }
 
+#[cfg(target_os = "linux")]
+thread_local! {
+    static VOLUME: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Run `action` as if every file lay on a volume of this kind.
+#[cfg(target_os = "linux")]
+pub fn on_volume<T>(kind: u64, action: impl FnOnce() -> T) -> T {
+    VOLUME.set(Some(kind));
+    let result = action();
+    VOLUME.set(None);
+    result
+}
+
+#[cfg(target_os = "linux")]
+pub fn kind_of_volume(path: &Path) -> io::Result<u64> {
+    match VOLUME.get() {
+        Some(kind) => Ok(kind),
+        None => Ok(rustix::fs::statfs(path)?.f_type as u64),
+    }
+}
+
 pub fn sync(file: &std::fs::File) -> io::Result<()> {
     match flushes() {
         true => file.sync_all(),

@@ -1,7 +1,7 @@
 //! What the system answers about writers of a file, and who else can change it.
 use super::races::Mapping;
 use super::*;
-use crate::os::{Writers, claim};
+use crate::os::{Claim, Writers, claim};
 
 fn writing(path: &Path) -> fs::File {
     fs::File::options().write(true).open(path).unwrap()
@@ -26,16 +26,21 @@ fn who_can_write() {
     let scratch = Scratch::new();
     let file = scratch.file();
     let renamed = file.with_file_name("renamed");
-    // Windows may only say that something is mapped, not by whom.
-    let assert_held = |answer: Writers, at: &str| match cfg!(windows) && at.contains("map") {
-        true => assert_ne!(answer, Writers::Nobody, "{at}"),
-        false => assert_eq!(answer, Writers::Somebody, "{at}"),
+    // On Windows only the removal finds memory that is mapped, and fails.
+    let assert_held = |claim: &Claim, path: &Path, at: &str| {
+        if cfg!(windows) && at.contains("map") {
+            claim.remove(path).unwrap_err();
+            assert_eq!(fs::read(path).unwrap(), first(), "{at}");
+        } else {
+            assert_eq!(claim.writers, Writers::Somebody, "{at}");
+        }
     };
     let both = |held: bool, at: &str| {
         for path in [&renamed, &file] {
-            let now = claim(if path == &renamed { &file } else { &renamed });
+            let old = if path == &renamed { &file } else { &renamed };
+            let now = claim(old);
             match held {
-                true => assert_held(now.writers, at),
+                true => assert_held(&now, old, at),
                 false => assert_eq!(now.writers, Writers::Nobody, "{at}"),
             }
             if path == &renamed {
@@ -46,7 +51,6 @@ fn who_can_write() {
             if !held {
                 // The claim follows the file, not the name.
                 assert_eq!(now.ask(path), Writers::Nobody, "{at}, renamed");
-                assert!(now.still(path), "{at}, renamed");
             }
         }
     };
@@ -72,15 +76,22 @@ fn who_can_write() {
         );
     }
 
-    // Another file under the name that was claimed.
+    // Another file under the name that was claimed. The claimed one has the
+    // same name in another directory.
+    let elsewhere = scratch.root.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let moved = elsewhere.join(file.file_name().unwrap());
     let claimed = claim(&file);
     assert_eq!(claimed.writers, Writers::Nobody);
-    fs::rename(&file, &renamed).unwrap();
+    fs::rename(&file, &moved).unwrap();
     fs::write(&file, later()).unwrap();
     assert_ne!(claimed.ask(&file), Writers::Nobody);
-    assert!(!claimed.still(&file));
-    assert!(claimed.still(&renamed));
+    claimed.remove(&file).unwrap_err();
+    assert_eq!(fs::read(&file).unwrap(), later());
+    assert_eq!(claimed.ask(&moved), Writers::Nobody);
+    claimed.remove(&moved).unwrap();
     drop(claimed);
+    assert!(!moved.exists());
 
     let begin = std::time::Instant::now();
     for _ in 0..10 {

@@ -898,8 +898,10 @@ impl<C: Codec> Vault<C> {
 
     /// Drop a displaced file that stays next to the database because the system
     /// cannot tell whether a program still writes to it. The owner answers for
-    /// that: what is written to it later is lost. A file that a program is
-    /// known to have open is refused, and so is any other content.
+    /// that: what is written to it later is lost. What it holds now has a copy.
+    /// A file that a program is known to have open is refused, and so is any
+    /// other content. If only files that cannot be read are left, they are
+    /// named.
     pub fn discard(&mut self, id: &Digest) -> Result<()> {
         self.files.recover()?;
         match self.files.discard(id)? {

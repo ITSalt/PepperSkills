@@ -351,6 +351,9 @@ fn every_flush_is_requested_in_its_place() {
             "rename rest-*",
             "flush-entry rest-*",
             "rename-new .pv-*-*.old",
+            // Its copy is good and may not have been flushed.
+            "flush-file *.kdbx",
+            "flush-entry *.kdbx",
             "flush-removal shared",
             "flush-removal store",
         ]

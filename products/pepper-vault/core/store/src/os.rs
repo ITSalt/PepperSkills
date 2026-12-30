@@ -28,7 +28,7 @@ fn sync(file: &File) -> io::Result<()> {
 use crate::tests::system::sync;
 
 use system::*;
-pub use system::{DatabaseLock, NoDownload, patient};
+pub use system::{DatabaseLock, NoDownload, displaced, patient};
 
 /// Who can still write to a file that has lost its name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,7 +188,8 @@ pub fn flush_removal(directory: &Path) -> io::Result<()> {
     call("flush-removal", directory, || sync_removal(directory))
 }
 
-/// Rename within a private directory. Replaces what has the name.
+/// Rename within a private directory. Replaces what has the name: only records,
+/// each by one that says more. A copy never has the name of another file.
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     call("rename", to, || fs::rename(from, to))
 }
@@ -227,28 +228,30 @@ pub fn claim(path: &Path) -> Claim {
 }
 
 impl Claim {
-    /// Ask again about the same file, which has the name `path` now.
+    /// Ask again and in full about the same file, which has the name `path`
+    /// now.
     pub fn ask(&self, path: &Path) -> Writers {
-        self.answer(path, Hold::writers)
-    }
-
-    /// The last look before the removal of `path`: it still is the claimed
-    /// file, and the claim was not broken since `ask`.
-    pub fn still(&self, path: &Path) -> bool {
-        self.answer(path, Hold::still) == Writers::Nobody
-    }
-
-    fn answer(
-        &self,
-        path: &Path,
-        ask: impl FnOnce(&Hold, &Path) -> io::Result<Writers>,
-    ) -> Writers {
         let answer = call("claim", path, || match &self.hold {
-            Some(hold) => ask(hold, path),
+            Some(hold) => hold.writers(path),
             None => Ok(self.writers),
         });
         answer.unwrap_or(Writers::Unknown)
     }
+
+    /// Remove the claimed file if it still has the name `path`. The caller has
+    /// read all of it again from its copy.
+    pub fn remove(&self, path: &Path) -> io::Result<()> {
+        call("remove", path, || match &self.hold {
+            Some(hold) => hold.remove(path),
+            // The owner answers for one that could not be claimed.
+            None => Hold::open(path)?.remove(path),
+        })
+    }
+}
+
+/// Another file has the name of the claimed one.
+fn moved() -> io::Error {
+    io::Error::new(ErrorKind::NotFound, "another file is in its place")
 }
 
 /// Why another account of this computer can change the file, where the lock of
@@ -260,7 +263,8 @@ pub fn others_can_change(file: &Path) -> io::Result<Option<String>> {
     call("rights", file, || exposed(file))
 }
 
-/// Remove a file if it is there.
+/// Remove a file of the state directory if it is there. Files next to the
+/// database go through `Claim::remove` alone.
 pub fn remove(path: &Path) -> io::Result<()> {
     call("remove", path, || match fs::remove_file(path) {
         Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
@@ -341,11 +345,9 @@ mod system {
             .create_new(true)
             .mode(0o600)
             .open(path)?;
+        // If this fails, the cleanup takes the empty file.
         #[cfg(target_os = "macos")]
-        if let Err(error) = macos::remove_acl(&file) {
-            let _ = fs::remove_file(path);
-            return Err(error);
-        }
+        macos::remove_acl(&file)?;
         Ok(file)
     }
 
@@ -439,6 +441,24 @@ mod system {
         Ok((held.dev(), held.ino()) == (named.dev(), named.ino()))
     }
 
+    impl Hold {
+        pub(super) fn open(path: &Path) -> io::Result<Self> {
+            Ok(Self(File::open(path)?))
+        }
+
+        pub(super) fn remove(&self, path: &Path) -> io::Result<()> {
+            match is_at(&self.0, path)? {
+                true => fs::remove_file(path),
+                false => Err(moved()),
+            }
+        }
+    }
+
+    /// Where an exchange puts the file that was there.
+    pub fn displaced<'a>(stage: &'a Path, _: &'a Path) -> &'a Path {
+        stage
+    }
+
     #[cfg(not(target_os = "macos"))]
     pub use linux::DatabaseLock;
     #[cfg(not(target_os = "macos"))]
@@ -497,7 +517,7 @@ mod system {
 
         /// A file with a read lease. The system grants it only if nobody has
         /// the file open or mapped for writing, and makes a new writer wait.
-        pub struct Hold(File);
+        pub struct Hold(pub(super) File);
 
         impl Hold {
             /// A writer that waits in `open` has broken the lease. It gets
@@ -512,14 +532,19 @@ mod system {
                     _ => Ok(Writers::Somebody),
                 }
             }
-
-            pub fn still(&self, path: &Path) -> io::Result<Writers> {
-                self.writers(path)
-            }
         }
 
+        #[cfg(not(test))]
+        fn kind_of_volume(path: &Path) -> io::Result<u64> {
+            Ok(rustix::fs::statfs(path)?.f_type as u64)
+        }
+
+        /// A test can invent a volume.
+        #[cfg(test)]
+        use crate::tests::system::kind_of_volume;
+
         pub fn hold(path: &Path) -> io::Result<Claim> {
-            let kind = rustix::fs::statfs(path)?.f_type as u64 & 0xffff_ffff;
+            let kind = kind_of_volume(path)? & 0xffff_ffff;
             if !fs::symlink_metadata(path)?.is_file() || !LOCAL.contains(&kind) {
                 return Err(ErrorKind::Unsupported.into());
             }
@@ -774,15 +799,14 @@ mod system {
 
         /// macOS has no lease and no way to share a file without writing. It
         /// tells which files a process has open or mapped.
-        pub struct Hold(File);
+        pub struct Hold(pub(super) File);
 
         impl Hold {
             /// Ask every process of this account, this one included. Processes
             /// of others count only if the rights of the file let them in, and
             /// the system account does not count.
             pub fn writers(&self, path: &Path) -> io::Result<Writers> {
-                let still = self.still(path)?;
-                if still != Writers::Nobody || admits_others(path)?.is_some() {
+                if !is_at(&self.0, path)? || admits_others(path)?.is_some() {
                     return Ok(Writers::Unknown);
                 }
                 let meta = self.0.metadata()?;
@@ -810,13 +834,6 @@ mod system {
                         }
                     }
                 }
-            }
-
-            pub fn still(&self, path: &Path) -> io::Result<Writers> {
-                Ok(match is_at(&self.0, path)? {
-                    true => Writers::Nobody,
-                    false => Writers::Unknown,
-                })
             }
         }
 
@@ -1064,7 +1081,7 @@ mod system {
 mod system {
     use super::*;
     use std::ffi::c_void;
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::Prefix;
@@ -1082,12 +1099,15 @@ mod system {
         DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, SetFileSecurityW,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, FindClose,
-        FindFirstFileW, GetFinalPathNameByHandleW, MoveFileExW, ReplaceFileW,
-        SetFileInformationByHandle, WIN32_FIND_DATAW,
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE,
+        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, FindClose,
+        FindFirstFileW, GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW,
+        ReplaceFileW, SetFileInformationByHandle, WIN32_FIND_DATAW,
     };
 
     #[link(name = "kernel32")]
@@ -1226,74 +1246,102 @@ mod system {
     pub struct Hold(File);
 
     impl Hold {
-        /// A program can map a file, close its handle and go on writing. The
-        /// old way to remove a file fails then. So prepare that removal and
-        /// take it back.
+        /// A link is opened itself, not what it leads to.
+        pub(super) fn open(path: &Path) -> io::Result<Self> {
+            let file = File::options()
+                .access_mode(GENERIC_READ | DELETE)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)?;
+            Ok(Self(file))
+        }
+
+        /// The handle keeps writers away. It says nothing about memory that a
+        /// program has mapped before: only the removal does.
         pub(super) fn writers(&self, path: &Path) -> io::Result<Writers> {
-            if self.name()? != path.file_name().unwrap_or_default() {
-                return Ok(Writers::Unknown);
+            Ok(match self.is_at(path)? {
+                true => Writers::Nobody,
+                false => Writers::Unknown,
+            })
+        }
+
+        fn is_at(&self, path: &Path) -> io::Result<bool> {
+            // Without rights, so that it is in nobody's way.
+            let named = File::options()
+                .access_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)?;
+            Ok(identity(&self.0)? == identity(&named)?)
+        }
+
+        /// Mark the held file for removal. It goes with this handle. The old
+        /// way fails while a program has the file mapped, and leaves no mark
+        /// then. After it, the new way takes the name at once, also while a
+        /// scanner reads the file. Not every volume knows that one.
+        pub(super) fn remove(&self, path: &Path) -> io::Result<()> {
+            if !self.is_at(path)? {
+                return Err(moved());
             }
-            for remove in [true, false] {
-                let info = FILE_DISPOSITION_INFO {
-                    DeleteFile: remove as _,
-                };
+            let set = |class, info: *const c_void, size: usize| {
                 // SAFETY: the handle is open and may delete, and the buffer
                 // has the type and the size of this class.
-                let result = succeeded(unsafe {
-                    SetFileInformationByHandle(
-                        self.0.as_raw_handle(),
-                        FileDispositionInfo,
-                        (&raw const info).cast(),
-                        size_of::<FILE_DISPOSITION_INFO>() as u32,
-                    )
-                });
-                match result {
-                    Err(error) if error.raw_os_error() == Some(ERROR_USER_MAPPED_FILE as i32) => {
-                        return Ok(Writers::Somebody);
-                    }
-                    result => result?,
-                }
-            }
-            Ok(Writers::Nobody)
-        }
-
-        pub(super) fn still(&self, path: &Path) -> io::Result<Writers> {
-            self.writers(path)
-        }
-
-        /// The name of the held file now. The random names make it unique.
-        fn name(&self) -> io::Result<OsString> {
-            let mut path = vec![0_u16; 1 << 15];
-            // SAFETY: the handle is open and the buffer has this length.
-            let length = unsafe {
-                GetFinalPathNameByHandleW(
-                    self.0.as_raw_handle(),
-                    path.as_mut_ptr(),
-                    path.len() as u32,
-                    0,
-                )
-            } as usize;
-            if length == 0 || length >= path.len() {
-                return Err(io::Error::last_os_error());
-            }
-            let path = PathBuf::from(OsString::from_wide(&path[..length]));
-            Ok(path.file_name().unwrap_or_default().to_owned())
+                succeeded(unsafe {
+                    SetFileInformationByHandle(self.0.as_raw_handle(), class, info, size as u32)
+                })
+            };
+            let mark = FILE_DISPOSITION_INFO {
+                DeleteFile: true as _,
+            };
+            let size = size_of_val(&mark);
+            set(FileDispositionInfo, (&raw const mark).cast(), size).map_err(
+                |error| match error.raw_os_error().map(|code| code as u32) {
+                    Some(ERROR_ACCESS_DENIED | ERROR_USER_MAPPED_FILE) => io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "a program has it in memory, or it is read-only",
+                    ),
+                    _ => error,
+                },
+            )?;
+            let at_once = FILE_DISPOSITION_INFO_EX {
+                Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+            };
+            let size = size_of_val(&at_once);
+            let _ = set(FileDispositionInfoEx, (&raw const at_once).cast(), size);
+            Ok(())
         }
     }
 
-    pub(super) fn hold(path: &Path) -> io::Result<Claim> {
-        let file = File::options()
-            .access_mode(GENERIC_READ | DELETE)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
-            .open(path);
-        match file {
-            Ok(file) => {
-                let hold = Hold(file);
-                Ok(Claim {
-                    writers: hold.writers(path)?,
-                    hold: Some(hold),
-                })
+    /// The volume and the number of a file. Some volumes know only the old
+    /// form, and on others that one is not unique.
+    fn identity(file: &File) -> io::Result<(u64, [u8; 16])> {
+        let handle = file.as_raw_handle();
+        let mut new = FILE_ID_INFO::default();
+        let mut old = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the handle is open, and each buffer has the type and the
+        // size that its call fills.
+        unsafe {
+            let size = size_of::<FILE_ID_INFO>() as u32;
+            let to = (&raw mut new).cast();
+            if GetFileInformationByHandleEx(handle, FileIdInfo, to, size) != 0 {
+                return Ok((new.VolumeSerialNumber, new.FileId.Identifier));
             }
+            succeeded(GetFileInformationByHandle(handle, &mut old))?;
+        }
+        let number = u128::from(old.nFileIndexHigh) << 32 | u128::from(old.nFileIndexLow);
+        Ok((old.dwVolumeSerialNumber.into(), number.to_le_bytes()))
+    }
+
+    /// Where an exchange puts the file that was there.
+    pub fn displaced<'a>(_: &'a Path, displaced: &'a Path) -> &'a Path {
+        displaced
+    }
+
+    pub(super) fn hold(path: &Path) -> io::Result<Claim> {
+        match Hold::open(path) {
+            Ok(hold) => Ok(Claim {
+                writers: hold.writers(path)?,
+                hold: Some(hold),
+            }),
             Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
                 Ok(Claim {
                     writers: Writers::Somebody,
@@ -1356,6 +1404,10 @@ mod system {
     /// Scanners and synchronization clients open new files for a moment. Wait
     /// for them only in the states where no name has changed yet.
     pub(super) fn swap(target: &Path, stage: &Path, displaced: &Path) -> io::Result<()> {
+        // ReplaceFile would write over it.
+        if fs::symlink_metadata(displaced).is_ok() {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
         for _ in 0..20 {
             match replace_file(target, stage, displaced) {
                 Err(error)

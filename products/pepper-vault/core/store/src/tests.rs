@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use system::{Reply, Request, hooked};
 
 mod claims;
+mod cleanup;
 mod decisions;
 mod faults;
 mod interruptions;

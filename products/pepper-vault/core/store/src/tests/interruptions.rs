@@ -150,10 +150,10 @@ fn one_writer_at_a_time() {
 }
 
 /// A process died while it wrote the new version. Recovery cannot tell a part
-/// of it from another version, so it keeps what is there.
+/// of it from another version, so it keeps what is there, whatever that is.
 #[test]
 fn an_unfinished_draft_is_kept_before_it_goes() {
-    for (draft, kept) in [(vec![], false), (second(), false), (later(), true)] {
+    for draft in [vec![], second(), later()] {
         let scratch = Scratch::adopted();
         let marker = [id(&first()).0, id(&second()).0].concat();
         fs::write(scratch.state().join("store/save-0123456789abcdef"), marker).unwrap();
@@ -161,7 +161,7 @@ fn an_unfinished_draft_is_kept_before_it_goes() {
         fs::write(slot, &draft).unwrap();
         // Nobody has to decide about it.
         assert_eq!(scratch.blocks(), []);
-        assert_eq!(scratch.has(&draft), kept);
+        assert!(scratch.has(&draft));
         scratch.assert_ready("a draft");
     }
 }

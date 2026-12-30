@@ -140,10 +140,10 @@ fn a_removed_file_is_not_brought_back_unasked() {
 }
 
 /// A writer that opened the file before an operation, wherever the file goes.
-struct Old(fs::File);
+pub struct Old(pub fs::File);
 
 impl Old {
-    fn new(scratch: &Scratch) -> Self {
+    pub fn new(scratch: &Scratch) -> Self {
         Self(
             fs::File::options()
                 .write(true)
@@ -152,7 +152,7 @@ impl Old {
         )
     }
 
-    fn write(&mut self) {
+    pub fn write(&mut self) {
         use std::io::Seek;
         self.0.rewind().unwrap();
         self.0.set_len(0).unwrap();
@@ -228,7 +228,7 @@ fn written_late_anywhere(mode: &str) {
 }
 
 /// Nobody can tell who has a file open.
-fn silent(request: &Request) -> Reply {
+pub fn silent(request: &Request) -> Reply {
     match request.name {
         "claim" => Reply::Refuse(ErrorKind::Unsupported),
         _ => Reply::Go,
@@ -268,7 +268,7 @@ fn a_late_write_through_an_old_handle_is_kept() {
                     assert_eq!(status.blocks, [], "{at}");
                     assert_eq!(status.resting.len(), usize::from(replaced), "{at}");
                     for file in status.resting {
-                        assert_eq!((file.id, file.open), (id(&displaced), tells), "{at}");
+                        assert_eq!((file.id, file.open), (Some(id(&displaced)), tells), "{at}");
                     }
                 }
                 old.write();
@@ -302,7 +302,7 @@ fn a_file_that_nobody_can_tell_about_stays_until_the_owner_drops_it() {
             let Some(FileError::Resting(left)) = saved.unfinished else {
                 panic!("{:?}", saved.unfinished);
             };
-            assert!(matches!(&left[..], [file] if file.id == base.id && !file.open));
+            assert!(matches!(&left[..], [file] if file.id == Some(base.id) && !file.open));
             // One more with each save, and all of them are named.
             let status = vault.status();
             assert_eq!(status.blocks, []);
@@ -315,7 +315,12 @@ fn a_file_that_nobody_can_tell_about_stays_until_the_owner_drops_it() {
         vault.discard(&id(&first())).unwrap();
         let status = vault.status();
         assert_eq!((status.blocks.len(), status.resting.len()), (0, 2));
-        assert!(status.resting.iter().all(|file| file.id != id(&first())));
+        assert!(
+            status
+                .resting
+                .iter()
+                .all(|file| file.id != Some(id(&first())))
+        );
     });
     assert!(scratch.has(&first()));
     // The system tells now, and nobody has them open.
@@ -365,8 +370,7 @@ pub fn temporary(file: &Path) -> Vec<PathBuf> {
 
 /// Another program puts a whole version in the place of a temporary file: of
 /// the draft, of the new version, or of the displaced file at every request of
-/// its cleanup. Only the removal itself is left out: the look right before it
-/// is the last one.
+/// its cleanup, the removal included: that looks at the name once more.
 #[test]
 fn a_version_in_the_place_of_a_temporary_file_is_kept() {
     let rounds = AtomicUsize::new(0);
@@ -391,12 +395,8 @@ fn a_version_in_the_place_of_a_temporary_file_is_kept() {
         let (sender, receiver) = std::sync::mpsc::channel();
         let file = scratch.file();
         let note = move |request: &Request| {
-            // By the name: the store sees another spelling of the directory.
-            let name = request.path.file_name().unwrap_or_default();
-            let ours = name.to_string_lossy().starts_with(".pv-");
-            let last = request.name == "remove" && ours;
             let there = !temporary(&file).is_empty();
-            sender.send((request.to_string(), there && !last)).unwrap();
+            sender.send((request.to_string(), there)).unwrap();
             Reply::Go
         };
         run(&scratch, Box::new(note)).unwrap();
