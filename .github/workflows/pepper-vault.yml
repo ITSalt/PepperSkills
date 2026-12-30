@@ -153,6 +153,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.contracts.outputs.launcher) }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     outputs:
       launcher_linux: ${{ steps.done.outputs.launcher_linux }}
       launcher_macos: ${{ steps.done.outputs.launcher_macos }}

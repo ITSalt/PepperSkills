@@ -143,10 +143,13 @@ fn talk(
 
     let mut answer = Vec::new();
     control.read_to_end(&mut answer).during("the session")?;
-    // Everything that held the other end of the terminal is gone, so this ends as well.
-    let _ = output.join();
     match answer[..] {
-        [wire::ENDED, code] => Ok(code),
+        [wire::ENDED, code] => {
+            // Everything that held the other end of the terminal is gone, so this ends as
+            // well. Without this answer something may hold it still.
+            let _ = output.join();
+            Ok(code)
+        }
         [wire::FAILED, ref reason @ ..] => Err(String::from_utf8_lossy(reason).into()),
         _ => Err("the session ended without an answer".into()),
     }

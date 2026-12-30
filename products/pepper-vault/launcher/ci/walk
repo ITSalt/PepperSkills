@@ -15,7 +15,7 @@ cp target/release/examples/stand "$stand"
 codesign --force --sign - --entitlements ci/stand.plist "$stand"
 cp "$stand" "$place/program"
 
-step() { printf '\n== %s\n' "$*"; }
+step() { printf '\n== %s (after %s s)\n' "$*" "$SECONDS"; }
 fail() { echo "FAILED: $*" >&2; exit 1; }
 # Each line of the text has to match its pattern, in this order.
 lines() {
@@ -27,7 +27,9 @@ lines() {
     done <<<"$text"
 }
 # The terminal of a session ends lines in its own way.
-agent() { "$launcher" session "$@" </dev/null | tr -d '\r'; }
+# One that hangs is ended after a minute, and the walk fails.
+limited() { perl -e 'alarm 60; exec @ARGV' "$@"; }
+agent() { limited "$launcher" session "$@" </dev/null | tr -d '\r'; }
 agent_processes() { ps -A -o uid=,pid=,args= | awk -v uid="$uid" '$1 == uid'; }
 until_true() {
     for _ in $(seq 60); do ! "$@" || return 0; sleep 0.25; done
@@ -140,8 +142,8 @@ kill "$server"
 
 echo 'The secret in the files of the agent:'
 mark=$(cat "$place/secret")
-grep -rqF "$mark" "$place" || fail 'the search does not find the secret where it is'
-found=$(sudo grep -rlF "$mark" "$base" /private/tmp /private/var/tmp || true)
+grep -rqF -D skip "$mark" "$place" || fail 'the search does not find the secret where it is'
+found=$(limited sudo grep -rlF -D skip "$mark" "$base" /private/tmp /private/var/tmp || true)
 [[ -z $found ]] || fail "the secret is in $found"
 echo none
 
@@ -157,7 +159,8 @@ kill -HUP "$client"
 until_true none
 echo 'The agent ends its own part of the session:'
 agent -- /bin/bash -c 'nohup sleep 9874 >/dev/null 2>&1 & sleep 0.5
-    pkill -KILL -f "launcher inside"; sleep 9875' || true
+    pkill -KILL -f "launcher inside"; sleep 9875' && fail 'the lost session was not noticed'
+echo "ended with $?"
 until_true none
 
 step 'Remove'
@@ -169,8 +172,9 @@ sudo dscl . -list /Groups | diff "$place/groups-before" -
 ! sudo launchctl print system/pepper-vault-agent-session >/dev/null 2>&1 || fail 'the job is there'
 [[ ! -e $base && ! -e /Library/LaunchDaemons/pepper-vault-agent-session.plist ]] || fail 'files stay'
 none || fail "processes stay: $(agent_processes)"
-# The whole volume, in parts at the same time. Some places are closed even to root.
-for part in /Library /Users /private /Applications /opt /usr/local; do
+# Every place outside the system volume that the agent could have written to, at the same
+# time. Some are closed even to root.
+for part in /Library /Users /private /opt /usr/local; do
     sudo find -x "$part" -uid "$uid" -print 2>/dev/null > "$place/left-$(basename "$part")" &
     parts+=($!)
 done
