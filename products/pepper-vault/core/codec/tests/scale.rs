@@ -231,9 +231,11 @@ fn a_large_database_opens_and_compares_in_bounded_memory() {
     assert!(peak < OPEN, "check held {peak} MiB");
 }
 
-/// One save as the store makes it: open, edit, encode, check, and the check
-/// again on what was reread from disk. It prints the time and the memory of
-/// each step for a small and a large database. Run it in release:
+/// One save as the store makes it: open, edit, encode, and three checks: of
+/// the file as it was encoded, of the draft that was written and read again,
+/// and of the file in its place. That is ten key derivations. It prints the
+/// time and the memory of each step for a small and a large database. Run it
+/// in release:
 ///
 ///     cargo test --release --features kdbx --test scale -- --ignored --nocapture
 #[test]
@@ -262,7 +264,8 @@ fn one_save_takes_this_long() {
         let (written, peak, seconds) = measured(|| Kdbx.encode(&edited, &key));
         println!("  encode: {seconds:.2} s, {peak} MiB");
         let written = written.unwrap();
-        for step in ["check", "check of the reread file"] {
+        let checks = ["check", "check of the draft", "check of the file in place"];
+        for step in checks {
             let (checked, peak, seconds) = measured(|| Kdbx.check(&written, &key, &edited));
             println!("  {step}: {seconds:.2} s, {peak} MiB");
             assert_eq!(checked, Ok(()));
