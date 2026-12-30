@@ -101,6 +101,7 @@ form { display: grid; gap: .9rem; }
 dt { color: var(--soft); padding-top: .3rem; }
 dd { padding-top: .3rem; min-width: 0; }
 .value, .secret { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+textarea#Password { overflow-wrap: anywhere; }
 .secret[data-open], #Password { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; }
 .tools { display: flex; gap: .4rem; }
 .password { display: grid; grid-template-columns: 1fr auto; gap: .6rem; align-items: end; }

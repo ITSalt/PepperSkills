@@ -20,7 +20,13 @@ only, not signed.** Instructions for trying a build are in
 - The policy in [tauri.conf.json](./shell/tauri.conf.json) lets the page load its
   own files and nothing else. The window follows no link and opens no other.
 - A protected value reaches the page only after Show, while it is edited, or from
-  the generator. Copying passes the page by.
+  the generator. The Copy button passes the page by. Copying or cutting a shown
+  secret by the keys goes through the program too, so the clipboard is cleared
+  after 30 seconds. Such a value cannot be dragged and has no context menu, which
+  could look it up or search the web for it.
+- An answer to a question from before the database was locked is dropped.
+- The password can have several lines. They are kept, with `\n` as the line end.
+  The other inputs of one line refuse such a text and change nothing.
 - After locking, the program has dropped the key and the content, and the page its
   elements and variables. **Not covered:** copies that the browser engine, the
   system or a library made in memory, and swapped memory.

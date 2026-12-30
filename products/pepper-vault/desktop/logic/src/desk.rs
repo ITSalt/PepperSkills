@@ -120,6 +120,10 @@ enum Request {
         id: String,
         field: String,
     },
+    /// A part of a value that the page shows, or one that is not saved yet.
+    CopyShown {
+        text: Entered,
+    },
     Generate(Recipe),
     Add {
         group: String,
@@ -193,6 +197,7 @@ pub struct Desk<E: Engine, H> {
     engine: E,
     host: H,
     directory: PathBuf,
+    salt: [u8; 32],
     inner: Mutex<Inner<E>>,
     clip: Mutex<Clip>,
     /// Opening, saving or comparing takes seconds: every other request is
@@ -321,6 +326,8 @@ impl<E: Engine, H: Host> Desk<E, H> {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&directory)?;
+        let mut salt = [0; 32];
+        getrandom::fill(&mut salt).map_err(std::io::Error::other)?;
         Ok(Self {
             engine,
             host,
@@ -330,6 +337,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 idle_from: now,
             }),
             directory,
+            salt,
             clip: Mutex::default(),
             working: AtomicBool::new(false),
         })
@@ -488,10 +496,11 @@ impl<E: Engine, H: Host> Desk<E, H> {
             }
             Request::Copy { id, field } => {
                 let value = self.value(opened(inner)?, &id, &field)?;
-                let until = now.after(CLIPBOARD_SECONDS);
-                let copied = self.clip().copy(&self.host, text(&value)?, until);
-                copied.map_err(|error| Failure::new(Code::Clipboard, error))?;
-                return Ok(json!(CLIPBOARD_SECONDS));
+                return self.copy(&value, now);
+            }
+            Request::CopyShown { text } => {
+                opened(inner)?;
+                return self.copy(&text.0, now);
             }
             Request::Generate(recipe) => {
                 return Ok(json!(generate(recipe).ok_or(Code::Recipe)?.as_str()));
@@ -737,18 +746,31 @@ impl<E: Engine, H: Host> Desk<E, H> {
             .read(&open.snapshot, open.entry(id)?.id, field)?)
     }
 
+    /// The only way for a protected value into the clipboard.
+    fn copy(&self, value: &Secret, now: Moment) -> Result<Value> {
+        let until = now.after(CLIPBOARD_SECONDS);
+        let copied = self.clip().copy(&self.host, text(value)?, until);
+        copied.map_err(|error| Failure::new(Code::Clipboard, error))?;
+        Ok(json!(CLIPBOARD_SECONDS))
+    }
+
+    /// Tells whether a hidden value has changed, and nothing else about it:
+    /// the salt never leaves this process.
+    fn mark(&self, value: &Secret) -> String {
+        let salted = Secret::from([&self.salt, value.expose()].concat());
+        Digest::of(salted.expose()).to_string()
+    }
+
     fn entry(&self, open: &Open<E>, id: &str) -> Result<Value> {
         let entry = open.entry(id)?;
         let mut fields = Vec::new();
         for field in &entry.fields {
-            let value = match field.protected {
-                true => None,
-                false => Some(self.engine.read(&open.snapshot, entry.id, &field.name)?),
-            };
+            let value = self.engine.read(&open.snapshot, entry.id, &field.name)?;
             fields.push(json!({
                 "name": field.name,
                 "protected": field.protected,
-                "value": value.as_ref().map(shown),
+                "value": (!field.protected).then(|| shown(&value)),
+                "mark": field.protected.then(|| self.mark(&value)),
             }));
         }
         Ok(json!({

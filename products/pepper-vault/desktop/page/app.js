@@ -9,6 +9,8 @@ const screen = byId('screen');
 let state = { session: 'start', recent: [] };
 let view = fresh();
 let working = false;
+/** Counts the sessions that the page has shown. */
+let shownSession = 0;
 
 /** What the owner looks at. Everything from a database is in here. */
 function fresh() {
@@ -24,13 +26,20 @@ class Refused extends Error {
   }
 }
 
+/** The answer to a question of a session that is over. */
+class Late extends Error {}
+
+/** Every question to the program. An answer that comes after the database was
+ *  locked or replaced is dropped here, before anybody can keep it. */
 async function call(op, values = {}) {
+  const asked = shownSession;
   let answer;
   try {
     answer = await window.__TAURI__.core.invoke('call', { request: { op, ...values } });
   } catch {
-    throw new Refused({ code: 'lost', saved: 'no', detail: '' });
+    answer = { failure: { code: 'lost', saved: 'no', detail: '' } };
   }
+  if (asked !== shownSession) throw new Late();
   if (answer.failure) throw new Refused(answer.failure);
   return answer.ok;
 }
@@ -41,6 +50,7 @@ async function act(action, keepFailure = false) {
   try {
     await action();
   } catch (error) {
+    if (error instanceof Late) return;
     if (!(error instanceof Refused)) throw error;
     await refresh();
     showFailure(error.failure);
@@ -82,6 +92,7 @@ async function refresh() {
 /** Another session state: drop what belonged to the former one. */
 function enter() {
   const draft = state.session === 'blocked' || state.session === 'open' ? view.editor : null;
+  shownSession += 1;
   view = fresh();
   view.editor = draft;
   render();
@@ -138,6 +149,11 @@ function showFailure({ code, saved, detail, edit }) {
     button(t('close'), clearFailure));
 }
 
+/** The page itself has refused something. */
+function warn(text) {
+  byId('failure').replaceChildren(h('p', {}, text), button(t('close'), clearFailure));
+}
+
 /** A change of the database: its failure says whether it was saved. */
 async function edit(op, values) {
   try {
@@ -163,6 +179,7 @@ function render() {
   };
   screen.className = state.session;
   screen.replaceChildren(...screens[state.session]());
+  if (view.editor) drawCard();
   const first = screen.querySelector('[data-first]') ?? screen;
   first.focus();
 }
@@ -175,7 +192,7 @@ function languageButton() {
     say('');
     render();
     if (state.session === 'open') await loadList();
-  }), { class: 'quiet', lang: t('language') === 'English' ? 'en' : 'ru' });
+  }), { id: 'language', class: 'quiet', lang: t('language') === 'English' ? 'en' : 'ru' });
 }
 
 async function pick(isNew) {
@@ -246,7 +263,7 @@ function phraseScreen() {
 
 async function openList() {
   await loadList();
-  screen.querySelector('#search')?.focus();
+  byId(view.editor ? 'Title' : 'search')?.focus();
 }
 
 function openScreen() {
@@ -370,7 +387,9 @@ async function select(id, keepFocus = false) {
 function drawCard() {
   byId('card')?.replaceChildren(...card());
   const editing = Boolean(view.editor);
-  for (const part of [byId('groups'), byId('entries'), screen.querySelector('header')]) {
+  if (editing) drawPassword();
+  // Locking stays possible at any time.
+  for (const part of [byId('groups'), byId('entries'), byId('add'), byId('language'), screen.querySelector('.search')]) {
     if (part) part.inert = editing;
   }
 }
@@ -397,9 +416,7 @@ function card() {
       : null;
     const copy = one.protected || one.value
       ? button(t('copy'), () => act(async () => {
-        const seconds = await call('copy', { id: entry.id, field: one.name });
-        state.clipboard = true;
-        say(t('copied', { field: label, seconds }));
+        copied(label, await call('copy', { id: entry.id, field: one.name }));
       }), { 'data-copy': one.name, ...named('copy') })
       : null;
     return h('div', { class: 'row' }, h('dt', {}, label), h('dd', {}, shown), h('div', { class: 'tools' }, show, copy));
@@ -439,12 +456,95 @@ function concealAll() {
   for (const shown of screen.querySelectorAll('[data-open]')) {
     conceal(shown, shown.closest('.row').querySelector('[data-show]'));
   }
-  const password = byId('Password');
-  if (password) {
-    password.type = 'password';
-    byId('show-password').textContent = t('show');
+  if (view.editor?.shown) {
+    view.editor.shown = false;
+    drawPassword();
   }
 }
+
+// ---------------------------------------------------------------- clipboard
+
+function copied(label, seconds) {
+  state.clipboard = true;
+  say(t('copied', { field: label, seconds }));
+}
+
+/** The part of a secret that is selected: in the editor or on the card. */
+function selectedSecret(target) {
+  if (target.id === 'Password') {
+    const { selectionStart: from, selectionEnd: to } = target;
+    return from === to ? null : { input: target, from, to, text: target.value.slice(from, to) };
+  }
+  const selection = getSelection();
+  if (selection.isCollapsed || !selection.rangeCount) return null;
+  const range = selection.getRangeAt(0);
+  const inside = [...screen.querySelectorAll('[data-open]')].some((shown) => {
+    if (!range.intersectsNode(shown)) return false;
+    const part = document.createRange();
+    part.selectNodeContents(shown);
+    if (range.compareBoundaryPoints(Range.START_TO_START, part) > 0) part.setStart(range.startContainer, range.startOffset);
+    if (range.compareBoundaryPoints(Range.END_TO_END, part) < 0) part.setEnd(range.endContainer, range.endOffset);
+    return part.toString() !== '';
+  });
+  return inside ? { text: selection.toString() } : null;
+}
+
+/** Copying and cutting by the keys or a menu: a secret takes the same way as
+ *  with the button, so that it leaves the clipboard again. */
+function copySelected(event) {
+  const secret = selectedSecret(event.target);
+  if (!secret) return;
+  event.preventDefault();
+  const { input, from, to, text } = secret;
+  act(async () => {
+    copied(t('Password'), await call('copy_shown', { text }));
+    if (event.type !== 'cut' || !input?.isConnected || input.value.slice(from, to) !== text) return;
+    input.setRangeText('', from, to, 'end');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+document.addEventListener('copy', copySelected, true);
+document.addEventListener('cut', copySelected, true);
+document.addEventListener('dragstart', (event) => {
+  if (selectedSecret(event.target)) event.preventDefault();
+}, true);
+// The menu of the system also looks a selection up or searches the web for it.
+document.addEventListener('contextmenu', (event) => {
+  const onShown = event.target.closest?.('[data-open]')
+    || (event.target.id === 'Password' && view.editor?.shown && event.target.value);
+  if (!onShown && !selectedSecret(event.target)) return;
+  event.preventDefault();
+  say(t('menu_secret'));
+}, true);
+
+const lines = (text) => (text ?? '').replace(/\r\n?/g, '\n');
+
+/** An input of one line would silently join several. The password takes them,
+ *  every other input refuses. */
+function takeLines(event) {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement)) return;
+  const text = lines((event.clipboardData ?? event.dataTransfer)?.getData('text/plain'));
+  if (input.readOnly && text) {
+    event.preventDefault();
+    warn(t('show_first'));
+  } else if (text.includes('\n')) {
+    event.preventDefault();
+    if (input.id !== 'Password' || event.type !== 'paste') {
+      warn(t('one_line', { field: input.labels[0].textContent }));
+      return;
+    }
+    clearFailure();
+    const value = input.value.slice(0, input.selectionStart) + text + input.value.slice(input.selectionEnd);
+    view.editor.values.Password = value;
+    drawPassword();
+    say(t('pasted_lines', { count: value.split('\n').length }));
+  }
+}
+
+document.addEventListener('paste', takeLines, true);
+document.addEventListener('drop', takeLines, true);
 
 function askRemoval() {
   const { id } = view.entry;
@@ -471,63 +571,134 @@ function askRemoval() {
 function startAdding() {
   view.selected = null;
   view.entry = null;
-  view.editor = { id: null, values: {}, before: {} };
+  view.editor = { id: null, values: {}, before: {}, shown: false };
   drawCard();
   drawList();
   byId('Title').focus();
 }
 
+/** What the form shows of an entry. The password is hidden, and its mark tells
+ *  only whether it has changed. */
+function formValues(entry) {
+  const find = (name) => entry.fields.find((one) => one.name === name);
+  return {
+    values: Object.fromEntries(FIELDS.map((name) => [name, find(name)?.value ?? ''])),
+    marks: Object.fromEntries(FIELDS.map((name) => [name, find(name)?.mark ?? null])),
+  };
+}
+
 function startEditing() {
-  const values = {};
-  for (const name of FIELDS) {
-    values[name] = view.entry.fields.find((one) => one.name === name)?.value ?? '';
-  }
-  view.editor = { id: view.entry.id, values, before: { ...values }, clear: false };
+  const { values, marks } = formValues(view.entry);
+  view.editor = { id: view.entry.id, values, before: { ...values }, marks, clear: false, shown: false };
   drawCard();
   byId('Title').focus();
 }
 
-/** The names of the fields that differ from what the entry holds. */
+/** The names of the fields that the owner has changed. */
 function changed() {
   const { values, before, id, clear } = view.editor;
-  // A text area turns every line end into \n.
-  const same = (one, two) => (one ?? '').replace(/\r\n?/g, '\n') === (two ?? '').replace(/\r\n?/g, '\n');
-  const names = FIELDS.filter((name) => !same(values[name], before[name]));
+  const names = FIELDS.filter((name) => lines(values[name]) !== lines(before[name]));
   if (id && clear && !values.Password) names.push('Password');
   return names;
 }
 
+/** Another version is the database now: the form shows its entry, with only
+ *  the changes of the owner on top. */
+async function rebase() {
+  const draft = view.editor;
+  if (!draft?.id) return;
+  const own = changed();
+  let entry;
+  try {
+    entry = await call('entry', { id: draft.id });
+  } catch (error) {
+    if (!(error instanceof Refused) || error.failure.code !== 'not_found') throw error;
+    draft.notes = [t('rebased_gone')];
+    return;
+  }
+  const { values, marks } = formValues(entry);
+  const both = own.filter((name) => marks[name] !== draft.marks[name]
+    || (lines(values[name]) !== lines(draft.before[name]) && lines(values[name]) !== lines(draft.values[name])));
+  draft.before = { ...values };
+  for (const name of own) values[name] = draft.values[name];
+  Object.assign(draft, { values, marks });
+  draft.notes = [t('rebased')];
+  if (both.length) draft.notes.push(t('rebased_both', { fields: both.map(fieldName).join(', ') }));
+}
+
+/** Hidden, the password is an input of the system for passwords. Shown, it is
+ *  a text area, since keys can have several lines. */
+function drawPassword() {
+  const draft = view.editor;
+  const box = byId('password-box');
+  // The versions are on the screen, and the form waits behind them.
+  if (!box) return;
+  const focused = document.activeElement?.id === 'Password';
+  const value = draft.values.Password ?? '';
+  const count = value.split('\n').length;
+  const rows = (text) => Math.min(text.split('\n').length, 10);
+  const attributes = {
+    'aria-describedby': draft.id ? 'unchanged' : null,
+    oninput: (event) => {
+      draft.values.Password = event.target.value;
+      if (draft.shown) event.target.rows = rows(event.target.value);
+    },
+  };
+  const input = draft.shown
+    ? field('Password', t('Password'), {
+      ...attributes,
+      rows: rows(value),
+      value,
+      // Return saves, as in the other fields, until there are several lines.
+      onkeydown: (event) => {
+        if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.target.value.includes('\n')) return;
+        event.preventDefault();
+        byId('editor').requestSubmit();
+      },
+    }, 'textarea')
+    : field('Password', t('Password'), {
+      ...attributes,
+      type: 'password',
+      autocomplete: 'new-password',
+      readonly: count > 1,
+      placeholder: count > 1 ? t('many_lines', { count }) : null,
+      value: count > 1 ? '' : value,
+    });
+  const action = t(draft.shown ? 'hide' : 'show');
+  box.replaceChildren(input, button(action, () => {
+    draft.shown = !draft.shown;
+    drawPassword();
+    byId('show-password').focus();
+  }, { id: 'show-password', 'aria-label': t('of_field', { action, field: t('Password') }) }));
+  if (focused) byId('Password').focus();
+}
+
 function editor() {
   const { editor: draft } = view;
-  const input = (name, attributes, tag) => field(name, t(name), {
-    ...attributes,
-    value: draft.values[name] ?? '',
-    oninput: (event) => { draft.values[name] = event.target.value; },
-  }, tag);
-  const showing = button(t('show'), () => {
-    const password = byId('Password');
-    const hidden = password.type === 'password';
-    password.type = hidden ? 'text' : 'password';
-    showing.textContent = t(hidden ? 'hide' : 'show');
-  }, { id: 'show-password', 'aria-label': t('of_field', { action: `${t('show')} / ${t('hide')}`, field: t('Password') }) });
+  const input = (name, attributes, tag) => {
+    const value = draft.values[name] ?? '';
+    // Another program may have put several lines here: do not join them.
+    return field(name, t(name), {
+      ...attributes,
+      value,
+      oninput: (event) => { draft.values[name] = event.target.value; },
+    }, tag ?? (/[\r\n]/.test(value) ? 'textarea' : 'input'));
+  };
   const kind = (name) => h('label', { class: 'check' },
     h('input', { type: 'checkbox', id: `with-${name}`, checked: true }), t(name));
   const make = () => act(async () => {
     const recipe = { length: Number(byId('length').value) || 0 };
     for (const name of ['lower', 'upper', 'digits', 'symbols']) recipe[name] = byId(`with-${name}`).checked;
-    const password = await call('generate', recipe);
-    draft.values.Password = password;
-    byId('Password').value = password;
-    byId('Password').type = 'text';
-    showing.textContent = t('hide');
+    draft.values.Password = await call('generate', recipe);
+    draft.shown = true;
+    drawPassword();
   });
   return [h('form', { id: 'editor', onsubmit: save },
     h('h2', {}, t(draft.id ? 'edit_title' : 'add')),
+    (draft.notes ?? []).map((note) => h('p', { class: 'note' }, note)),
     input('Title', {}),
     input('UserName', {}),
-    h('div', { class: 'password' },
-      input('Password', { type: 'password', autocomplete: 'new-password', 'aria-describedby': draft.id ? 'unchanged' : null }),
-      showing),
+    h('div', { class: 'password', id: 'password-box' }),
     draft.id ? h('p', { class: 'muted', id: 'unchanged' }, t('unchanged')) : null,
     draft.id ? h('label', { class: 'check' },
       h('input', { type: 'checkbox', id: 'clear', checked: draft.clear, onchange: (event) => { draft.clear = event.target.checked; } }),
@@ -607,8 +778,8 @@ function versionsScreen() {
             await loadVersions().catch(() => {});
             throw error;
           }
+          await rebase();
           await enter();
-          if (view.editor) drawCard();
           say(t('version_done'));
         }), { 'data-version': name, 'aria-label': `${t('version_choose')}: ${t(name)}` })
         : h('p', { class: 'muted' }, t('version_closed')));
@@ -625,8 +796,8 @@ function versionsScreen() {
 
 /** Forget everything from the database before anything else happens. */
 function forget() {
+  shownSession += 1;
   view = fresh();
-  listing += 1;
   screen.replaceChildren();
   clearFailure();
 }

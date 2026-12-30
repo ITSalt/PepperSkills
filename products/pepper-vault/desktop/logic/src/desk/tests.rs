@@ -154,7 +154,14 @@ impl Trial {
 fn a_database_is_made_filled_changed_and_opened_again() {
     let mut trial = Trial::created();
     let id = trial.add("Mail");
+    let mark = |trial: &mut Trial| {
+        trial.ok(json!({ "op": "entry", "id": id }))["fields"][2]["mark"].take()
+    };
+    let first = mark(&mut trial);
+    assert!(first.is_string());
+    assert_eq!(mark(&mut trial), first);
     assert!(trial.change(&id, "second value").get("ok").is_some());
+    assert_ne!(mark(&mut trial), first);
     trial.add("Shop");
     trial.ok(json!({ "op": "lock" }));
     assert_eq!(trial.session(), "locked");
@@ -291,6 +298,12 @@ fn a_copied_value_leaves_the_clipboard_if_it_is_still_there() {
     trial.desk.tick(trial.now.after(CLIPBOARD_SECONDS));
     assert_eq!(held(&trial).as_deref(), Some("something of the owner"));
 
+    // What the page shows or edits goes the same way.
+    trial.ok(json!({ "op": "copy_shown", "text": "a part" }));
+    assert_eq!(held(&trial).as_deref(), Some("a part"));
+    trial.desk.tick(trial.now.after(CLIPBOARD_SECONDS));
+    assert_eq!(held(&trial), None);
+
     trial.ok(copy);
     trial.desk.close();
     assert_eq!(held(&trial), None);
@@ -349,6 +362,7 @@ fn values_and_the_phrase_stay_out_of_answers_failures_and_settings() {
     trial.ok(json!({ "op": "list", "group": null, "query": "" }));
     trial.ok(json!({ "op": "entry", "id": id }));
     trial.ok(json!({ "op": "copy", "id": id, "field": "Password" }));
+    trial.ok(json!({ "op": "copy_shown", "text": MARKER }));
     // Requests that fail in every place where they can carry a value.
     trial.refused(json!({ "op": MARKER }), "internal");
     trial.refused(

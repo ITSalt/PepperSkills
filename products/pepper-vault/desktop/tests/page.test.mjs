@@ -2,7 +2,7 @@
 // Chromium or Chrome: set CHROME to its path.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
@@ -94,6 +94,9 @@ async function open(language = 'ru') {
     await send('Input.dispatchKeyEvent', { type: 'keyDown', ...params });
     await send('Input.dispatchKeyEvent', { type: 'keyUp', ...params });
   };
+  page.command = (name) => send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'x', commands: [name] });
+  page.text = (selector) => page.run(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  page.value = (selector) => page.run(`document.querySelector(${JSON.stringify(selector)})?.value`);
   page.at = (session) => page.until(`document.getElementById('screen').className === '${session}'
     && !document.body.classList.contains('working')`);
   page.create = async () => {
@@ -120,6 +123,7 @@ async function open(language = 'ru') {
     server.kill();
     rmSync(folder, { recursive: true, force: true });
   };
+  await send('Emulation.setFocusEmulationEnabled', { enabled: true });
   for (const domain of ['Network', 'Runtime', 'Log', 'Page']) await send(`${domain}.enable`);
   await send('Page.navigate', { url: address });
   await page.until(`document.querySelector('#preview strong') !== null`);
@@ -202,7 +206,6 @@ test('a change by another program is shown and not written over', async () => {
     await page.create();
     await page.add('Mail');
     const theirs = read(file).replace(`${MARKER}-notes`, 'from another program');
-    const { writeFileSync } = await import('node:fs');
     writeFileSync(file, theirs);
     await page.press('#edit');
     await page.type('#Password', 'own value');
@@ -221,6 +224,220 @@ test('a change by another program is shown and not written over', async () => {
   } finally {
     await page.close();
   }
+});
+
+test('after a choice of version the form has its entry with only the own changes on top (F-4)', async () => {
+  const page = await open('en');
+  const file = join(page.folder, 'base/demo.kdbx');
+  const foreign = async (own, change) => {
+    await page.press('#edit');
+    for (const [selector, value] of Object.entries(own)) await page.type(selector, value);
+    writeFileSync(file, change(readFileSync(file, 'utf8')));
+    await page.press('#save');
+    await page.at('blocked');
+    await page.until(`document.querySelector('[data-version=version_disk]') !== null`);
+    await page.press('[data-version=version_disk]');
+    await page.at('open');
+    await page.until(`document.querySelector('#editor') !== null`);
+  };
+  try {
+    await page.create();
+    await page.add('Mail');
+    await foreign({ '#Password': 'own value' }, (text) => text.replace(`${MARKER}-notes`, 'external notes'));
+    assert.equal(await page.value('#Notes'), 'external notes');
+    assert.equal(await page.value('#Password'), 'own value');
+    assert.doesNotMatch(await page.text('#editor'), /Changed both/);
+    await page.type('#Notes', 'external notes and more');
+    await page.press('#save');
+    await page.until(`document.querySelector('#card').textContent.includes('external notes and more')`);
+
+    // The same fields on both sides, the hidden one included.
+    await foreign({ '#Password': 'mine', '#Notes': 'my notes' }, (text) => text
+      .replace('external notes and more', 'other notes').replace('own value', 'other value')
+      .replace(`${MARKER}-user`, 'other\\nuser'));
+    assert.match(await page.text('#editor'), /Changed both by you and in the chosen version: Password, Notes\./);
+    assert.deepEqual([await page.value('#Password'), await page.value('#Notes'), await page.value('#UserName')],
+      ['mine', 'my notes', 'other\nuser']);
+  } finally {
+    await page.close();
+  }
+});
+
+test('an answer to a session that is over is dropped (F-5)', async () => {
+  const page = await open();
+  try {
+    await page.create();
+    await page.add('Mail');
+    // Holds back the answers to one kind of question.
+    await page.run(`{ const invoke = window.__TAURI__.core.invoke; window.held = []; window.hold = null;
+      window.__TAURI__.core.invoke = async (command, values) => {
+        const answer = await invoke(command, values);
+        if (values.request.op === window.hold) await new Promise((go) => window.held.push(go));
+        return answer;
+      }; }`);
+    // One would put values back, the other the whole open screen.
+    for (const [question, ask] of [
+      ['entry', `document.querySelector('#entries [data-id]').click()`],
+      ['state', `void window.pepperVaultLocked()`]]) {
+      await page.run(`window.hold = '${question}'; ${ask}`);
+      await page.until('window.held.length > 0');
+      await page.press('#lock');
+      await page.at('locked');
+      await page.run(`window.screens = []; new MutationObserver(() => window.screens.push(document.getElementById('screen').className))
+        .observe(document.getElementById('screen'), { attributes: true });
+        window.hold = null; window.held.splice(0).forEach((go) => go())`);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.deepEqual(await page.run('window.screens'), [], question);
+      page.heap = '';
+      await page.send('HeapProfiler.collectGarbage');
+      await page.send('HeapProfiler.takeHeapSnapshot', { reportProgress: false });
+      assert.ok(!page.heap.includes(MARKER), `${question}: a value came back after locking`);
+      await page.type('#phrase', PHRASE);
+      await page.press('form [type=submit]');
+      await page.at('open');
+      await page.until(`document.querySelector('#entries [data-id]') !== null`);
+    }
+  } finally {
+    await page.close();
+  }
+});
+
+test('the lock button works while an entry is edited (F-6)', async () => {
+  const page = await open();
+  try {
+    await page.create();
+    await page.add('Mail');
+    await page.press('#edit');
+    // A real click: a script could press an inert button too.
+    const { x, y } = await page.run(`(() => { const { x, y, width, height } = document.getElementById('lock').getBoundingClientRect();
+      return { x: x + width / 2, y: y + height / 2 }; })()`);
+    for (const type of ['mousePressed', 'mouseReleased']) {
+      await page.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
+    }
+    await page.at('locked');
+  } finally {
+    await page.close();
+  }
+});
+
+// Chromium has one clipboard for all pages, so these come one after another.
+describe('with the clipboard of the browser', { concurrency: 1 }, () => {
+  const system = (page) => page.run('navigator.clipboard.readText()');
+  const put = (page, text) => page.run(`navigator.clipboard.writeText(${JSON.stringify(text)})`);
+  const select = (page, selector) => page.run(`getSelection().selectAllChildren(document.querySelector('${selector}'))`);
+  const managed = (page) => page.ask('/test/clipboard');
+  const prepared = async () => {
+    const page = await open('en');
+    await browser.send('Browser.grantPermissions', { origin: page.address, permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] });
+    await page.create();
+    return page;
+  };
+
+  test('a secret is never copied past the program (F-2)', async () => {
+    const page = await prepared();
+    const secret = `${MARKER}-password`;
+    const prevented = (selector, type) => page.run(`!document.querySelector('${selector}').dispatchEvent(
+      new ${type === 'dragstart' ? 'DragEvent' : 'MouseEvent'}('${type}', { bubbles: true, cancelable: true }))`);
+    const taken = async (text) => {
+      await page.until(`document.getElementById('status').textContent.startsWith('Copied')`);
+      assert.equal(await managed(page), text);
+      assert.equal(await system(page), 'before');
+      await page.ask('/test/later', 31);
+      assert.equal(await managed(page), null);
+      await page.run(`document.getElementById('status').textContent = ''`);
+    };
+    try {
+      await page.add('Mail');
+      await put(page, 'before');
+      await page.press('[data-show=Password]');
+      await page.until(`document.querySelector('[data-open]') !== null`);
+      await select(page, '[data-value=Password]');
+      assert.ok(await prevented('[data-value=Password]', 'dragstart'));
+      assert.ok(await prevented('[data-value=Password]', 'contextmenu'));
+      await page.command('copy');
+      await taken(secret);
+
+      // Ordinary text goes as in any program, unless a secret is among it.
+      await select(page, '[data-value=UserName]');
+      assert.equal(await prevented('[data-value=UserName]', 'dragstart'), false);
+      assert.equal(await prevented('[data-value=UserName]', 'contextmenu'), false);
+      await page.command('copy');
+      assert.equal(await system(page), `${MARKER}-user`);
+      assert.equal(await managed(page), null);
+      await put(page, 'before');
+      await select(page, '#card');
+      await page.command('copy');
+      await page.until(`document.getElementById('status').textContent.startsWith('Copied')`);
+      assert.ok((await managed(page)).includes(secret));
+      assert.equal(await system(page), 'before');
+      await page.ask('/test/later', 31);
+
+      await page.press('#edit');
+      await page.press('#generate');
+      await page.until(`document.querySelector('#Password').value.length === 20`);
+      const generated = await page.value('#Password');
+      const all = `document.querySelector('#Password').focus(); document.querySelector('#Password').select()`;
+      await page.run(all);
+      assert.ok(await prevented('#Password', 'dragstart'));
+      assert.ok(await prevented('#Password', 'contextmenu'));
+      await page.command('copy');
+      await taken(generated);
+      await page.run(all);
+      await page.command('cut');
+      await taken(generated);
+      assert.equal(await page.value('#Password'), '');
+    } finally {
+      await page.close();
+    }
+  });
+
+  test('several lines are kept in the password and refused elsewhere (F-3)', async () => {
+    const page = await prepared();
+    const key = 'first-line\nsecond-line\n';
+    const paste = async (selector, text) => {
+      await put(page, text);
+      await page.run(`document.querySelector('${selector}').focus()`);
+      await page.command('paste');
+    };
+    try {
+      await page.press('#add');
+      for (const selector of ['#Title', '#UserName', '#URL']) {
+        await page.type(selector, 'kept');
+        await paste(selector, key);
+        await page.until(`document.getElementById('failure').textContent.includes('Nothing was pasted')`);
+        assert.equal(await page.value(selector), 'kept');
+      }
+      await paste('#Password', key);
+      await page.until(`document.getElementById('status').textContent.includes('Several lines')`);
+      assert.equal(await page.run(`document.querySelector('#editor').innerHTML.includes('second-line')`), false);
+      // Hidden, it can neither be changed by accident nor lost.
+      await paste('#Password', 'other');
+      await page.until(`document.getElementById('failure').textContent.includes('Nothing was changed')`);
+      await page.press('#show-password');
+      assert.equal(await page.value('#Password'), key);
+      await page.press('#save');
+      await page.until(`document.querySelector('[data-show=Password]') !== null && !document.body.classList.contains('working')`);
+      await page.press('#lock');
+      await page.at('locked');
+      await paste('#phrase', `${PHRASE}\nmore`);
+      await page.until(`document.getElementById('failure').textContent.includes('Nothing was pasted')`);
+      assert.equal(await page.value('#phrase'), '');
+      await page.type('#phrase', PHRASE);
+      await page.press('form [type=submit]');
+      await page.at('open');
+      await page.until(`document.querySelector('#entries [data-id]') !== null`);
+      await page.press('#entries [data-id]');
+      await page.until(`document.querySelector('[data-show=Password]') !== null`);
+      await page.press('[data-show=Password]');
+      await page.until(`document.querySelector('[data-open]') !== null`);
+      assert.equal(await page.text('[data-value=Password]'), key);
+
+      const file = join(page.folder, 'base/demo.kdbx');
+      assert.ok(readFileSync(file, 'utf8').includes('first-line\\nsecond-line\\n'));
+    } finally {
+      await page.close();
+    }
+  });
 });
 
 test('the keyboard is enough', async () => {
