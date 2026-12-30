@@ -664,6 +664,52 @@ fn an_attachment_that_no_entry_names_is_kept_as_it_is() {
 }
 
 #[test]
+fn content_that_one_call_sets_and_gives_up_is_not_stored() {
+    let reference = case("ref-keepassxc");
+    let key = reference.key();
+    let base = open(reference.file, &key);
+    let outline = Kdbx.outline(&base).unwrap();
+    let entry = outline
+        .entries
+        .iter()
+        .find(|entry| !entry.in_bin)
+        .unwrap()
+        .id;
+    let attach = |name: &str, content: &[u8]| Edit::SetAttachment {
+        entry,
+        name: name.into(),
+        content: Secret::from(content.to_vec()),
+    };
+    // One attachment is set twice, another is set and removed: of the four
+    // contents only the last of the first is named in the end.
+    let edits = [
+        attach("synthetic-one.bin", b"synthetic-marker-given-up-one"),
+        attach("synthetic-two.bin", b"synthetic-marker-given-up-two"),
+        attach("synthetic-one.bin", b"synthetic-marker-named"),
+        Edit::RemoveAttachment {
+            entry,
+            name: "synthetic-two.bin".into(),
+        },
+    ];
+    let edited = Kdbx.edit(&base, &edits, NOW).unwrap();
+    let file = Kdbx.encode(&edited, &key).unwrap();
+    Kdbx.check(&file, &key, &edited).unwrap();
+    let mut expected = pool(reference.file, &key);
+    expected.push(b"synthetic-marker-named".to_vec());
+    assert_eq!(pool(&file, &key), expected);
+    assert_eq!(
+        sorted(Kdbx.compare(&base, &edited).unwrap()),
+        touched(
+            entry,
+            vec![Difference {
+                change: Change::Added,
+                place: place(entry, "synthetic-one.bin", true),
+            }]
+        )
+    );
+}
+
+#[test]
 fn every_writable_file_of_the_corpus_is_edited_and_saved() {
     // Files of two versions, with a key file, without a recycle bin, with
     // empty values, sparse settings and whatever else opens for writing: an

@@ -222,6 +222,59 @@ fn remove(
     Ok(())
 }
 
+/// Every name that an entry in this group or below it, or an earlier version
+/// of one, gives to an attachment.
+fn names(group: &mut Group, each: &mut impl FnMut(&mut BinaryRef)) {
+    for entry in &mut group.entries {
+        entry.binaries.iter_mut().for_each(&mut *each);
+        let earlier = entry.history.iter_mut();
+        earlier
+            .flat_map(|version| version.binaries.iter_mut())
+            .for_each(&mut *each);
+    }
+    for inner in &mut group.groups {
+        names(inner, each);
+    }
+}
+
+/// Take out of the pool the content that this call brought in, from `first`
+/// on, and that nothing names any more: an attachment that was set and then
+/// set again or removed in the same call. What the pool held before the call
+/// stays, named or not.
+fn sweep(library: &mut Database, first: usize) {
+    let Ok(start) = u32::try_from(first) else {
+        return;
+    };
+    let mut named = vec![false; library.binaries.len().saturating_sub(first)];
+    let brought = |index: u32| index.checked_sub(start).map(|at| at as usize);
+    names(&mut library.root, &mut |name| {
+        if let Some(found) = brought(name.index).and_then(|at| named.get_mut(at)) {
+            *found = true;
+        }
+    });
+    if named.iter().all(|named| *named) {
+        return;
+    }
+    // Where each one that stays stands afterwards.
+    let mut next = start;
+    let places = named.iter().map(|named| {
+        let place = next;
+        next += u32::from(*named);
+        place
+    });
+    let places: Vec<u32> = places.collect();
+    let mut at = 0;
+    library.binaries.retain(|_| {
+        at += 1;
+        at <= first || named[at - 1 - first]
+    });
+    names(&mut library.root, &mut |name| {
+        if let Some(place) = brought(name.index).and_then(|at| places.get(at)) {
+            name.index = *place;
+        }
+    });
+}
+
 /// Apply the edits in order to a model that the caller drops if one of them
 /// is refused. A refusal is the code of its cause.
 pub(super) fn apply(
@@ -237,6 +290,7 @@ pub(super) fn apply(
         return Err("edit-time");
     }
     let mut touched = Touched::default();
+    let first = library.binaries.len();
     for edit in edits {
         match edit {
             Edit::SetField {
@@ -330,6 +384,7 @@ pub(super) fn apply(
             }
         }
     }
+    sweep(library, first);
     Ok(touched)
 }
 
@@ -377,4 +432,56 @@ pub(super) fn fresh(name: &str, now: i64, root: [u8; 16], bin: [u8; 16]) -> Opti
         unknown_file: Vec::new(),
         unknown_root: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Secret;
+
+    #[test]
+    fn content_that_a_call_brought_in_and_nothing_names_any_more_is_dropped() {
+        let (root, entry) = ([1; 16], Uuid([3; 16]));
+        let mut before = fresh("synthetic", 0, root, [2; 16]).unwrap();
+        // The pool holds content that nothing names: it is not this call's.
+        before.binaries.push(Binary {
+            data: b"synthetic-unnamed".to_vec().into(),
+            protected: false,
+        });
+        let empty = || Secret::from(String::new());
+        let attach = |name: &str, content: &str| Edit::SetAttachment {
+            entry,
+            name: name.into(),
+            content: Secret::from(content.to_owned()),
+        };
+        let edits = [
+            Edit::AddEntry {
+                entry,
+                group: Uuid(root),
+                title: empty(),
+                username: empty(),
+                password: empty(),
+                url: empty(),
+                notes: empty(),
+            },
+            attach("a", "first"),
+            attach("b", "second"),
+            attach("c", "third"),
+            attach("a", "fourth"),
+            Edit::RemoveAttachment {
+                entry,
+                name: "b".into(),
+            },
+        ];
+        let mut after = before.clone();
+        apply(&mut after, &edits, 5).unwrap();
+        let pool: Vec<&[u8]> = after.binaries.iter().map(|one| &one.data[..]).collect();
+        assert_eq!(pool, [&b"synthetic-unnamed"[..], b"third", b"fourth"]);
+        let names = &after.root.entries[0].binaries;
+        let names: Vec<_> = names
+            .iter()
+            .map(|name| (&name.name[..], name.index))
+            .collect();
+        assert_eq!(names, [("a", 2), ("c", 1)]);
+    }
 }
