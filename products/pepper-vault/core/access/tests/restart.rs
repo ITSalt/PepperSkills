@@ -1,0 +1,124 @@
+//! The application ends in the middle, and who may open its file.
+#![cfg(unix)]
+mod support;
+
+use pepper_vault_access::wire::{Call, Code};
+use pepper_vault_access::*;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
+use support::*;
+
+const WHERE: &str = "PEPPER_VAULT_TEST_DIRECTORY";
+const WHEN: &str = "PEPPER_VAULT_TEST_MOMENT";
+
+/// Not a test of its own: the other ones start it as a process that dies.
+#[test]
+fn dies() {
+    let Some(path) = std::env::var_os(WHERE) else {
+        return;
+    };
+    let directory = std::mem::ManuallyDrop::new(Directory(path.into()));
+    let around = Around::new();
+    let controller = open(&directory, &around);
+    controller.start().unwrap();
+    controller
+        .save_profile(&profile("vault://demo/stage/smoke"))
+        .unwrap();
+    for number in [1, 2] {
+        let call = Call::Request(request(number));
+        controller.answer(&caller(), &call).unwrap();
+    }
+    let grant = controller.approve(&id(1)).unwrap();
+    if std::env::var(WHEN).unwrap() == "after" {
+        *around.on_run.lock().unwrap() = Some(|| {
+            fs::write(
+                std::env::var_os(WHERE)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+                    + "/ran",
+                "",
+            )
+            .unwrap();
+            std::process::abort()
+        });
+        let _ = controller.run(grant);
+    }
+    std::process::abort();
+}
+
+fn after_death(moment: &str) -> World {
+    let directory = Directory::new();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "dies"])
+        .env(WHERE, &directory.0)
+        .env(WHEN, moment)
+        .output()
+        .unwrap()
+        .status;
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(6)
+    );
+    assert_eq!(directory.0.join("ran").exists(), moment == "after");
+    let around = Around::new();
+    let controller = open(&directory, &around);
+    controller.start().unwrap();
+    World {
+        around,
+        controller,
+        directory,
+    }
+}
+
+#[test]
+fn an_approval_that_was_not_spent_is_gone_after_a_restart() {
+    let world = after_death("before");
+    assert_eq!(world.status(1), Ok(State::Revoked));
+    assert_eq!(world.status(2), Ok(State::Revoked));
+    assert_eq!(world.ask(request(1)), Ok(State::Revoked));
+    assert!(world.controller.approve(&id(1)).is_err());
+    assert_eq!(world.around.runs(), 0);
+    // Nothing has happened, so a new request is fine.
+    assert_eq!(world.ask(request(3)), Ok(State::Pending));
+}
+
+#[test]
+fn an_action_that_has_begun_is_unknown_after_a_restart() {
+    let world = after_death("after");
+    assert_eq!(world.status(1), Ok(State::Unknown));
+    assert_eq!(world.status(2), Ok(State::Revoked));
+    assert_eq!(world.ask(request(1)), Ok(State::Unknown));
+    assert!(world.controller.approve(&id(1)).is_err());
+    assert_eq!(world.ask(request(3)), Err(Code::Busy));
+    assert_eq!(world.around.runs(), 0);
+}
+
+#[test]
+fn only_one_process_and_only_the_owner_open_the_file() {
+    let world = World::new();
+    let file = world.directory.0.join("access.sqlite");
+    let mode = fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let again = || Controller::open(&world.directory.0, world.around.parts()).err();
+    assert!(matches!(again(), Some(Error::Unavailable(_))));
+
+    let World {
+        around,
+        controller,
+        directory,
+    } = world;
+    drop(controller);
+    let again = || Controller::open(&directory.0, around.parts()).err();
+    assert_eq!(again(), None);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+    assert_eq!(again(), Some(Error::Exposed));
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(again(), Some(Error::Exposed));
+    fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&file, "not a registry, but long enough to be read as one").unwrap();
+    assert_eq!(again(), Some(Error::Damaged));
+}

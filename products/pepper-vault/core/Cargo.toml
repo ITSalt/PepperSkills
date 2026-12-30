@@ -1,5 +1,5 @@
 [workspace]
-members = ["codec", "import", "store"]
+members = ["access", "codec", "import", "store"]
 resolver = "3"
 
 # Opening a database derives its key with Argon2id at 64 MiB and more, several

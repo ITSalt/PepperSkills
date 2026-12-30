@@ -505,6 +505,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pepper-vault-access"
+version = "0.0.0"
+dependencies = [
+ "pepper-vault-codec",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "pepper-vault-codec"
 version = "0.0.0"
 dependencies = [

@@ -1,0 +1,70 @@
+//! What the controller needs from its neighbours. It calls none of them while
+//! it holds its own lock, so they may call it back.
+use crate::profile::{Address, Delivery, Program};
+use pepper_vault_codec::{Secret, Uuid};
+
+/// Who asks, as the system and the launcher know it. Nothing here comes from
+/// the request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Caller {
+    /// The verified account of the system.
+    pub account: String,
+    pub attempt: String,
+    pub task: String,
+    /// The actions that the owner allowed this attempt to ask for. Any other
+    /// address looks to it as if it did not exist.
+    pub actions: Vec<Address>,
+}
+
+/// Tells who is at the other end of a connection.
+pub trait Subject: Send + Sync {
+    /// `None` refuses the connection.
+    #[cfg(unix)]
+    fn identify(&self, peer: &std::os::unix::net::UnixStream) -> Option<Caller>;
+
+    /// Whether the session of this attempt still runs. Asked right before an
+    /// approval is spent.
+    fn active(&self, account: &str, attempt: &str) -> bool;
+}
+
+/// The databases that the owner has open.
+pub trait Values: Send + Sync {
+    /// What the open database holds now, under a name that changes with every
+    /// saved version. `None` if it is closed.
+    fn revision(&self, base: &str) -> Option<String>;
+
+    /// The values of these fields, in this order. `None` if the database is
+    /// closed, holds another revision, or lacks one of them. The check and the
+    /// reading are one step.
+    fn take(
+        &self,
+        base: &str,
+        revision: &str,
+        entry: Uuid,
+        fields: &[String],
+    ) -> Option<Vec<Secret>>;
+}
+
+/// One value for the program.
+#[derive(Debug)]
+pub struct Input {
+    pub to: Delivery,
+    pub value: Secret,
+}
+
+/// How an action ended. There is no text, so no output can leave this way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Succeeded,
+    /// Proven: the program did not start, or it reported a failure.
+    Failed,
+    /// Nobody can tell what has happened.
+    Unknown,
+}
+
+/// Runs a program once.
+pub trait Executor: Send + Sync {
+    /// Compare the fingerprint, run, wait within a limit of time. Never repeat.
+    /// A panic counts as `Unknown`.
+    fn run(&self, program: &Program, inputs: Vec<Input>) -> Outcome;
+}
