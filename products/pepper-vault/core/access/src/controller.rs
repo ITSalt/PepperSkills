@@ -5,10 +5,11 @@ use crate::registry::{self, Error, Event, Filter, Given, Record, State};
 use crate::traits::{Caller, Executor, Input, Outcome, Subject, Values};
 use crate::wire::{Answer, Call, Code, Request};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
+use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long a request waits for the owner, in seconds.
@@ -107,7 +108,11 @@ pub struct Controller {
     clock: Clock,
     /// Read and written only under the lock of the registry.
     started: AtomicBool,
+    /// Attempts whose session has ended. Their numbers are never used again.
+    ended: Mutex<HashSet<String>>,
 }
+
+const STOPPED: &str = "everything was stopped";
 
 const WAITS: [State; 2] = [State::Pending, State::Approved];
 
@@ -160,6 +165,7 @@ impl Controller {
             parts,
             clock: Box::new(clock),
             started: AtomicBool::new(false),
+            ended: Mutex::default(),
         })
     }
 
@@ -169,8 +175,19 @@ impl Controller {
         &self,
         work: impl FnOnce(&Transaction, Moment) -> Result<T, E>,
     ) -> Result<T, E> {
+        self.transaction(&mut self.lock(), work)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
         // A panic has rolled its transaction back.
-        let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
+        self.registry.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn transaction<T, E: From<rusqlite::Error>>(
+        &self,
+        registry: &mut Connection,
+        work: impl FnOnce(&Transaction, Moment) -> Result<T, E>,
+    ) -> Result<T, E> {
         let tx = registry.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = (self.clock)();
         for record in registry::all_in(&tx, &WAITS)? {
@@ -239,12 +256,17 @@ impl Controller {
                 (State::Pending, "asked", revision.ok_or(Code::Locked)?)
             }
         };
+        // The session may have ended since the call came in.
+        let active = self.parts.subject.active(&caller.account, &caller.attempt);
         self.within(|tx, now| {
             // Another copy may have been faster, or the owner.
             match look(tx)? {
                 Err(state) => return Ok(state),
                 Ok((_, current)) if current != number => return Err(Code::Stale),
                 Ok(_) => (),
+            }
+            if !active || self.ended().contains(&caller.attempt) {
+                return Err(Code::Forbidden);
             }
             if state == State::Pending {
                 let waiting = registry::all_in(tx, &[State::Pending])?;
@@ -276,20 +298,23 @@ impl Controller {
     /// Accept requests. Call it only where the boundary around the agent has
     /// been confirmed on this system.
     pub fn start(&self) -> Result<(), Error> {
-        self.within(|_, _| {
+        let mut registry = self.lock();
+        if !self.accepts() {
+            // What a stop could not write down must not come back.
+            self.transaction(&mut registry, |tx, now| revoke(tx, STOPPED, |_| true, now))?;
             self.started.store(true, Ordering::Relaxed);
-            Ok(())
-        })
+        }
+        Ok(())
     }
 
     /// Accept nothing more and revoke everything that has not begun. An action
-    /// that has begun has its values already.
+    /// that has begun has its values already. After an error nothing is accepted
+    /// or run either: only the journal does not say so yet.
     pub fn stop_all(&self) -> Result<(), Error> {
-        self.within(|_, _| {
-            self.started.store(false, Ordering::Relaxed);
-            Ok::<_, Error>(())
-        })?;
-        self.revoke("everything was stopped", |_| true)
+        let mut registry = self.lock();
+        self.started.store(false, Ordering::Relaxed);
+        self.transaction(&mut registry, |tx, now| revoke(tx, STOPPED, |_| true, now))?;
+        Ok(())
     }
 
     /// The requests that wait for a decision, the oldest first.
@@ -344,7 +369,9 @@ impl Controller {
             }
             let profile = registry::profile(tx, &record.address)?
                 .filter(|(_, number)| *number == record.profile);
-            let obstacle = if !active {
+            let obstacle = if !self.accepts() {
+                STOPPED
+            } else if !active {
                 "the session has ended"
             } else if revision.as_ref() != Some(&record.revision) {
                 "the database was closed or changed"
@@ -469,7 +496,13 @@ impl Controller {
 
     /// Call it when the session of an attempt ends.
     pub fn attempt_ended(&self, attempt: &str) -> Result<(), Error> {
+        // First, so that a request on its way finds it.
+        self.ended().insert(attempt.into());
         self.revoke("the session has ended", |record| record.attempt == attempt)
+    }
+
+    fn ended(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.ended.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The latest entries first.

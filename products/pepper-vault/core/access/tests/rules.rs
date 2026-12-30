@@ -126,6 +126,23 @@ fn what_cannot_be_asked_now() {
 }
 
 #[test]
+fn a_session_that_ends_during_its_request_leaves_nothing_in_the_queue() {
+    // The application says so, or only knows it when asked.
+    for told in [true, false] {
+        let world = World::new();
+        let (controller, around) = (world.controller.clone(), world.around.clone());
+        let end = move || match told {
+            true => controller.attempt_ended(ATTEMPT).unwrap(),
+            false => around.ended.store(true, Ordering::SeqCst),
+        };
+        *world.around.on_revision.lock().unwrap() = Some(Box::new(end));
+        assert_eq!(world.ask(request(1)), Err(Code::Forbidden), "{told}");
+        assert!(world.controller.waiting().unwrap().is_empty());
+        assert_eq!(world.status(1), Err(Code::NotFound));
+    }
+}
+
+#[test]
 fn ten_copies_at_once_run_once() {
     let world = World::new();
     let approved = std::thread::scope(|scope| {

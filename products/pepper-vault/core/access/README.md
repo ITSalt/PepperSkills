@@ -46,7 +46,7 @@ closed or saved, `attempt_ended` when a session ends.
 | --- | --- |
 | `waiting` | Requests with the whole action: program, arguments, entry, names of fields, account, seconds left |
 | `approve`, then `run` | `approve` gives a `Grant`, and `run` spends it. `run` returns when the program has ended, so it needs a thread of its own |
-| `deny`, `stop_all` | `stop_all` also accepts nothing until the next `start`. This is not remembered after a restart |
+| `deny`, `stop_all` | `stop_all` also accepts and runs nothing until the next `start`, even if it cannot be written down. This is not remembered after a restart |
 | `profiles`, `save_profile`, `remove_profile` | A change revokes the requests that wait for the profile |
 | `unsettled`, `settle` | Actions without a known result, and what the owner has found out |
 | `journal` | By project, attempt, time and state |

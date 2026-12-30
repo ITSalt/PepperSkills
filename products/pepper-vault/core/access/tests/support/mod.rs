@@ -75,6 +75,8 @@ pub struct Around {
     /// While it is closed, the executor waits.
     pub gate: (Mutex<bool>, Condvar),
     pub on_run: Mutex<Option<fn()>>,
+    /// Happens once, while a request is being admitted.
+    pub on_revision: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub running: AtomicU64,
     pub wall: AtomicU64,
 }
@@ -91,6 +93,7 @@ impl Around {
             received: Mutex::default(),
             gate: (Mutex::new(true), Condvar::new()),
             on_run: Mutex::new(None),
+            on_revision: Mutex::new(None),
             running: AtomicU64::new(1_000),
             wall: AtomicU64::new(1_800_000_000),
         })
@@ -133,6 +136,10 @@ impl Subject for Around {
 impl Values for Around {
     fn revision(&self, base: &str) -> Option<String> {
         assert_eq!(base, "work");
+        let action = self.on_revision.lock().unwrap().take();
+        if let Some(action) = action {
+            action();
+        }
         self.revision.lock().unwrap().clone()
     }
 
