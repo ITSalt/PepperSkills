@@ -2199,14 +2199,21 @@ class InterruptionTests(MacCase):
         """F-10. A kill at any step leaves nothing behind that removal does not name."""
         # A run that is killed right after it made its directory for the validator leaves
         # that directory, empty. Here it lies in a directory of this test.
-        with TemporaryDirectory() as scratch, patch.object(tempfile, "tempdir", scratch), \
-                multiprocessing.get_context("fork").Pool(min(8, os.cpu_count())) as pool:
-            for step, wrong in enumerate(pool.imap(interrupted, range(1, 9999), 4), 1):
-                if wrong is None:  # The run came to its end before this step.
-                    break
-                self.assertEqual(wrong, "")
-            pool.terminate()
-            pool.join()  # Nothing of a run writes here any more when the directory goes.
+        workers = min(8, os.cpu_count())
+        with TemporaryDirectory() as scratch, patch.object(tempfile, "tempdir", scratch):
+            with multiprocessing.get_context("fork").Pool(workers) as pool:
+                step, ended = 0, False
+                while not ended:
+                    # A whole batch each time, and no run is stopped half way: a run that
+                    # outlives its stopped worker would still write here when the directory goes.
+                    for wrong in pool.map(interrupted, range(step + 1, step + 1 + 4 * workers), 1):
+                        step += 1
+                        if wrong is None:  # The run came to its end before this step.
+                            ended = True
+                            break
+                        self.assertEqual(wrong, "")
+                pool.close()
+                pool.join()
             left = sorted(os.listdir(scratch))
         self.assertGreater(step, 300)
         # Nothing but such empty directories, and nothing of a run that came to its end.
