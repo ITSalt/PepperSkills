@@ -470,7 +470,12 @@ pub(super) enum Stopped {
     Write,
     /// The own reader finds the result larger than a file may be.
     Size,
-    /// The own reader does not read the result, or it is not in the profile.
+    /// The own reader finds more fields, elements or nesting than it reads.
+    Count,
+    /// The system gave no memory for reading the result.
+    Memory,
+    /// The own reader does not read the result, or it is not what the codec
+    /// writes.
     File,
 }
 
@@ -482,7 +487,19 @@ impl Stopped {
             Self::Panic => Trial::Failed("panic"),
             Self::Write => Trial::ReadOnly("save"),
             Self::Size => Trial::ReadOnly("saved-size"),
-            Self::File => Trial::ReadOnly("saved-file"),
+            Self::Count | Self::Memory | Self::File => Trial::ReadOnly("saved-file"),
+        }
+    }
+
+    /// As the cause of a refused edit.
+    pub(super) fn edited(self) -> &'static str {
+        match self {
+            Self::Entropy => "entropy",
+            Self::Panic => "panic",
+            Self::Write => "edit-write",
+            Self::Size | Self::Count => "edit-limit",
+            Self::Memory => "memory",
+            Self::File => "edit-unreadable",
         }
     }
 
@@ -492,7 +509,8 @@ impl Stopped {
             Self::Entropy => "entropy",
             Self::Panic => "panic",
             Self::Write => "write",
-            Self::Size => "written-size",
+            Self::Size | Self::Count => "written-size",
+            Self::Memory => "memory",
             Self::File => "written-file",
         }
     }
@@ -531,16 +549,18 @@ fn write(library: &Database, key: &Key) -> Result<Vec<u8>, Stopped> {
 fn reread(written: &[u8], passphrase: &[u8], key_file: Option<&[u8]>) -> Result<Document, Stopped> {
     read(written, passphrase, key_file).map_err(|stop| match stop {
         Stop::FileLimit | Stop::InflatedLimit => Stopped::Size,
+        Stop::FieldLimit | Stop::NodeLimit | Stop::DepthLimit => Stopped::Count,
+        Stop::Memory => Stopped::Memory,
         _ => Stopped::File,
     })
 }
 
-/// The one way to a file: save the model through the library with the
-/// profile that the codec writes and a new salt, and read the result with
-/// the own reader. Only a whole KDBX 4.1 file within the limits and the
-/// profile comes back, with what the own reader read in it. The trial save
-/// of `open`, `encode` and `create` all go this way. What the file has to
-/// hold is the caller's to check.
+/// The one way to a file for the owner: save the model through the library
+/// with the profile that the codec writes and a new salt, and read the
+/// result with the own reader under the owner's key. Only a whole KDBX 4.1
+/// file within the limits and the profile comes back, with what the own
+/// reader read in it. `encode` and `create` go this way. What the file has
+/// to hold is the caller's to check.
 pub(super) fn save(
     library: &mut Database,
     key: &Key,
@@ -563,17 +583,21 @@ pub(super) fn reused(source: &[[u8; 32]; 4], saved: &Document) -> bool {
     source.iter().zip(&saved.randoms).any(same)
 }
 
-/// The least that Argon2 runs with, for a file that never leaves memory.
+/// The least cost of the key derivation, for a file that never leaves
+/// memory.
 const SCRATCH: (u64, u64, u32) = (64 << 10, 1, 1);
 
-/// What the own reader reads of a model: the library writes it into a file
-/// in memory under a key that is drawn here and dropped here, at the least
-/// cost of the key derivation, and the own reader reads that file. So a
-/// changed database is seen as a file would hold it, before the owner's key
-/// is asked for. A refusal is the code of its cause.
-pub(super) fn render(library: &mut Database) -> Result<Document, &'static str> {
+/// What the own reader reads of a model. The library writes the model into
+/// a file in memory, exactly as it writes a file for the owner but for the
+/// key and the cost of its derivation: the key is drawn here and dropped
+/// here, and the cost is the least. The own reader reads that file. So what
+/// a save makes of a database is seen without the owner's key and without
+/// the second or more that its derivation takes. The trial save of `open`
+/// and every `edit` go this way. Only a whole KDBX 4.1 file within the
+/// limits that holds nothing but what the codec writes comes back.
+pub(super) fn render(library: &mut Database) -> Result<Document, Stopped> {
     let mut drawn = Zeroizing::new([0u8; 32]);
-    getrandom::fill(&mut drawn[..]).map_err(|_| "entropy")?;
+    getrandom::fill(&mut drawn[..]).map_err(|_| Stopped::Entropy)?;
     let mut passphrase = Zeroizing::new(String::with_capacity(64));
     for byte in drawn.iter() {
         for digit in [byte >> 4, byte & 15] {
@@ -581,36 +605,27 @@ pub(super) fn render(library: &mut Database) -> Result<Document, &'static str> {
         }
     }
     let key = Key::new(&passphrase, None);
-    settle(&mut library.header, SCRATCH).map_err(Stopped::written)?;
-    let written = write(library, &key).map_err(|stopped| match stopped {
-        Stopped::Write => "edit-write",
-        other => other.written(),
-    })?;
-    read(&written, passphrase.as_bytes(), None).map_err(|stop| match stop {
-        Stop::FileLimit
-        | Stop::InflatedLimit
-        | Stop::FieldLimit
-        | Stop::NodeLimit
-        | Stop::DepthLimit => "edit-limit",
-        Stop::Memory => "memory",
-        _ => "edit-unreadable",
-    })
+    settle(&mut library.header, SCRATCH)?;
+    let written = write(library, &key)?;
+    let saved = reread(&written, passphrase.as_bytes(), None)?;
+    if saved.version != 0x40001 || policy::scratch(&saved).is_some() {
+        return Err(Stopped::File);
+    }
+    Ok(saved)
 }
 
-/// Save through the library with the profile that the codec writes, read
-/// the result with the own reader, and accept it only if it is a new, whole
-/// file that holds what the source holds or what a save is foretold to make
-/// of it. The result is dropped. The model comes back as it was written:
-/// `edit` and `encode` go on from it.
-pub(super) fn trial(
-    document: &Document,
-    mut library: Database,
-    key: &Key,
-    passphrase: &[u8],
-    key_file: Option<&[u8]>,
-) -> Result<Database, Trial> {
-    let (written, saved) = save(&mut library, key, passphrase, key_file).map_err(Stopped::trial)?;
-    drop(written);
+/// Save through the library as the codec saves, read the result with the
+/// own reader, and accept it only if it is a new, whole file that holds what
+/// the source holds or what a save is foretold to make of it. The result is
+/// dropped. The model comes back as it was written: `edit` and `encode` go
+/// on from it.
+///
+/// The trial file is written under a key of its own at the least cost. That
+/// a file for the owner is in the profile, has a new salt and opens with
+/// the owner's key is not shown here: `encode` shows it of every file that
+/// it gives out.
+pub(super) fn trial(document: &Document, mut library: Database) -> Result<Database, Trial> {
+    let saved = render(&mut library).map_err(Stopped::trial)?;
     if reused(&document.randoms, &saved) {
         return Err(Trial::ReadOnly("reused-randomness"));
     }

@@ -112,7 +112,7 @@ fn open(file: &[u8], key: &Key, save: bool) -> Result<Snapshot, Refusal> {
     let mut cause = policy::reason(&document, false);
     let mut model = None;
     if save && cause.is_none() {
-        match library::trial(&document, database, &theirs, passphrase, key_file) {
+        match library::trial(&document, database) {
             Ok(database) => model = Some(Mutex::new(database)),
             Err(library::Trial::ReadOnly(code)) => cause = Some(code),
             Err(library::Trial::Failed(code)) => return Err(refusal(code)),
@@ -247,10 +247,10 @@ fn derive(
     mut model: library::Database,
     touched: &edit::Touched,
 ) -> Result<Snapshot, Refusal> {
-    let document = library::render(&mut model).map_err(refusal)?;
+    let rendered = library::render(&mut model);
+    let document = rendered.map_err(|stopped| refusal(stopped.edited()))?;
     let shape = shape::shape(&document.root).map_err(|_| refusal("edit-lost"))?;
-    let extended = policy::scratch(&document).is_some();
-    if extended || library::early(&document.root) || !library::agree(&document, &model) {
+    if library::early(&document.root) || !library::agree(&document, &model) {
         return Err(refusal("edit-lost"));
     }
     let differences = compare::compare(&before.document, &document)?;
@@ -345,6 +345,7 @@ impl Codec for Kdbx {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ov_kdbx::model;
     use pepper_vault_kdbx_reader::Stop;
 
     #[test]
@@ -369,6 +370,188 @@ mod tests {
                 panic!("{}", stop.name());
             };
             assert_ne!(cause.reason, Reason::ReadOnly);
+        }
+    }
+
+    // The guard of a save, tested with a save that goes wrong. The reference
+    // that KeePassXC wrote has an entry in the root group with three earlier
+    // versions and an attachment, and an entry in the recycle bin. One field
+    // of the first is edited. Then the result is damaged, one thing at a
+    // time, as a defect of the library or of the codec would damage it, and
+    // each time nothing may come out.
+    const FILE: &[u8] = include_bytes!("../../tests/corpus/ref-keepassxc.kdbx");
+    const PASSPHRASE: &str = "synthetic-marker-passphrase-keepassxc";
+
+    fn code(refusal: &Refusal) -> &'static str {
+        let cause = CAUSES.iter().find(|cause| cause.detail == refusal.detail);
+        cause.map_or("unlisted", |cause| cause.code)
+    }
+
+    fn edited(library: &mut library::Database) -> &mut model::Entry {
+        &mut library.root.entries[0]
+    }
+
+    fn other(library: &mut library::Database) -> &mut model::Entry {
+        &mut library.root.groups[0].entries[0]
+    }
+
+    fn field<'a>(entry: &'a mut model::Entry, name: &str) -> &'a mut model::StringField {
+        let found = entry.strings.iter_mut().find(|field| field.key == name);
+        found.expect("the reference holds this field")
+    }
+
+    type Damage = fn(&mut library::Database);
+
+    /// What goes wrong outside the edited entry, or in it at a place that
+    /// the edit did not name.
+    const BEYOND: &[(&str, Damage)] = &[
+        ("another entry loses a field", |l| {
+            other(l).strings.pop().unwrap();
+        }),
+        ("another entry gets another value", |l| {
+            field(other(l), "Password").value.push('x')
+        }),
+        ("another entry gets another protection", |l| {
+            field(other(l), "Password").protected ^= true
+        }),
+        ("another entry gets an earlier version", |l| {
+            let copy = other(l).clone();
+            other(l).history.push(copy)
+        }),
+        ("another entry gets another time", |l| {
+            other(l).times.last_modification += 1
+        }),
+        ("another entry is lost", |l| {
+            l.root.groups[0].entries.pop().unwrap();
+        }),
+        ("another entry moves", |l| {
+            let moved = l.root.groups[0].entries.pop().unwrap();
+            l.root.entries.push(moved)
+        }),
+        ("the edited entry loses another field", |l| {
+            edited(l).strings.retain(|field| field.key != "UserName")
+        }),
+        ("the edited entry gets another value elsewhere", |l| {
+            field(edited(l), "Notes").value.push('x')
+        }),
+        ("the edited entry gets another protection elsewhere", |l| {
+            field(edited(l), "URL").protected ^= true
+        }),
+        ("the edited entry loses its attachment", |l| {
+            edited(l).binaries.pop().unwrap();
+        }),
+        ("the content of an attachment changes", |l| {
+            l.binaries[0].data[0] ^= 1
+        }),
+        ("the edited entry moves", |l| {
+            let moved = l.root.entries.pop().unwrap();
+            l.root.groups[0].entries.push(moved)
+        }),
+        ("a group gets another name", |l| l.root.name.push('x')),
+        ("a group comes", |l| {
+            let group = model::Group::new(model::Uuid::from_bytes([0xA5; 16]), "more", 0);
+            l.root.groups.push(group)
+        }),
+        ("the settings change", |l| l.meta.database_name.push('x')),
+        ("a deletion mark is lost", |l| {
+            l.deleted_objects.pop().unwrap();
+        }),
+    ];
+
+    /// What goes wrong at the places that the edit did name. `edit` cannot
+    /// tell these from the edit, `encode` holds the file to the snapshot.
+    const WITHIN: &[(&str, Damage)] = &[
+        ("the edited field gets another value", |l| {
+            field(edited(l), "Title").value.push('x')
+        }),
+        ("the earlier versions of the edited entry are lost", |l| {
+            edited(l).history.clear()
+        }),
+        ("the edited entry gets another time", |l| {
+            edited(l).times.last_modification += 1
+        }),
+    ];
+
+    fn key() -> Key {
+        Key {
+            passphrase: Secret::from(PASSPHRASE.to_owned()),
+            key_file: None,
+        }
+    }
+
+    /// Another title for the entry in the root group.
+    fn title(base: &Snapshot) -> [Edit; 1] {
+        let outline = Kdbx.outline(base).unwrap();
+        let entry = outline.entries.iter().find(|entry| !entry.in_bin).unwrap();
+        [Edit::SetField {
+            entry: entry.id,
+            name: "Title".into(),
+            value: Secret::from(String::from("synthetic title")),
+            protected: false,
+        }]
+    }
+
+    #[test]
+    fn an_edit_whose_result_holds_more_than_the_edit_is_refused() {
+        let base = open(FILE, &key(), true).unwrap();
+        let attempt = |damage: Option<Damage>| {
+            let mut model = base.writable().unwrap().clone();
+            let touched = edit::apply(&mut model, &title(&base), 1_800_000_000).unwrap();
+            if let Some(damage) = damage {
+                damage(&mut model);
+            }
+            derive(&base, model, &touched)
+        };
+        // The control: the edit as it is goes through, and so does what
+        // stays inside the places that it names.
+        attempt(None).unwrap();
+        for (name, damage) in WITHIN {
+            assert!(attempt(Some(*damage)).is_ok(), "{name}");
+        }
+        for (name, damage) in BEYOND {
+            let refusal = attempt(Some(*damage)).unwrap_err();
+            assert_eq!(code(&refusal), "edit-mismatch", "{name}");
+            assert_eq!(refusal.reason, Reason::Mismatch, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_does_not_hold_the_snapshot_is_not_given_out() {
+        let key = key();
+        let base = open(FILE, &key, true).unwrap();
+        let snapshot = Kdbx.edit(&base, &title(&base), 1_800_000_000).unwrap();
+        let (passphrase, text, key_file) = parts(&key).unwrap();
+        let theirs = library::Key::new(text, key_file);
+        let written = |damage: Option<Damage>| {
+            let mut model = snapshot.writable().unwrap().clone();
+            if let Some(damage) = damage {
+                damage(&mut model);
+            }
+            let saved = library::save(&mut model, &theirs, passphrase, key_file);
+            saved.unwrap_or_else(|_| panic!("the damaged model is written"))
+        };
+        // The control: the file as it is written is given out.
+        let (file, saved) = written(None);
+        assert_eq!(accept(&snapshot, file.clone(), &saved).unwrap(), file);
+        for (name, damage) in BEYOND.iter().chain(WITHIN) {
+            let (file, saved) = written(Some(*damage));
+            let refusal = accept(&snapshot, file, &saved).unwrap_err();
+            assert_eq!(code(&refusal), "written-mismatch", "{name}");
+            assert_eq!(refusal.reason, Reason::Mismatch, "{name}");
+        }
+
+        // A file with one random value of the file that the database came
+        // from, or of the copy that the edit was read back from.
+        for at in 0..4 {
+            for origin in [true, false] {
+                let mut stale = Kdbx.edit(&base, &title(&base), 1_800_000_000).unwrap();
+                match origin {
+                    true => stale.origin[at] = saved.randoms[at],
+                    false => stale.document.randoms[at] = saved.randoms[at],
+                }
+                let refusal = accept(&stale, file.clone(), &saved).unwrap_err();
+                assert_eq!(code(&refusal), "written-randomness", "{at} {origin}");
+            }
         }
     }
 }
