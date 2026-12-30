@@ -6,7 +6,7 @@ only, not signed.** Instructions for trying a build are in
 
 | Directory | Content |
 | --- | --- |
-| [logic](./logic/src/desk.rs) | Everything the window does, without a window: the session, the list, saving through the [store](../core/store/README.md) with the [KDBX codec](../core/codec/README.md), the clipboard, the locking, the earlier versions, the password generator. Tested on all three systems |
+| [logic](./logic/src/desk.rs) | Everything the window does, without a window: the session, the list, saving through the [store](../core/store/README.md) with the [KDBX codec](../core/codec/README.md), the clipboard, the locking, the earlier versions, the password generator, the import through its [parser](../core/import/README.md). Tested on all three systems |
 | [page](./page/app.js) | The page: HTML, CSS and JavaScript without a build step. Every text is in [texts.js](./page/texts.js), in Russian and English |
 | [shell](./shell/src/main.rs) | The window in Tauri 2: the dialog, the clipboard and the menu of the system, and [its events](./shell/src/system). macOS and Windows only |
 | [dev](./dev/src/main.rs) | A server that shows the page in a browser over the same logic. Not part of a build |
@@ -67,6 +67,18 @@ only, not signed.** Instructions for trying a build are in
   multiple click and everything in the first 0.7 seconds, and a held key presses a
   button only once. This holds for deleting, moving, returning and going back to an
   earlier version, wherever the button comes to lie.
+- An import only reads its file, up to 1 MB, and leaves it where it is. The bytes and
+  everything read from them belong to the session: every way to lock drops them, also
+  while the dialog is open, and nothing of them is written down. The page gets titles,
+  names of fields and numbers of lines, and a line or a value only after Show. A title
+  is not hidden, so a password that was taken for a title shows until it is corrected.
+- What the import cannot tell is a question, and a reading on offer counts only after
+  the owner applies it. One answer is for all places that are alike. Undo reads the
+  bytes anew and repeats every answer but the last.
+- An import is one save into a new group. Then the database is opened anew and compared
+  with the table: if a value differs, the former version comes back. Every field is
+  protected except the title, the user name and the address. While the owner chooses a
+  version, an import waits like an entry in the form.
 - A name of a group that is not saved yet waits for the choice of a version, like an
   entry in the form. If the chosen version does not have the group, the form says so
   and saving makes a new one.
