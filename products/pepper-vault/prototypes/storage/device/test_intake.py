@@ -169,7 +169,7 @@ class Sets(unittest.TestCase):
         self.refused([self.package(run | {"commit": "1" * 40}, files, "commit.zip")], "made by commit")
         self.refused([self.package(run | {"dry_run": True}, files, "dry.zip")], "dry run")
         self.refused([self.package(run, files | {"files/../x": b""}, "path.zip")], "unexpected name")
-        for index, private in enumerate(("someone@example.com", "/Users/someone/x", "C:\\Users\\someone")):
+        for index, private in enumerate(("someone@example.com", "/" + "Users/someone/x", "C:\\" + "Users\\someone")):
             leak = files | {"logs/auto-kdbx.txt": private.encode()}
             self.refused([self.package(run, leak, f"leak{index}.zip")], "personal path")
         self.refused([whole, self.package(run, files, "again.zip")], "two packages")

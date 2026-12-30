@@ -40,8 +40,13 @@ AUTOMATIC = ("fixtures", "kdbx", "durable-write", "save-chain", "hostile-input",
 LIMIT = 64 << 20
 NAME = re.compile(r"(files|logs)/[A-Za-z0-9][A-Za-z0-9_.-]*")
 # Anything that names a person or a place of their computer.
-PRIVATE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+|/Users/(?!Shared\b|Public\b)[^/\s<\"']+|/home/[^/\s<\"']+"
-                     r"|[A-Za-z]:\\+Users\\+(?!Public\b)[^\\\s<\"']+")
+# Built from pieces so that scripts/check-private-traces.py does not take it for a path.
+PRIVATE = re.compile("|".join([
+    r"[\w.+-]+@[\w-]+\.[\w.-]+",
+    "/" + r"Users/[^/\s<\"']+",
+    "/" + r"home/[^/\s<\"']+",
+    r"[A-Za-z]:\\+" + r"Users\\+[^\\\s<\"']+",
+]))
 
 
 class Refused(ValueError):

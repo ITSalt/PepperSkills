@@ -46,8 +46,8 @@
 ```bash
 cd ~/Downloads && rm -rf pv-download && mkdir pv-download
 unzip -q pepper-vault-chain-macos-unsigned.zip -d pv-download
-tar -xzf pv-download/pepper-vault-device-macos/pepper-vault-device-macos.tar.gz -C /Users/Shared
-cat /Users/Shared/pv-device-kit/kit.json
+tar -xzf pv-download/pepper-vault-device-macos/pepper-vault-device-macos.tar.gz -C /var/tmp
+cat /var/tmp/pv-device-kit/kit.json
 ```
 
 Должна появиться строка с `"commit": "…"`. **Эти 40 знаков должны совпасть с присланным SHA.**
@@ -56,7 +56,7 @@ cat /Users/Shared/pv-device-kit/kit.json
 Запустить:
 
 ```bash
-xattr -dr com.apple.quarantine /Users/Shared/pv-device-kit 2>/dev/null; /Users/Shared/pv-device-kit/pv.sh
+xattr -dr com.apple.quarantine /var/tmp/pv-device-kit 2>/dev/null; /var/tmp/pv-device-kit/pv.sh
 ```
 
 Если macOS спросит, можно ли Терминалу доступ к файлам Google Drive, разрешите.
@@ -68,14 +68,14 @@ xattr -dr com.apple.quarantine /Users/Shared/pv-device-kit 2>/dev/null; /Users/S
 ```powershell
 cd $env:USERPROFILE\Downloads
 Expand-Archive pepper-vault-chain-windows-unsigned.zip -DestinationPath pv-download -Force
-tar -xzf pv-download\pepper-vault-device-windows\pepper-vault-device-windows.tar.gz -C C:\Users\Public
-Get-Content C:\Users\Public\pv-device-kit\kit.json
+tar -xzf pv-download\pepper-vault-device-windows\pepper-vault-device-windows.tar.gz -C C:\
+Get-Content C:\pv-device-kit\kit.json
 ```
 
 Сравните `commit` с присланным SHA, как на Mac. Если совпали:
 
 ```powershell
-C:\Users\Public\pv-device-kit\pv.cmd
+C:\pv-device-kit\pv.cmd
 ```
 
 Если Windows покажет «Система Windows защитила ваш компьютер», нажмите «Подробнее» → «Выполнить в любом случае».
@@ -105,8 +105,8 @@ C:\Users\Public\pv-device-kit\pv.cmd
 
 В конце появится строка **ГОТОВО** и путь к файлу:
 
-- Mac: `/Users/Shared/pv-device-kit/results/pv-results-macos-arm64.zip`
-- Windows: `C:\Users\Public\pv-device-kit\results\pv-results-windows11-x64.zip`
+- Mac: `/var/tmp/pv-device-kit/results/pv-results-macos-arm64.zip`
+- Windows: `C:\pv-device-kit\results\pv-results-windows11-x64.zip`
 
 Пришлите координатору **оба файла** (Mac и Windows). Внутри только выдуманные базы, версии программ,
 модель телефона и журналы, из которых убраны имя пользователя, адрес почты и пути к вашим папкам.
@@ -118,13 +118,13 @@ C:\Users\Public\pv-device-kit\pv.cmd
 Mac:
 
 ```bash
-rm -rf /Users/Shared/pv-device-kit ~/Downloads/pv-download ~/Downloads/pepper-vault-chain-macos-unsigned*
+rm -rf /var/tmp/pv-device-kit ~/Downloads/pv-download ~/Downloads/pepper-vault-chain-macos-unsigned*
 ```
 
 Windows:
 
 ```powershell
-Remove-Item -Recurse -Force C:\Users\Public\pv-device-kit, $env:USERPROFILE\Downloads\pv-download, $env:USERPROFILE\Downloads\pepper-vault-chain-windows-unsigned.zip
+Remove-Item -Recurse -Force C:\pv-device-kit, $env:USERPROFILE\Downloads\pv-download, $env:USERPROFILE\Downloads\pepper-vault-chain-windows-unsigned.zip
 ```
 
 Телефон: в KeePassDX уберите тестовые базы из списка недавних. Если ставили KeePassDX только ради прогона,

@@ -22,11 +22,11 @@ case $platform in
         triple=x86_64-unknown-linux-gnu
         sum=482ab7e324d42b0701f9ae88a8a86e9591b84a9a89d69e91d760796474609aad ;;
     macos)
-        kit=/Users/Shared/pv-device-kit
+        kit=/var/tmp/pv-device-kit
         triple=aarch64-apple-darwin
         sum=608715a9847420a9928bdf8d2fb8138b85fdd688880a5f957c25513160597255 ;;
     windows)
-        kit=$(cygpath -u 'C:\Users\Public\pv-device-kit')
+        kit=$(cygpath -u 'C:\pv-device-kit')
         triple=x86_64-pc-windows-msvc
         sum=51ce1061f62891598a63d3adefd55d4e6381ac82f2d2dbc7fe352511789831da
         suffix=.exe ;;
