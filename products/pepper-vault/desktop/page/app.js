@@ -11,7 +11,7 @@ let view = fresh();
 let working = false;
 /** Counts the sessions that the page has shown. */
 let shownSession = 0;
-/** The state that the screen was drawn for. */
+/** The state that the screen was drawn for. Null if it was dropped since. */
 let drawn = null;
 /** What to say if the database is locked before a confirmed change is shown. */
 let confirmed = null;
@@ -30,39 +30,51 @@ class Refused extends Error {
   }
 }
 
-/** The answer to a question of a session that is over. */
-class Late extends Error {}
+/** The answer to a question of a session that is over. It may be a failure. */
+class Late extends Error {
+  constructor(failure) {
+    super('late');
+    this.failure = failure;
+  }
+}
+
+/** These open a database. The program refuses them if the system has locked
+ *  since the page last heard from it. */
+const OPENING = ['create', 'unlock', 'decide'];
 
 /** Every question to the program. An answer that comes after the database was
  *  locked or replaced is dropped here, before anybody can keep it. */
 async function call(op, values = {}) {
   const asked = shownSession;
+  if (OPENING.includes(op)) values = { ...values, locks: state.locks };
   let answer;
   try {
     answer = await window.__TAURI__.core.invoke('call', { request: { op, ...values } });
   } catch {
     answer = { failure: { code: 'lost', saved: 'no', detail: '' } };
   }
-  if (asked !== shownSession) throw new Late();
+  if (asked !== shownSession) throw new Late(answer.failure);
   if (answer.failure) throw new Refused(answer.failure);
   return answer.ok;
 }
 
 /** Run an action of the owner and show how it failed. */
-async function act(action, keepFailure = false) {
+async function act(action, keepFailure = false, lasting = false) {
   if (!keepFailure) clearFailure();
-  confirmed = null;
+  if (lasting || !working) confirmed = null;
   try {
     await action();
   } catch (error) {
-    if (error instanceof Late) return;
-    if (!(error instanceof Refused)) throw error;
+    if (!(error instanceof Refused || error instanceof Late)) throw error;
+    // Who has dropped the screen draws the next one, but not while this works.
+    if (error instanceof Late && !lasting) return;
     await refresh();
+    const { failure } = error;
     // The system or the idle minutes have locked in the middle of this. That is
     // no failure, unless it came before a change that is lost now.
-    const locked = error.failure.code === 'not_open' && state.session === 'locked';
-    if (locked && !error.failure.edit) say(t(confirmed ?? 'locked_now'));
-    else showFailure(error.failure);
+    if (!failure || (failure.code === 'not_open' && state.session === 'locked' && !failure.lost)) {
+      say(t(confirmed ?? 'locked_now'));
+    } else showFailure(failure);
   }
 }
 
@@ -74,7 +86,7 @@ async function long(text, action, keepFailure = false) {
   document.body.classList.add('working');
   say(t(text), true);
   try {
-    await act(action, keepFailure);
+    await act(action, keepFailure, true);
   } finally {
     working = false;
     screen.inert = false;
@@ -91,8 +103,10 @@ function compare() {
 }
 
 async function refresh() {
-  const next = await call('state').catch(() => null);
-  if (!next || next.session === 'working') return;
+  let next;
+  // An event can come once more while this asks.
+  do next = await call('state').catch((error) => error); while (next instanceof Late);
+  if (next instanceof Error || next.session === 'working') return;
   state = next;
   if (state.session !== drawn) enter();
 }
@@ -162,14 +176,26 @@ function warn(text) {
   byId('failure').replaceChildren(h('p', {}, text), button(t('close'), clearFailure));
 }
 
-/** A change of the database: its failure says whether it was saved. */
-async function edit(op, values) {
+/** A change of the file. Whether it was made is told even if the database was
+ *  locked meanwhile: `done` says so. */
+async function change(op, values, done) {
   try {
     const answer = await call(op, values);
-    confirmed = 'saved_locked';
+    confirmed = done;
     return answer;
   } catch (error) {
-    if (error instanceof Refused) error.failure.edit = true;
+    if (error.failure) error.failure.lost = true;
+    else confirmed = done;
+    throw error;
+  }
+}
+
+/** A change of an entry: its failure says whether it was saved. */
+async function edit(op, values) {
+  try {
+    return await change(op, values, 'saved_locked');
+  } catch (error) {
+    if (error.failure) error.failure.edit = true;
     throw error;
   }
 }
@@ -858,11 +884,12 @@ function versionsScreen() {
           try {
             state = await call('decide', { version: version.id });
           } catch (error) {
-            await loadVersions().catch(() => {});
+            if (error instanceof Refused) await loadVersions().catch(() => {});
             throw error;
           }
           await rebase();
           await enter();
+          if (!drawn) throw new Late();
           say(t(state.session === 'locked' ? 'locked_now' : broken ? 'version_restored' : 'version_done'));
         }), { class: broken ? 'primary' : null, 'data-version': name, 'aria-label': `${choose}: ${t(name)}` })
         : h('p', { class: 'muted' }, t('version_closed')));
@@ -906,10 +933,9 @@ function historyScreen() {
     redraw('found');
   });
   const restore = () => long('saving', async () => {
-    const answer = await call('restore', { version: chosen });
-    confirmed = 'restored_locked';
-    state = answer;
+    state = await change('restore', { version: chosen }, 'restored_locked');
     await enter();
+    if (!drawn) throw new Late();
     say(t(state.session === 'locked' ? confirmed : 'restored'));
   });
   const ask = (value, focus) => () => {
@@ -951,6 +977,7 @@ function historyScreen() {
 function forget() {
   shownSession += 1;
   view = fresh();
+  drawn = null;
   screen.replaceChildren();
   clearFailure();
 }
@@ -972,6 +999,7 @@ async function poll() {
   if (!next || working || next.session === 'working') return;
   if (state.clipboard && !next.clipboard) say(t('cleared'));
   state.clipboard = next.clipboard;
+  state.locks = next.locks;
   if (next.session === state.session) return;
   if (next.session === 'locked') {
     forget();
@@ -984,15 +1012,13 @@ async function poll() {
   }
 }
 
-window.pepperVaultLocked = poll;
-
-/** The computer goes to sleep, the screen is locked or another user takes over,
- *  and the program has locked. Drop everything before asking anything: the page
- *  may not run again until the computer wakes up. An action that is still running
- *  hears of it at its next question. */
+/** The computer goes to sleep, the screen is locked, another user takes over or
+ *  the idle minutes are over. Drop everything before asking anything: the page may
+ *  not run again until the computer wakes up. No answer to a question from before
+ *  is shown. An action that still works says at its end what became of it. */
 window.pepperVaultSecured = () => {
-  if (working) return;
   if (drawn === 'open' || drawn === 'blocked') forget();
+  else shownSession += 1;
   for (const input of screen.querySelectorAll('input')) input.value = '';
   poll();
 };

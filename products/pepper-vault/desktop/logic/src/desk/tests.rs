@@ -69,7 +69,11 @@ impl<E: Engine + Default> Trial<E> {
         self.folder.join("base/demo.kdbx")
     }
 
-    fn call(&mut self, request: Value) -> Value {
+    /// Like the page, says which event it knows of.
+    fn call(&mut self, mut request: Value) -> Value {
+        if request.get("locks").is_none() {
+            request["locks"] = json!(self.desk.locks.load(Ordering::SeqCst));
+        }
         let answer = self.desk.call(request, self.now);
         self.answers.push(answer.to_string());
         answer
@@ -595,7 +599,8 @@ fn an_event_of_the_system_locks_and_clears_like_the_button() {
 fn an_event_during_a_request_waits_for_its_end_and_locks_then() {
     let mut trial = Trial::<Kdbx>::created();
     let id = trial.add("Mail");
-    let during = |trial: &mut Trial<Kdbx>, request: Value| {
+    let during = |trial: &mut Trial<Kdbx>, mut request: Value| {
+        request["locks"] = trial.ok(json!({ "op": "state" }))["locks"].take();
         let (desk, now) = (&trial.desk, trial.now);
         let answer = std::thread::scope(|scope| {
             let session = desk.inner();
@@ -618,6 +623,12 @@ fn an_event_during_a_request_waits_for_its_end_and_locks_then() {
     assert_eq!(during(&mut trial, change("second value"))["ok"], id);
     unlock(&mut trial);
     assert_eq!(trial.ok(reveal.clone()), "second value");
+    // An answer that says how things are says that it is locked.
+    let other = trial.add("Shop");
+    let answer = during(&mut trial, json!({ "op": "remove", "id": other }));
+    assert_eq!(answer["ok"]["session"], "locked");
+    unlock(&mut trial);
+    assert_eq!(trial.titles(None, ""), ["Mail"]);
 
     // A refusal is told as one, and the other version is not written over.
     trial.foreign("from another program");
@@ -630,9 +641,9 @@ fn an_event_during_a_request_waits_for_its_end_and_locks_then() {
     );
     assert_eq!(fs::read(trial.file()).unwrap(), theirs);
 
-    // Opening does not leave it open, and the page hears that at once.
+    // Opening does not leave it open.
     let open = json!({ "op": "unlock", "phrase": PHRASE });
-    assert_eq!(during(&mut trial, open)["ok"]["session"], "locked");
+    assert_eq!(during(&mut trial, open)["failure"]["code"], "interrupted");
 }
 
 fn earlier_versions<E: Engine + Default>() {
@@ -819,4 +830,40 @@ fn without_the_copy_of_the_last_version_the_one_before_it_is_offered() {
         trial.ok(json!({ "op": "decide", "version": good["id"] }));
         assert_eq!(trial.titles(None, ""), ["Mail"]);
     }
+}
+
+/// F-1. The page has sent the request and the event comes before it is taken:
+/// whatever would open a database then is refused.
+#[test]
+fn a_request_from_before_an_event_opens_nothing() {
+    let mut trial = Trial::<Kdbx>::created();
+    trial.add("Mail");
+    let sent = |trial: &mut Trial<Kdbx>, mut request: Value| {
+        request["locks"] = trial.ok(json!({ "op": "state" }))["locks"].take();
+        assert!(trial.desk.lock_now());
+        trial.refused(request, "interrupted");
+        assert!(!trial.desk.tick(trial.now), "nothing is left to lock");
+    };
+    trial.ok(json!({ "op": "lock" }));
+    let open = json!({ "op": "unlock", "phrase": PHRASE });
+    sent(&mut trial, open.clone());
+    assert_eq!(trial.session(), "locked");
+    // The owner enters the phrase again.
+    assert_eq!(unlock(&mut trial)["session"], "open");
+
+    trial.foreign("from another program");
+    let theirs = fs::read(trial.file()).unwrap();
+    trial.ok(json!({ "op": "lock" }));
+    assert_eq!(unlock(&mut trial)["session"], "blocked");
+    let versions = trial.ok(json!({ "op": "versions" }));
+    let choice = json!({ "op": "decide", "version": versions[1]["id"] });
+    sent(&mut trial, choice);
+    assert_eq!(trial.session(), "locked");
+    assert_eq!(fs::read(trial.file()).unwrap(), theirs);
+
+    trial.ok(json!({ "op": "back" }));
+    trial.pick(true, "other.kdbx");
+    sent(&mut trial, json!({ "op": "create", "phrase": PHRASE }));
+    assert_eq!(trial.session(), "new");
+    assert!(!trial.folder.join("base/other.kdbx").exists());
 }

@@ -104,6 +104,19 @@ async function walk(event) {
       press('#entries li button');
       await until(`the entry after: ${name}`, () => card().includes('second line'));
     }
+    // An unlock that is on its way does not open the database again.
+    press('#lock');
+    await until('locked before an unlock', () => at('locked'));
+    await unlock(PHRASE);
+    await event('screen');
+    await until('locked during an unlock', () => at('locked'));
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    if (!at('locked')) throw new Error('an unlock from before the event opened the database');
+    none('an unlock');
+    await unlock(PHRASE);
+    await until('the database after the unlock', () => at('open') && get('#entries li button'));
+    press('#entries li button');
+    await until('the entry after the unlock', () => card().includes('second line'));
     // The same while a save is under way: it ends first.
     press('#edit');
     type('#Notes', 'third line');

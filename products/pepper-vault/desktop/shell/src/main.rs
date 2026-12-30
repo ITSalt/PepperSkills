@@ -102,13 +102,16 @@ fn call(app: AppHandle, shared: State<'_, Shared>, request: Value) -> Value {
 }
 
 /// The computer goes to sleep, its screen is locked or another user takes over.
-/// The page drops what it shows at once and does not ask first: it may not run
-/// again before the sleep. A save that is under way ends first, and its answer
-/// tells the page.
+/// A save that is under way ends first, but the page does not wait for it.
 fn lock_now(app: &AppHandle) {
-    if app.state::<Shared>().desk.lock_now()
-        && let Some(window) = app.get_webview_window("main")
-    {
+    app.state::<Shared>().desk.lock_now();
+    secure(app);
+}
+
+/// The page drops what it shows at once and does not ask first: it may not run
+/// again before the sleep.
+fn secure(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
         let _ = window.eval("window.pepperVaultSecured?.()");
     }
 }
@@ -212,10 +215,8 @@ fn main() {
                     std::thread::sleep(Duration::from_secs(1));
                     let shared = app.state::<Shared>();
                     // The timers of a hidden page are slow, so tell it.
-                    if shared.desk.tick(shared.now())
-                        && let Some(window) = app.get_webview_window("main")
-                    {
-                        let _ = window.eval("window.pepperVaultLocked?.()");
+                    if shared.desk.tick(shared.now()) {
+                        secure(&app);
                     }
                 }
             });

@@ -163,6 +163,7 @@ const texts = {
   failure: {
     busy: ['Предыдущее действие ещё не закончилось. Подождите и повторите.', 'The previous action is still running. Wait and try again.'],
     not_open: ['База закрыта. Откройте её фразой и повторите.', 'The database is locked. Unlock it with your phrase and try again.'],
+    interrupted: ['Компьютер засыпал, экран блокировался или сменился пользователь, поэтому база не открыта. Файл не изменён. Введите фразу ещё раз.', 'The computer went to sleep, the screen was locked or the user changed, so the database was not opened. The file was not changed. Enter the phrase again.'],
     internal: ['Ошибка программы. Файл базы цел. Повторите, а если не поможет, закройте программу и откройте снова.', 'A defect of the program. The database file is intact. Try again, and if that does not help, restart the program.'],
     short_phrase: ['Фраза слишком короткая. Нужно не меньше 8 знаков, лучше несколько случайных слов.', 'The phrase is too short. Use at least 8 characters, better a few random words.'],
     exists: ['В этой папке уже есть файл с таким именем. Он не изменён. Выберите другое имя.', 'This folder already has a file of that name. It was not changed. Choose another name.'],

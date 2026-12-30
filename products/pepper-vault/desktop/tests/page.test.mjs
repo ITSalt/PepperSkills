@@ -267,6 +267,166 @@ test('a change that comes right after an event is told as lost', async () => {
   }
 });
 
+/** Lets a test act while one kind of question is on its way: before the program
+    has it, or while its answer comes back. Counts what the screen has shown. */
+async function between(page) {
+  await page.run(`{ const invoke = window.__TAURI__.core.invoke; window.stop = {}; window.held = [];
+    const wait = (when, op) => (window.stop[when] === op ? new Promise((go) => window.held.push(go)) : null);
+    window.__TAURI__.core.invoke = async (command, values) => {
+      await wait('before', values.request.op);
+      const answer = await invoke(command, values);
+      await wait('after', values.request.op);
+      return answer;
+    };
+    window.seen = '';
+    new MutationObserver(() => { window.seen += document.getElementById('screen').outerHTML; })
+      .observe(document.getElementById('screen'), { childList: true, subtree: true, attributes: true }); }`);
+  const status = (text) => page.until(`document.getElementById('status').textContent === '${text}'`);
+  /** The event comes while the question waits. The page is told twice, as for a
+      locked screen and the sleep after it. */
+  const event = async (when, op, action, told = true) => {
+    await page.run(`window.stop = { ${when}: '${op}' }`);
+    await action();
+    await page.until('window.held.length > 0');
+    await page.ask('/test/event');
+    if (told) {
+      assert.equal(await page.run(`window.pepperVaultSecured(); window.pepperVaultSecured();
+        [...document.querySelectorAll('#screen input')].map((one) => one.value).join('')`), '');
+      assert.doesNotMatch(await page.run(`document.getElementById('screen').outerHTML`), new RegExp(`${MARKER}|Mail|id="found"`), op);
+    }
+    await page.run(`window.seen = ''; window.stop = {}; window.held.splice(0).forEach((go) => go())`);
+  };
+  /** It stays locked over the next questions of the page, and nothing came back. */
+  const locked = async () => {
+    await page.at('locked');
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await page.at('locked');
+    assert.doesNotMatch(await page.run('window.seen'), new RegExp(`${MARKER}|Mail|id="(found|entries|groups)"`));
+  };
+  const unlock = async () => {
+    await page.type('#phrase', PHRASE);
+    await page.press('form [type=submit]');
+  };
+  const again = async () => {
+    await unlock();
+    await page.at('open');
+    await page.until(`document.querySelector('#entries [data-id]') !== null`);
+  };
+  return { event, locked, status, unlock, again };
+}
+
+test('an unlock that an event overtakes opens nothing (F-1)', async () => {
+  const page = await open('en');
+  try {
+    const { event, locked, unlock, again } = await between(page);
+    // A new database as well.
+    await page.at('start');
+    await page.press('.actions .primary');
+    await page.at('new');
+    await event('before', 'create', async () => {
+      await page.type('#phrase', PHRASE);
+      await page.type('#again', PHRASE);
+      await page.press('form [type=submit]');
+    });
+    await page.until(`document.querySelector('#failure p') !== null && !document.body.classList.contains('working')`);
+    await page.at('new');
+    assert.match(await page.text('#failure'), /Enter the phrase again/);
+    assert.deepEqual(readdirSync(join(page.folder, 'base')), []);
+    await page.type('#phrase', PHRASE);
+    await page.type('#again', PHRASE);
+    await page.press('form [type=submit]');
+    await page.at('open');
+    await page.add('Mail');
+    await page.press('#lock');
+    for (const told of [true, false]) {
+      await page.at('locked');
+      await event('before', 'unlock', unlock, told);
+      await locked();
+      assert.match(await page.text('#failure'), /Enter the phrase again/);
+      assert.equal((await page.ask('/call', { op: 'state' })).ok.session, 'locked');
+      await again();
+      await page.press('#lock');
+    }
+  } finally {
+    await page.close();
+  }
+});
+
+test('an answer from before an event is not shown, and what it says of a save is told (F-2)', async () => {
+  const page = await open('en');
+  const file = join(page.folder, 'base/demo.kdbx');
+  try {
+    await page.create();
+    await page.add('Mail');
+    const { event, locked, status, unlock, again } = await between(page);
+    const form = async (text) => {
+      // The card of an entry that was just saved is there already.
+      await page.run(`document.querySelector('#edit') ?? document.querySelector('#entries [data-id]').click()`);
+      await page.until(`document.querySelector('#edit') !== null`);
+      await page.press('#edit');
+      await page.type('#Notes', text);
+    };
+    const edit = (text) => async () => {
+      await form(text);
+      await page.press('#save');
+    };
+    const SAVED = 'The change was saved. The database is locked';
+    // On the way back: the change itself, then what the page asks after it.
+    for (const op of ['change', 'list', 'entry']) {
+      await event('after', op, async () => {
+        if (op !== 'entry') return edit(`${MARKER}-${op}`)();
+        await page.run('window.stop = {}');
+        await form(`${MARKER}-${op}`);
+        await page.run(`window.stop = { after: 'entry' }`);
+        await page.press('#save');
+      });
+      await locked();
+      await status(SAVED);
+      assert.ok(readFileSync(file, 'utf8').includes(`${MARKER}-${op}`), op);
+      await again();
+    }
+    // The sleep after the locked screen comes while the page asks how things are.
+    await event('after', 'change', edit(`${MARKER}-twice`));
+    await page.run(`window.stop = { after: 'state' }`);
+    await page.until('window.held.length > 0');
+    await page.run(`window.pepperVaultSecured(); window.stop = {}; window.held.splice(0).forEach((go) => go())`);
+    await locked();
+    await status(SAVED);
+    await again();
+    // Overtaken by the event, it is not saved, and that is told too.
+    await event('before', 'change', edit(`${MARKER}-late`));
+    await locked();
+    assert.match(await page.text('#failure'), /^The change was not saved\./);
+    assert.ok(!readFileSync(file, 'utf8').includes(`${MARKER}-late`));
+    await again();
+
+    const history = async () => {
+      await page.press('#history');
+      await page.until(`document.querySelector('[data-kept]') !== null && !document.body.classList.contains('working')`);
+      await page.press('[data-kept]');
+    };
+    await event('after', 'compare', history);
+    await locked();
+    await status('The database is locked');
+    await again();
+    await event('after', 'restore', async () => {
+      await history();
+      await page.until(`document.querySelector('#restore') !== null && !document.body.classList.contains('working')`);
+      await page.press('#restore');
+      await page.press('#restore-yes');
+    });
+    await locked();
+    await status('The earlier version is back. The database is locked');
+
+    // The database was open for a moment, and its answer names the groups.
+    await event('after', 'unlock', unlock);
+    await locked();
+    await status('The database is locked');
+  } finally {
+    await page.close();
+  }
+});
+
 test('a change by another program is shown and not written over', async () => {
   const page = await open('en');
   const file = join(page.folder, 'base/demo.kdbx');
@@ -435,7 +595,7 @@ test('an answer to a session that is over is dropped (F-5)', async () => {
     // One would put values back, the other the whole open screen.
     for (const [question, ask] of [
       ['entry', `document.querySelector('#entries [data-id]').click()`],
-      ['state', `void window.pepperVaultLocked()`]]) {
+      ['state', `document.dispatchEvent(new Event('visibilitychange'))`]]) {
       await page.run(`window.hold = '${question}'; ${ask}`);
       await page.until('window.held.length > 0');
       await page.press('#lock');

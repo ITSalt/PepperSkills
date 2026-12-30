@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -102,11 +102,14 @@ enum Request {
         index: usize,
     },
     Back,
+    /// `locks` is what the page last heard of `Desk::locks`.
     Create {
         phrase: Entered,
+        locks: u64,
     },
     Unlock {
         phrase: Entered,
+        locks: u64,
     },
     Lock,
     List {
@@ -147,6 +150,7 @@ enum Request {
     Versions,
     Decide {
         version: String,
+        locks: u64,
     },
     /// The versions that are kept of an open database.
     History,
@@ -220,6 +224,9 @@ pub struct Desk<E: Engine, H> {
     /// The system wants the database locked. If a request works, that comes
     /// right after it.
     due: AtomicBool,
+    /// How often the system has wanted that. A request that opens a database
+    /// can be on its way at that moment: by this number it is known.
+    locks: AtomicU64,
 }
 
 /// A request that takes long. Other requests are refused while it lives.
@@ -364,6 +371,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
             clip: Mutex::default(),
             working: AtomicBool::new(false),
             due: AtomicBool::new(false),
+            locks: AtomicU64::new(0),
         })
     }
 
@@ -390,6 +398,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
     /// over. This never waits: a save that is under way ends first, and then
     /// the database is locked. True if that is done already.
     pub fn lock_now(&self) -> bool {
+        self.locks.fetch_add(1, Ordering::SeqCst);
         self.clip().clear(&self.host);
         self.due.store(true, Ordering::SeqCst);
         self.settle()
@@ -511,6 +520,15 @@ impl<E: Engine, H: Host> Desk<E, H> {
         if !matches!(request, Request::State) {
             inner.idle_from = now;
         }
+        // It was sent before the system wanted the database locked. Later than
+        // here, such an event finds the work under way and locks after it.
+        if let Request::Create { locks, .. }
+        | Request::Unlock { locks, .. }
+        | Request::Decide { locks, .. } = &request
+            && *locks != self.locks.load(Ordering::SeqCst)
+        {
+            return Err(Code::Interrupted.into());
+        }
         let started = Instant::now();
         let mut answer = self.carry_out(&mut inner, request, now);
         if long && self.due.load(Ordering::SeqCst) {
@@ -551,8 +569,8 @@ impl<E: Engine, H: Host> Desk<E, H> {
             }
             Request::Back => inner.session = Session::Start,
             Request::Lock => self.lock(inner),
-            Request::Create { phrase } => self.create(inner, phrase.0, now)?,
-            Request::Unlock { phrase } => self.unlock(inner, phrase.0, now)?,
+            Request::Create { phrase, .. } => self.create(inner, phrase.0, now)?,
+            Request::Unlock { phrase, .. } => self.unlock(inner, phrase.0, now)?,
             Request::List { group, query } => return list(opened(inner)?, group, &query),
             Request::Entry { id } => return self.entry(opened(inner)?, &id),
             Request::Reveal { id, field } => {
@@ -627,7 +645,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 self.save(inner, &edit, now)?;
             }
             Request::Versions => return self.versions(inner),
-            Request::Decide { version } => self.decide(inner, &version, now)?,
+            Request::Decide { version, .. } => self.decide(inner, &version, now)?,
             Request::History => return self.history(inner),
             Request::Compare { version } => return compare(opened(inner)?, &version),
             Request::Restore { version } => self.restore(inner, &version, now)?,
@@ -647,6 +665,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
             "session": session,
             "language": inner.settings.language,
             "clipboard": self.clip().pending(),
+            "locks": self.locks.load(Ordering::SeqCst),
         });
         if let Some(file) = file {
             let place = file.parent().unwrap_or(file).to_string_lossy();
