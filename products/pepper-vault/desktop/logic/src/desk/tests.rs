@@ -325,12 +325,20 @@ fn five_idle_minutes_lock() {
 fn a_second_long_request_is_refused_while_one_works() {
     let mut trial = Trial::created();
     let id = trial.add("Mail");
-    trial.desk.working.store(true, Ordering::Release);
-    assert_eq!(trial.session(), "working");
-    assert_eq!(trial.change(&id, "x")["failure"]["code"], "busy");
-    trial.refused(json!({ "op": "lock" }), "busy");
+    let work = trial.desk.work().ok().unwrap();
+    // The window asks this before it closes.
+    assert!(trial.desk.working());
+    let ask = |request| trial.desk.call(request, trial.now);
+    assert_eq!(ask(json!({ "op": "state" }))["ok"]["session"], "working");
+    for request in [
+        json!({ "op": "remove", "id": id }),
+        json!({ "op": "lock" }),
+        json!({ "op": "pick", "new": true }),
+    ] {
+        assert_eq!(ask(request)["failure"]["code"], "busy");
+    }
     assert!(!trial.desk.tick(trial.now.after(IDLE_SECONDS)));
-    trial.desk.working.store(false, Ordering::Release);
+    drop(work);
     assert!(trial.change(&id, "x").get("ok").is_some());
 }
 

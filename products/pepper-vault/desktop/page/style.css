@@ -67,7 +67,7 @@ label { font-weight: 600; }
 #failure code { overflow-wrap: anywhere; user-select: text; }
 #status { min-height: 2.1rem; padding: .35rem 1.25rem; border-top: 1px solid var(--line); color: var(--soft); }
 .working #status { color: var(--ink); font-weight: 600; }
-.working #screen { opacity: .55; }
+.working #screen, #screen [inert] { opacity: .55; }
 .note { padding: .5rem .8rem; border-radius: 7px; background: var(--note); color: var(--on-note); }
 
 #screen { flex: 1; min-height: 0; overflow: auto; }
