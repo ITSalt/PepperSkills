@@ -1226,14 +1226,15 @@ impl Table {
             };
             let mut names = Vec::new();
             if single && matches!(doubt, Doubt::Unclear | Doubt::UnknownName) {
-                let (parts, own) = self.labels(text);
-                if parts.len() > 1 {
+                let (parts, own, left) = self.labels(text);
+                if !parts.is_empty() {
                     names = own;
                     // More than the import can take from one line fits no cut.
                     let cut = Cut {
                         parts,
                         strong: true,
                         more: false,
+                        left,
                     };
                     let count = names.iter().flatten().count();
                     cuts = match (names.len(), count == names.len()) {
@@ -1260,18 +1261,27 @@ impl Table {
 
     /// The parts of a line with several names in it, such as `login: a, password:
     /// b`, and what they are called. What stands before the first name is the
-    /// title. Nothing, if there are not at least two names.
-    fn labels(&self, text: &str) -> (Vec<Range<usize>>, Vec<Option<Name>>) {
+    /// title. Nothing, if there are not at least two names. If it is not certain
+    /// where a value ends, no part has a name, and the line stays whole. The
+    /// signs that are in no part come last.
+    fn labels(&self, text: &str) -> (Vec<Range<usize>>, Vec<Option<Name>>, Vec<String>) {
         const SIGNS: &str = ",;|/()";
-        let none = (Vec::new(), Vec::new());
+        const OPENING: &str = "([{<«\"'";
+        let none = (Vec::new(), Vec::new(), Vec::new());
         if self.kind == Kinds::Dotenv {
             return none;
         }
         // Where a name begins, where its value does, and the field.
         let mut found: Vec<(usize, usize, Option<Name>)> = Vec::new();
+        let blank = |at: usize| {
+            text[..at]
+                .chars()
+                .next_back()
+                .is_none_or(char::is_whitespace)
+        };
         let starts = text.char_indices().filter(|(at, letter)| {
-            let before = text[..*at].chars().next_back();
-            let apart = before.is_none_or(|c| c.is_whitespace() || ",;|(".contains(c));
+            let apart =
+                blank(*at) || text[..*at].ends_with(|c| SIGNS.contains(c) || OPENING.contains(c));
             apart && letter.is_alphanumeric()
         });
         // Enough for any line that a person has written.
@@ -1294,6 +1304,7 @@ impl Table {
             let word = rest.split_whitespace().next().unwrap_or("");
             let password = |(_, _, name): &(_, _, Option<Name>)| *name == Some(Name::Password);
             if rest.trim() != word
+                && (blank(at) || text[..at].ends_with(|c| OPENING.contains(c)))
                 && !found.iter().any(password)
                 && let (Label::Usual, Some(name @ (Name::UserName | Name::Password))) =
                     self.name(word)
@@ -1301,27 +1312,40 @@ impl Table {
                 found.push((at, at + word.len(), Some(name)));
             }
         }
-        if found.len() < 2 {
+        // One name can stand in brackets as well: `Shop (password: a)`.
+        let mut certain = found.iter().all(|(at, ..)| blank(*at));
+        if found.len() < 2 && certain {
             return none;
         }
         let mut parts = Vec::new();
         let mut names = Vec::new();
-        let first = found.first().map_or(0, |(at, ..)| *at);
+        let mut left = Vec::new();
         let mut add = |from: usize, to: usize, name: Option<Name>| {
-            let value = text[from..to].trim_end_matches(|c: char| {
-                c.is_whitespace() || to < text.len() && SIGNS.contains(c)
-            });
+            let own = &text[from..to];
+            // Nothing follows the last value: all of it counts.
+            let (length, sign) = match to == text.len() {
+                true => (own.trim_end().len(), None),
+                false => shape::end(own).unwrap_or_else(|| {
+                    certain = false;
+                    (own.len(), None)
+                }),
+            };
+            let mut value = &own[..length];
+            if name == Some(Name::Title) {
+                // `Shop: login ...`. The owner sees a title as it is.
+                value = value.trim_end_matches([':', '=']).trim_end();
+            } else {
+                left.extend(sign.map(String::from));
+            }
             let from = from + (value.len() - value.trim_start().len());
             let count = |end: usize| text[..end].chars().count();
             parts.push(count(from)..count(from + value.trim_start().len()));
             // An empty value cannot be cut out.
             names.push(name.filter(|_| !value.trim().is_empty()));
         };
-        let before = text[..first].trim_end_matches(|c: char| {
-            c.is_whitespace() || ":=-–—".contains(c) || SIGNS.contains(c)
-        });
-        if !before.trim().is_empty() {
-            add(0, before.len(), Some(Name::Title));
+        let first = found.first().map_or(0, |(at, ..)| *at);
+        if !text[..first].trim().is_empty() {
+            add(0, first, Some(Name::Title));
         }
         let ends = found.iter().skip(1).map(|(at, ..)| *at);
         let ends: Vec<usize> = ends.chain([text.len()]).collect();
@@ -1330,10 +1354,10 @@ impl Table {
         }
         // Two fields of one line cannot have the same name.
         let unique: BTreeSet<&Name> = names.iter().flatten().collect();
-        if unique.len() < names.iter().flatten().count() {
+        if !certain || unique.len() < names.iter().flatten().count() {
             names.iter_mut().for_each(|name| *name = None);
         }
-        (parts, names)
+        (parts, names, left)
     }
 
     /// Whether a name is one that people use, and the field for it. The import
@@ -2069,7 +2093,14 @@ impl Table {
                 title = title.or(titles.get(&home));
             }
             let title = title.map(|title| String::from_utf8_lossy(title.expose()));
-            places.insert(at.to_string(), json!({ "title": title, "parts": parts }));
+            let cuts = item.units.iter().zip(&reply.readings);
+            let left = cuts.filter_map(|(unit, reading)| match reading {
+                Reading::Cut(parts) => unit.cuts.get(parts.len().checked_sub(2)?)?.as_ref(),
+                Reading::Whole(_) => None,
+            });
+            let left: Vec<&String> = left.flat_map(|cut| &cut.left).collect();
+            let place = json!({ "title": title, "parts": parts, "left": left });
+            places.insert(at.to_string(), place);
         }
         Ok(json!(places))
     }

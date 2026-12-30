@@ -1,7 +1,7 @@
 //! The import of a file, from the dialog to the database that is opened anew.
 use super::*;
 use pepper_vault_codec::Browse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Two environments, a repeated name, a block of several lines and a line that
 /// cannot be read. The trial of a build uses the same file.
@@ -841,6 +841,81 @@ Mail
     assert!(answers <= 7, "{answers}");
 }
 
+/// F-7. A value keeps every sign that can be its own. A comma or a semicolon
+/// before the next name is left out, and the owner is told.
+#[test]
+fn a_line_with_names_is_divided_without_a_change_of_its_values() {
+    let mut text = String::from("Before\nlogin: ivan\npassword: Qw-0\n\n");
+    let mut expected = vec![("Before".to_owned(), "ivan", "Qw-0".to_owned())];
+    let mut signs = Vec::new();
+    for (at, sign) in [")", "!", ",", ";", "/", "."].into_iter().enumerate() {
+        text += &format!("First {at}\npassword: Qw{at}{sign} login: ivan\n\n");
+        text += &format!("Last {at}\nlogin: ivan password: Qw{at}{sign}\n\n");
+        let told = [",", ";"].contains(&sign);
+        signs.extend(told.then_some((format!("First {at}"), sign)));
+        let kept = if told { "" } else { sign };
+        expected.push((format!("First {at}"), "ivan", format!("Qw{at}{kept}")));
+        expected.push((format!("Last {at}"), "ivan", format!("Qw{at}{sign}")));
+    }
+    for (title, line, password) in [
+        ("Brackets", "password: Test(42) login: alice", "Test(42)"),
+        (
+            "Angles",
+            "password: <Test(42)> login: <alice>",
+            "<Test(42)>",
+        ),
+        ("Alone", "password: Qw) / login: alice", "Qw)"),
+    ] {
+        text += &format!("{title}\n{line}\n\n");
+        let user = if title == "Angles" {
+            "<alice>"
+        } else {
+            "alice"
+        };
+        expected.push((title.into(), user, password.into()));
+    }
+    signs.push(("Alone".into(), "/"));
+    // Nobody can tell whether the sign at the end belongs to the password.
+    let whole = [
+        ("Wrapped", "login: alex (password: Demo42)"),
+        ("Angled", "login: <alex> (password: <Demo42>)"),
+        ("Unsigned", "login alex (password Demo42)"),
+        ("Both", "(login: alex password: Demo42)"),
+        ("Glued", "login: alex,password: Demo42"),
+        ("Quoted", "login: alex \"password: Demo42\""),
+        ("Only", "Bank (password: Demo42)"),
+    ];
+    for (title, line) in whole {
+        text += &format!("{title}\n{line}\n\n");
+    }
+    let mut trial = Trial::<Kdbx>::created();
+    let mut look = trial.read("signs.txt", &text);
+    let mut told = Vec::new();
+    while !look["table"]["question"].is_null() {
+        let mut trying = agreed(&look["table"]);
+        trying["op"] = json!("import_preview");
+        for (_, place) in trial.ok(trying).as_object().unwrap() {
+            for sign in place["left"].as_array().unwrap() {
+                let title = place["title"].as_str().unwrap().to_owned();
+                told.push((title, sign.as_str().unwrap().to_owned()));
+            }
+        }
+        look = trial.agree(&look);
+    }
+    let signs: BTreeSet<_> = signs.into_iter().map(|(a, b)| (a, b.to_owned())).collect();
+    assert_eq!(told.into_iter().collect::<BTreeSet<_>>(), signs);
+    trial.ok(json!({ "op": "import_save" }));
+    let found = trial.group_on_disk("signs");
+    assert_eq!(found.len(), expected.len() + whole.len());
+    for (title, user, password) in &expected {
+        let fields = [("UserName", *user, false), ("Password", password, true)];
+        assert_eq!(filled(&found[title]), fields, "{title}");
+    }
+    for (title, line) in whole {
+        assert_eq!(filled(&found[title]), [("Notes", line, true)], "{title}");
+    }
+}
+
 /// S-1 and S-2. A password with a sign in it is one password, and the name of a
 /// host does not shift the login and the password.
 #[test]
@@ -1055,8 +1130,8 @@ fn a_question_shows_what_becomes_of_each_place_and_hides_the_password() {
     trying["shown"] = json!([1]);
     let fields = |user: &str, password: Value| json!([{ "name": "UserName", "text": user }, { "name": "Password", "text": password }]);
     let expected = json!({
-        "0": { "title": "Shop", "parts": fields("ivan", Value::Null) },
-        "1": { "title": "Bank", "parts": fields("petr", json!("Qw-3")) },
+        "0": { "title": "Shop", "parts": fields("ivan", Value::Null), "left": [] },
+        "1": { "title": "Bank", "parts": fields("petr", json!("Qw-3")), "left": [] },
     });
     assert_eq!(trial.ok(trying.clone()), expected);
     // Nothing is decided by looking, and another choice shows at once.

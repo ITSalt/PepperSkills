@@ -19,6 +19,9 @@ pub struct Cut {
     pub strong: bool,
     /// The last part is divided in the same way: there are more values.
     pub more: bool,
+    /// Signs that touch a value and are in none. The owner has to see them: one
+    /// of them can be the end of a password.
+    pub left: Vec<String>,
 }
 
 /// `NAME=value`, `name: value` or `name - value`, as the import reads them.
@@ -231,6 +234,34 @@ fn beside(text: &str, sign: &Range<usize>) -> bool {
     &text[sign.clone()] == "\t" || !blank && (before || after)
 }
 
+/// A sign with no space on one of its sides, at least. A blank is none.
+fn touches(text: &str, sign: &Range<usize>) -> bool {
+    let before = text[..sign.start].ends_with(char::is_whitespace);
+    let after = text[sign.end..].starts_with(char::is_whitespace);
+    !text[sign.clone()].trim().is_empty() && !(before && after)
+}
+
+/// The end of a value before the next name in its line: how long the value is,
+/// and the sign after it that is left out. A sign is left out only if it stands
+/// alone between blanks, or if it is a comma or a semicolon before a blank.
+/// Everything else belongs to the value. `None` if no blank stands before the
+/// name, as in `(login: a)`: then nobody can tell where the value ends.
+pub fn end(text: &str) -> Option<(usize, Option<char>)> {
+    let value = text.trim_end();
+    if value.len() == text.len() && !text.is_empty() {
+        return None;
+    }
+    let Some(sign) = value.chars().next_back() else {
+        return Some((value.len(), None));
+    };
+    let before = &value[..value.len() - sign.len_utf8()];
+    let alone = before.ends_with(char::is_whitespace) && "/|,;-–—".contains(sign);
+    if alone || !before.is_empty() && ",;".contains(sign) {
+        return Some((before.trim_end().len(), Some(sign)));
+    }
+    Some((value.len(), None))
+}
+
 /// Whether a text is divided by a sign. Then it is no name of a field.
 pub fn divided(text: &str) -> bool {
     sign(text).is_some_and(|at| text[at].trim() != "" || text.contains('\t'))
@@ -241,6 +272,7 @@ pub fn divided(text: &str) -> bool {
 pub fn cut(line: &str, label: Label, parts: usize) -> Option<Cut> {
     let mut found = Vec::new();
     let mut strong = true;
+    let mut left = Vec::new();
     let mut rest = trimmed(line, 0..line.len())?;
     if let (Label::Usual | Label::Unknown, Some((name, value))) = (label, pair(line)) {
         if label == Label::Unknown {
@@ -265,6 +297,9 @@ pub fn cut(line: &str, label: Label, parts: usize) -> Option<Cut> {
                 return None;
             }
         }
+        if touches(text, &sign) {
+            left.push(word.to_owned());
+        }
         last = Some(word.to_owned());
         found.push(trimmed(line, rest.start..rest.start + sign.start)?);
         rest = trimmed(line, rest.start + sign.end..rest.end)?;
@@ -280,6 +315,7 @@ pub fn cut(line: &str, label: Label, parts: usize) -> Option<Cut> {
         parts: parts.collect(),
         strong,
         more,
+        left,
     })
 }
 
@@ -320,6 +356,18 @@ mod tests {
         assert_eq!(parts("root: Qw er", Label::Unknown, 2), ["root", "Qw er"]);
         for line in ["ivan", "a few words more", "ivan /", " ", ""] {
             assert_eq!(cut(line, Label::None, 2), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_sign_that_touches_a_value_is_told_if_it_is_left_out() {
+        let left = |line| cut(line, Label::None, 2).map(|cut| cut.left);
+        let none: [&str; 0] = [];
+        for line in ["Qw / ivan", "Qw ivan", "Qw\tivan"] {
+            assert_eq!(left(line).unwrap(), none, "{line}");
+        }
+        for (line, sign) in [("Qw, ivan", ","), ("Qw ;ivan", ";"), ("Qw/ivan", "/")] {
+            assert_eq!(left(line).unwrap(), [sign], "{line}");
         }
     }
 
