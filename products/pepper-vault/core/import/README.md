@@ -13,7 +13,7 @@ for the owner, and `finish` gives no drafts while one is left.
 | Step | Call |
 | --- | --- |
 | Read | `Import::new(bytes, Format, Encoding)`. The owner names the format and an encoding other than UTF-8 |
-| Show | `report()` for lines and issues, `drafts()` for the drafts so far, `text(line)` and `value(line)` to reveal one |
+| Show | `report()` for lines and issues, `drafts()` for the drafts so far, `text(line)` and `value_of(line, name)` to reveal one |
 | Decide | `decide(&Decision)`, then show again. A decision that does not fit is refused and changes nothing |
 | Undo | Read the bytes anew and repeat the other decisions |
 | Finish | `finish()` gives every `Draft`, or the issues that are left |
@@ -61,12 +61,20 @@ All else is open, with the reason in `Doubt`: a value without a name, a name tha
 is not usual, two fields in one line, quotes that may belong to the value. A block
 without a heading is an issue too, since it may belong to the block before it.
 
+The title, the login and the address are not hidden later, so a password must not
+get into them unseen. A login is letters, digits and `._-+@$`, with one backslash at
+most, as in `DOMAIN\name`. Any space or other sign in it is a question, and so is a
+space, `,`, `;`, `|` or a login in an address. In every field a second known name is
+a question, with a sign after it or between two other things: `a; password: b`,
+`a password b`.
+
 ## dotenv
 
 The whole file is one draft. `export`, spaces around `=`, quotes and values over
 several lines in quotes are read. `$NAME`, `$(command)` and backquotes are text. A
 comment begins with `#` at the start of a line or after a space, so `a#b` is a
-value. Programs disagree about a backslash other than `\n` in double quotes, so
+value. If quotes or brackets are open before that sign, as in `$(printf 'a # b')`, the
+owner decides. Programs disagree about a backslash other than `\n` in double quotes, so
 the owner decides. So does a value in quotes that takes in a line which looks like
 another variable.
 
@@ -74,7 +82,7 @@ another variable.
 
 | Issue | Decisions |
 | --- | --- |
-| `Lines` | `Field`, `Note` or `Skip`. `Take` says what of the lines is the value |
+| `Lines` | `Field`, `Two`, `Note` or `Skip`. `Take` says what of the lines is the value |
 | `RepeatedName` | `Choose` one and skip the others, `Rename`, `Move`, or `Split` |
 | `RepeatedTitle` | `Confirm`, `Title`, or `Move` to join them |
 | `NoTitle` | `Title`, `Confirm`, or `Move` to the draft before it |
@@ -83,11 +91,17 @@ another variable.
 Environments are found in headings, comments, names and settings such as
 `APP_ENV=stage`, but not in other values, addresses included. The words are in
 [environment.rs](./src/environment.rs). Lines below a mark such as `# prod` get its
-environment. `Split` gives lines without one a draft of their own.
+environment. A comment after a value is about its own line only.
 
-A line goes to one place. A login and a password in one line without names cannot
-become two fields: keep the line as a note, or take one part as a field, and the
-rest is reported as `partial`.
+`Split` gives lines without an environment a draft of their own. Open lines go
+along, so it does not matter what is decided first. From then on a line and its
+draft have one environment: `Environment` moves the line to the right part, and
+what is put into a draft gets the environment of that draft.
+
+`Two` makes two fields of one line, such as `a / b`, `a | b`, `a, b`, `a; b` or `a b`.
+The owner, or a proposal of the window, says which characters are which. The line
+has one role in the report, of the kind `Two`, and both fields stay in one draft.
+To change it, decide `Two` again.
 
 ## Encodings and limits
 

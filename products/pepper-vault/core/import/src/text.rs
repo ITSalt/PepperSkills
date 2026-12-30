@@ -1,6 +1,6 @@
 //! A TXT file: blocks between empty lines, a draft for each.
 use crate::decode::Lines;
-use crate::environment::Tracker;
+use crate::environment::{Named, Tracker, named};
 use crate::import::{Field, Import, Name, Place};
 use crate::labels::{self, Known};
 use crate::report::Doubt;
@@ -27,6 +27,8 @@ struct Found {
     at: usize,
     lines: usize,
     unit: Unit,
+    /// What the comment after a value names.
+    comment: Named,
 }
 
 pub(crate) fn read(import: &mut Import) {
@@ -63,9 +65,15 @@ fn block(import: &mut Import, tracker: &mut Tracker, start: usize) -> usize {
     // Only lines with `#` so far.
     let mut first = true;
     while at < import.source.len() && !import.source.blank(at) && !rule(import.source.get(at)) {
-        let (lines, unit) = unit(&import.source, at, first);
+        let mut comment = Named::default();
+        let (lines, unit) = unit(&import.source, at, first, &mut comment);
         first &= matches!(unit, Unit::Hash);
-        units.push(Found { at, lines, unit });
+        units.push(Found {
+            at,
+            lines,
+            unit,
+            comment,
+        });
         at += lines;
     }
     let field = |found: &Found| matches!(found.unit, Unit::Field { .. });
@@ -79,12 +87,17 @@ fn block(import: &mut Import, tracker: &mut Tracker, start: usize) -> usize {
     let alone = at == start + 1;
     for found in units {
         let line = import.source.get(found.at);
-        let named = match &found.unit {
-            Unit::Hash | Unit::Heading(_) | Unit::Open(Doubt::Unclear) => None,
+        // Values name no environment, a heading does, also one with a name.
+        let pair = match &found.unit {
+            Unit::Hash | Unit::Heading(_) => None,
+            Unit::Field { name, .. } if *name == Name::Title => None,
+            Unit::Open(Doubt::Unclear) => {
+                value::pair(line).filter(|(label, _)| labels::known(label).is_some())
+            }
             _ => value::pair(line),
         };
-        let environment = match named {
-            Some((name, value)) => tracker.pair(name, value),
+        let environment = match pair {
+            Some((name, value)) => tracker.pair(name, value, &found.comment),
             None => tracker.mark(line, alone),
         };
         let lines: Vec<_> = (found.at..found.at + found.lines).collect();
@@ -105,15 +118,16 @@ fn block(import: &mut Import, tracker: &mut Tracker, start: usize) -> usize {
             }
         }
         if let Some((name, value)) = field {
-            import.put(&lines, Field { draft, name, value });
+            import.put(&lines, Field::new(draft, name, value));
         }
     }
     at
 }
 
 /// What stands in the line `at`, and how many lines it takes. `first` says
-/// that only lines with `#` come before it in the block.
-fn unit(source: &Lines, at: usize, first: bool) -> (usize, Unit) {
+/// that only lines with `#` come before it in the block. `comment` gets what a
+/// comment after a value names.
+fn unit(source: &Lines, at: usize, first: bool, comment: &mut Named) -> (usize, Unit) {
     let line = source.get(at).trim();
     if let Some(label) = value::begins(line) {
         return match value::block(source, at, source.get(at)) {
@@ -130,9 +144,7 @@ fn unit(source: &Lines, at: usize, first: bool) -> (usize, Unit) {
         return (1, field(Some(Name::Url), line.into()));
     }
     let Some((label, after)) = value::pair(line) else {
-        // Several things in one line, or an address that is a login.
-        let several = line.contains(['@', '\t', '|', ';', '/', '\\']);
-        let heading = first && !several && !labels::inside(line);
+        let heading = first && labels::single(&Name::Title, line);
         return (
             1,
             if heading {
@@ -180,8 +192,12 @@ fn unit(source: &Lines, at: usize, first: bool) -> (usize, Unit) {
     }
     let read = match value::read(source, at, after, true, true) {
         Ok(read) => read,
-        Err(doubt) => return (1, Unit::Open(doubt)),
+        Err(doubt) => {
+            *comment = named(value::remark(after));
+            return (1, Unit::Open(doubt));
+        }
     };
+    *comment = named(read.comment.unwrap_or_else(|| value::remark(after)));
     let quoted = after.trim_start().starts_with(['"', '\'']);
     let doubt = if name.is_none() {
         Some(Doubt::UnknownName)
@@ -190,12 +206,16 @@ fn unit(source: &Lines, at: usize, first: bool) -> (usize, Unit) {
     } else if quoted && !variable {
         // The quotes may belong to the value.
         Some(Doubt::Quotes)
-    } else if read.comment {
+    } else if read.comment.is_some() {
         Some(Doubt::Comment)
-    } else if !quoted && labels::inside(after) {
+    } else if !quoted && labels::inside(after, false) {
         Some(Doubt::Unclear)
     } else {
-        None
+        // Two things in the value of a field that takes one.
+        let one = |name| labels::single(name, read.value.as_str());
+        name.as_ref()
+            .is_some_and(|name| !one(name))
+            .then_some(Doubt::Unclear)
     };
     let unit = match (doubt, name) {
         (None, Some(name)) => Unit::Field {
@@ -233,7 +253,7 @@ fn address(line: &str) -> bool {
         let start = line.get(..scheme.len());
         start.is_some_and(|start| start.eq_ignore_ascii_case(scheme)) && line.len() > scheme.len()
     });
-    web && !line.contains(|c: char| c.is_whitespace() || c == '@')
+    web && labels::single(&Name::Url, line)
 }
 
 /// Capital letters or an underscore: the name of a variable, not a word.

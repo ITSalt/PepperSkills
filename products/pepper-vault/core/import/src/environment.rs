@@ -57,11 +57,29 @@ const STEMS: &[(&str, Environment)] = &[
     ("локальн", Local),
 ];
 
-/// The environments named in a text, each once, and its number of words.
-pub(crate) fn named(text: &str) -> (Vec<Environment>, usize) {
+/// The environments that a text names, each once, and its number of words.
+#[derive(Default)]
+pub(crate) struct Named {
+    found: Vec<Environment>,
+    words: usize,
+}
+
+/// An address on the web or of mail, or the name of a host. `.env.prod` is none.
+fn address(word: &str) -> bool {
+    let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '.');
+    let host = || {
+        let mut parts = word.split('.');
+        word.contains('.') && parts.all(|part| !part.is_empty() && part != "env")
+    };
+    word.contains("://") || word.contains('@') || host()
+}
+
+/// Addresses in the text are left out: `dev.example.com` can be anything.
+pub(crate) fn named(text: &str) -> Named {
     let lower = Zeroizing::new(text.to_lowercase());
     let (mut found, mut count, mut before) = (Vec::new(), 0, "");
-    let words = lower.split(|character: char| !character.is_alphanumeric());
+    let words = lower.split_whitespace().filter(|word| !address(word));
+    let words = words.flat_map(|word| word.split(|c: char| !c.is_alphanumeric()));
     for word in words.filter(|word| !word.is_empty()) {
         count += 1;
         let exact = WORDS.iter().find(|(known, _)| *known == word);
@@ -77,8 +95,14 @@ pub(crate) fn named(text: &str) -> (Vec<Environment>, usize) {
         }
         before = word;
     }
-    (found, count)
+    Named {
+        found,
+        words: count,
+    }
 }
+
+/// A mark has no more words than this. A longer text only mentions something.
+const SHORT: usize = 4;
 
 /// Finds out which environment each line belongs to. This is a proposal for
 /// the owner: the lines below a mark such as `# prod` get its environment.
@@ -115,9 +139,9 @@ impl Tracker {
     /// A heading, a comment or a line that was not understood. Longer ones
     /// only mention an environment, as in "do not use this one in prod".
     pub fn mark(&mut self, text: &str, alone: bool) -> Option<Environment> {
-        let (found, words) = named(text);
+        let Named { found, words } = named(text);
         let one = self.see(&found);
-        if words <= 4 && one.is_some() {
+        if words <= SHORT && one.is_some() {
             if alone {
                 self.file = one;
                 self.block = None;
@@ -128,14 +152,17 @@ impl Tracker {
         one.or(self.current())
     }
 
-    /// A line with a name and a value.
-    pub fn pair(&mut self, name: &str, value: &str) -> Option<Environment> {
-        let own = self.see(&named(name).0);
+    /// A line with a name and a value, and with what the comment after the
+    /// value names. Such a comment is about its own line only.
+    pub fn pair(&mut self, name: &str, value: &str, comment: &Named) -> Option<Environment> {
+        let own = self.see(&named(name).found);
+        let remark = self.see(&comment.found);
+        let own = own.or(remark.filter(|_| comment.words <= SHORT));
         let lower = Zeroizing::new(name.to_lowercase());
         let last = lower.rsplit(|character: char| !character.is_alphanumeric());
         let last: String = last.take(1).collect();
         if matches!(&*last, "env" | "environment" | "среда" | "окружение") {
-            let (found, words) = named(value);
+            let Named { found, words } = named(value);
             let one = self.see(&found);
             if words == 1 && one.is_some() {
                 self.setting = one;

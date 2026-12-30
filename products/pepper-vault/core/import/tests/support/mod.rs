@@ -1,6 +1,6 @@
 //! What the tests share. All data here is invented.
 #![allow(dead_code)]
-use pepper_vault_import::{Doubt, Draft, Encoding, Format, Import, Issue, Name, Role};
+use pepper_vault_import::{Doubt, Draft, Encoding, Format, Import, Issue, Kind, Name, Role};
 
 /// Marks for stage and production, a repeated name, a block of several lines
 /// and a line that cannot be read.
@@ -102,6 +102,19 @@ pub fn balanced(import: &Import, source: &str) {
         held.extend(draft.notes.iter().map(|line| (*line, draft.id, false)));
     }
     held.sort();
+    // Two fields of one line are one place.
+    let two = report.lines.iter().filter(|line| {
+        matches!(
+            line.role,
+            Role::Field {
+                kind: Kind::Two,
+                ..
+            }
+        )
+    });
+    let before = held.len();
+    held.dedup();
+    assert_eq!(before - held.len(), two.count());
     let roles = report.lines.iter().filter_map(|line| match line.role {
         Role::Field { draft, .. } => Some((line.number, draft, true)),
         Role::Note { draft } => Some((line.number, draft, false)),

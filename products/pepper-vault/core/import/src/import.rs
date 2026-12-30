@@ -105,6 +105,26 @@ pub(crate) struct Field {
     pub draft: usize,
     pub name: Name,
     pub value: Text,
+    /// A second field that the owner made of the same line. Both stay together
+    /// in one draft.
+    pub second: Option<(Name, Text)>,
+}
+
+impl Field {
+    pub fn new(draft: usize, name: Name, value: Text) -> Self {
+        Self {
+            draft,
+            name,
+            value,
+            second: None,
+        }
+    }
+
+    /// The names with their values, in the order of the line.
+    pub fn parts(&self) -> impl Iterator<Item = (&Name, &Text)> {
+        let second = self.second.iter().map(|(name, value)| (name, value));
+        core::iter::once((&self.name, &self.value)).chain(second)
+    }
 }
 
 #[derive(Default)]
@@ -114,6 +134,10 @@ pub(crate) struct State {
     pub environment: Option<Environment>,
     /// The title, folded, with which the owner accepted this draft.
     pub confirmed: Option<Option<Text>>,
+    /// It is one of the parts that a split made of this draft.
+    pub origin: Option<usize>,
+    /// The parts that were made of this draft, without itself.
+    pub parts: Vec<usize>,
 }
 
 /// A file that was read, with everything the owner has decided so far.
@@ -130,6 +154,8 @@ pub struct Import {
     pub(crate) seen: Vec<Environment>,
     /// The owner has said what to do with several environments.
     pub(crate) settled: bool,
+    /// The drafts were split: a line and its draft have one environment.
+    pub(crate) split: bool,
 }
 
 impl fmt::Debug for Import {
@@ -158,6 +184,7 @@ impl Import {
             drafts: Vec::new(),
             seen: Vec::new(),
             settled: false,
+            split: false,
         };
         match format {
             Format::Txt => text::read(&mut import),
@@ -179,10 +206,11 @@ impl Import {
             }
             let mut title = state.title.as_ref().map(Text::secret);
             let mut fields = Vec::new();
-            for field in content.fields.iter().filter_map(|at| self.fields.get(at)) {
-                match field.name {
-                    Name::Title => title = Some(field.value.secret()),
-                    _ => fields.push((field.name.clone(), field.value.secret())),
+            let parts = content.fields.iter().filter_map(|at| self.fields.get(at));
+            for (name, value) in parts.flat_map(Field::parts) {
+                match name {
+                    Name::Title => title = Some(value.secret()),
+                    _ => fields.push((name.clone(), value.secret())),
                 }
             }
             let notes = content.notes.iter().map(|at| self.source.get(*at));
@@ -210,9 +238,23 @@ impl Import {
     }
 
     /// The value of the field that a line belongs to. It can hold a secret.
+    /// `None` also for a line with two fields: ask [`Import::value_of`].
     pub fn value(&self, line: usize) -> Option<&str> {
+        let field = self.field(line)?;
+        let one = field.second.is_none();
+        one.then(|| field.value.as_str())
+    }
+
+    /// The value of the field of this name that a line belongs to.
+    pub fn value_of(&self, line: usize, name: &Name) -> Option<&str> {
+        let mut parts = self.field(line)?.parts();
+        let (_, value) = parts.find(|(own, _)| *own == name)?;
+        Some(value.as_str())
+    }
+
+    fn field(&self, line: usize) -> Option<&Field> {
         match self.lines.get(line.checked_sub(1)?)?.place {
-            Place::Field(at) => self.fields.get(&at).map(|field| field.value.as_str()),
+            Place::Field(at) => self.fields.get(&at),
             _ => None,
         }
     }

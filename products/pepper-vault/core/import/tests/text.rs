@@ -91,7 +91,7 @@ type Expected = Result<(&'static str, &'static str), Doubt>;
 #[test]
 fn a_line_is_read_only_if_there_is_one_way() {
     let cases: &[(&str, Expected)] = &[
-        ("login: a b", Ok(("UserName", "a b"))),
+        ("login: a.b", Ok(("UserName", "a.b"))),
         ("Имя пользователя - a", Ok(("UserName", "a"))),
         ("Учётка: a", Ok(("UserName", "a"))),
         ("LOGIN=a", Ok(("UserName", "a"))),

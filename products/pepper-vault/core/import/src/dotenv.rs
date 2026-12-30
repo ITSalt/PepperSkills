@@ -1,6 +1,7 @@
 //! A dotenv file: one draft, a field for each variable.
-use crate::environment::Tracker;
+use crate::environment::{Named, Tracker, named};
 use crate::import::{Field, Import, Name, Place};
+use crate::labels;
 use crate::report::Doubt;
 use crate::value;
 use alloc::vec::Vec;
@@ -27,7 +28,7 @@ pub(crate) fn read(import: &mut Import) {
             place = Place::Open(block.map_or(Doubt::Unclosed, |_| Doubt::Unclear));
             environment = tracker.mark("", true);
         } else if let Some((name, first)) = value::assignment(line) {
-            environment = tracker.pair(name, first);
+            let mut comment = Named::default();
             if value::begins(first).is_some() {
                 // Without quotes other programs read the first line only.
                 let block = value::block(&import.source, at, first);
@@ -35,19 +36,26 @@ pub(crate) fn read(import: &mut Import) {
                 place = Place::Open(block.map_or(Doubt::Unclosed, |_| Doubt::Quotes));
             } else {
                 match value::read(&import.source, at, first, true, false) {
-                    Err(doubt) => place = Place::Open(doubt),
+                    Err(doubt) => {
+                        comment = named(value::remark(first));
+                        place = Place::Open(doubt);
+                    }
                     Ok(read) => {
                         taken = read.lines;
+                        comment = named(read.comment.unwrap_or_else(|| value::remark(first)));
                         match (read.doubt, Name::new(name)) {
                             (Some(doubt), _) => place = Place::Open(doubt),
                             (None, None) => place = Place::Open(Doubt::UnknownName),
                             (None, Some(name)) => {
-                                put = Some((name, read.value, read.comment));
+                                if labels::single(&name, read.value.as_str()) {
+                                    put = Some((name, read.value, read.comment.is_some()));
+                                }
                             }
                         }
                     }
                 }
             }
+            environment = tracker.pair(name, first, &comment);
         } else {
             environment = tracker.mark(line, true);
         }
@@ -59,7 +67,7 @@ pub(crate) fn read(import: &mut Import) {
             }
         }
         if let Some((name, value, comment)) = put {
-            import.put(&lines, Field { draft, name, value });
+            import.put(&lines, Field::new(draft, name, value));
             if let Some(line) = import.lines.get_mut(at + taken - 1) {
                 line.partial = comment;
             }

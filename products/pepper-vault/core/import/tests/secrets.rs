@@ -84,6 +84,11 @@ fn decisions() -> Vec<Decision> {
         field(vec![5], "a", Take::Dotenv { escapes: true }),
         field(vec![6], "b", Take::Value),
         field(vec![2], "c", Take::Part(0..9)),
+        Decision::Two {
+            line: 4,
+            draft: Some(0),
+            fields: [(Name::UserName, 0..9), (Name::Password, 10..31)],
+        },
         Decision::Title { draft: 0, title },
         Decision::Split,
         Decision::Together,

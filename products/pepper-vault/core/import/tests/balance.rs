@@ -68,7 +68,18 @@ fn decision(random: &mut Random, lines: usize) -> Decision {
     let draft = random.of(&[None, Some(0), Some(1), Some(2)]);
     let name = random.of(&[Name::Title, Name::Password, name("A_KEY"), name("n")]);
     let first = some[0];
-    match random.below(11) {
+    match random.below(13) {
+        10 | 11 => Decision::Two {
+            line: first,
+            draft,
+            fields: [
+                (name, random.of(&[0..1, 2..4])),
+                (
+                    random.of(&[Name::UserName, Name::Password]),
+                    random.of(&[1..2, 4..5]),
+                ),
+            ],
+        },
         0 | 1 => Decision::Field {
             lines: some,
             draft,
@@ -111,6 +122,9 @@ fn settle(import: &mut Import, source: &str) {
             Issue::RepeatedName { lines, .. } if step % 2 == 0 || lines.len() == 1 => {
                 Decision::Choose { line: lines[0] }
             }
+            Issue::RepeatedName { lines, .. } if import.value(lines[0]).is_none() => {
+                Decision::Choose { line: lines[1] }
+            }
             Issue::RepeatedName { lines, .. } => Decision::Rename {
                 line: lines[0],
                 name: name(&format!("name {step}")),
@@ -142,7 +156,7 @@ fn kept(import: &Import, source: &str) {
             assert_eq!(*found, notes.join("\n"));
         }
         for field in &info.fields {
-            let value = import.value(field.lines[0]).unwrap();
+            let value = import.value_of(field.lines[0], &field.name).unwrap();
             let pair = (field.name.as_str().to_string(), value.to_string());
             assert!(draft.contains(&pair), "{source:?}");
         }
@@ -213,6 +227,9 @@ fn large_files_are_read_in_one_pass() {
         "A_B='x\nC_D=\"y\n",
         "A_B=\"x\\\n",
         "login: a\n\n",
+        "# stage\nA_B=c\n# prod\nA_B=c\n\n",
+        "login: a;b;c;d;e;f;g;h\n",
+        "A_B=a 'b # c' # d\n",
         "x\n",
         "# x\n",
         "token: a a a a a a\n",
@@ -221,7 +238,9 @@ fn large_files_are_read_in_one_pass() {
         let source = part.repeat(LIMIT / 4 / part.len());
         for import in [txt, dotenv] {
             let start = Instant::now();
-            let lines = import(&source).report().lines.len();
+            let mut import = import(&source);
+            import.decide(&Decision::Split).unwrap();
+            let lines = import.report().lines.len();
             assert!(start.elapsed() < Duration::from_secs(15), "{part:?}");
             assert_eq!(lines, source.lines().count());
         }

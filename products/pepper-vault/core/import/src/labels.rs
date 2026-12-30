@@ -133,31 +133,86 @@ pub(crate) fn name(known: Known, label: &str) -> Option<Name> {
     }
 }
 
-/// Whether a value goes on with another known label, as in
-/// `login: a password: b`.
-pub(crate) fn inside(value: &str) -> bool {
-    let trim = |c: char| matches!(c, ',' | ';' | '(' | '/' | '|');
+/// Whether a text goes on with another known label, as in `a; password: b` or
+/// `a password b`. Without a sign after it the label counts between two other
+/// things only: alone, or at an end, it can be the value.
+///
+/// In a heading such words are usual, so only those for a login and a password
+/// count there without a sign.
+pub(crate) fn inside(text: &str, heading: bool) -> bool {
     let mut before = "";
-    let mut words = value.split_whitespace().peekable();
+    let mut any = false;
+    let mut words = text.split_whitespace().peekable();
     while let Some(word) = words.next() {
-        let word = word.trim_start_matches(trim);
-        let apart = words.peek().is_some_and(|next| {
-            matches!(next.chars().next(), Some(':' | '=')) || matches!(*next, "-" | "–" | "—")
-        });
-        let label = match word.split_once([':', '=']) {
-            Some((label, _)) => Some(label),
-            None => apart.then_some(word),
+        // An address has signs of its own. What is joined to it is not one.
+        let address = word.contains("://");
+        let ends: &[char] = match address {
+            true => &[',', ';', '|'],
+            false => &[',', ';', '|', '/', '(', ')', ':', '='],
         };
-        if let Some(label) = label {
+        let mut parts = word.split_inclusive(ends).peekable();
+        while let Some(part) = parts.next() {
+            let label = part.trim_end_matches(ends);
+            if label.is_empty() {
+                continue;
+            }
+            let next = match parts.peek() {
+                Some(_) => None,
+                None => words.peek(),
+            };
+            let sign = match address {
+                true => label.contains([':', '=']) && !label.contains("://"),
+                false => {
+                    part.ends_with([':', '='])
+                        || next.is_some_and(|next| {
+                            next.starts_with([':', '=']) || matches!(*next, "-" | "–" | "—")
+                        })
+                }
+            };
+            let label = label.split([':', '=']).next().unwrap_or(label);
             let mut both = Zeroizing::new(String::with_capacity(before.len() + 1 + label.len()));
             both.push_str(before);
             both.push(' ');
             both.push_str(label);
-            if known(label).is_some() || known(&both).is_some() {
+            let more = parts.peek().is_some() || next.is_some();
+            let counts = |known: Known| {
+                let login = matches!(known, Known::UserName | Known::Password);
+                sign || (any && more && (login || !heading))
+            };
+            if known(label).or_else(|| known(&both)).is_some_and(counts) {
                 return true;
             }
+            before = label;
+            any = true;
         }
-        before = word;
     }
     false
+}
+
+/// Whether a value is one thing, as far as its field tells. The fields for the
+/// title, the login and the address are not hidden, so a password must not get
+/// into them unseen. Every other value can be anything.
+pub(crate) fn single(name: &Name, value: &str) -> bool {
+    let value = value.trim();
+    let login = |value: &str| {
+        let usual = |c: char| c.is_alphanumeric() || "._-+@\\$".contains(c);
+        value.chars().all(usual) && value.matches('\\').count() < 2
+    };
+    match name {
+        Name::Title => !value.contains(['@', '\t', '|', ';', '/', '\\']) && !inside(value, true),
+        Name::UserName => login(value),
+        Name::Url => address(value),
+        Name::Custom(_) if MAIL.contains(&&*name.as_str().to_lowercase()) => login(value),
+        Name::Custom(_) | Name::Password => true,
+    }
+}
+
+/// Names of a field that holds an address of mail, and so a login.
+const MAIL: &[&str] = &["email", "e-mail", "mail", "почта"];
+
+/// One address without a login in it.
+fn address(value: &str) -> bool {
+    let rest = value.split_once("://").map_or(value, |(_, rest)| rest);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    !host.contains('@') && !value.contains(|c: char| c.is_whitespace() || ",;|".contains(c))
 }

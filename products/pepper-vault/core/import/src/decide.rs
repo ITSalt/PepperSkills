@@ -4,7 +4,7 @@ use crate::import::{Field, Import, Name, Place};
 use crate::labels;
 use crate::report::Doubt;
 use crate::value::{self, Text};
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -23,6 +23,14 @@ pub enum Decision {
         name: Name,
         take: Take,
     },
+    /// Make two fields of one line, such as the login and the password in
+    /// `a / b`. The ranges are characters from 0 and do not overlap. The names
+    /// differ, and none is the title. Both fields stay in one draft.
+    Two {
+        line: usize,
+        draft: Option<usize>,
+        fields: [(Name, Range<usize>); 2],
+    },
     /// Put these lines into the note of a draft as they are written.
     Note {
         lines: Vec<usize>,
@@ -30,10 +38,12 @@ pub enum Decision {
     },
     /// Leave these lines out of all drafts.
     Skip { lines: Vec<usize> },
-    /// Give the field that this line belongs to another name.
+    /// Give the field that this line belongs to another name. For a line with
+    /// two fields decide `Two` again.
     Rename { line: usize, name: Name },
     /// Keep the field that this line belongs to, and skip the others of its
-    /// name in its draft.
+    /// name in its draft. If one of them shares its line with another field,
+    /// that one stays. A line with two fields keeps both.
     Choose { line: usize },
     /// Move fields and lines of notes as they are. All lines of a field must
     /// be named. This also joins two drafts.
@@ -46,13 +56,15 @@ pub enum Decision {
     /// The draft is right as it is, without a title or with one that another
     /// draft has too. It holds as long as the title stays.
     Confirm { draft: usize },
-    /// Correct the environment that is proposed for these lines.
+    /// Correct the environment that is proposed for these lines. After `Split`
+    /// they also move to the part of their draft for it.
     Environment {
         lines: Vec<usize>,
         environment: Option<Environment>,
     },
     /// Make of every draft with several environments one for each. Lines
-    /// without an environment go into one more. The parts share the title.
+    /// without an environment go into one more. The parts share the title. Open
+    /// lines go along. What is put into a draft later gets its environment.
     Split,
     /// Leave the drafts as they are, although the file names several
     /// environments.
@@ -105,6 +117,8 @@ pub enum Refused {
     NotAField,
     /// The name occurs once in the draft.
     NotRepeated,
+    /// The line has two fields.
+    TwoFields,
     /// A line that is in no draft, or a field without all of its lines.
     NotMovable,
 }
@@ -117,6 +131,7 @@ impl fmt::Display for Refused {
             Self::Take => "the lines cannot be read in this way",
             Self::NotAField => "the line does not belong to a field",
             Self::NotRepeated => "the name is not repeated",
+            Self::TwoFields => "the line has two fields",
             Self::NotMovable => "not a whole field and not a line of a note",
         })
     }
@@ -138,19 +153,24 @@ impl Import {
                 let lines = self.indices(lines)?;
                 self.exists(*draft)?;
                 let (value, partial) = self.take(&lines, name, take)?;
-                self.release(&lines);
-                let draft = self.target(*draft);
-                let name = name.clone();
-                self.put(&lines, Field { draft, name, value });
-                if let Some(line) = lines.first().and_then(|at| self.lines.get_mut(*at)) {
-                    line.partial = partial;
-                }
+                let field = Field::new(0, name.clone(), value);
+                self.set(&lines, *draft, field, partial);
+            }
+            Decision::Two {
+                line,
+                draft,
+                fields,
+            } => {
+                let lines = self.indices(&[*line])?;
+                self.exists(*draft)?;
+                let (field, partial) = self.two(lines.first().copied(), fields)?;
+                self.set(&lines, *draft, field, partial);
             }
             Decision::Note { lines, draft } => {
                 let lines = self.indices(lines)?;
                 self.exists(*draft)?;
                 self.release(&lines);
-                let draft = self.target(*draft);
+                let draft = self.target(*draft, &lines);
                 for at in lines {
                     self.place(at, Place::Note(draft));
                 }
@@ -162,6 +182,9 @@ impl Import {
             Decision::Rename { line, name } => {
                 let at = self.field_of(*line)?;
                 if let Some(field) = self.fields.get_mut(&at) {
+                    if field.second.is_some() {
+                        return Err(Refused::TwoFields);
+                    }
                     field.name = name.clone();
                 }
             }
@@ -179,13 +202,14 @@ impl Import {
                 state.confirmed = Some(title);
             }
             Decision::Environment { lines, environment } => {
-                for at in self.indices(lines)? {
-                    if let Some(line) = self.lines.get_mut(at) {
-                        line.environment = *environment;
-                    }
-                }
+                let lines = self.indices(lines)?;
+                self.correct(&lines, *environment);
             }
-            Decision::Split => self.split(),
+            Decision::Split => {
+                self.settled = true;
+                self.split = true;
+                self.divide(|_| true);
+            }
             Decision::Together => self.settled = true,
         }
         Ok(())
@@ -207,8 +231,38 @@ impl Import {
         known.then_some(()).ok_or(Refused::Draft)
     }
 
-    fn target(&mut self, draft: Option<usize>) -> usize {
-        draft.unwrap_or_else(|| self.draft())
+    /// The draft that these lines are put into. After a split a line and its
+    /// draft have one environment: an old draft gives its own, a new one gets
+    /// that of the first line.
+    fn target(&mut self, draft: Option<usize>, lines: &[usize]) -> usize {
+        let first = lines.first().and_then(|at| self.lines.get(*at));
+        let first = first.and_then(|line| line.environment);
+        let target = draft.unwrap_or_else(|| self.draft());
+        if self.split {
+            let Some(state) = self.drafts.get_mut(target) else {
+                return target;
+            };
+            if draft.is_none() {
+                state.environment = first;
+            }
+            let environment = state.environment;
+            for at in lines {
+                if let Some(line) = self.lines.get_mut(*at) {
+                    line.environment = environment;
+                }
+            }
+        }
+        target
+    }
+
+    /// Make this field of lines, wherever they are.
+    fn set(&mut self, lines: &[usize], draft: Option<usize>, mut field: Field, partial: bool) {
+        self.release(lines);
+        field.draft = self.target(draft, lines);
+        self.put(lines, field);
+        if let Some(line) = lines.first().and_then(|at| self.lines.get_mut(*at)) {
+            line.partial = partial;
+        }
     }
 
     fn field_of(&self, line: usize) -> Result<usize, Refused> {
@@ -229,7 +283,7 @@ impl Import {
     }
 
     /// Take lines from where they are. A field that loses one is gone, and its
-    /// other lines are open.
+    /// other lines are open in its draft.
     fn release(&mut self, lines: &[usize]) {
         let places = lines.iter().filter_map(|at| self.lines.get(*at));
         let fields = places.filter_map(|line| match line.place {
@@ -242,8 +296,14 @@ impl Import {
                 true => Place::Blank,
                 false => Place::Open(Doubt::Remainder),
             };
-            self.place(at, place);
+            let field = match self.lines.get(at).map(|line| line.place) {
+                Some(Place::Field(first)) => self.fields.get(&first),
+                _ => None,
+            };
+            let draft = field.map(|field| field.draft);
             if let Some(line) = self.lines.get_mut(at) {
+                line.place = place;
+                line.home = draft.unwrap_or(line.home);
                 line.partial = false;
             }
         }
@@ -269,14 +329,7 @@ impl Import {
         let first = *lines.first().ok_or(Refused::Lines)?;
         let line = self.source.get(first);
         let more = || lines.iter().skip(1).map(|at| self.source.get(*at));
-        // The label is not lost if it says the same as the name.
-        let lost = |label: &str| {
-            let label = label.trim_matches(|c: char| {
-                c.is_whitespace() || matches!(c, ':' | '=' | '-' | '–' | '—' | '"' | '\'')
-            });
-            let same = labels::known(label).and_then(|known| labels::name(known, label));
-            !label.is_empty() && label != name.as_str() && same.as_ref() != Some(name)
-        };
+        let lost = |label: &str| lost(label, name);
         match take {
             Take::Lines => {
                 let text = value::join(line, more());
@@ -294,20 +347,11 @@ impl Import {
                 if !lines.iter().copied().eq(first..first + read.lines) {
                     return Err(Refused::Take);
                 }
-                Ok((read.value, lost(label) || read.comment))
+                Ok((read.value, lost(label) || read.comment.is_some()))
             }
             Take::Part(range) => {
-                let byte = |place: usize| {
-                    let ends = line.char_indices().map(|(at, _)| at).chain([line.len()]);
-                    ends.into_iter().nth(place)
-                };
-                let part = byte(range.start).zip(byte(range.end));
-                let (start, end) = part
-                    .filter(|(start, end)| start < end)
-                    .ok_or(Refused::Take)?;
-                if lines.len() > 1 {
-                    return Err(Refused::Take);
-                }
+                let part = bytes(line, range).filter(|_| lines.len() == 1);
+                let Range { start, end } = part.ok_or(Refused::Take)?;
                 let of = |range: Range<usize>| line.get(range).unwrap_or("");
                 let lost = lost(of(0..start)) || !of(end..line.len()).trim().is_empty();
                 Ok((of(start..end).into(), lost))
@@ -315,23 +359,71 @@ impl Import {
         }
     }
 
+    /// Two fields of one line, and whether some of its text is lost.
+    fn two(
+        &self,
+        at: Option<usize>,
+        fields: &[(Name, Range<usize>); 2],
+    ) -> Result<(Field, bool), Refused> {
+        let line = self.source.get(at.ok_or(Refused::Lines)?);
+        let [mut one, mut two] = fields.each_ref();
+        if one.1.start > two.1.start {
+            core::mem::swap(&mut one, &mut two);
+        }
+        let ranges = bytes(line, &one.1).zip(bytes(line, &two.1));
+        let (first, second) = ranges.ok_or(Refused::Take)?;
+        let title = one.0 == Name::Title || two.0 == Name::Title;
+        if title || one.0 == two.0 || first.end > second.start {
+            return Err(Refused::Take);
+        }
+        let of = |range: Range<usize>| line.get(range).unwrap_or("");
+        let partial = lost(of(0..first.start), &one.0)
+            || lost(of(first.end..second.start), &two.0)
+            || !trim(of(second.end..line.len())).is_empty();
+        let mut field = Field::new(0, one.0.clone(), of(first).into());
+        field.second = Some((two.0.clone(), of(second).into()));
+        Ok((field, partial))
+    }
+
     fn choose(&mut self, line: usize) -> Result<(), Refused> {
         let chosen = self.field_of(line)?;
         let field = self.fields.get(&chosen).ok_or(Refused::NotAField)?;
-        let (draft, name) = (field.draft, field.name.clone());
-        let same = self
-            .fields
-            .iter()
-            .filter(|(at, field)| **at != chosen && field.draft == draft && field.name == name);
-        let others: BTreeSet<usize> = same.map(|(at, _)| *at).collect();
+        let draft = field.draft;
+        let names: Vec<Name> = field.parts().map(|(name, _)| name.clone()).collect();
+        // Those that go, and those that lose one of their two fields.
+        let (mut whole, mut part) = (BTreeSet::new(), Vec::new());
+        for (at, field) in &self.fields {
+            if *at == chosen || field.draft != draft {
+                continue;
+            }
+            let left = field.parts().filter(|(name, _)| !names.contains(name));
+            match (left.count(), field.second.is_some()) {
+                (0, _) => {
+                    whole.insert(*at);
+                }
+                (1, true) => part.push(*at),
+                _ => {}
+            }
+        }
         let entered = match self.drafts.get_mut(draft) {
-            Some(state) if name == Name::Title => state.title.take().is_some(),
+            Some(state) if names.contains(&Name::Title) => state.title.take().is_some(),
             _ => false,
         };
-        if others.is_empty() && !entered {
+        if whole.is_empty() && part.is_empty() && !entered {
             return Err(Refused::NotRepeated);
         }
-        self.skip(&self.lines_of(&others));
+        self.skip(&self.lines_of(&whole));
+        for at in part {
+            if let Some(field) = self.fields.get_mut(&at)
+                && let Some(second) = field.second.take()
+                && names.contains(&field.name)
+            {
+                (field.name, field.value) = second;
+            }
+            if let Some(line) = self.lines.get_mut(at) {
+                line.partial = true;
+            }
+        }
         Ok(())
     }
 
@@ -351,7 +443,7 @@ impl Import {
         if self.lines_of(&fields).len() + notes.len() != lines.len() {
             return Err(Refused::NotMovable);
         }
-        let draft = self.target(draft);
+        let draft = self.target(draft, lines);
         for at in notes {
             self.place(at, Place::Note(draft));
         }
@@ -363,67 +455,211 @@ impl Import {
         Ok(())
     }
 
-    fn split(&mut self) {
-        self.settled = true;
-        for (draft, content) in self.contents().into_iter().enumerate() {
-            let of = |at: usize| self.lines.get(at).and_then(|line| line.environment);
-            let title = |at: &usize| {
-                let field = self.fields.get(at);
-                field.is_some_and(|field| field.name == Name::Title)
-            };
-            let content_lines = content.fields.iter().filter(|at| !title(at));
-            let content_lines = content_lines.chain(&content.notes);
-            let content_lines: BTreeSet<usize> = content_lines.copied().collect();
-            // The parts in the order in which their first lines come.
-            let mut parts: Vec<(Option<Environment>, Vec<usize>)> = Vec::new();
-            for at in content_lines {
-                match parts.iter_mut().find(|(known, _)| *known == of(at)) {
-                    Some((_, lines)) => lines.push(at),
-                    None => parts.push((of(at), Vec::from([at]))),
+    /// Correct the environment of lines, and of a field as a whole.
+    fn correct(&mut self, lines: &[usize], environment: Option<Environment>) {
+        let mut lines: BTreeSet<usize> = lines.iter().copied().collect();
+        let places = lines.iter().filter_map(|at| self.lines.get(*at));
+        let fields = places.filter_map(|line| match line.place {
+            Place::Field(first) => Some(first),
+            _ => None,
+        });
+        lines.extend(self.lines_of(&fields.collect()));
+        let mut drafts = BTreeSet::new();
+        for at in lines {
+            drafts.extend(self.draft_of(at));
+            if let Some(line) = self.lines.get_mut(at) {
+                line.environment = environment;
+            }
+        }
+        if self.split {
+            self.divide(|draft| drafts.contains(&draft));
+        }
+    }
+
+    /// The draft that a line is in, or in which it waits for a decision.
+    fn draft_of(&self, at: usize) -> Option<usize> {
+        let line = self.lines.get(at)?;
+        match line.place {
+            Place::Field(first) => self.fields.get(&first).map(|field| field.draft),
+            Place::Note(draft) => Some(draft),
+            Place::Open(_) => Some(line.home),
+            Place::Blank | Place::Comment | Place::Skipped => None,
+        }
+    }
+
+    /// Give each environment of these drafts a draft of its own.
+    fn divide(&mut self, which: impl Fn(usize) -> bool) {
+        let mut contents: Vec<Mixed> = Vec::new();
+        contents.resize_with(self.drafts.len(), Mixed::default);
+        // The parts in the order of their first lines, fields and notes first:
+        // the line of the title stays in the first one.
+        for waiting in [false, true] {
+            for (at, line) in self.lines.iter().enumerate() {
+                let title = match line.place {
+                    Place::Field(first) if first == at => {
+                        let field = self.fields.get(&at);
+                        field.is_some_and(|field| field.name == Name::Title)
+                    }
+                    Place::Note(_) | Place::Open(_) => false,
+                    _ => continue,
+                };
+                if matches!(line.place, Place::Open(_)) != waiting {
+                    continue;
+                }
+                let draft = self.draft_of(at);
+                let Some(content) = draft.and_then(|draft| contents.get_mut(draft)) else {
+                    continue;
+                };
+                let mut parts = content.parts.iter_mut();
+                if title {
+                    content.titles.push(at);
+                } else if let Some((_, lines)) = parts.find(|(own, _)| *own == line.environment) {
+                    lines.push(at);
+                } else {
+                    content.parts.push((line.environment, Vec::from([at])));
+                    content.filled += usize::from(!waiting);
                 }
             }
-            let mut named = parts.iter().filter_map(|(environment, _)| *environment);
-            let (one, several) = (named.next(), named.next().is_some());
-            if !several {
-                let heading = content.fields.iter().find(|at| title(at));
-                let one = one.or_else(|| of(*heading?));
+        }
+        for (draft, content) in contents.into_iter().enumerate() {
+            if which(draft) {
+                self.divide_one(draft, content);
+            }
+        }
+    }
+
+    /// What was divided before is completed: a line goes to the part that is
+    /// there already.
+    fn divide_one(&mut self, draft: usize, content: Mixed) {
+        let Mixed {
+            titles,
+            parts,
+            filled,
+        } = content;
+        let Some(state) = self.drafts.get(draft) else {
+            return;
+        };
+        let divided = state.origin.is_some();
+        let mut environment = state.environment;
+        let origin = state.origin.unwrap_or(draft);
+        if !divided {
+            let named: Vec<_> = parts.iter().filter_map(|(own, _)| *own).collect();
+            if named.len() < 2 {
+                let title = titles.first().and_then(|at| self.lines.get(*at));
+                let title = title.and_then(|line| line.environment);
+                let one = named.first().copied().or(title).or(environment);
                 if let Some(state) = self.drafts.get_mut(draft) {
-                    state.environment = one.or(state.environment);
+                    state.environment = one;
                 }
+                return;
+            }
+            environment = parts.first().and_then(|(own, _)| *own);
+        }
+        if let Some(state) = self.drafts.get_mut(draft) {
+            state.origin = Some(origin);
+            state.environment = environment;
+        }
+        let mut full = parts.iter().take(filled);
+        let stays = filled == 0 || full.any(|(own, _)| *own == environment);
+        let shared = titles.first().and_then(|at| self.fields.get(at));
+        let shared = shared.map(|field| Text::from(field.value.as_str()));
+        for (index, (own, lines)) in parts.into_iter().enumerate() {
+            if own == environment {
                 continue;
             }
-            // Of several titles each part gets the first. The line of a title
-            // stays in the first part.
-            let shared = content.fields.iter().find(|at| title(at));
-            let shared = shared.and_then(|at| self.fields.get(at));
-            let shared: Option<String> = match shared {
-                Some(field) => Some(field.value.as_str().into()),
-                None => {
-                    let state = self.drafts.get(draft);
-                    let entered = state.and_then(|state| state.title.as_ref());
-                    entered.map(|title| title.as_str().into())
+            let part = self.part(origin, draft, own, &titles);
+            // No field or note is left below the heading: it goes along.
+            // Lines that wait keep a copy.
+            if let (false, 0, Some(title)) = (stays, index, &shared) {
+                if let Some(state) = self.drafts.get_mut(part)
+                    && state.title.as_ref().map(Text::as_str) == Some(title.as_str())
+                {
+                    state.title = None;
                 }
-            };
-            let mut moved: BTreeMap<usize, usize> = BTreeMap::new();
-            for (index, (environment, lines)) in parts.into_iter().enumerate() {
-                let part = match index {
-                    0 => draft,
-                    _ => self.draft(),
-                };
-                if let Some(state) = self.drafts.get_mut(part) {
-                    state.environment = environment;
-                    if index > 0 {
-                        state.title = shared.as_deref().map(Text::from);
+                for at in &titles {
+                    if let Some(field) = self.fields.get_mut(at) {
+                        field.draft = part;
                     }
                 }
-                moved.extend(lines.into_iter().map(|at| (at, part)));
+                if let Some(state) = self.drafts.get_mut(draft) {
+                    state.title = Some(title.as_str().into());
+                }
             }
-            for (at, part) in moved {
-                match self.fields.get_mut(&at) {
-                    Some(field) => field.draft = part,
-                    None => self.place(at, Place::Note(part)),
+            for at in lines {
+                if let Some(field) = self.fields.get_mut(&at) {
+                    field.draft = part;
+                } else if let Some(line) = self.lines.get_mut(at) {
+                    match line.place {
+                        Place::Note(_) => line.place = Place::Note(part),
+                        _ => line.home = part,
+                    }
                 }
             }
         }
     }
+
+    /// The part of a divided draft for an environment, a new one if there is
+    /// none. It gets the title of the draft `from`, the first if it has several.
+    fn part(
+        &mut self,
+        origin: usize,
+        from: usize,
+        environment: Option<Environment>,
+        titles: &[usize],
+    ) -> usize {
+        let known = self.drafts.get(origin).map(|state| &state.parts);
+        let known = known.into_iter().flatten().chain([&origin]);
+        for part in known {
+            let state = self.drafts.get(*part);
+            if state.is_some_and(|state| state.environment == environment) {
+                return *part;
+            }
+        }
+        let line = titles.first().and_then(|at| self.fields.get(at));
+        let entered = self.drafts.get(from).and_then(|state| state.title.as_ref());
+        let title = line.map(|field| &field.value).or(entered);
+        let title = title.map(|title| Text::from(title.as_str()));
+        let part = self.draft();
+        if let Some(state) = self.drafts.get_mut(part) {
+            state.title = title;
+            state.environment = environment;
+            state.origin = Some(origin);
+        }
+        if let Some(state) = self.drafts.get_mut(origin) {
+            state.parts.push(part);
+        }
+        part
+    }
+}
+
+/// The lines of one draft by environment. A field counts by its first line.
+#[derive(Default)]
+struct Mixed {
+    titles: Vec<usize>,
+    parts: Vec<(Option<Environment>, Vec<usize>)>,
+    /// How many of the parts have a field or a note. They come first.
+    filled: usize,
+}
+
+/// Text around a value without the signs that only divide.
+fn trim(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_whitespace() || ":=-–—\"'/|,;()".contains(c))
+}
+
+/// Whether text before a value is lost. It is not if it only divides, or says
+/// the same as the name.
+fn lost(label: &str, name: &Name) -> bool {
+    let label = trim(label);
+    let same = labels::known(label).and_then(|known| labels::name(known, label));
+    !label.is_empty() && label != name.as_str() && same.as_ref() != Some(name)
+}
+
+/// A range of characters in bytes. `None` if it is empty or not in the line.
+fn bytes(line: &str, range: &Range<usize>) -> Option<Range<usize>> {
+    let byte = |place: usize| {
+        let ends = line.char_indices().map(|(at, _)| at).chain([line.len()]);
+        ends.into_iter().nth(place)
+    };
+    let (start, end) = byte(range.start).zip(byte(range.end))?;
+    (start < end).then_some(start..end)
 }

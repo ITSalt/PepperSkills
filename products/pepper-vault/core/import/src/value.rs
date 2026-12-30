@@ -138,12 +138,12 @@ pub(crate) fn join(first: &str, lines: impl Iterator<Item = impl AsRef<str>>) ->
     text
 }
 
-pub(crate) struct Read {
+pub(crate) struct Read<'a> {
     pub value: Text,
     /// How many lines the value takes.
     pub lines: usize,
-    /// A comment follows the value.
-    pub comment: bool,
+    /// The comment that follows the value.
+    pub comment: Option<&'a str>,
     /// It can be read this way, but not only this way.
     pub doubt: Option<Doubt>,
 }
@@ -153,13 +153,13 @@ pub(crate) struct Read {
 ///
 /// `escapes` replaces sequences such as `\n` in double quotes. In a TXT file a
 /// value in quotes ends before an empty line, unless a block with bounds is open.
-pub(crate) fn read(
-    lines: &Lines,
+pub(crate) fn read<'a>(
+    lines: &'a Lines,
     at: usize,
-    first: &str,
+    first: &'a str,
     escapes: bool,
     txt: bool,
-) -> Result<Read, Doubt> {
+) -> Result<Read<'a>, Doubt> {
     let start = first.trim_start();
     let quote = match start.chars().next() {
         Some(quote @ ('"' | '\'')) => quote,
@@ -202,7 +202,7 @@ pub(crate) fn read(
                 return Ok(Read {
                     value,
                     lines: next + 1 - at,
-                    comment,
+                    comment: comment.then_some(rest),
                     doubt,
                 });
             }
@@ -239,20 +239,79 @@ pub(crate) fn read(
     Err(Doubt::Unclosed)
 }
 
-/// Without quotes the value is what is written, up to a comment. A comment
-/// needs a space before it.
-fn unquoted(first: &str) -> Read {
-    let mut before = ' ';
-    let comment = first.char_indices().find_map(|(at, letter)| {
-        let begins = letter == '#' && before.is_whitespace() && at > 0;
+/// Where a comment can begin: at a sign with a space before it.
+fn signs(text: &str) -> impl Iterator<Item = usize> {
+    let mut before = 'x';
+    text.char_indices().filter_map(move |(at, letter)| {
+        let begins = letter == '#' && before.is_whitespace();
         before = letter;
         begins.then_some(at)
-    });
+    })
+}
+
+/// What may be a comment in a line that was not read.
+pub(crate) fn remark(text: &str) -> &str {
+    let last = signs(text).last();
+    last.and_then(|at| text.get(at..)).unwrap_or("")
+}
+
+const QUOTES: [char; 3] = ['"', '\'', '`'];
+
+/// Whether quotes or brackets are open at the end of a text.
+#[derive(Default)]
+struct Open {
+    quotes: [bool; 3],
+    brackets: [usize; 3],
+    any: bool,
+}
+
+impl Open {
+    fn read(&mut self, text: &str) {
+        for letter in text.chars() {
+            if let Some(kind) = QUOTES.iter().position(|quote| *quote == letter) {
+                self.quotes[kind] = !self.quotes[kind];
+                self.any = true;
+            } else if let Some(kind) = "([{".find(letter) {
+                self.brackets[kind] += 1;
+            } else if let Some(kind) = ")]}".find(letter) {
+                self.brackets[kind] = self.brackets[kind].saturating_sub(1);
+            }
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.quotes.contains(&true) || self.brackets.iter().any(|count| *count > 0)
+    }
+}
+
+/// Without quotes at its start the value is what is written, up to a comment.
+/// A sign inside quotes or brackets begins none, and where that is not certain
+/// it is for the owner to say.
+fn unquoted(first: &str) -> Read<'_> {
+    let (mut open, mut read) = (Open::default(), 0);
+    let (mut comment, mut doubt) = (None, None);
+    for at in signs(first) {
+        open.read(first.get(read..at).unwrap_or(""));
+        read = at;
+        if open.is_open() {
+            doubt = Some(Doubt::Comment);
+            continue;
+        }
+        let rest = first.get(at..).unwrap_or("");
+        if open.any && rest.contains(QUOTES) {
+            doubt = Some(Doubt::Comment);
+        }
+        comment = Some(at);
+        break;
+    }
     let value = first.get(..comment.unwrap_or(first.len())).unwrap_or("");
+    if comment.is_some() && value.trim().is_empty() {
+        doubt = Some(Doubt::Comment);
+    }
     Read {
         value: value.trim().into(),
         lines: 1,
-        comment: comment.is_some(),
-        doubt: (comment.is_some() && value.trim().is_empty()).then_some(Doubt::Comment),
+        comment: comment.and_then(|at| first.get(at..)),
+        doubt,
     }
 }

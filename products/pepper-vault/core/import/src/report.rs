@@ -1,7 +1,7 @@
 //! What became of every line, and what the owner has to decide. Numbers and
 //! kinds only: nothing that is read from the file fits into a [`Report`].
 use crate::environment::Environment;
-use crate::import::{Format, Import, Name, Place};
+use crate::import::{Field, Format, Import, Name, Place};
 use crate::value::Text;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -57,6 +57,8 @@ pub enum Kind {
     Password,
     Url,
     Custom,
+    /// The owner made two fields of the line.
+    Two,
 }
 
 impl From<&Name> for Kind {
@@ -98,7 +100,8 @@ pub struct Report {
     pub issues: Vec<Issue>,
 }
 
-/// A field of a draft. Its value is `Import::value` of one of its lines.
+/// A field of a draft. Its value is `Import::value_of` one of its lines and its
+/// name. Two fields can have one line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FieldInfo {
     pub name: Name,
@@ -133,7 +136,10 @@ impl Import {
             Place::Field(at) => match self.fields.get(&at) {
                 Some(field) => Role::Field {
                     draft: field.draft,
-                    kind: (&field.name).into(),
+                    kind: match field.second {
+                        Some(_) => Kind::Two,
+                        None => (&field.name).into(),
+                    },
                 },
                 None => Role::Open {
                     draft: line.home,
@@ -166,10 +172,11 @@ impl Import {
             states.filter(|(_, (_, content))| content.fields.len() + content.notes.len() > 0);
         filled
             .map(|(id, (state, content))| {
-                let fields = content.fields.iter().filter_map(|at| {
-                    Some(FieldInfo {
-                        name: self.fields.get(at)?.name.clone(),
-                        lines: lines.get(at)?.clone(),
+                let fields = content.fields.iter().flat_map(|at| {
+                    let parts = self.fields.get(at).into_iter().flat_map(Field::parts);
+                    parts.map(|(name, _)| FieldInfo {
+                        name: name.clone(),
+                        lines: lines.get(at).cloned().unwrap_or_default(),
                     })
                 });
                 DraftInfo {
@@ -227,8 +234,9 @@ impl Import {
             }
             let mut names: BTreeMap<&Name, Vec<usize>> = BTreeMap::new();
             for at in &content.fields {
-                if let Some(field) = self.fields.get(at) {
-                    names.entry(&field.name).or_default().push(at + 1);
+                let parts = self.fields.get(at).into_iter().flat_map(Field::parts);
+                for (name, _) in parts {
+                    names.entry(name).or_default().push(at + 1);
                 }
             }
             let state = self.drafts.get(draft);
