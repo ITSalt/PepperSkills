@@ -8,10 +8,12 @@
 mod difference;
 #[cfg(feature = "kdbx")]
 pub mod kdbx;
+mod outline;
 mod refusal;
 mod secret;
 
 pub use difference::{Change, Difference, Parent, Place};
+pub use outline::{Browse, EntryInfo, FieldInfo, GroupInfo, Outline};
 pub use refusal::{ReadOnly, Reason, Refusal};
 pub use secret::{Key, Secret};
 pub use zeroize::ZeroizeOnDrop;

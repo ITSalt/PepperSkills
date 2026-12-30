@@ -6,7 +6,7 @@ synthetic data only.
 | Part | Content |
 | --- | --- |
 | [src](./src/lib.rs) | The contract between the store and a codec. Without features this crate is the contract alone |
-| [src/kdbx](./src/kdbx/mod.rs) | The KDBX codec, behind the feature `kdbx`: open, read, read-only cause, compare and check. It does not edit or save yet: `edit` and `encode` refuse |
+| [src/kdbx](./src/kdbx/mod.rs) | The KDBX codec, behind the feature `kdbx`: open, read, read-only cause, compare, check, edit, encode, the outline of a database and a new, empty database |
 | [reader](./reader/src/lib.rs) | The crate `pepper-vault-kdbx-reader`: an independent reading of KDBX 4 that shares no parsing with any KDBX library |
 
 ## How a file is opened
@@ -201,6 +201,28 @@ Nothing read from a file is ever put into a message.
 | `memory` | `Failed` | the system gave no memory for this file: close other programs and try again |
 | `entropy` | `Failed` | the system gave no random numbers: try again |
 | `panic` | `Failed` | the KDBX library stopped on this file: nothing was released, report the file to the developers |
+| `no-edit` | `InvalidEdit` | there is no change to make: change something first, then save |
+| `edit-time` | `InvalidEdit` | the time of the change lies outside what a database holds: set the clock of this computer and try again |
+| `value-text` | `InvalidEdit` | a value is not text in UTF-8, and a field holds text only: enter it as text, or keep it as an attachment |
+| `edit-name` | `InvalidEdit` | a field or an attachment has no name: give it one |
+| `identity-in-use` | `InvalidEdit` | the new entry has no identity of its own, or one that the database knows already: nothing was changed, add the entry again |
+| `no-recycle-bin` | `InvalidEdit` | the database keeps a recycle bin but has none yet, so the entry has nowhere to go: remove any entry once in the program that wrote the database, which makes the recycle bin, then remove this one again |
+| `edit-lost` | `InvalidEdit` | the database would not hold the change as it was entered, as with a control character in a value: remove such characters and try again, and if there are none, report this to the developers |
+| `no-entry` | `NotFound` | the entry is not in the database any more: open the database again and repeat the change |
+| `no-group` | `NotFound` | the group is not in the database any more: open the database again and choose another group |
+| `no-field` | `NotFound` | the entry has no field of this name: open the entry again |
+| `no-attachment` | `NotFound` | the entry has no attachment of this name: open the entry again |
+| `edit-limit` | `Limit` | the change makes the database larger than this program reads: use fewer or smaller fields and attachments |
+| `written-size` | `Limit` | the saved file would be larger than 64 MiB, or 256 MiB when unpacked: nothing was written, move large attachments out of the database |
+| `edit-mismatch` | `Mismatch` | the change altered more than it was asked to: nothing was written, report this to the developers |
+| `written-mismatch` | `Mismatch` | the saved file does not hold what was to be saved: nothing was written, try again, and report this to the developers if it repeats |
+| `edit-write` | `Failed` | the changed database could not be written for reading it back: nothing was changed, report this to the developers |
+| `edit-unreadable` | `Failed` | the changed database does not read back: nothing was changed, report this to the developers |
+| `not-opened` | `Failed` | this copy of the database was not opened for saving: open the file again |
+| `write` | `Failed` | the database could not be written: nothing was written, try again, and report this to the developers if it repeats |
+| `written-file` | `Failed` | the saved file does not open or is not in the profile: nothing was written, report this to the developers |
+| `written-randomness` | `Failed` | the saved file reused a salt, a seed or a key: nothing was written, report this to the developers |
+| `outline` | `Failed` | a group or an entry was not where it was found: open the file again |
 | `public` | `ReadOnly` | the header holds public data of another program, which a save here would not keep: edit the database in that program |
 | `outer-extension` | `ReadOnly` | the header holds fields that this program does not know: edit the database in the program that wrote it |
 | `inner-extension` | `ReadOnly` | the inner header holds fields or flags that this program does not know: edit the database in the program that wrote it |

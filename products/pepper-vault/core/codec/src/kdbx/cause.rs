@@ -19,8 +19,9 @@ const fn cause(code: &'static str, reason: Reason, detail: &'static str) -> Caus
     }
 }
 
-/// Why `open` refuses, and after the `ReadOnly` mark why a database opens
-/// for reading only. README.md has the same table.
+/// Why `open` refuses, then why `edit`, `encode`, `create` and `outline`
+/// refuse, and after the `ReadOnly` mark why a database opens for reading
+/// only. README.md has the same table.
 pub const CAUSES: &[Cause] = &[
     cause(
         "authentication",
@@ -254,6 +255,134 @@ pub const CAUSES: &[Cause] = &[
     ),
     // Read-only. The database opens, and `read_only` gives one of the four
     // causes of the contract.
+    cause(
+        "no-edit",
+        Reason::InvalidEdit,
+        "there is no change to make: change something first, then save",
+    ),
+    cause(
+        "edit-time",
+        Reason::InvalidEdit,
+        "the time of the change lies outside what a database holds: set the clock of this \
+         computer and try again",
+    ),
+    cause(
+        "value-text",
+        Reason::InvalidEdit,
+        "a value is not text in UTF-8, and a field holds text only: enter it as text, or keep \
+         it as an attachment",
+    ),
+    cause(
+        "edit-name",
+        Reason::InvalidEdit,
+        "a field or an attachment has no name: give it one",
+    ),
+    cause(
+        "identity-in-use",
+        Reason::InvalidEdit,
+        "the new entry has no identity of its own, or one that the database knows already: \
+         nothing was changed, add the entry again",
+    ),
+    cause(
+        "no-recycle-bin",
+        Reason::InvalidEdit,
+        "the database keeps a recycle bin but has none yet, so the entry has nowhere to go: \
+         remove any entry once in the program that wrote the database, which makes the recycle \
+         bin, then remove this one again",
+    ),
+    cause(
+        "edit-lost",
+        Reason::InvalidEdit,
+        "the database would not hold the change as it was entered, as with a control character \
+         in a value: remove such characters and try again, and if there are none, report this \
+         to the developers",
+    ),
+    cause(
+        "no-entry",
+        Reason::NotFound,
+        "the entry is not in the database any more: open the database again and repeat the \
+         change",
+    ),
+    cause(
+        "no-group",
+        Reason::NotFound,
+        "the group is not in the database any more: open the database again and choose another \
+         group",
+    ),
+    cause(
+        "no-field",
+        Reason::NotFound,
+        "the entry has no field of this name: open the entry again",
+    ),
+    cause(
+        "no-attachment",
+        Reason::NotFound,
+        "the entry has no attachment of this name: open the entry again",
+    ),
+    cause(
+        "edit-limit",
+        Reason::Limit,
+        "the change makes the database larger than this program reads: use fewer or smaller \
+         fields and attachments",
+    ),
+    cause(
+        "written-size",
+        Reason::Limit,
+        "the saved file would be larger than 64 MiB, or 256 MiB when unpacked: nothing was \
+         written, move large attachments out of the database",
+    ),
+    cause(
+        "edit-mismatch",
+        Reason::Mismatch,
+        "the change altered more than it was asked to: nothing was written, report this to the \
+         developers",
+    ),
+    cause(
+        "written-mismatch",
+        Reason::Mismatch,
+        "the saved file does not hold what was to be saved: nothing was written, try again, and \
+         report this to the developers if it repeats",
+    ),
+    cause(
+        "edit-write",
+        Reason::Failed,
+        "the changed database could not be written for reading it back: nothing was changed, \
+         report this to the developers",
+    ),
+    cause(
+        "edit-unreadable",
+        Reason::Failed,
+        "the changed database does not read back: nothing was changed, report this to the \
+         developers",
+    ),
+    cause(
+        "not-opened",
+        Reason::Failed,
+        "this copy of the database was not opened for saving: open the file again",
+    ),
+    cause(
+        "write",
+        Reason::Failed,
+        "the database could not be written: nothing was written, try again, and report this to \
+         the developers if it repeats",
+    ),
+    cause(
+        "written-file",
+        Reason::Failed,
+        "the saved file does not open or is not in the profile: nothing was written, report \
+         this to the developers",
+    ),
+    cause(
+        "written-randomness",
+        Reason::Failed,
+        "the saved file reused a salt, a seed or a key: nothing was written, report this to the \
+         developers",
+    ),
+    cause(
+        "outline",
+        Reason::Failed,
+        "a group or an entry was not where it was found: open the file again",
+    ),
     cause(
         "public",
         Reason::ReadOnly,

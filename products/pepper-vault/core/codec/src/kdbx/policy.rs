@@ -166,13 +166,24 @@ fn known(element: &Element, parent: &str) -> bool {
 /// `output` is for a file that the codec has written itself. Such a file has
 /// no field for public data at all, not even an empty one.
 pub(super) fn reason(document: &Document, output: bool) -> Option<&'static str> {
+    judged(document, output, true)
+}
+
+/// The same for a file that the codec has written for itself alone, to read
+/// a changed database back: it is held to everything but the costs of the
+/// profile, which it does not need.
+pub(super) fn scratch(document: &Document) -> Option<&'static str> {
+    judged(document, true, false)
+}
+
+fn judged(document: &Document, output: bool, profile: bool) -> Option<&'static str> {
     if !document.public.is_empty() || (output && document.public_field) {
         return Some("public");
     }
     if !document.outer_unknown.is_empty() {
         return Some("outer-extension");
     }
-    if document.costs != PROFILE || !document.compressed {
+    if (profile && document.costs != PROFILE) || !document.compressed {
         return Some("profile");
     }
     let flags = document.pool.iter().all(|attachment| attachment.flags <= 1);
