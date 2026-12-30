@@ -426,7 +426,12 @@ fn a_writer_of_the_renamed_file_is_found() {
             old.write();
         }
         let blocks = scratch.blocks();
-        assert!(matches!(&blocks[..], [Block::Conflict(_)]), "{blocks:?}");
+        // A refused save also leaves a version that was not accepted.
+        let found = |block: &Block| match block {
+            Block::Conflict(found) => found.theirs == [id(&later())],
+            _ => false,
+        };
+        assert!(blocks.iter().any(found), "{blocks:?}");
         assert!(scratch.has(&later()));
         scratch.settle("renamed and opened");
     }
