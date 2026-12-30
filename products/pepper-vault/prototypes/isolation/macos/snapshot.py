@@ -213,9 +213,9 @@ def compare(host, before, numbers):
     return 0
 
 
-def written(descriptor):
+def written(known):
     """The volume and the number of the snapshot that `take` wrote, as one word."""
-    return ":".join(str(number) for number in proof.mark(descriptor))
+    return ":".join(str(number) for number in known)
 
 
 def numbers(word):
@@ -287,16 +287,21 @@ def main():
                 # It lists the accounts of the computer, so only root may read it. The file
                 # is new, and its volume and number are printed: whoever deletes or compares
                 # it later can tell it from another file under its name.
-                made = place.writer(name, state, 0o600)
-                try:
-                    print(written(made))
-                finally:
-                    os.close(made)
+                os.close(place.writer(name, state, 0o600))
+                # The number that was read once, right after the file was made.
+                print(written(place.files[name]))
                 return 0
             code = compare(host, json.loads(taken(place, name, options.made)), options.numbers)
             if options.delete:
                 try:
-                    place.remove(name, numbers(options.made))
+                    if not place.remove(name, numbers(options.made)):
+                        # Not there is not the same as deleted here.
+                        print(f"Not deleted: "
+                              f"{proof.named(place.path / name, numbers(options.made))} is not "
+                              "at its name any more. If it was moved, the snapshot has another "
+                              "name now and lists the accounts of this computer",
+                              file=sys.stderr)
+                        return code or INCOMPLETE
                 except proof.NotOurs:
                     print(f"Not deleted: {place.path / name} is not the file that take wrote "
                           "any more. It stays as it is. The snapshot itself has another name "

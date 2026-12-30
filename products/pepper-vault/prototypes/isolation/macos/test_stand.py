@@ -1948,6 +1948,26 @@ class ProcedureTests(MacCase):
         self.work.mkdir()
         self.assert_clean()
 
+    def test_a_snapshot_that_is_moved_away_during_the_comparison_is_named(self):
+        """F-13. Nothing has its name afterwards: that is not the same as deleted."""
+        real = snapshot.compare
+
+        def compare(*arguments):
+            code = real(*arguments)
+            (self.shots / "before.json").rename(self.shots / "moved.json")
+            return code
+        with patch.object(snapshot, "compare", compare):
+            answers = self.by_hand("Install and remove by hand")
+        answer = answers["macos.snapshot compare"]
+        self.assertEqual(answer.returncode, snapshot.INCOMPLETE)
+        volume, number = proof.mark(proof.look(str(self.shots / "moved.json")))
+        self.assertIn(f"Not deleted: {self.shots / 'before.json'} (volume {volume}, number "
+                      f"{number}) is not at its name any more", answer.stderr)
+        self.assertEqual(os.listdir(self.shots), ["moved.json"])
+        shutil.rmtree(self.shots)
+        self.work.mkdir()
+        self.assert_clean()
+
     def test_a_directory_that_takes_the_name_during_the_search_gets_no_snapshot(self):
         """F-6. `take` opens the directory before its search and writes through it."""
         real, aside = snapshot.take, self.work.with_name("moved-aside")
@@ -2211,6 +2231,21 @@ class ProcedureTests(MacCase):
             error, text, records = self.owner_run()
         self.assertIn("so it was not deleted. It stays as it is", str(error))
         self.assertEqual(self.left, {"before.json": b"of a person"})
+        self.assertEqual(records["isolation/removal"]["decision"], "PASS")
+
+    def test_a_snapshot_that_is_moved_away_after_the_comparison_is_named(self):
+        """F-13. Nothing has its name: the run did not delete it, and says so."""
+        aside, real = self.work / "snapshot-of-the-run.json", boundary.Measurement.compare
+
+        def compare(measurement, before, known, made):
+            real(measurement, before, known, made)
+            (self.output / "before.json").rename(aside)
+        with patch.object(boundary.Measurement, "compare", compare):
+            error, text, records = self.owner_run()
+        volume, number = proof.mark(proof.look(str(aside)))
+        self.assertIn(f"before.json (volume {volume}, number {number}) is not at its name any "
+                      "more, so it was not deleted", str(error))
+        self.assertIn('"version"', aside.read_text())
         self.assertEqual(records["isolation/removal"]["decision"], "PASS")
 
     def test_a_result_replaces_nothing(self):

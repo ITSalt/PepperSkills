@@ -608,7 +608,13 @@ def main():
                 # this run made, and only while its name there leads to the file that the
                 # search wrote. Another file under the name stays and is named.
                 try:
-                    proof.unlink(before.name, made, known)
+                    if not proof.unlink(before.name, made, known):
+                        # Not there is not the same as deleted by this run.
+                        replaced = (f"{proof.named(before, known)} is not at its name any "
+                                    "more, so it was not deleted. If it was moved, the "
+                                    "snapshot has another name now and lists the accounts of "
+                                    "this computer")
+                        print(replaced, flush=True)
                 except proof.NotOurs:
                     replaced = (f"{before} is not the snapshot that the search wrote, so it "
                                 "was not deleted. It stays as it is. The snapshot itself has "
