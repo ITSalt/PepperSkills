@@ -469,24 +469,194 @@ class Way(unittest.TestCase):
         self.assertEqual((self.path / "theirs").read_bytes(), b"foreign")
         self.assertEqual((aside / "data").read_bytes(), b"own")
 
-    def test_a_directory_goes_with_all_that_is_in_it(self):
+    def test_what_was_made_through_a_directory_goes_with_it(self):
         self.place.create("data", b"own")
         with self.place.directory("below") as below:
             below.create("deeper", b"own")
-        (self.path / "below" / "by-a-child").write_bytes(b"made by a child process")
+            below.directory("deepest").close()
+        self.place.rewrite("run.json", b"own")
         self.assertEqual(self.place.clear(), [])
         self.assertEqual(os.listdir(self.root), [])
 
+    def test_a_directory_of_the_stand_does_not_make_its_content_the_stands_own(self):
+        """F-1, F-2. The clean-up walks the list of what was made, not the directory."""
+        self.place.create("data", b"own")
+        self.place.create("replaced", b"own")
+        self.taken("replaced")
+        with self.place.directory("below") as below:
+            below.create("deeper", b"own")
+        (self.path / "below" / "by-a-child").write_bytes(b"made by a child process")
+        (self.path / "theirs").write_bytes(b"foreign")
+        kept = self.place.clear()
+        self.assertEqual(kept, [
+            f"{self.path / 'below' / 'by-a-child'} is not on the list of what the stand made "
+            "here. It stays",
+            f"{self.path / 'replaced'} is not the file that the stand made. It stays",
+            f"{self.path / 'replaced.aside'} is not on the list of what the stand made here. "
+            "It stays",
+            f"{self.path / 'theirs'} is not on the list of what the stand made here. It stays"])
+        self.assertEqual(sorted(path.relative_to(self.path).as_posix()
+                                for path in self.path.rglob("*")),
+                         ["below", "below/by-a-child", "replaced", "replaced.aside", "theirs"])
+        self.assertEqual((self.path / "replaced").read_bytes(), b"foreign")
+        self.assertEqual((self.path / "theirs").read_bytes(), b"foreign")
+        # Once the others are gone, the rest of the list goes, and the directory with it.
+        for name in ("below/by-a-child", "replaced", "replaced.aside", "theirs"):
+            os.unlink(self.path / name)
+        self.assertEqual(self.place.clear(), [])
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_a_directory_on_the_list_that_was_replaced_stays(self):
+        with self.place.directory("below") as below:
+            below.create("deeper", b"own")
+        os.rename(self.path / "below", self.path / "aside")
+        (self.path / "below").mkdir()
+        (self.path / "below" / "deeper").write_bytes(b"foreign")
+        kept = self.place.clear()
+        self.assertEqual(kept[0], f"{self.path / 'below'} is not the directory that the stand "
+                                  "made. It stays with all that is in it")
+        self.assertEqual((self.path / "below" / "deeper").read_bytes(), b"foreign")
+        self.assertEqual((self.path / "aside" / "deeper").read_bytes(), b"own")
+
+    def test_a_new_directory_is_on_the_list_before_anything_else_can_go_wrong(self):
+        """F-7. An error right after the creation leaves no directory that nobody knows."""
+        real = os.listdir
+
+        def broken(path):
+            if os.path.basename(str(path)) == "below" or (
+                    isinstance(path, int) and "below" in self.place.directories):
+                raise OSError(5, "Input/output error")
+            return real(path)
+        with mock.patch.object(os, "listdir", broken), self.assertRaises(OSError):
+            self.place.directory("below")
+        # Taken back: it was still the new directory, and empty.
+        self.assertEqual(self.place.names(), [])
+        self.assertEqual(self.place.directories, {})
+        # If it cannot be taken back either, the list has it, and the clean-up finds it.
+        with mock.patch.object(os, "listdir", broken), \
+                mock.patch.object(proof, "rmdir", side_effect=OSError(5, "Input/output error")), \
+                self.assertRaises(OSError):
+            self.place.directory("below")
+        self.assertEqual(self.place.names(), ["below"])
+        self.assertEqual(list(self.place.directories), ["below"])
+        self.assertEqual(self.place.clear(), [])
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_a_directory_that_took_the_name_of_a_new_one_is_not_on_the_list(self):
+        real = proof.opened
+
+        def late(name, at=None):
+            # In the instant between the creation and the first look at the new directory.
+            (self.path / "below" / "theirs").write_bytes(b"foreign")
+            return real(name, at)
+        with mock.patch.object(proof, "opened", late), self.assertRaises(proof.NotOurs):
+            self.place.directory("below")
+        self.assertEqual(self.place.directories, {})
+        self.assertEqual(len(self.place.clear()), 1)
+        self.assertEqual((self.path / "below" / "theirs").read_bytes(), b"foreign")
+
+    def test_a_working_directory_of_a_compiler_goes_with_all_that_is_in_it(self):
+        with proof.work("pv-test-") as place:
+            where = place.path
+            (where / "target" / "deep").mkdir(parents=True)
+            (where / "target" / "deep" / "program").write_bytes(b"built")
+        self.assertFalse(where.exists())
+
     @unittest.skipIf(WINDOWS, "A link needs a right of its own there")
-    def test_a_link_in_a_directory_is_deleted_and_never_followed(self):
+    def test_a_link_in_a_working_directory_is_deleted_and_never_followed(self):
         outside = self.root / "outside"
         outside.mkdir()
         (outside / "theirs").write_bytes(b"foreign")
-        os.symlink(outside, self.path / "leads-out")
-        os.symlink(outside / "theirs", self.path / "to-a-file")
-        self.assertEqual(self.place.clear(), [])
-        self.assertEqual(os.listdir(self.root), ["outside"])
+        with proof.work("pv-test-") as place:
+            os.symlink(outside, place.path / "leads-out")
+            os.symlink(outside / "theirs", place.path / "to-a-file")
         self.assertEqual((outside / "theirs").read_bytes(), b"foreign")
+        # In any other directory a link that the stand did not make stays like all the rest.
+        os.symlink(outside, self.path / "leads-out")
+        self.assertEqual(len(self.place.clear()), 1)
+        self.assertTrue(os.path.islink(self.path / "leads-out"))
+
+    def test_a_later_process_gets_the_list_from_the_directory(self):
+        self.place.listed()
+        self.place.create("data", b"own")
+        with self.place.directory("below") as below:
+            below.create("deeper", b"own")
+        self.place.create("replaced", b"own")
+        self.place.release()
+        self.taken("replaced")
+        later = proof.Directory.recorded(self.path)
+        self.assertEqual(sorted(later.files), ["data", proof.LIST, "replaced"])
+        self.assertEqual(later.clear(), [
+            f"{self.path / 'replaced'} is not the file that the stand made. It stays",
+            f"{self.path / 'replaced.aside'} is not on the list of what the stand made here. "
+            "It stays"])
+        # The list stays with what it could not delete, for the next try.
+        self.assertEqual(sorted(os.listdir(self.path)),
+                         [proof.LIST, "replaced", "replaced.aside"])
+        os.unlink(self.path / "replaced")
+        os.rename(self.path / "replaced.aside", self.path / "replaced")
+        self.assertEqual(proof.Directory.recorded(self.path).clear(), [])
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_a_list_is_about_one_directory_and_one_file(self):
+        self.place.listed()
+        self.place.create("data", b"own")
+        self.place.release()
+        # Another directory with a copy of the list, and the same directory with a copy of
+        # its list under the name of the list.
+        other = self.root / "other"
+        other.mkdir()
+        (other / "data").write_bytes(b"foreign")
+        shutil.copy(self.path / proof.LIST, other / proof.LIST)
+        (self.root / "plain").mkdir()
+        for path in (other, self.root / "plain", self.root / "missing"):
+            with self.subTest(path=path.name), self.assertRaises(proof.NotOurs):
+                proof.Directory.recorded(path)
+        self.assertEqual((other / "data").read_bytes(), b"foreign")
+        shutil.copy(self.path / proof.LIST, self.path / "copy")
+        os.unlink(self.path / proof.LIST)
+        os.rename(self.path / "copy", self.path / proof.LIST)
+        with self.assertRaises(proof.NotOurs):
+            proof.Directory.recorded(self.path)
+        self.assertEqual((self.path / "data").read_bytes(), b"own")
+
+    def test_a_file_of_another_process_goes_only_if_that_process_reported_it(self):
+        made = os.open(self.path / "reported", os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        self.addCleanup(os.close, made)
+        (self.path / "unreported").write_bytes(b"made by a child process")
+        self.place.adopt("reported", proof.mark(made))
+        self.assertEqual(self.place.clear(), [
+            f"{self.path / 'unreported'} is not on the list of what the stand made here. "
+            "It stays"])
+        self.assertEqual(os.listdir(self.path), ["unreported"])
+
+    def test_a_move_takes_along_what_the_list_says(self):
+        self.place.create("data", b"own")
+        with self.place.directory("below") as below:
+            with below.directory("deeper") as deeper:
+                deeper.create("file", b"own")
+            known = below.mark
+        self.place.move("below", "moved", known)
+        self.place.move("data", "more", self.place.files["data"])
+        self.assertEqual(self.place.directories["moved"].directories["deeper"].path,
+                         self.path / "moved" / "deeper")
+        with self.place.enter("moved", known) as moved:
+            self.assertIs(moved, self.place.directories["moved"])
+        self.assertEqual(self.place.clear(), [])
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_a_first_look_notes_what_the_system_made_and_nothing_later(self):
+        made = self.root / "by-the-system"
+        (made / "Data" / "tmp").mkdir(parents=True)
+        (made / "metadata.plist").write_bytes(b"synthetic")
+        with proof.Directory.known(made, proof.mark(os.lstat(made))) as place:
+            place.survey()
+            (made / "Data" / "later").write_bytes(b"foreign")
+            kept = place.clear()
+        self.assertEqual(kept, [f"{made / 'Data' / 'later'} is not on the list of what the "
+                                "stand made here. It stays"])
+        self.assertEqual(sorted(path.relative_to(made).as_posix() for path in made.rglob("*")),
+                         ["Data", "Data/later"])
 
     def test_a_copy_of_a_tree(self):
         source = self.root / "source"
@@ -536,7 +706,7 @@ class Shell(unittest.TestCase):
         work = Path(answer.stdout.rstrip("\n"))
         self.assertTrue(work.is_dir())
         found = proof.mark(proof.look(str(work)))
-        self.assertEqual(proof.CARRIED.search(work.name).groups(), tuple(map(str, found)))
+        self.assertEqual(proof.carried(work, "work"), found)
         return work
 
     def test_the_directory_goes_with_all_that_is_in_it(self):
@@ -585,8 +755,133 @@ class Shell(unittest.TestCase):
             self.assertEqual(command("discard", str(work)).returncode, 0)
 
     def test_anything_else_is_a_usage_error(self):
-        for arguments in ((), ("remove", "x"), ("discard",), ("new", "a", "b")):
+        for arguments in ((), ("remove", "x"), ("discard",), ("new", "a"), ("place", "a"),
+                          ("leave",), ("clear",), ("publish", "a", "b")):
             self.assertEqual(command(*arguments).returncode, 2, arguments)
+
+    def test_a_place_is_left_only_when_it_is_empty(self):
+        """F-1. What lies in a directory that is no working directory never goes with it."""
+        answer = command("place")
+        self.assertEqual(answer.returncode, 0, answer.stderr)
+        place = Path(answer.stdout.rstrip("\n"))
+        self.assertEqual(proof.carried(place, "place"), proof.mark(proof.look(str(place))))
+        (place / "before.json").write_bytes(b"foreign")
+        for verb in ("leave", "discard"):
+            answer = command(verb, str(place))
+            self.assertEqual(answer.returncode, 1, verb)
+            self.assertIn("It stays", answer.stderr)
+            self.assertEqual((place / "before.json").read_bytes(), b"foreign")
+        self.assertIn("before.json", command("leave", str(place)).stderr)
+        os.unlink(place / "before.json")
+        self.assertEqual(command("leave", str(place)).returncode, 0)
+        self.assertFalse(place.exists())
+        self.assertEqual(command("leave", str(place)).returncode, 0)  # Gone already.
+        # A working directory is not left, it is discarded.
+        work = self.made()
+        self.assertEqual(command("leave", str(work)).returncode, 1)
+        self.assertEqual(command("discard", str(work)).returncode, 0)
+
+    def built(self):
+        work = self.made()
+        self.addCleanup(command, "discard", str(work))
+        for name, mode in (("closed/service", 0o755), ("common/core", 0o755),
+                           ("note.txt", 0o644)):
+            (work / name).parent.mkdir(exist_ok=True)
+            (work / name).write_bytes(name.encode())
+            (work / name).chmod(mode)
+        (work / "left-out").write_bytes(b"not named")
+        return work
+
+    def test_publishing_makes_a_new_directory_with_the_named_files(self):
+        work = self.built()
+        made = work.parent / f"{work.name}.made"
+        self.addCleanup(shutil.rmtree, made, True)
+        names = ("closed/service", "common/core", "note.txt")
+        answer = command("publish", str(work), str(made), *names)
+        self.assertEqual((answer.returncode, answer.stderr), (0, ""))
+        self.assertEqual(sorted(path.relative_to(made).as_posix() for path in made.rglob("*")),
+                         ["closed", "closed/service", "common", "common/core", "note.txt"])
+        for name in names:
+            self.assertEqual((made / name).read_bytes(), name.encode())
+        if not WINDOWS:
+            self.assertEqual([(made / name).stat().st_mode & 0o777 for name in names],
+                             [0o755, 0o755, 0o644])
+        # F-5. A name that is taken gets nothing, whether the directory is empty or not.
+        before = sorted(made.rglob("*"))
+        empty = work.parent / f"{work.name}.empty"
+        empty.mkdir()
+        self.addCleanup(shutil.rmtree, empty, True)
+        for taken in (made, empty):
+            answer = command("publish", str(work), str(taken), *names)
+            self.assertEqual(answer.returncode, 1)
+            self.assertIn("exists already", answer.stderr)
+        self.assertEqual(sorted(made.rglob("*")), before)
+        self.assertEqual(os.listdir(empty), [])
+
+    def test_publishing_takes_only_from_a_working_directory_and_leaves_no_part(self):
+        work = self.built()
+        made = work.parent / f"{work.name}.made"
+        self.addCleanup(shutil.rmtree, made, True)
+        answer = command("publish", str(work), str(made), "closed/service", "missing")
+        self.assertEqual(answer.returncode, 1)
+        self.assertIn("Nothing was published", answer.stderr)
+        self.assertFalse(made.exists())
+        answer = command("publish", str(work.parent), str(made), "closed/service")
+        self.assertEqual(answer.returncode, 1)
+        self.assertFalse(made.exists())
+        answer = command("publish", str(work), str(made), "../outside")
+        self.assertEqual(answer.returncode, 1)
+        self.assertFalse(made.exists())
+
+    @unittest.skipIf(WINDOWS, "Windows keeps the name of a directory that is held open")
+    def test_a_directory_that_is_replaced_during_publishing_is_named_and_gets_nothing(self):
+        """F-3. Every directory on the way is held, and looked at again after the copying."""
+        work = self.built()
+        made = work.parent / f"{work.name}.made"
+        self.addCleanup(shutil.rmtree, made, True)
+        real = proof.Directory.create
+
+        def during(place, name, data=b"", mode=None):
+            if name == "service":
+                # Another program moves the new directory aside and puts its own there.
+                os.rename(made / "closed", made / "aside")
+                (made / "closed").mkdir()
+                (made / "closed" / "service").write_bytes(b"foreign")
+            return real(place, name, data, mode)
+        with mock.patch.object(proof.Directory, "create", during), \
+                self.assertRaises(proof.NotOurs) as refused:
+            proof.publish(work, made, ["closed/service", "common/core"])
+        self.assertIn(f"{made / 'closed'} is not the directory that the stand made",
+                      str(refused.exception))
+        self.assertEqual((made / "closed" / "service").read_bytes(), b"foreign")
+        # What was published is where the directory was moved to. Nothing else is left of it.
+        self.assertEqual(sorted(path.relative_to(made).as_posix() for path in made.rglob("*")),
+                         ["aside", "aside/service", "closed", "closed/service"])
+        self.assertEqual((made / "aside" / "service").read_bytes(), b"closed/service")
+
+    def test_a_listed_directory_is_cleared_by_its_list(self):
+        """F-4. Another account removes only what it noted itself."""
+        with TemporaryDirectory(prefix="pv-") as temporary:
+            results = Path(os.path.realpath(temporary)) / "results"
+            with proof.Directory.new(results) as place:
+                place.listed()
+                place.create("runs.json", b"[]")
+            aside = results.with_name("aside")
+            os.rename(results, aside)
+            results.mkdir()
+            (results / "papers.txt").write_bytes(b"foreign")
+            answer = command("clear", "results", cwd=results.parent)
+            self.assertEqual(answer.returncode, 1)
+            self.assertIn("has no list of what was made in it", answer.stderr)
+            self.assertEqual((results / "papers.txt").read_bytes(), b"foreign")
+            self.assertEqual(sorted(os.listdir(aside)), [proof.LIST, "runs.json"])
+            os.unlink(results / "papers.txt")
+            os.rmdir(results)
+            os.rename(aside, results)
+            answer = command("clear", "results", cwd=results.parent)
+            self.assertEqual((answer.returncode, answer.stderr.strip()), (0, ""))
+            self.assertFalse(results.exists())
+            self.assertEqual(command("clear", "results", cwd=results.parent).returncode, 0)
 
 
 FAKE_COMPILER = """#!/bin/sh
@@ -594,6 +889,7 @@ FAKE_COMPILER = """#!/bin/sh
 while [ $# -gt 0 ]; do
     if [ "$1" = -o ]; then
         printf built > "$2"
+        chmod +x "$2"
     fi
     shift
 done

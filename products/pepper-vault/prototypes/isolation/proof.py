@@ -12,6 +12,18 @@ name that was looked at earlier.
   object under it. Another object under the name stays, and `NotOurs` says where it is.
 - Whoever lets something else work for long (a compiler, a copy, a child process) asks again
   afterwards, with `Directory.check`.
+- A directory that is the stand's own does not make its content the stand's own. A clean-up
+  walks the list of what was made, never the directory: `Directory.files` and
+  `Directory.directories` note the volume and the number of every object when it is created.
+  Whatever else lies there stays, is named, and the directory stays with it. A look during
+  the clean-up proves nothing.
+- The one exception is the working directory of a compiler (`work`, `new`): the stand makes
+  it under a random name for its own account, a compiler fills it, and nothing else is put
+  there. Its content goes with it. Results, snapshots and notes never go into one.
+- A later process learns the list from a file in the directory (`Directory.listed`,
+  `Directory.recorded`), which names the volume and number of that directory and its own.
+  A process that makes a file for the stand reports its volume and number over its own pipe,
+  and the stand notes that (`Directory.adopt`).
 
 Where the system can, a name is looked up in the open directory that was proven (`at`), so a
 directory that took its place is never entered. Windows has no such call. There a proven
@@ -21,16 +33,29 @@ through a handle on which its number was compared.
 What stays open: the instant between the look through the proven directory and the call that
 follows it. No system that the stands run on closes it for a replacement or a deletion by
 name. Long work between the two is not covered by this and has to be followed by a new look.
+And a number proves an object only while that object exists. APFS and NTFS do not give the
+number of a deleted file to a new one. The file systems of Linux do, at once: a file that
+somebody deletes and makes anew can have the number of the old one there.
 
-`python3 -B -m proof new` makes a temporary directory and prints its path, whose last name
-carries its volume and number. `python3 -B -m proof discard PATH` deletes such a directory
-with all that is in it, but only while the path still leads to that very directory.
-`python3 -B -m proof inside PATH` tells a script that has entered such a directory whether it
-stands in that very one.
+For scripts and for the owner, `python3 -B -m proof` with one of these:
+
+- `new` makes the working directory of a compiler and prints its path, whose last name
+  carries its volume and number. `discard PATH` deletes it with all that is in it, but only
+  while the path still leads to that very directory. `inside PATH` tells a script that has
+  entered it whether it stands in that very one.
+- `publish WORK NEW_DIRECTORY NAME...` makes a new directory and copies the named files of a
+  working directory into it. Tools like `cp` and `codesign` write only inside the working
+  directory. What others use is made here, in directories that are held open, each file under
+  a name that nothing has, and every directory on the way is looked at again afterwards.
+- `place` makes a private directory for something that is not from a compiler and prints its
+  path, which carries its volume and number as well. `leave PATH` deletes it if it is that
+  very directory and empty. Otherwise it names what is in it, and all of it stays.
+- `clear PATH` deletes what the list in a directory names, then the list and the directory.
 """
 import contextlib
 import ctypes
 import errno
+import json
 import os
 from pathlib import Path
 import re
@@ -41,7 +66,11 @@ import tempfile
 WINDOWS = sys.platform == "win32"
 NOFOLLOW, DIRECTORY = getattr(os, "O_NOFOLLOW", 0), getattr(os, "O_DIRECTORY", 0)
 BINARY, NONBLOCK = getattr(os, "O_BINARY", 0), getattr(os, "O_NONBLOCK", 0)
-CARRIED = re.compile(r"-(\d+)-(\d+)$")  # The end of the name of a directory from `new`.
+# The name of a directory from `new` or `place`: its kind, and at the end its volume and number.
+CARRIED = re.compile(r"^pv-(work|place)-.*-(\d+)-(\d+)$")
+LIST = "made.json"  # The file in which a directory keeps its list for a later process.
+# Windows: the bits of the volume and of the number that a handle tells every program.
+SHORT = (0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF)
 
 if WINDOWS:
     import msvcrt
@@ -203,12 +232,15 @@ def create(name, data=b"", mode=None, at=None, own=None, keep=False, read=False)
     return made
 
 
-def make(name, mode=None, at=None):
+def make(name, mode=None, at=None, noted=None):
     """Make a directory under a name that nothing has and return it open.
 
+    `noted` is called with the volume and number of the new directory as soon as it is open,
+    before anything else can go wrong: whoever keeps a list knows the directory from then on.
     Nothing is in a new directory. One that holds something already, or that is no directory,
-    took the name in the instant after the creation, and is refused. Without `mode`, and on
-    Windows always, it gets the rights that the account gives a new directory.
+    took the name in the instant after the creation, and is refused. A new directory that
+    could not be looked at is taken back, if it is still that one and empty. Without `mode`,
+    and on Windows always, it gets the rights that the account gives a new directory.
     """
     exact = mode is not None and not WINDOWS
     os.mkdir(name, mode if exact else 0o777, dir_fd=at)
@@ -220,12 +252,22 @@ def make(name, mode=None, at=None):
             os.rmdir(name, dir_fd=at)
         raise
     try:
+        made = mark(descriptor)
+        if noted:
+            noted(made)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    try:
         if os.listdir(descriptor if not WINDOWS else name):
             raise NotOurs(f"{name} is not the directory that was just made. It stays")
         if exact:
             os.fchmod(descriptor, mode)
-    except BaseException:
-        os.close(descriptor)
+    except BaseException as error:
+        os.close(descriptor)  # Windows deletes no directory that is held open.
+        if isinstance(error, OSError):
+            with contextlib.suppress(OSError, NotOurs):
+                rmdir(name, at, made)
         raise
     return descriptor
 
@@ -323,10 +365,11 @@ def move(name, target, at, known):
 
 
 def empty(descriptor, path):
-    """Delete all that is in an open directory that was proven. Return what stays, with why.
+    """Delete all that is in the open working directory of a compiler. Return what stays.
 
-    What lies in a directory of the stand goes with it. A link is deleted and never followed,
-    and what is mounted there from another volume stays.
+    Only for such a directory, see `Directory.work`: what a compiler put there goes with it.
+    A link is deleted and never followed, and what is mounted there from another volume
+    stays.
     """
     kept = []
     for entry in sorted(os.listdir(path if WINDOWS else descriptor)):
@@ -359,17 +402,26 @@ def empty(descriptor, path):
     return kept
 
 
+def why(error):
+    return str(error) if isinstance(error, NotOurs) else type(error).__name__
+
+
 class Directory:
     """A directory of the stand, held open from its creation or from a look at its mark.
 
-    Everything in it is created, replaced and deleted through this object. `files` notes what
-    was made through it: the mark of each file by its name. `writers` are the descriptors of
-    the files that `rewrite` keeps open to write them again.
+    Everything in it is created, replaced and deleted through this object, and the object
+    keeps the list of it: `files` has the mark of each file by its name, `directories` the
+    object of each directory that was made in this one. `clear` deletes what the list names
+    and nothing else. `writers` are the descriptors of the files that `rewrite` keeps open to
+    write them again. With `whole`, it is the working directory of a compiler, whose content
+    goes with it.
     """
 
-    def __init__(self, path, descriptor, above=None):
+    def __init__(self, path, descriptor, above=None, known=None, whole=False):
         self.path, self.descriptor, self.above = Path(path), descriptor, above
-        self.mark, self.files, self.writers = mark(descriptor), {}, {}
+        self.mark = mark(descriptor) if known is None else list(known)
+        self.files, self.directories, self.writers = {}, {}, {}
+        self.whole, self.list = whole, None
 
     @classmethod
     def new(cls, path, mode=None, above=False):
@@ -382,22 +434,36 @@ class Directory:
         return cls(path, make(path, mode))
 
     @classmethod
-    def temporary(cls, prefix="pv-", where=None):
+    def temporary(cls, prefix="pv-", where=None, whole=False):
         """A new directory for this account alone, where the system keeps temporary files.
 
         Or in the directory `where`.
         """
         # The real path: macOS names its temporary directory through a link.
         path = os.path.realpath(tempfile.mkdtemp(prefix=prefix, dir=where))
-        descriptor = opened(path)
-        if os.listdir(path):
-            os.close(descriptor)
-            raise NotOurs(f"{path} is not the directory that was just made. It stays")
-        return cls(path, descriptor)
+        made = cls(path, opened(path), whole=whole)
+        try:
+            if os.listdir(path):
+                raise NotOurs(f"{path} is not the directory that was just made. It stays")
+        except BaseException as error:
+            made.close()
+            if isinstance(error, OSError):  # It could not be looked at: take it back.
+                with contextlib.suppress(OSError, NotOurs):
+                    rmdir(path, None, made.mark)
+            raise
+        return made
 
     @classmethod
-    def known(cls, path, known):
-        """Open a directory that was made earlier, if it is still the one with this mark."""
+    def work(cls, prefix="pv-work-"):
+        """The working directory of a compiler: its content goes with it, see the module."""
+        return cls.temporary(prefix, whole=True)
+
+    @classmethod
+    def known(cls, path, known, whole=False):
+        """Open a directory that was made earlier, if it is still the one with this mark.
+
+        Nothing in it is on the list of the answer.
+        """
         try:
             descriptor = opened(path)
         except OSError as error:
@@ -406,13 +472,93 @@ class Directory:
         if mark(descriptor) != list(known):
             os.close(descriptor)
             raise stays(path, "the directory that the stand made")
-        return cls(path, descriptor)
+        return cls(path, descriptor, whole=whole)
+
+    @classmethod
+    def recorded(cls, path, above=None):
+        """Open a directory by the list that an earlier process left in it, see `listed`.
+
+        The list has to name the volume and number of this very directory and of the file
+        that holds it. It is read through one descriptor. With `above`, the path is a name
+        in that open directory.
+        """
+        if above is not None:
+            path = above.path / path
+        refused = NotOurs(f"{path} has no list of what was made in it, or the list is about "
+                          "another directory. It stays with all that is in it")
+        try:
+            place = cls(path, opened(*((path, None) if above is None
+                                       else above.at(path.name))), above)
+        except OSError:
+            raise refused from None
+        try:
+            data, known = place.contents(LIST)
+            noted = json.loads(data)
+            if noted["mark"] != place.mark or noted["files"][LIST] != known:
+                raise ValueError("another directory")
+            place.load(noted)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            place.close()
+            raise refused from None
+        return place
+
+    def load(self, noted):
+        """Take a list as `lists` gave it."""
+        for name, known in noted["files"].items():
+            self.files[self.name(name)] = [int(number) for number in known]
+        for name, below in noted["directories"].items():
+            self.name(name)
+            self.directories[name] = Directory(
+                self.path / name, None, self, [int(number) for number in below["mark"]])
+            self.directories[name].load(below)
+
+    def lists(self):
+        return {"mark": self.mark, "files": self.files,
+                "directories": {name: below.lists() for name, below in self.directories.items()}}
+
+    def listed(self):
+        """Keep the list in a file of this directory from now on, for a later process.
+
+        The file is made here under a name that nothing has and written through its
+        descriptor after every change. `recorded` reads it.
+        """
+        target, at = self.at(LIST)
+        self.list = create(target, b"", None, at, keep=True)
+        self.files[LIST] = mark(self.list)
+        self.changed()
+        return self
+
+    def changed(self):
+        """The list is another one now. Write it where a later process reads it."""
+        top = self
+        while top.list is None and top.above is not None:
+            top = top.above
+        if top.list is not None:
+            rewrite(top.list, json.dumps(top.lists()).encode())
+
+    @staticmethod
+    def name(name):
+        """Refuse what is no plain name in a directory."""
+        if os.path.basename(name) != name or name in ("", ".", ".."):
+            raise ValueError(f"{name!r} is no name in a directory")
+        return name
+
+    def held(self):
+        """The open directory. Without it a name would be looked up where the process stands."""
+        if self.descriptor is None:
+            raise NotOurs(f"{self.path} is not held open. Nothing is done in it")
+        return self.descriptor
 
     def at(self, name):
         """A name in this very directory, for the calls of this module."""
-        if os.path.basename(name) != name or name in ("", ".", ".."):
-            raise ValueError(f"{name!r} is no name in a directory")
-        return (str(self.path / name), None) if WINDOWS else (name, self.descriptor)
+        self.name(name)
+        return (str(self.path / name), None) if WINDOWS else (name, self.held())
+
+    def own(self):
+        """The name of this directory itself, in the open directory above it if there is one."""
+        if self.above is not None and self.above.descriptor is not None:
+            return self.above.at(self.path.name)
+        return str(self.path), None
 
     def here(self):
         """Whether the path still leads to this directory."""
@@ -432,15 +578,38 @@ class Directory:
         return None if found is None else mark(found)
 
     def names(self):
-        return sorted(os.listdir(self.path if WINDOWS else self.descriptor))
+        return sorted(os.listdir(self.path if WINDOWS else self.held()))
 
     def directory(self, name, mode=None):
-        """Make a directory in this one."""
+        """Make a directory in this one. It is on the list as soon as it is open."""
         target, at = self.at(name)
-        return Directory(self.path / name, make(target, mode, at), self)
+
+        def noted(made):
+            self.directories[name] = Directory(self.path / name, None, self, made)
+        try:
+            descriptor = make(target, mode, at, noted)
+        except BaseException as error:
+            # Another directory that took the name is not on the list. One that could not be
+            # looked at stays on it unless it was taken back.
+            gone = False
+            with contextlib.suppress(OSError):
+                gone = isinstance(error, OSError) and look(target, at) is None
+            if name in self.directories and (isinstance(error, NotOurs) or gone):
+                del self.directories[name]
+            raise
+        self.directories[name].descriptor = descriptor
+        self.changed()
+        return self.directories[name]
 
     def enter(self, name, known):
-        """Open a directory in this one that was made earlier, by its mark."""
+        """Open a directory in this one that was made earlier, by its mark.
+
+        If it is on the list, the answer is its object with what was noted in it. Otherwise
+        nothing in it is on a list.
+        """
+        noted = self.directories.get(name)
+        if noted is not None and noted.mark == list(known):
+            return noted.reopen()
         target, at = self.at(name)
         try:
             descriptor = opened(target, at)
@@ -452,20 +621,49 @@ class Directory:
             raise stays(self.path / name, "the directory that the stand made")
         return Directory(self.path / name, descriptor, self)
 
+    def reopen(self):
+        """Hold the directory again after `close`, if its name still leads to it."""
+        if self.descriptor is None:
+            name, at = self.own()
+            try:
+                descriptor = opened(name, at)
+            except OSError as error:
+                raise stays(self.path, "the directory that the stand made: "
+                            f"{type(error).__name__}") from None
+            if mark(descriptor) != self.mark:
+                os.close(descriptor)
+                raise stays(self.path, "the directory that the stand made")
+            self.descriptor = descriptor
+        return self
+
     def create(self, name, data=b"", mode=None):
         """Write a new file under a name that nothing has. Return its mark."""
-        target, at = self.at(name)
-        self.files[name] = create(target, data, mode, at)
+        descriptor = self.writer(name, data, mode)
+        os.close(descriptor)
         return self.files[name]
 
-    def writer(self, name, data=b"", mode=None):
+    def writer(self, name, data=b"", mode=None, read=False):
         """The same, but the file stays open: a descriptor to write more through.
 
-        It is the caller's, who closes it.
+        The file is on the list as soon as it is there, before the first byte is in it. The
+        descriptor is the caller's, who closes it.
         """
         target, at = self.at(name)
-        descriptor = create(target, data, mode, at, keep=True)
-        self.files[name] = mark(descriptor)
+        descriptor = create(target, b"", mode, at, keep=True, read=read)
+        try:
+            self.files[name] = mark(descriptor)
+            self.changed()
+            if data:
+                write(descriptor, data)
+                os.fsync(descriptor)
+        except BaseException as error:
+            os.close(descriptor)
+            if isinstance(error, Exception) and name in self.files:
+                # A part of a file would look like a foreign one.
+                with contextlib.suppress(OSError, NotOurs):
+                    unlink(target, at, self.files[name])
+                    del self.files[name]
+            raise
         return descriptor
 
     def rewrite(self, name, data):
@@ -476,6 +674,53 @@ class Directory:
         if name not in self.writers:
             self.writers[name] = self.writer(name)
         rewrite(self.writers[name], data)
+
+    def adopt(self, name, known):
+        """Put a file on the list that another process made here for the stand.
+
+        `known` is what that process reported over its own pipe: the volume and number that
+        it read from the descriptor of its exclusive creation. Without such a report nothing
+        is adopted, and the file stays.
+        """
+        target, at = self.at(name)
+        known = [int(number) for number in known]
+        if WINDOWS:
+            # A program learns the short numbers of Windows from its handle: 32 bits of the
+            # volume, 64 of the file. Python may read longer ones. The file is noted by the
+            # long numbers of the one under the name, if their short ends are the reported.
+            found = look(target, at)
+            if found is None or [mark(found)[0] & SHORT[0], mark(found)[1] & SHORT[1]] != [
+                    known[0] & SHORT[0], known[1] & SHORT[1]]:
+                raise stays(self.path / name, "the file that was reported")
+            known = mark(found)
+        self.files[name] = known
+        self.changed()
+
+    def survey(self):
+        """Put all that is in this directory right now on the list, by a look.
+
+        The one use is a directory that the system makes for a program of the stand, where no
+        call of the stand creates anything: this look is no proof of creation, and the guide
+        names the place as an exception. What comes later is not on the list. A link is
+        noted as a file and never followed, and what is on another volume is left out.
+        """
+        for entry in self.names():
+            target, at = self.at(entry)
+            found = look(target, at)
+            if found is None or found.st_dev != self.mark[0]:
+                continue
+            if not plain(found):
+                self.files[entry] = mark(found)
+                continue
+            try:
+                below = Directory(self.path / entry, opened(target, at), self)
+            except OSError:
+                continue
+            with below:
+                if below.mark == mark(found):
+                    self.directories[entry] = below
+                    below.survey()
+        self.changed()
 
     def holds(self, name):
         """Whether this directory is under its path and the name leads to the file made here."""
@@ -489,7 +734,7 @@ class Directory:
         """Make a directory in this one with a copy of all that is in another directory.
 
         Files and directories are copied, without the names in `skip`. The copy is returned
-        open, and its `files` note what is right in it.
+        open, and every file and directory of it is on its list.
         """
         made = self.directory(name)
         try:
@@ -526,12 +771,23 @@ class Directory:
 
         Without `old` it is the file that this object noted under the name, and with nothing
         noted the name has to be free. A draft that could not take the name is removed again.
+        `data` may be a function instead: it gets the mark of the new file and returns the
+        bytes, for a file that names its own volume and number.
         """
         target, at = self.at(name)
         draft, _ = self.at(name + ".new")
         old = self.files.get(name) if old is None else old
-        new = create(draft, data, mode, at, keep=True)
+        new = create(draft, b"" if callable(data) else data, mode, at, keep=True)
         made = mark(new)
+        try:
+            if callable(data):
+                write(new, data(made))
+                os.fsync(new)
+        except BaseException as error:
+            os.close(new)
+            if isinstance(error, Exception):
+                self.unfinished(draft, at, made)
+            raise
         if WINDOWS:
             # Windows renames no file that this process holds open. Its number stays its own
             # for as long as the file is there.
@@ -539,6 +795,7 @@ class Directory:
         try:
             replace(draft, target, at, made, old)
             self.files[name] = made
+            self.changed()
         except NotOurs as error:
             self.unfinished(draft, at, made)
             # The same words on every system: Windows has no call that takes a name in an
@@ -567,28 +824,45 @@ class Directory:
         except NotOurs:
             raise stays(self.path / name, "the file that the stand made") from None
         finally:
-            self.files.pop(name, None)
+            if self.files.pop(name, None) is not None:
+                self.changed()
 
     def move(self, name, target, known):
+        """Rename in this directory. What the list says about the name goes with it."""
         old, at = self.at(name)
         move(old, self.at(target)[0], at, known)
+        if name in self.files:
+            self.files[target] = self.files.pop(name)
+        if name in self.directories:
+            self.directories[target] = self.directories.pop(name)
+            self.directories[target].moved(self.path / target)
+        self.changed()
+
+    def moved(self, path):
+        self.path = Path(path)
+        for name, below in self.directories.items():
+            below.moved(self.path / name)
 
     def close(self):
         descriptor, self.descriptor = self.descriptor, None
         writers, self.writers = self.writers, {}
-        for held in (descriptor, *writers.values()):
+        noted, self.list = self.list, None
+        for held in (descriptor, noted, *writers.values()):
             if held is not None:
                 os.close(held)
+
+    def release(self):
+        """Close this directory and every one on its list. Nothing is deleted."""
+        for below in self.directories.values():
+            below.release()
+        self.close()
 
     def __del__(self):
         self.close()
 
     def discard(self):
         """Delete this directory itself. It has to be empty and still under its name."""
-        if self.above is not None and self.above.descriptor is not None:
-            name, at = self.above.at(self.path.name)
-        else:
-            name, at = str(self.path), None
+        name, at = self.own()
         self.close()  # Windows deletes no directory that is held open.
         try:
             return rmdir(name, at, self.mark)
@@ -596,31 +870,74 @@ class Directory:
             raise stays(self.path, "the directory that the stand made") from None
 
     def clear(self):
-        """Delete this directory with all that is in it. Return what stays, with why.
+        """Delete what the list of this directory names, and then the directory itself.
 
-        Only if its path still leads to it: otherwise it stays as it is, wherever it is now,
-        and so does what has its name.
+        Return what stays, with why. Only if its path still leads to it: otherwise it stays as
+        it is, wherever it is now, and so does what has its name. A file or a directory goes
+        only while its name leads to the object that was noted when it was made. Everything
+        else in the directory stays and is named, and then the directory stays as well. Only
+        the working directory of a compiler goes with all that is in it.
         """
-        if self.descriptor is None:
-            return [f"{self.path} is no longer held. It stays with all that is in it"]
+        other = [f"{self.path} is not the directory that the stand made. It stays with all "
+                 "that is in it"]
         # Windows deletes no file that this process holds open.
         writers, self.writers = self.writers, {}
-        for held in writers.values():
-            os.close(held)
+        noted, self.list = self.list, None
+        for held in (noted, *writers.values()):
+            if held is not None:
+                os.close(held)
+        try:
+            if self.descriptor is None and look(*self.own()) is None:
+                return []  # Gone already: nothing is left to say.
+            self.reopen()
+        except (OSError, NotOurs):
+            return other
         if not self.here():
-            self.close()
-            return [f"{self.path} is not the directory that the stand made. It stays with all "
-                    "that is in it"]
-        kept = empty(self.descriptor, str(self.path))
+            self.release()
+            return other
+        if self.whole:
+            kept = empty(self.descriptor, str(self.path))
+        else:
+            kept = self.listed_only()
         if kept:
-            self.close()
+            self.release()
             return kept
         try:
             self.discard()
         except (OSError, NotOurs) as error:
-            return [f"{self.path} could not be deleted: "
-                    f"{error if isinstance(error, NotOurs) else type(error).__name__}"]
+            return [f"{self.path} could not be deleted: {why(error)}"]
         return []
+
+    def listed_only(self):
+        """Delete the directories and files of the list. Return what stays in the directory."""
+        kept = []
+        for name, below in sorted(self.directories.items()):
+            left = below.clear()
+            kept += left
+            if not left:
+                del self.directories[name]
+        for name, known in sorted(self.files.items()):
+            if name == LIST:
+                continue
+            target, at = self.at(name)
+            try:
+                unlink(target, at, known)
+                del self.files[name]
+            except NotOurs:
+                kept.append(f"{self.path / name} is not the file that the stand made. It stays")
+            except OSError as error:
+                kept.append(f"{self.path / name} could not be deleted: {why(error)}")
+        try:
+            kept += [f"{self.path / name} is not on the list of what the stand made here. "
+                     "It stays"
+                     for name in self.names()
+                     if name not in self.files and name not in self.directories]
+            if not kept and LIST in self.files:
+                unlink(*self.at(LIST), self.files[LIST])
+                del self.files[LIST]
+        except (OSError, NotOurs) as error:
+            kept.append(f"{self.path} could not be emptied: {why(error)}")
+        return kept
 
     def __enter__(self):
         return self
@@ -631,7 +948,10 @@ class Directory:
 
 @contextlib.contextmanager
 def temporary(prefix="pv-"):
-    """A temporary directory for the time of a block. What stays of it is named and raises."""
+    """A temporary directory for the time of a block. What stays of it is named and raises.
+
+    What was made through it goes at the end, and nothing else.
+    """
     place = Directory.temporary(prefix)
     try:
         yield place
@@ -641,12 +961,27 @@ def temporary(prefix="pv-"):
             raise NotOurs("; ".join(kept))
 
 
-# For the shell: a temporary directory whose path carries its own mark.
+@contextlib.contextmanager
+def work(prefix="pv-work-"):
+    """The working directory of a compiler for the time of a block. It goes with its content."""
+    place = Directory.work(prefix)
+    try:
+        yield place
+    finally:
+        kept = place.clear()
+        if kept:
+            raise NotOurs("; ".join(kept))
 
 
-def new(prefix="pv-work-"):
-    """Make a temporary directory and return its path. The last name ends with its mark."""
-    place = Directory.temporary(prefix)
+# For the shell: directories whose path carries their own mark.
+
+
+def new(kind="work"):
+    """Make a private directory and return its path. The last name ends with its mark.
+
+    `work` is the working directory of a compiler, `place` one for anything else.
+    """
+    place = Directory.temporary(f"pv-{kind}-")
     place.close()  # Windows renames no directory that is held open.
     carried = place.path.with_name(f"{place.path.name}-{place.mark[0]}-{place.mark[1]}")
     try:
@@ -658,13 +993,31 @@ def new(prefix="pv-work-"):
     return carried
 
 
+def carried(path, kind):
+    """The mark in the name of a directory from `new`, or None if it names no such one."""
+    found = CARRIED.search(Path(path).name)
+    return [int(found[2]), int(found[3])] if found and found[1] == kind else None
+
+
 def discard(path):
-    """Delete a directory from `new` with all that is in it. Return what stays, with why."""
-    carried = CARRIED.search(Path(path).name)
-    if not carried:
-        return [f"{path} does not name a directory from `new`. It stays"]
+    """Delete a working directory from `new` with all that is in it. Return what stays."""
+    known = carried(path, "work")
+    if not known:
+        return [f"{path} does not name a working directory from `new`. It stays"]
     try:
-        place = Directory.known(path, [int(carried[1]), int(carried[2])])
+        place = Directory.known(path, known, whole=True)
+    except NotOurs as error:
+        return [] if look(str(path)) is None else [str(error)]
+    return place.clear()
+
+
+def leave(path):
+    """Delete a directory from `place` if it is empty. Return what stays, with why."""
+    known = carried(path, "place")
+    if not known:
+        return [f"{path} does not name a directory from `place`. It stays"]
+    try:
+        place = Directory.known(path, known)
     except NotOurs as error:
         return [] if look(str(path)) is None else [str(error)]
     return place.clear()
@@ -672,27 +1025,93 @@ def discard(path):
 
 def inside(path):
     """Whether the caller stands in the directory from `new` that this path names."""
-    carried = CARRIED.search(Path(path).name)
-    return bool(carried) and mark(look(".")) == [int(carried[1]), int(carried[2])]
+    known = carried(path, "work")
+    return bool(known) and mark(look(".")) == known
+
+
+def publish(source, destination, names):
+    """Copy files of a working directory from `new` into a new directory.
+
+    The destination is made here under a name that nothing has, and held open. Each file is
+    made in it, or in a directory that is made in it and held as well, under a name that
+    nothing has. Afterwards every directory on the way is looked at again. If anything goes
+    wrong, what was made here is deleted again, and nothing else.
+    """
+    known = carried(source, "work")
+    if not known:
+        raise NotOurs(f"{source} does not name a working directory from `new`")
+    with Directory.known(source, known, whole=True) as built:
+        try:
+            place = Directory.new(destination)
+        except FileExistsError:
+            raise NotOurs(f"{destination} exists already. Nothing of it was changed. Use a "
+                          "name that nothing has") from None
+        try:
+            for name in names:
+                *above, last = Path(name).parts
+                target = place
+                for part in above:
+                    target = target.directories.get(part) or target.directory(part)
+                where = name if not WINDOWS else str(built.path / name)
+                descriptor = os.open(where, os.O_RDONLY | NOFOLLOW | NONBLOCK | BINARY,
+                                     dir_fd=None if WINDOWS else built.descriptor)
+                with open(descriptor, "rb") as file:
+                    runs = os.fstat(descriptor).st_mode & 0o111
+                    target.create(last, file.read(), 0o755 if runs else 0o644)
+            built.check()
+            checked(place)
+        except BaseException as error:
+            kept = place.clear()
+            if kept and isinstance(error, Exception):
+                raise NotOurs(f"{why(error)}. Not removed: " + "; ".join(kept)) from None
+            raise
+        finally:
+            place.release()
+
+
+def checked(place):
+    """Ask for a directory and for every directory on its list whether it is under its path."""
+    place.check()
+    for below in place.directories.values():
+        checked(below)
+
+
+COMMANDS = {"new": 0, "place": 0, "discard": 1, "leave": 1, "inside": 1, "clear": 1}
 
 
 def main(arguments):
-    if arguments[:1] == ["new"] and len(arguments) <= 2:
-        # For a shell on any system: forward slashes, and a line end without a carriage return.
-        sys.stdout.buffer.write(new(*arguments[1:]).as_posix().encode() + b"\n")
+    verb, rest = (arguments[0], arguments[1:]) if arguments else (None, [])
+    if verb == "publish" and len(rest) >= 3:
+        try:
+            publish(rest[0], rest[1], rest[2:])
+        except (OSError, NotOurs, ValueError) as error:
+            print(f"Nothing was published: {error if isinstance(error, NotOurs) else repr(error)}",
+                  file=sys.stderr)
+            return 1
         return 0
-    if arguments[:1] == ["discard"] and len(arguments) == 2:
-        kept = discard(arguments[1])
-        print("\n".join(kept), file=sys.stderr)
-        return 1 if kept else 0
-    if arguments[:1] == ["inside"] and len(arguments) == 2:
-        if inside(arguments[1]):
+    if COMMANDS.get(verb) != len(rest):
+        print(__doc__, file=sys.stderr)
+        return 2
+    if verb in ("new", "place"):
+        # For a shell on any system: forward slashes, and a line end without a carriage return.
+        sys.stdout.buffer.write(new("work" if verb == "new" else "place").as_posix().encode()
+                                + b"\n")
+        return 0
+    if verb == "inside":
+        if inside(rest[0]):
             return 0
-        print(f"This is not the directory that {arguments[1]} names. Nothing was done in it",
+        print(f"This is not the directory that {rest[0]} names. Nothing was done in it",
               file=sys.stderr)
         return 1
-    print(__doc__, file=sys.stderr)
-    return 2
+    if verb == "clear":
+        try:
+            kept = [] if look(rest[0]) is None else Directory.recorded(rest[0]).clear()
+        except NotOurs as error:
+            kept = [str(error)]
+    else:
+        kept = (discard if verb == "discard" else leave)(rest[0])
+    print("\n".join(kept), file=sys.stderr)
+    return 1 if kept else 0
 
 
 if __name__ == "__main__":
