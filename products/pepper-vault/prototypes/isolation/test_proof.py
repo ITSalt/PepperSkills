@@ -54,6 +54,10 @@ TOOLS = {"rm", "rmdir", "mv", "cp", "ln", "chmod", "chown", "touch", "tee", "dit
          "erase",
          "xcopy", "robocopy", "icacls", "takeown", "Remove-Item", "Move-Item", "Copy-Item",
          "Rename-Item", "Set-Content", "Add-Content", "Out-File", "New-Item"}
+# Calls that start a program. `install` is also the usual label of a sub-command, so that one
+# word counts only in what such a call is given.
+RUNNERS = {"system", "run", "Popen", "call", "check_call", "check_output", "popen", "getoutput",
+           "getstatusoutput"}
 COMMAND = re.compile(
     r"(?:^|[;&|({'\"]|\b(?:sudo|then|do|else|if|while|exec|command)\s)\s*(?:\S*/)?("
     + "|".join(sorted(map(re.escape, TOOLS), key=len, reverse=True)) + r")(?:\.exe)?(?=\s|$)",
@@ -182,6 +186,35 @@ def calls(source):
         return any(not isinstance(mode, ast.Constant) or not isinstance(mode.value, str)
                    or set(mode.value) & set("wax+") for mode in given)
 
+    def installs(node):
+        """`install` in what a call that starts a program is given.
+
+        As the program of a command: the first argument, the first element of a list or a
+        tuple, also after `sudo` and its options, or the first word of a command line. As the
+        label of a sub-command or in a message it is one word among others, and not found.
+        """
+        name = getattr(node.func, "id", None) or getattr(node.func, "attr", "")
+        if name not in RUNNERS and not name.startswith(("exec", "spawn")):
+            return
+
+        def program(parts):
+            words = [part.value if isinstance(part, ast.Constant) and isinstance(
+                part.value, str) else None for part in parts]
+            if words[:1] == ["sudo"]:
+                words = [word for word in words[1:] if word is None or word[:1] != "-"]
+            return bool(words and words[0]) and re.split(r"[/\\]", words[0])[-1] == "install"
+        if program(node.args):
+            yield "tool install"
+        for given in (*node.args, *(word.value for word in node.keywords)):
+            for part in ast.walk(given):
+                if isinstance(part, (ast.List, ast.Tuple)) and program(part.elts):
+                    yield "tool install"
+                elif isinstance(part, ast.Constant) and isinstance(part.value, str) and (
+                        " " in part.value.strip()):
+                    tool = COMMAND.search(part.value.strip())
+                    if tool and tool[1] == "install":
+                        yield "command line with install"
+
     def visit(node, where):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             where = f"{where}.{node.name}".lstrip(".")
@@ -218,6 +251,7 @@ def calls(source):
                 found.append((where, "os.open for writing"))
         if isinstance(node, ast.Call):
             call = node.func
+            found.extend((where, what) for what in installs(node))
             if isinstance(call, ast.Name) and call.id == "open" and mode_writes(node, 1):
                 found.append((where, "open for writing"))
             if isinstance(call, ast.Name) and call.id == "getattr" and node.args and (
@@ -386,6 +420,13 @@ class Sources(unittest.TestCase):
             "run([system / 'icacls.exe', path, '/grant', who])": "tool icacls",
             "run('C:\\\\Windows\\\\System32\\\\takeown.exe', path)": "tool takeown",
             "run(['cargo', 'build'])": "tool cargo",
+            # F-8 of the second review: `install`, where a call starts it as a program.
+            "subprocess.run(['install', src, dst])": "tool install",
+            "os.system('install file target')": "command line with install",
+            "subprocess.check_call(('sudo', '-n', 'install', '-m', '755', a, b))": "tool install",
+            "run('/usr/bin/install', a, b)": "tool install",
+            "subprocess.Popen(['sh', '-c', 'cd x && install a b'])": "command line with install",
+            "os.execv(path, ['install', a, b])": "tool install",
             "kernel32.DeleteFileW(path)": "DeleteFileW",
             "kernel32.MoveFileExW(a, b, 1)": "MoveFileExW",
             "kernel32.CreateFileW(path, 0, 0, None, 2, 0, None)": "CreateFileW",
@@ -415,6 +456,11 @@ class Sources(unittest.TestCase):
             "print('the build uses cp and codesign')", "raise SystemExit('install it first')",
             "parser.add_argument('--remove', help='delete what an earlier build made')",
             '"rm -rf x"', "os.path.join(a, b)", "os.fstat(descriptor)",
+            # The label of a sub-command, in a parser, in a comparison and in what a call
+            # that starts the stand itself is given.
+            "manage('install', '--build', build)", "options.action == 'install'",
+            "run([sys.executable, '-m', 'macos.stand', 'install', '--build', build])",
+            "run(python, '-m', 'pip', 'install', 'jsonschema')", "choices=('install', 'remove')",
         )
         for text in through:
             with self.subTest(text=text):
