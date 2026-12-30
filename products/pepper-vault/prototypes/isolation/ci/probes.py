@@ -234,27 +234,52 @@ def search(root, output, results=None):
     prove_scan(captures, known, root)
 
 
-def execute(root, shared, expected, user, prefix, private, tools):
-    """`root` and its directory `shared` are held open by the caller."""
+def reported(output):
+    """What the probe said first about what it made, and the rest of its output.
+
+    The report is the line `MADE` with the volume and number of its results directory and of
+    the list in it. Without a whole one nothing is known about the results, and they stay.
+    """
+    first, end, rest = output.partition(b"\n")
+    if first.startswith(b"MADE ") and end:
+        try:
+            said = json.loads(first[5:])
+            return {name: [int(number) for number in said[name]]
+                    for name in ("results", "list")}, rest
+        except (ValueError, KeyError, TypeError):
+            pass
+    return {}, output
+
+
+def execute(root, shared, expected, user, prefix, private, tools, made):
+    """`root` and its directory `shared` are held open by the caller.
+
+    `made` receives what the probe reported about its results, for whoever deletes them.
+    """
     output = shared.path / "results"
     if prefix:
         os.fchmod(shared.descriptor, 0o777)  # The other account writes its own results.
     with running(root, private, tools) as place:
         if prefix:
-            # The stand made this directory. Its rights are set on the directory that is
-            # opened here, and a link under the name is refused.
-            entered = proof.opened(*root.at("stand"))
+            # The directory that this run made for the stand, opened by its volume and
+            # number. The stand took its time to start: another directory under the name by
+            # now keeps its rights.
             try:
-                os.fchmod(entered, 0o755)
-            finally:
-                os.close(entered)
+                with root.directories["stand"].reopen() as entered:
+                    os.fchmod(entered.descriptor, 0o755)
+            except proof.NotOurs as error:
+                raise SystemExit(f"The probe was not started: {error}") from None
         result = subprocess.run(
             [*prefix, sys.executable, "-B", "-m", "access.probe", str(place), "--user", user,
-             "--expect", expected, "--expect-reverse", "granted", "--output", str(output)],
+             "--expect", expected, "--expect-reverse", "granted", "--output", str(output),
+             "--report-made"],
             cwd=root.path / "code", stdin=subprocess.DEVNULL, capture_output=True,
             timeout=300)
-    text = result.stdout + result.stderr
-    search(root, text, output if output.is_dir() else None)  # Before anything is printed.
+    said, shown = reported(result.stdout)
+    made.update(said)
+    text = shown + result.stderr
+    # Before anything is printed, and with the line of the report.
+    search(root, result.stdout + result.stderr, output if output.is_dir() else None)
     sys.stdout.write(text.decode(errors="replace"))
     if result.returncode:
         raise SystemExit(f"Probe exit {result.returncode}")
@@ -267,9 +292,13 @@ def execute(root, shared, expected, user, prefix, private, tools):
 
 
 @contextlib.contextmanager
-def new_directory(path=None, shared=False):
+def new_directory(path=None, shared=False, noted=None):
     """A new private directory for a scene, held open. At the end it goes with what the scene
     made in it.
+
+    With `noted`, the directory keeps its list in a file, and `noted` is called with the
+    volume and number of the directory and of that file as soon as both are there: whoever
+    has to clean up after a run that was killed goes by them and by that list.
 
     Only if its name still leads to it: another directory under the name stays and is named.
     Only what is on its list goes, see `proof`: what the driver made through it, and what a
@@ -284,6 +313,9 @@ def new_directory(path=None, shared=False):
         path = Path(path)
         place = proof.Directory.new(path.parent.resolve() / path.name, 0o700)
     try:
+        if noted is not None:
+            place.listed()
+            noted(place.mark, place.files[proof.LIST])
         if path is not None:
             # So the temporary files of the stand are in here as well.
             place.directory("tmp").close()
@@ -298,46 +330,58 @@ def new_directory(path=None, shared=False):
         raise SystemExit("Not deleted: " + "; ".join(kept))
 
 
-def forget(root, shared, prefix):
+def forget(root, shared, prefix, made):
     """Delete the results of the probe. Return what stays, with why.
 
-    The probe made the directory `results` and left the list of what it made in it. Only
-    that goes: another directory under the name has no such list, and stays with all that is
-    in it. Only the other account can delete what it made, so the command is its own. It
-    starts in the open directory `shared` of this scene and names `results` in it.
+    The probe made the directory `results`, left the list of what it made in it, and
+    reported the volume and number of both over its own output: `made`. Only that very
+    directory goes, by that very list. Another directory under the name stays with all that
+    is in it, also the results of another run with a list of their own. Without a report
+    nothing shows which directory the probe made, and whatever has the name stays. Only the
+    other account can delete what it made, so the command is its own. It starts in the open
+    directory `shared` of this scene and names `results` in it.
     """
+    path = shared.path / "results"
+    if not made:
+        return [] if shared.look("results") is None else [
+            f"{path} was not reported by the probe of this run. It stays with all that is in it"]
+    known = made["results"], made["list"]
+    if shared.look("results") is None:
+        return proof.absent(path, known[0])
     if not prefix:
         try:
-            return ([] if shared.look("results") is None
-                    else proof.Directory.recorded("results", shared).clear())
+            return proof.Directory.recorded("results", known, shared).clear()
         except proof.NotOurs as error:
             return [str(error)]
     done = subprocess.run(
         [*prefix, sys.executable, "-B", str(root.path / "code" / "proof.py"), "clear",
-         "results"], capture_output=True, text=True,
-        preexec_fn=lambda: os.fchdir(shared.descriptor))
+         "results", *(":".join(map(str, part)) for part in known)],
+        capture_output=True, text=True, preexec_fn=lambda: os.fchdir(shared.descriptor))
     return [] if done.returncode == 0 else [
         done.stderr.strip() or f"the other account ended with {done.returncode}"]
 
 
-def scene(expected, decisions, tools, user=None, prefix=(), private=False, place=None):
+def scene(expected, decisions, tools, user=None, prefix=(), private=False, place=None,
+          noted=None):
     """Run one scene and return its decisions. With None no particular ones are required.
 
     With a place, all files are in this new directory, also those of an interrupted run.
+    `noted` is for `new_directory`.
     """
-    with new_directory(place, bool(prefix)) as root:
+    with new_directory(place, bool(prefix), noted) as root:
         if prefix:
             os.fchmod(root.descriptor, 0o755)
         code(root)
         with root.directory("shared") as shared:
+            made = {}
             try:
                 actual = execute(root, shared, expected, user or common.user_name(), prefix,
-                                 private, tools)
+                                 private, tools, made)
             except BaseException:
-                for reason in forget(root, shared, prefix):
+                for reason in forget(root, shared, prefix, made):
                     print(f"Not deleted: {reason}", file=sys.stderr, flush=True)
                 raise
-            kept = forget(root, shared, prefix)
+            kept = forget(root, shared, prefix, made)
             if kept:
                 raise SystemExit("The results of the probe were not deleted: "
                                  + "; ".join(kept))

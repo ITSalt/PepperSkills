@@ -569,6 +569,120 @@ class PublicationTests(unittest.TestCase):
             self.assertIn("withheld", message)
 
 
+@unittest.skipIf(sys.platform == "win32", "The scenes with another account run on macOS and Linux")
+class SceneTests(unittest.TestCase):
+    """What a scene does with the directory of its stand and with the results of its probe."""
+
+    def setUp(self):
+        temporary = TemporaryDirectory(prefix="pv-")
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(os.path.realpath(temporary.name))
+
+    def scene(self, name):
+        """The directory of a scene with what `probes.scene` makes in it, both held open."""
+        root = proof.Directory.new(self.base / name)
+        self.addCleanup(root.release)
+        with root.directory("code") as copies:
+            copies.copy("proof.py", Path(proof.__file__))
+        return root, root.directory("shared")
+
+    def probed(self, shared, data):
+        """What a probe leaves and says: its results with their list, and its first line."""
+        with proof.Directory.new(shared.path / "results") as results:
+            results.listed().create("runs.json", data)
+            line = "MADE " + json.dumps({"results": results.mark,
+                                         "list": results.files[proof.LIST]})
+        made, shown = probes.reported(line.encode() + b"\nPASS  a record\n")
+        self.assertEqual(shown, b"PASS  a record\n")
+        return made
+
+    def test_a_directory_that_took_the_name_of_the_stand_keeps_its_rights(self):
+        """F-12. The stand takes its time to start. Then the name may lead elsewhere."""
+        for replaced in (True, False):
+            with self.subTest(replaced=replaced):
+                root, shared = self.scene(f"scene-{replaced}")
+
+                @contextlib.contextmanager
+                def running(root, private, tools, replaced=replaced):
+                    root.directory("stand", 0o700).close()
+                    if replaced:  # While the stand starts.
+                        os.rename(root.path / "stand", root.path / "aside")
+                        os.mkdir(root.path / "stand", 0o700)
+                    yield root.path / "stand"
+                answer = SimpleNamespace(stdout=b"", stderr=b"", returncode=1)
+                with patch.object(probes, "running", running), \
+                        patch.object(probes, "search"), \
+                        patch.object(probes.subprocess, "run", return_value=answer) as started, \
+                        self.assertRaises(SystemExit) as stopped:
+                    probes.execute(root, shared, DENIED, "nobody", ("sudo", "-u", "nobody"),
+                                   False, None, {})
+                modes = {name: os.lstat(root.path / name).st_mode & 0o777
+                         for name in ("stand", "aside") if (root.path / name).exists()}
+                if replaced:
+                    self.assertIn(f"{root.path / 'stand'} is not the directory that the stand "
+                                  "made", str(stopped.exception))
+                    started.assert_not_called()
+                    # Neither got other rights: the one that took the name is not the stand's.
+                    self.assertEqual(modes, {"stand": 0o700, "aside": 0o700})
+                else:
+                    self.assertEqual(str(stopped.exception), "Probe exit 1")
+                    started.assert_called_once()
+                    self.assertEqual(modes, {"stand": 0o755})
+
+    def test_the_report_of_a_probe_is_its_first_line_and_whole(self):
+        for output in (b"", b"PASS  a record\n", b"MADE {}\n", b'MADE {"results": [1, 2]}\n',
+                       b'MADE {"results": [1, 2], "list": [1, 3]}',  # Cut off: no line end.
+                       b'MADE {"results": [1, 2], "list": [1, "x"]}\n',
+                       b'PASS\nMADE {"results": [1, 2], "list": [1, 3]}\n'):
+            with self.subTest(output=output):
+                self.assertEqual(probes.reported(output), ({}, output))
+        self.assertEqual(probes.reported(b'MADE {"results": [1, 2], "list": [1, 3]}\nrest'),
+                         ({"results": [1, 2], "list": [1, 3]}, b"rest"))
+
+    def test_two_runs_at_the_same_time_never_touch_the_results_of_each_other(self):
+        """F-4. Each run deletes the results that its own probe reported, and no others.
+
+        The results of both have a list that is whole. Each run finds those of the other one
+        under its name, once as the account of the run and once as the other account, whose
+        command is the one that the driver starts.
+        """
+        for prefix in ((), ("env",)):
+            with self.subTest(prefix=prefix):
+                runs = {}
+                for name in ("first", "second"):
+                    root, shared = self.scene(f"{name}-{len(prefix)}")
+                    runs[name] = root, shared, self.probed(shared, name.encode())
+                first, second = (runs[name][1].path / "results" for name in runs)
+
+                def swap():
+                    os.rename(first, first.with_name("aside"))
+                    os.rename(second, first)
+                    os.rename(first.with_name("aside"), second)
+                swap()
+                for name, other in (("first", "second"), ("second", "first")):
+                    root, shared, made = runs[name]
+                    kept = probes.forget(root, shared, prefix, made)
+                    self.assertEqual(len(kept), 1)
+                    # The other account names it in the directory where its command starts.
+                    self.assertIn("results is not the directory that was reported", kept[0])
+                    self.assertEqual((shared.path / "results" / "runs.json").read_bytes(),
+                                     other.encode())
+                swap()
+                for name in runs:
+                    root, shared, made = runs[name]
+                    # Without a report, whatever has the name stays.
+                    self.assertEqual(probes.forget(root, shared, prefix, {}), [
+                        f"{shared.path / 'results'} was not reported by the probe of this run. "
+                        "It stays with all that is in it"])
+                    self.assertEqual(probes.forget(root, shared, prefix, made), [])
+                    self.assertEqual(os.listdir(shared.path), [])
+                    # F-13. A probe that made nothing left nothing. But what it reported and
+                    # is not there was not deleted here.
+                    self.assertEqual(probes.forget(root, shared, prefix, {}), [])
+                    (kept,) = probes.forget(root, shared, prefix, made)
+                    self.assertIn("is not at its name. Nothing was deleted", kept)
+
+
 class CleanupTests(unittest.TestCase):
     """F-11: nothing the stand copied or registered outlives it."""
 

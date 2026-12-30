@@ -411,6 +411,9 @@ def main():
     parser.add_argument("--expect-reverse", choices=(GRANTED, DENIED),
                         help="expected outcome inside the vault, by default as --expect")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--report-made", action="store_true",
+                        help="print the volume and number of the new directory and of its "
+                        "list, as the first line")
     options = parser.parse_args()
     try:
         stand = Stand(options.stand)
@@ -420,6 +423,11 @@ def main():
         # New, and with the list of what is made in it: whoever deletes the results later,
         # another account perhaps, deletes by that list and nothing else. See proof.py.
         results = proof.Directory.new(options.output).listed()
+        if options.report_made:
+            # Read from the descriptors of the two creations, and said before anything else:
+            # a directory with a list proves itself only to whoever knows these numbers.
+            print("MADE " + json.dumps({"results": results.mark,
+                                        "list": results.files[proof.LIST]}), flush=True)
         records = measure(stand, options.expect, options.expect_reverse or options.expect)
         common.open_stand(options.stand)  # A stand that died midway proves nothing.
     except (common.Refused, OSError) as error:

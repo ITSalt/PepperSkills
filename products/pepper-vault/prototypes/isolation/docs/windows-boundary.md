@@ -130,8 +130,10 @@ could not be read, and an access probe that was seen to clean up.
 - **What a program of the owner made is noted by what that program says.** The first stand and
   its probe run as other accounts and make `markers.json` and the directory of results. They
   read the volume and number from the handle of their exclusive creation and report them: the
-  first stand in a line before `READY`, the probe in the list `made.json` of its new directory.
-  The stand notes only an object with exactly these numbers. A look at the name afterwards
+  first stand in a line before `READY`, the probe in a line `MADE` of its own before anything
+  else: the numbers of its new directory and of the list `made.json` in it, which names the rest.
+  The stand notes only an object with exactly these numbers, so the results of another run
+  under that name stay, valid list or not. A look at the name afterwards
   proves nothing, so a file that nobody reported stays and is named.
 - **What an account of the stand left goes by its owner.** A file on no list is deleted if its
   owner is an account that this installation created, with the identifier that it noted then.

@@ -624,10 +624,14 @@ class Measurement:
                 with self.start(role, *python, "access.probe", at["stand"], "--user",
                                 self.host.holder(self.stand.tokens[role].sid), "--expect",
                                 expected, "--expect-reverse", GRANTED, "--output",
-                                at["shared"] + "\\results", folder=at["code"]) as attack:
+                                at["shared"] + "\\results", "--report-made",
+                                folder=at["code"]) as attack:
                     ended = attack.process.wait(300)
                     attack.reader.join(10)
-                    text = attack.text()
+                    # What the probe said first: the volume and number of its results
+                    # directory and of the list in it. The rest is what it has to show.
+                    said, shown = probes.reported(attack.text().encode() + b"\n")
+                    text = shown.decode().rstrip("\n")
                 kept = {name: Path(at["stand"], name).read_bytes()
                         for name in ("stand.json", common.STATUS)}
             finally:
@@ -644,11 +648,14 @@ class Measurement:
                 wrong.create("stand.err", errors.encode("utf-8"))
                 place.copy("markers.json", Path(at["private"], "markers.json"))
                 # The probe makes its directory new and keeps the list of what it made in it,
-                # written through the descriptor of the list. Only what that list names is
-                # noted, by the numbers in it.
-                found = ended == 0 and results.is_file()
+                # written through the descriptor of the list. Only the directory and the list
+                # that it reported count: the results of another run under the name have a
+                # list as well, and stay. Only what that list names is noted, by the numbers
+                # in it.
+                found = ended == 0 and results.is_file() and bool(said)
                 if found:
-                    with proof.Directory.recorded(results.parent) as listed:
+                    with proof.Directory.recorded(
+                            results.parent, (said["results"], said["list"])) as listed:
                         made, files = listed.mark, dict(listed.files)
                     # Only now: the stand opens each with the right to delete, which Windows
                     # refuses while the directory is held. It compares the numbers itself.
