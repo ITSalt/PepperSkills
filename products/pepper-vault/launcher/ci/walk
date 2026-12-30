@@ -30,7 +30,11 @@ lines() {
 # One that hangs is ended after a minute, and the walk fails.
 limited() { perl -e 'alarm 60; exec @ARGV' "$@"; }
 agent() { limited "$launcher" session "$@" </dev/null | tr -d '\r'; }
-agent_processes() { ps -A -o uid=,pid=,args= | awk -v uid="$uid" '$1 == uid'; }
+# Without the helpers that macOS runs for every account that was active.
+agent_processes() {
+    ps -A -o uid=,pid=,args= | awk -v uid="$uid" \
+        '$1 == uid && $3 !~ "^/(System|usr/libexec|usr/sbin)/"'
+}
 none() { [[ -z $(agent_processes) ]]; }
 until_true() {
     for _ in $(seq 60); do ! "$@" || return 0; sleep 0.25; done
@@ -42,6 +46,7 @@ finish() {
     local code=$?
     kill $window $server 2>/dev/null || true
     if ((code)); then
+        ps -A -o uid,pid,ppid,etime,args | awk -v uid="${uid:-none}" '$1 == uid'
         echo "== What is there after the failure"
         tail -n 40 "$place"/*.log 2>/dev/null || true
         sudo launchctl print system/pepper-vault-agent-session 2>/dev/null | head -60 || true
@@ -167,6 +172,20 @@ agent -- /bin/bash -c 'nohup sleep 9874 >/dev/null 2>&1 & sleep 0.5
     kill -KILL $PPID; sleep 9875' || code=$?
 ((code == 125)) || fail "the lost session ended with $code"
 until_true none
+
+step 'PROBE'
+agent -- /bin/bash -c 'cat > ~/stay.plist <<END
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>Label</key><string>stay</string><key>KeepAlive</key><true/>
+<key>ThrottleInterval</key><integer>1</integer>
+<key>ProgramArguments</key><array><string>/bin/sleep</string><string>9876</string></array></dict></plist>
+END
+launchctl bootstrap user/$UID ~/stay.plist; echo "bootstrap $?"
+launchctl submit -l stay2 -- /bin/sleep 9877; echo "submit $?"; sleep 2; ps -U $UID -o pid,ppid,args
+launchctl bootout user/$UID; echo "bootout $?"; sleep 1; ps -U $UID -o pid,ppid,args
+echo "* * * * * /bin/sleep 9878" | crontab -; echo "crontab $?"' || echo "probe ended with $?"
+sleep 3; ps -A -o uid,pid,ppid,args | awk -v uid="$uid" '$1 == uid'
 
 step 'Remove'
 ! "$launcher" remove || fail 'the work of the agent was removed without a question'

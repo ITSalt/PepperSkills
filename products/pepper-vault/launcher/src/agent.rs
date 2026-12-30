@@ -203,6 +203,9 @@ impl Me {
     }
 
     /// End every process of this account besides this one.
+    ///
+    /// launchd starts the helpers of macOS for the account again when it likes. They are
+    /// killed as well, but one that is back is no reason to go on.
     fn end_everything(self) -> Result<()> {
         let mut quiet = 0;
         for _ in 0..400 {
@@ -212,7 +215,8 @@ impl Me {
                 let _ = rustix::process::kill_process(*pid, Signal::KILL);
             }
             // Twice: a process may have started another one during the first look.
-            quiet = if others.is_empty() { quiet + 1 } else { 0 };
+            let own = others.iter().any(|pid| !helper(*pid));
+            quiet = if own { 0 } else { quiet + 1 };
             if quiet == 2 {
                 return Ok(());
             }
@@ -241,6 +245,29 @@ fn processes(account: u32) -> io::Result<Vec<Pid>> {
     }
     found.retain(|pid| *pid != rustix::process::getpid());
     Ok(found)
+}
+
+/// Whether the program is one that only macOS itself can put there and starts on its own.
+#[cfg(target_os = "macos")]
+fn helper(pid: Pid) -> bool {
+    let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the pointer and the size describe the same writable bytes.
+    let used = unsafe {
+        libc::proc_pidpath(
+            pid.as_raw_nonzero().get(),
+            path.as_mut_ptr().cast(),
+            path.len() as u32,
+        )
+    };
+    let path = &path[..usize::try_from(used).unwrap_or(0)];
+    [&b"/System/"[..], b"/usr/libexec/", b"/usr/sbin/"]
+        .iter()
+        .any(|place| path.starts_with(place))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn helper(_: Pid) -> bool {
+    false
 }
 
 #[cfg(not(target_os = "macos"))]
