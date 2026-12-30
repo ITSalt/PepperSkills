@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+bash ../scripts/check.sh launcher
+cargo build --locked --release --bin pepper-vault-launcher --example stand
+out=target/bundle
+rm -rf "$out"
+mkdir -p "$out"
+cp README.ru.md ../LICENSE "$out/"
+# The archive keeps the right to execute, which the upload alone would lose.
+ditto -c -k target/release/pepper-vault-launcher "$out/pepper-vault-launcher.zip"
+# Makes an account on this computer and removes it again.
+[[ ${GITHUB_ACTIONS:-} != true ]] || bash ci/walk

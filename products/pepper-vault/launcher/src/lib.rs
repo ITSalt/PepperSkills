@@ -1,0 +1,13 @@
+//! The environment of the agent on macOS, as the application of the owner sees it.
+//!
+//! [`Installation`] tells where the channel is, [`Door`] opens it and says who is at the other
+//! end, [`run`] starts one pinned check with the values of the owner.
+#![cfg(unix)]
+
+mod executor;
+mod installation;
+mod peer;
+
+pub use executor::{Delivery, Outcome, Profile, Refused, digest, run};
+pub use installation::{ACCOUNT, BASE, Installation, LABEL};
+pub use peer::{Door, Peer, Stranger, identify};

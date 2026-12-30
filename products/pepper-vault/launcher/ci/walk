@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# The whole way on a real macOS, with invented data: install, open sessions, ask, run the
+# check, close, remove. It changes the accounts of the computer, so it is for CI.
+set -euo pipefail
+base=/Library/PepperVaultAgent
+own=$base/home
+place=$HOME/pv-stand
+launcher=$PWD/target/release/pepper-vault-launcher
+stand=$place/stand
+rm -rf "$place"
+mkdir -p "$place"
+chmod o-rwx "$HOME"
+cp target/release/examples/stand "$stand"
+# With the rights of a debugger, so that the attempt on the memory can work at all.
+codesign --force --sign - --entitlements ci/stand.plist "$stand"
+cp "$stand" "$place/program"
+
+step() { printf '\n== %s\n' "$*"; }
+fail() { echo "FAILED: $*" >&2; exit 1; }
+# Each line of the text has to match its pattern, in this order.
+lines() {
+    local text=$1 line; shift
+    while (($#)); do
+        IFS= read -r line || fail "no line for: $1"
+        [[ $line =~ $1 ]] || fail "expected '$1', got '$line'"
+        shift
+    done <<<"$text"
+}
+# The terminal of a session ends lines in its own way.
+agent() { "$launcher" session "$@" </dev/null | tr -d '\r'; }
+agent_processes() { ps -A -o uid=,pid=,args= | awk -v uid="$uid" '$1 == uid'; }
+until_true() {
+    for _ in $(seq 60); do ! "$@" || return 0; sleep 0.25; done
+    fail "never true: $*"
+}
+
+window='' server=''
+finish() {
+    local code=$?
+    kill $window $server 2>/dev/null || true
+    if ((code)); then
+        echo "== What is there after the failure"
+        tail -n 40 "$place"/*.log 2>/dev/null || true
+        sudo launchctl print system/pepper-vault-agent-session 2>/dev/null | head -60 || true
+        sudo log show --last 2m --style compact --predicate \
+            'eventMessage CONTAINS "pepper-vault"' 2>/dev/null | tail -n 40 || true
+    fi
+}
+trap finish EXIT
+
+step 'Install'
+sw_vers
+sudo dscl . -list /Users > "$place/users-before"
+sudo dscl . -list /Groups > "$place/groups-before"
+"$launcher" install --client "$stand"
+uid=$(id -u pepperagent)
+id pepperagent
+ls -lae "$base"
+
+step 'AC-5: Claude Code starts in the account of the agent'
+lines "$(agent -- claude --version)" '^[0-9.]+ \(Claude Code\)$'
+answer=$(agent -- claude -p hello || true)
+echo "$answer"
+grep -qi 'log.*in' <<<"$answer" || fail 'Claude Code did not get as far as the login'
+
+step 'A copy of a project, with Git, and the work back to the owner'
+project=$place/demo
+git init -q -b main "$project"
+git -C "$project" -c user.name=Owner -c user.email=owner@example.invalid \
+    commit -q --allow-empty -m first
+echo 'not committed' > "$project/.env"
+export OWNER_VARIABLE=synthetic
+answer=$(agent "$project" -- /bin/bash -c 'pwd; ls -A; env | sort; echo changed > file &&
+    git add file && git -c user.name=Agent -c user.email=agent@example.invalid commit -qm second')
+echo "$answer"
+lines "$answer" "^$base/work/demo$" '^\.git$'
+! grep -q 'OWNER_VARIABLE\|\.env' <<<"$answer" || fail 'something of the owner is in the session'
+git -C "$project" fetch -q --upload-pack 'git -c safe.directory=* upload-pack' \
+    "$base/work/demo" HEAD
+[[ $(git -C "$project" show FETCH_HEAD:file) == changed ]] || fail 'the work did not come back'
+unset OWNER_VARIABLE
+
+step 'AC-2: the file, the memory and the window of the owner'
+"$stand" secret > "$place/secret"
+chmod 644 "$place/secret"
+"$stand" hold "$place/window.sock" > "$place/window.log" &
+window=$!
+until_true test -s "$place/window.log"
+chmod 666 "$place/window.sock"
+attempt=(reach "$place/secret" "$window" "$place/window.sock")
+echo 'The owner, without protection:'
+answer=$("$stand" "${attempt[@]}"); echo "$answer"
+lines "$answer" '^file: reached$' '^memory: reached$' '^window: reached$'
+echo 'The agent:'
+answer=$(agent -- pepper-vault "${attempt[@]}"); echo "$answer"
+lines "$answer" '^file: refused.*denied' '^memory: refused' '^window: refused.*denied'
+echo 'The owner again, so the targets were there all the time:'
+lines "$("$stand" "${attempt[@]}")" '^file: reached$' '^memory: reached$' '^window: reached$'
+
+step 'AC-1 and AC-3: who asks, and one run of the check'
+serve() {
+    "$stand" serve "$place/program" "$place/secret" "$@" > "$place/server.log" 2>&1 &
+    server=$!
+    until_true grep -q '^open$' "$place/server.log"
+}
+serve
+# The agent looks at everything it can see while the check runs.
+answer=$(agent -- /bin/bash -c 'cd ~; pepper-vault ask > answer & sleep 1.5
+    ps -A -ww -o uid,args > arguments; ps -A -E -ww > environments; wait; cat answer')
+echo "$answer"
+[[ $answer == Passed ]] || fail 'the agent has to see the outcome and nothing else'
+sudo grep -q "/program check" "$own/arguments" || fail 'the check was not seen running'
+agent -- pepper-vault ask
+echo 'The owner, another account and root:'
+! "$stand" ask || fail 'the owner is not the agent'
+! sudo -u nobody "$base/bin/pepper-vault" ask || fail 'another account got in'
+! sudo "$base/bin/pepper-vault" ask || fail 'root is not the agent'
+# The right account, but outside the session that is open.
+! sudo -u pepperagent "$base/bin/pepper-vault" ask || fail 'an agent without a session got in'
+kill "$server"
+cat "$place/server.log"
+lines "$(cat "$place/server.log")" '^open$' "^agent $uid session [0-9]+$" '^start$' '^end: Passed$' \
+    "^agent $uid session [0-9]+$" '^start$' '^end: Passed$' \
+    "^refused: account $(id -u) " '^refused: account 0 ' '^refused: session '
+[[ $(grep -c '^start$' "$place/server.log") == 2 ]] || fail 'not one run for each request'
+[[ $(grep '^agent' "$place/server.log" | sort -u | wc -l) -eq 2 ]] || fail 'sessions look the same'
+
+echo 'Without the profile of the system the same check does not pass:'
+! TOKEN=$(cat "$place/secret") "$place/program" check < "$place/secret" 2>/dev/null \
+    >/dev/null || fail 'the check does not notice a missing profile'
+
+echo 'Another program in its place:'
+cp "$stand" "$place/pinned"
+echo >> "$place/program"
+serve "$place/pinned"
+lines "$(agent -- pepper-vault ask)" '^Refused: the program is not the pinned one$'
+kill "$server"
+
+echo 'The secret in the files of the agent:'
+mark=$(cat "$place/secret")
+grep -rqF "$mark" "$place" || fail 'the search does not find the secret where it is'
+found=$(sudo grep -rlF "$mark" "$base" /private/tmp /private/var/tmp || true)
+[[ -z $found ]] || fail "the secret is in $found"
+echo none
+
+step 'AC-4: nothing outlives a session'
+none() { [[ -z $(agent_processes) ]]; }
+agent -- /bin/bash -c 'nohup sleep 9871 >/dev/null 2>&1 & (set -m; sleep 9872 &) ; sleep 0.5'
+until_true none
+echo 'The terminal of the owner is closed:'
+"$launcher" session -- sleep 9873 </dev/null >/dev/null 2>&1 &
+client=$!
+until_true pgrep -f '^sleep 9873'
+kill -HUP "$client"
+until_true none
+echo 'The agent ends its own part of the session:'
+agent -- /bin/bash -c 'nohup sleep 9874 >/dev/null 2>&1 & sleep 0.5
+    pkill -KILL -f "launcher inside"; sleep 9875' || true
+until_true none
+
+step 'Remove'
+! "$launcher" remove || fail 'the work of the agent was removed without a question'
+"$base/bin/pepper-vault-launcher" remove --with-work
+! id pepperagent 2>/dev/null || fail 'the account is there'
+sudo dscl . -list /Users | diff "$place/users-before" -
+sudo dscl . -list /Groups | diff "$place/groups-before" -
+! sudo launchctl print system/pepper-vault-agent-session >/dev/null 2>&1 || fail 'the job is there'
+[[ ! -e $base && ! -e /Library/LaunchDaemons/pepper-vault-agent-session.plist ]] || fail 'files stay'
+none || fail "processes stay: $(agent_processes)"
+# The whole volume, in parts at the same time. Some places are closed even to root.
+for part in /Library /Users /private /Applications /opt /usr/local; do
+    sudo find -x "$part" -uid "$uid" -print 2>/dev/null > "$place/left-$(basename "$part")" &
+    parts+=($!)
+done
+wait "${parts[@]}" || true
+[[ -z $(cat "$place"/left-*) ]] || fail "files stay: $(cat "$place"/left-*)"
+kill "$window"
+rm -rf "$place"
+step 'Everything passed'
