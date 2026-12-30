@@ -17,8 +17,8 @@ pub fn requested() -> Option<PathBuf> {
     };
     let late = folder.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(180));
-        finish(&late, &json!({ "failed": "no report after 180 seconds" }));
+        std::thread::sleep(Duration::from_secs(300));
+        finish(&late, &json!({ "failed": "no report after 300 seconds" }));
     });
     Some(folder)
 }

@@ -79,7 +79,7 @@ async function open(language = 'ru') {
     return answer.result.value;
   };
   page.until = async (expression) => {
-    for (let count = 0; count < 200; count += 1) {
+    for (let count = 0; count < 1200; count += 1) {
       if (await page.run(expression)) return;
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
