@@ -56,8 +56,16 @@ only, not signed.** Instructions for trying a build are in
 - "Saved" appears only after the store has confirmed the new version. The store and
   the codec check it several times, and each check derives the key anew, so a save
   takes seconds.
-- An entry is deleted only into the recycle bin. If a database keeps none, the
-  deletion is refused.
+- An entry is deleted into the recycle bin first. If a database keeps none, the
+  deletion is refused. Only an entry in the bin can be deleted for good, after a
+  question. It goes from the current database, and the earlier versions of the file
+  still hold it: the question says so.
+- An entry returns from the bin to its former group if the file names one that is
+  still there. Otherwise the owner chooses. No entry is moved into the bin and no
+  group is made in it. The window renames neither the bin nor the root group.
+- A name of a group that is not saved yet waits for the choice of a version, like an
+  entry in the form. If the chosen version does not have the group, the form says so
+  and saving makes a new one.
 
 ## After a crash
 
