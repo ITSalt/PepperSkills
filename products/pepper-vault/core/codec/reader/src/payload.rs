@@ -248,6 +248,12 @@ fn attached(element: &Element, pool: usize) -> Result<(), Stop> {
         .try_for_each(|child| attached(child, pool))
 }
 
+/// SHA-256, to tell whether two attachments are the same without going
+/// through their bytes again at every place that names them.
+pub fn digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
 /// The number in a `Ref`: decimal digits and nothing else.
 pub fn reference_index(reference: &str) -> Option<usize> {
     let plain = !reference.is_empty() && reference.bytes().all(|byte| byte.is_ascii_digit());

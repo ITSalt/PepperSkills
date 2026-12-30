@@ -989,49 +989,254 @@ fn history_and_metadata_are_places_of_their_own() {
     );
 }
 
-#[test]
-fn the_order_of_the_members_of_a_group_is_its_metadata() {
-    let inner = |members: Vec<Element>| group(2, members);
-    let made = |order: [usize; 5], inside: Vec<Element>| {
-        let all = [
-            titled(10, "ten"),
-            titled(11, "eleven"),
-            titled(12, "twelve"),
-            inner(inside),
-            group(3, vec![]),
-        ];
-        let members = order.iter().map(|index| all[*index].clone());
-        file(NIL, group(1, members.collect()))
-    };
-    let before = made([0, 1, 2, 3, 4], vec![]);
-    let of_root = sorted(vec![changed(Place::Metadata(id(1)))]);
-    // Two entries exchanged, two groups exchanged, and both.
-    for order in [[1, 0, 2, 3, 4], [0, 1, 2, 4, 3], [2, 1, 0, 4, 3]] {
-        let after = made(order, vec![]);
-        assert_eq!(differences(&before, &after), of_root, "{order:?}");
-        let refusal = Kdbx
-            .check(
-                &seal(&Plan::of(&after)),
-                &key(PASSPHRASE, None),
-                &open(&Plan::of(&before)),
-            )
-            .unwrap_err();
-        assert_eq!(refusal.reason, Reason::Mismatch, "{order:?}");
+/// The first group, from the file down, that holds an entry.
+fn holder(element: &mut Element) -> Option<&mut Element> {
+    if element.children.iter().any(|child| child.name == "Entry") {
+        return Some(element);
     }
-    // An entry that leaves the group is listed for itself: the others stand
-    // as they stood. So is one that comes.
-    let mut fewer = made([0, 2, 3, 4, 4], vec![titled(11, "eleven")]);
-    fewer.children[1].children[0].children.pop();
-    let moved = sorted(vec![moved_entry(11, (1, false), (2, false))]);
-    assert_eq!(differences(&before, &fewer), moved);
-    let back = sorted(vec![moved_entry(11, (2, false), (1, false))]);
-    assert_eq!(differences(&fewer, &before), back);
-    // It leaves, and two that stay change places.
-    let mut both = made([2, 0, 3, 4, 4], vec![titled(11, "eleven")]);
-    both.children[1].children[0].children.pop();
-    let mut expected = vec![moved_entry(11, (1, false), (2, false))];
-    expected.push(changed(Place::Metadata(id(1))));
-    assert_eq!(differences(&before, &both), sorted(expected));
+    let inner = element.children.iter_mut();
+    inner
+        .filter(|child| matches!(child.name.as_str(), "Root" | "Group"))
+        .find_map(holder)
+}
+
+/// An entry under another identity, in its earlier versions too.
+fn renamed(entry: &Element, number: u8) -> Element {
+    let mut entry = entry.clone();
+    for child in &mut entry.children {
+        match child.name.as_str() {
+            "UUID" => *child = identity(number),
+            "History" => {
+                let old = child.children.iter().map(|old| renamed(old, number));
+                child.children = old.collect();
+            }
+            _ => {}
+        }
+    }
+    entry
+}
+
+#[test]
+fn the_order_of_siblings_is_no_difference() {
+    // A reference that opens for writing, with a second entry beside its
+    // first one and two more groups beside them. The contract says that
+    // the order of groups and of entries inside their group is no
+    // difference, so exchanging them changes nothing, and `check` takes
+    // the one file for the other.
+    let reference = case("ref-v41");
+    let document = read(reference.file, reference.passphrase.as_bytes(), None).unwrap();
+    let sealed = |root: &Element| {
+        let mut plan = Plan::of(root);
+        plan.costs = PROFILE;
+        let pool = document.pool.iter();
+        plan.pool = pool
+            .map(|item| (item.flags, item.content.to_vec()))
+            .collect();
+        seal(&plan)
+    };
+    let mut root = document.root.clone();
+    let group = holder(&mut root).unwrap();
+    let first = group
+        .children
+        .iter()
+        .position(|child| child.name == "Entry");
+    let first = first.unwrap();
+    let second = renamed(&group.children[first], 77);
+    group.children.insert(first + 1, second);
+    let groups = group.children.len();
+    group.children.push(self::group(78, vec![]));
+    group.children.push(self::group(79, vec![]));
+
+    let exchanged = |one: usize, other: usize| {
+        let mut root = root.clone();
+        holder(&mut root).unwrap().children.swap(one, other);
+        root
+    };
+    let key = key(PASSPHRASE, None);
+    let before = Kdbx.open(&sealed(&root), &key).unwrap();
+    assert_eq!(Kdbx.read_only(&before), None);
+    let cases = [
+        ("entries", exchanged(first, first + 1)),
+        ("groups", exchanged(groups, groups + 1)),
+        ("an entry and a group", exchanged(first, groups)),
+    ];
+    for (name, turned) in cases {
+        let file = sealed(&turned);
+        let after = Kdbx.open(&file, &key).unwrap();
+        assert_eq!(Kdbx.read_only(&after), None, "{name}");
+        assert_eq!(Kdbx.compare(&before, &after).unwrap(), [], "{name}");
+        assert_eq!(Kdbx.compare(&after, &before).unwrap(), [], "{name}");
+        assert_eq!(Kdbx.check(&file, &key, &before), Ok(()), "{name}");
+    }
+    // What stands in the entry that was exchanged is still compared.
+    let mut edited = exchanged(first, first + 1);
+    let moved = &mut holder(&mut edited).unwrap().children[first];
+    moved.children.push(leaf("Extra", "x"));
+    let after = Kdbx.open(&sealed(&edited), &key).unwrap();
+    let list = Kdbx.compare(&before, &after).unwrap();
+    assert_eq!(list, [changed(Place::Metadata(id(77)))]);
+}
+
+#[test]
+fn a_replaced_attachment_does_not_hide_what_changed_at_one_that_stayed() {
+    // Three attachments of one name. `marked` puts an attribute that no
+    // program knows on the first of them.
+    type Three = [(u8, &'static [u8]); 3];
+    let made = |pool: Three, marked: bool, costs| {
+        let mut parts = vec![field("Title", "ten")];
+        parts.extend((0..3).map(|index| attachment("same.bin", index)));
+        if marked {
+            let first = std::mem::take(&mut parts[1]);
+            parts[1] = with(first, "Marker", "x");
+        }
+        let mut plan = Plan::of(&single(parts));
+        plan.pool = pool
+            .iter()
+            .map(|(flags, content)| (*flags, content.to_vec()))
+            .collect();
+        plan.costs = costs;
+        plan
+    };
+    let content = || content(10, "same.bin", Change::Changed);
+    let metadata = || changed(Place::Metadata(id(10)));
+    let before: Three = [(0, b"A"), (1, b"B"), (0, b"C")];
+    let cases: [(Three, bool, Vec<Difference>); 9] = [
+        ([(0, b"A"), (1, b"B"), (0, b"C")], false, vec![]),
+        // The flags of the first two exchanged.
+        ([(1, b"A"), (0, b"B"), (0, b"C")], false, vec![metadata()]),
+        // The third replaced.
+        ([(0, b"A"), (1, b"B"), (0, b"D")], false, vec![content()]),
+        // Both at once: the flags of each side are the same as a whole, and
+        // still two attachments that stayed have other flags.
+        (
+            [(1, b"A"), (0, b"B"), (0, b"D")],
+            false,
+            vec![content(), metadata()],
+        ),
+        // The third replaced, with other flags: the two are of one item.
+        (
+            [(0, b"A"), (1, b"B"), (1, b"D")],
+            false,
+            vec![content(), metadata()],
+        ),
+        // The contents of the first two exchanged is the same as their
+        // flags exchanged: no content is new.
+        ([(0, b"B"), (1, b"A"), (0, b"C")], false, vec![metadata()]),
+        // An unknown attribute at one that stayed, alone and with another
+        // one replaced.
+        ([(0, b"A"), (1, b"B"), (0, b"C")], true, vec![metadata()]),
+        (
+            [(0, b"A"), (1, b"B"), (0, b"D")],
+            true,
+            vec![content(), metadata()],
+        ),
+        // Two replaced, and the flags of the one that stayed changed.
+        (
+            [(1, b"A"), (1, b"E"), (0, b"D")],
+            false,
+            vec![content(), metadata()],
+        ),
+    ];
+    for (pool, marked, expected) in &cases {
+        let costs = support::seal::CHEAP;
+        let (old, new) = (made(before, false, costs), made(*pool, *marked, costs));
+        let label = format!("{pool:?} {marked}");
+        let expected = sorted(expected.clone());
+        assert_eq!(compare(&old, &new), expected, "{label}");
+        assert_eq!(compare(&new, &old), expected, "back: {label}");
+        let checked = Kdbx.check(&seal(&new), &key(PASSPHRASE, None), &open(&old));
+        assert_eq!(checked.is_ok(), expected.is_empty(), "{label}");
+    }
+    // The case of both at once in the profile that the codec writes.
+    let (pool, _, expected) = &cases[3];
+    let (old, new) = (made(before, false, PROFILE), made(*pool, false, PROFILE));
+    assert_eq!(compare(&old, &new), sorted(expected.clone()));
+}
+
+#[test]
+fn a_ref_means_an_attachment_only_in_the_value_of_one() {
+    // Two attachments with the same bytes and flags at two places of the
+    // pool, and an element that no program knows with a `Ref` of its own.
+    let made = |reference: &str, costs| {
+        let extra = with(leaf("Extra", ""), "Ref", reference);
+        let parts = vec![
+            field("Title", "ten"),
+            attachment("a.bin", 0),
+            attachment("b.bin", 1),
+            extra,
+        ];
+        let mut plan = Plan::of(&single(parts));
+        plan.pool = vec![(1, b"same".to_vec()), (1, b"same".to_vec())];
+        plan.costs = costs;
+        plan
+    };
+    let metadata = vec![changed(Place::Metadata(id(10)))];
+    let cheap = support::seal::CHEAP;
+    let (old, new) = (made("0", cheap), made("1", cheap));
+    assert_eq!(compare(&old, &new), sorted(metadata.clone()));
+    assert_eq!(compare(&old, &made("0", cheap)), Vec::<String>::new());
+    // In the profile that the codec writes, with `check`.
+    let key = key(PASSPHRASE, None);
+    let (old, new) = (open(&made("0", PROFILE)), seal(&made("1", PROFILE)));
+    assert_eq!(old.cause().unwrap().code, "xml-extension");
+    let other = Kdbx.open(&new, &key).unwrap();
+    assert_eq!(other.cause().unwrap().code, "xml-extension");
+    assert_eq!(Kdbx.compare(&old, &other).unwrap(), metadata);
+    let refusal = Kdbx.check(&new, &key, &old).unwrap_err();
+    assert_eq!(refusal.reason, Reason::Mismatch);
+
+    // The same wherever such an element stands: in an attachment beside
+    // its value, in a field, in an earlier version, in a group, in the
+    // settings. And at the value of a field, which is no attachment.
+    let placed = |reference: &str| {
+        let extra = || with(leaf("Extra", ""), "Ref", reference);
+        let mut file = attachment("a.bin", 0);
+        file.children.push(extra());
+        let mut text = field("Title", "ten");
+        text.children[1] = with(leaf("Value", "ten"), "Ref", reference);
+        let old = entry(10, vec![field("Title", "nine"), extra()]);
+        let parts = vec![
+            text,
+            file,
+            attachment("b.bin", 1),
+            node("History", "", vec![old]),
+        ];
+        let mut inner = group(1, vec![entry(10, parts)]);
+        inner.children.push(extra());
+        let mut whole = self::file(NIL, inner);
+        whole.children[0].children.push(extra());
+        let mut plan = Plan::of(&whole);
+        plan.pool = vec![(1, b"same".to_vec()), (1, b"same".to_vec())];
+        plan
+    };
+    let everywhere = vec![
+        changed(Place::Metadata(id(10))),
+        changed(Place::History { entry: id(10) }),
+        changed(Place::Metadata(id(1))),
+        changed(Place::Database),
+    ];
+    assert_eq!(compare(&placed("0"), &placed("1")), sorted(everywhere));
+    // The same cause in another place: a `String` goes by its name only in
+    // an entry. Inside an element that no program knows, two of one name
+    // are elements like any other and stand where they are written.
+    let nested = |values: [&str; 2]| {
+        let inner = values.map(|value| field("a", value)).to_vec();
+        let parts = vec![field("Title", "ten"), node("Extra", "", inner)];
+        Plan::of(&single(parts))
+    };
+    assert_eq!(
+        compare(&nested(["x", "y"]), &nested(["y", "x"])),
+        sorted(vec![changed(Place::Metadata(id(10)))])
+    );
+    // The number in the `Ref` of an attachment itself is still left out:
+    // the content behind it is what is compared.
+    let turned = |first, second| {
+        let parts = vec![attachment("a.bin", first), attachment("b.bin", second)];
+        let mut plan = Plan::of(&single(parts));
+        plan.pool = vec![(1, b"same".to_vec()), (1, b"same".to_vec())];
+        plan
+    };
+    assert_eq!(compare(&turned(0, 1), &turned(1, 0)), Vec::<String>::new());
 }
 
 #[test]
@@ -1045,10 +1250,8 @@ fn order_and_encryption_are_no_differences() {
         ]
     };
     let before = file(NIL, group(1, members()));
-    // The groups before the entries: elements of different names have no
-    // order among each other.
     let mut turned = members();
-    turned.rotate_left(2);
+    turned.reverse();
     let mut after = Plan::of(&file(NIL, group(1, turned)));
     assert_eq!(compare(&Plan::of(&before), &after), Vec::<String>::new());
     // Another version, cost, compression, key of the inner stream and

@@ -1,8 +1,10 @@
 //! `compare` finds a change of every part of a database: every element of
 //! the richest reference is changed, marked with an attribute, removed,
-//! given a comment, a processing instruction and an unknown value of
-//! `Protected`, and changed and marked at once, one element at a time. Each
-//! time the comparison must name exactly the places that hold the element.
+//! given a comment, a processing instruction, text behind it and an unknown
+//! value of `Protected`, and changed and marked at once, one element at a
+//! time. Each time the comparison must name exactly the places that hold
+//! the element. Attachments that share a name are changed one and two at a
+//! time.
 #![cfg(feature = "kdbx")]
 mod support;
 
@@ -25,9 +27,11 @@ enum Kind {
     Protected,
     /// Another text and an attribute at once.
     Both,
+    /// Text behind the element that is more than indentation.
+    Tail,
 }
 
-const KINDS: [Kind; 7] = [
+const KINDS: [Kind; 8] = [
     Kind::Text,
     Kind::Attribute,
     Kind::Remove,
@@ -35,6 +39,7 @@ const KINDS: [Kind; 7] = [
     Kind::Instruction,
     Kind::Protected,
     Kind::Both,
+    Kind::Tail,
 ];
 
 /// Another text of the same kind, so that the file still opens where it
@@ -88,6 +93,9 @@ fn changed(root: &Element, path: &[usize], kind: Kind) -> Element {
         target.attributes.retain(|(name, _)| name != "Protected");
         let other = ("Protected".into(), "other".to_owned().into());
         target.attributes.push(other);
+    }
+    if kind == Kind::Tail {
+        target.tail = format!("marker{}", target.tail.as_str()).into();
     }
     // Comments and processing instructions are written by `open`.
     root
@@ -165,8 +173,9 @@ fn live_value(root: &Element, path: &[usize]) -> Option<(Uuid, String)> {
 fn expected(root: &Element, bin: Uuid, path: &[usize], kind: Kind) -> Expected {
     let target = at(root, path);
     match kind {
-        // Markup stands with the element, as an attribute does.
-        Kind::Comment | Kind::Instruction => simple(root, bin, path, Kind::Attribute),
+        // Markup stands with the element, as an attribute does, and so does
+        // the text behind it.
+        Kind::Comment | Kind::Instruction | Kind::Tail => simple(root, bin, path, Kind::Attribute),
         Kind::Protected => {
             let Some((entry, name)) = live_value(root, path) else {
                 return simple(root, bin, path, Kind::Attribute);
@@ -400,9 +409,9 @@ fn every_part_of_the_rich_reference() {
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
-    // The reference has not shrunk: 250 elements, each changed in seven
+    // The reference has not shrunk: 250 elements, each changed in eight
     // ways. Nearly every change is a difference in its place.
-    assert_eq!((found, refused, elsewhere), (1700, 39, 11));
+    assert_eq!((found, refused, elsewhere), (1950, 39, 11));
 }
 
 #[test]
@@ -454,4 +463,153 @@ fn every_attachment_of_the_rich_reference() {
             "{index} {content} {flags}"
         );
     }
+}
+
+/// One change of three attachments that share a name.
+#[derive(Clone, Copy, Debug)]
+enum Turn {
+    /// Another content at this one.
+    Content(usize),
+    /// Other flags at this one.
+    Flags(usize),
+    /// The flags of these two exchanged.
+    Exchange(usize, usize),
+}
+
+/// The content and the flags of each of the three.
+type Three = [(Vec<u8>, u8); 3];
+
+impl Turn {
+    fn apply(self, three: &mut Three) {
+        match self {
+            // Its own content with a byte more: no two ever hold the same.
+            Turn::Content(at) => three[at].0.push(b'x'),
+            Turn::Flags(at) => three[at].1 ^= 1,
+            Turn::Exchange(one, other) => {
+                let flags = three[one].1;
+                three[one].1 = three[other].1;
+                three[other].1 = flags;
+            }
+        }
+    }
+}
+
+/// What a comparison has to say of the three, told from the two states and
+/// not from how they came about: whether a content came or went, and whether
+/// anything else changed. Each attachment is one item. A content that both
+/// sides have is the same attachment, and its flags are compared. Those
+/// whose content only one side has replace each other, and their flags are
+/// compared among themselves.
+fn told(old: &Three, new: &Three) -> (bool, bool) {
+    let flags = |three: &Three, content: &Vec<u8>| {
+        let found = three.iter().find(|(held, _)| held == content);
+        found.map(|(_, flags)| *flags)
+    };
+    let only = |three: &Three, other: &Three| {
+        let alone = three
+            .iter()
+            .filter(|(content, _)| flags(other, content).is_none());
+        let mut alone: Vec<u8> = alone.map(|(_, flags)| *flags).collect();
+        alone.sort_unstable();
+        alone
+    };
+    let stayed = old
+        .iter()
+        .filter_map(|(content, was)| Some((*was, flags(new, content)?)));
+    let turned = stayed.clone().any(|(was, is)| was != is);
+    let (gone, come) = (only(old, new), only(new, old));
+    (stayed.count() < 3, turned || gone != come)
+}
+
+#[test]
+fn attachments_of_one_name_in_the_rich_reference() {
+    let reference = case("ref-rich");
+    let document = read(reference.file, reference.passphrase.as_bytes(), None).unwrap();
+    let entry = Uuid(
+        base64("JHYQ9N7dSrckfQfb2hnIHA==").unwrap()[..]
+            .try_into()
+            .unwrap(),
+    );
+    // The attachment of the live entry three times under its name, at the
+    // places 0, 2 and 3 of the pool. Place 1 belongs to an earlier version.
+    let mut root = document.root.clone();
+    let live = &mut root.children[1].children[0].children;
+    let live = live.iter_mut().find(|child| child.name == "Entry").unwrap();
+    assert_eq!(identity(live), entry);
+    let at = live
+        .children
+        .iter()
+        .position(|child| child.name == "Binary");
+    let at = at.unwrap();
+    assert_eq!(name(&live.children[at]), "marker-current.bin");
+    for place in ["3", "2"] {
+        let mut copy = live.children[at].clone();
+        copy.children[1].attributes[0].1 = place.to_owned().into();
+        live.children.insert(at + 1, copy);
+    }
+    let start: Three = [
+        (b"marker-first".to_vec(), 0),
+        (b"marker-second".to_vec(), 1),
+        (b"marker-third".to_vec(), 0),
+    ];
+    let made = |three: &Three| {
+        let mut document = document.clone();
+        let more = [document.pool[0].clone(), document.pool[0].clone()];
+        document.pool.extend(more);
+        for (place, (content, flags)) in [0, 2, 3].into_iter().zip(three) {
+            document.pool[place].content = content.clone().into();
+            document.pool[place].flags = *flags;
+        }
+        open(&root, &document).unwrap()
+    };
+    let before = made(&start);
+    assert_eq!(Kdbx.compare(&before, &made(&start)).unwrap(), []);
+
+    let mut turns = Vec::new();
+    for at in 0..3 {
+        turns.extend([Turn::Content(at), Turn::Flags(at)]);
+    }
+    turns.extend([(0, 1), (1, 2), (0, 2)].map(|(one, other)| Turn::Exchange(one, other)));
+    // Every one of them, and every two at once.
+    let mut cases: Vec<Vec<Turn>> = turns.iter().map(|turn| vec![*turn]).collect();
+    for (index, first) in turns.iter().enumerate() {
+        cases.extend(
+            turns[index + 1..]
+                .iter()
+                .map(|second| vec![*first, *second]),
+        );
+    }
+    assert_eq!(cases.len(), 9 + 36);
+    let changed = |place| Difference {
+        change: Change::Changed,
+        place,
+    };
+    let (mut both, mut wrong) = (0, Vec::new());
+    for case in cases {
+        let mut three = start.clone();
+        case.iter().for_each(|turn| turn.apply(&mut three));
+        let (content, other) = told(&start, &three);
+        let mut expected = Vec::new();
+        if content {
+            let name = "marker-current.bin".into();
+            expected.push(changed(Place::Attachment { entry, name }));
+        }
+        if other {
+            expected.push(changed(Place::Metadata(entry)));
+        }
+        // Two changes that undo each other are no difference.
+        assert_eq!(expected.is_empty(), three == start, "{case:?}");
+        both += usize::from(content && other);
+        let after = made(&three);
+        for (old, new) in [(&before, &after), (&after, &before)] {
+            let list = Kdbx.compare(old, new).unwrap();
+            if sorted(&list) != sorted(&expected) {
+                wrong.push(format!("{case:?}: {list:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    // A content replaced and something else changed at once, among them
+    // the flags of two that stayed exchanged while the third is replaced.
+    assert_eq!(both, 15);
 }

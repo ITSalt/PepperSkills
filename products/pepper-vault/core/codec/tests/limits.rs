@@ -417,3 +417,55 @@ fn a_comparison_does_not_search_by_the_square() {
     assert_eq!(list.len(), 1, "{list:?}");
     assert!(time < Duration::from_secs(20), "{time:?}");
 }
+
+#[test]
+fn an_attachment_that_many_places_name_is_gone_through_once() {
+    let _one = ONE.lock().unwrap();
+    // Attachments of one name in one entry, each of them the same 32 MiB of
+    // the pool. Compared byte by byte at every place that names them, two
+    // hundred of them took `open` six times as long as one, and a
+    // comparison half a minute. Now the content is gone through once for
+    // each document, however many places name it.
+    let made = |title: &str, names: usize| {
+        let attachment = || {
+            let mut value = leaf("Value", "");
+            value.attributes.push(("Ref".into(), "0".to_owned().into()));
+            node("Binary", "", vec![leaf("Key", "same.bin"), value])
+        };
+        let field = node(
+            "String",
+            "",
+            vec![leaf("Key", "Title"), leaf("Value", title)],
+        );
+        let mut parts = vec![leaf("UUID", &base64(&[2; 16])), field];
+        parts.extend((0..names).map(|_| attachment()));
+        let mut file = file();
+        file.children[1].children[0]
+            .children
+            .push(node("Entry", "", parts));
+        let mut plan = Plan::of(&file);
+        plan.pool = vec![(0, vec![0x5a; 32 * MIB])];
+        // The profile of a save, so that `open` compares the trial save too.
+        plan.costs = PROFILE;
+        seal(&plan)
+    };
+    let key = key(PASSPHRASE, None);
+    // What `open` and `compare` take: for one name, then for two hundred.
+    let taken = |names: usize| {
+        let (before, after) = (made("one", names), made("two", names));
+        let started = Instant::now();
+        let before = Kdbx.open(&before, &key).unwrap();
+        let open = started.elapsed();
+        let after = Kdbx.open(&after, &key).unwrap();
+        let started = Instant::now();
+        let list = Kdbx.compare(&before, &after).unwrap();
+        let compare = started.elapsed();
+        assert_eq!(list.len(), 1, "{list:?}");
+        println!("{names}: open {open:?}, compare {compare:?}");
+        (open, compare)
+    };
+    let (one, many) = (taken(1), taken(200));
+    let second = Duration::from_secs(1);
+    assert!(many.0 < one.0 * 2 + 3 * second, "{one:?} {many:?}");
+    assert!(many.1 < one.1 * 2 + 3 * second, "{one:?} {many:?}");
+}

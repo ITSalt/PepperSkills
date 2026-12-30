@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 
 pub use name::Name;
 pub use outer::{Outer, inspect};
-pub use payload::reference_index;
+pub use payload::{digest, reference_index};
 pub use text::base64;
 
 /// The largest file.

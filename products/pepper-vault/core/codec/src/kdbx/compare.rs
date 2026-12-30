@@ -5,9 +5,12 @@
 //! is compared for itself, and what has no place of its own is `Metadata` of
 //! its group or entry or `Database`. No difference hides another one: where
 //! two things can change at one place, each is looked at whether or not the
-//! other has changed.
+//! other has changed, and where several items share a name, each is matched
+//! as a whole before its parts are looked at.
 use super::shape::{bin, own};
-use super::view::{Child, NIL, Node, Rest, Slot, Source, kept, saved_entry, saved_group, size};
+use super::view::{
+    Child, NIL, Node, Rest, Slot, Source, Stamp, Stamps, kept, saved_entry, saved_group, size,
+};
 use crate::{Change, Difference, Parent, Place, Reason, Refusal, Uuid};
 use pepper_vault_kdbx_reader::{Document, Element};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -49,13 +52,13 @@ fn broken() -> Refusal {
 }
 
 impl<'a> Side<'a> {
-    fn of(document: &'a Document) -> Result<Self, Refusal> {
+    fn of(document: &'a Document, stamps: &'a Stamps) -> Result<Self, Refusal> {
         let file = &document.root;
         let named = file
             .child("Meta")
             .and_then(|meta| meta.child("RecycleBinUUID"));
         let mut side = Self {
-            source: Source::of(document),
+            source: Source::of(document, stamps),
             groups: Items::new(),
             entries: Items::new(),
             named: named.and_then(kept).filter(|named| *named != NIL),
@@ -180,7 +183,7 @@ fn frame<'a>(item: &Node<'a>, field: bool) -> Node<'a> {
             value.text = None;
             value.attributes.retain(|pair| *pair != PROTECTED);
         } else {
-            value.content = value.content.map(|(flags, _)| (flags, &[][..]));
+            value.content = value.content.map(|(flags, _)| (flags, Stamp::NONE));
         }
     }
     frame
@@ -199,18 +202,65 @@ fn protected(field: &Node<'_>) -> bool {
     value.is_some_and(|value| value.attributes.contains(&PROTECTED))
 }
 
-/// What the attachments of one name hold, whatever their order.
-fn contents<'a>(copies: &[Child<'a>]) -> Vec<Option<&'a [u8]>> {
-    let content = |(_, copy): &Child<'a>| Some(copy.child("Value")?.content?.1);
-    let mut all: Vec<_> = copies.iter().map(content).collect();
-    all.sort_unstable();
-    all
+/// The content of an attachment.
+fn content<'a>(attachment: &Node<'a>) -> Option<&'a Stamp> {
+    Some(attachment.child("Value")?.content?.1)
 }
 
-fn frames<'a>(copies: &[Child<'a>]) -> Vec<Node<'a>> {
-    let mut all: Vec<_> = copies.iter().map(|(_, copy)| frame(copy, false)).collect();
-    all.sort_unstable();
-    all
+/// Two lists of items, matched by what `key` says of each: how many pairs
+/// have the same, and the items on either side that are left without one.
+fn matched<'s, T, K: Ord>(
+    mut old: Vec<&'s T>,
+    mut new: Vec<&'s T>,
+    key: impl Fn(&'s T) -> K,
+) -> (usize, Vec<&'s T>, Vec<&'s T>) {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    old.sort_by_cached_key(|item| key(item));
+    new.sort_by_cached_key(|item| key(item));
+    let (mut pairs, mut left, mut right) = (0, Vec::new(), Vec::new());
+    let (mut before, mut after) = (old.into_iter().peekable(), new.into_iter().peekable());
+    loop {
+        let order = match (before.peek(), after.peek()) {
+            (Some(old), Some(new)) => key(old).cmp(&key(new)),
+            (Some(_), None) => Less,
+            (None, Some(_)) => Greater,
+            (None, None) => return (pairs, left, right),
+        };
+        match order {
+            Less => left.extend(before.next()),
+            Greater => right.extend(after.next()),
+            Equal => {
+                pairs += 1;
+                before.next();
+                after.next();
+            }
+        }
+    }
+}
+
+fn frames<'a>(copies: &[&Node<'a>]) -> Vec<Node<'a>> {
+    let mut frames: Vec<_> = copies.iter().map(|copy| frame(copy, false)).collect();
+    frames.sort_unstable();
+    frames
+}
+
+/// What changed among the attachments of one name: whether a content, and
+/// whether anything else.
+///
+/// Each attachment is one item: its content, its flags and the rest of it
+/// stay together. Those that are the same in everything on both sides are
+/// taken out first. Of the others, those with the same content are paired,
+/// and such a pair differs in something else. What is still left has no
+/// content in common: a content came, went or was replaced, and the rest of
+/// these is compared among themselves. So a content that is replaced never
+/// hides what changed at an attachment that stayed.
+fn attachments(old: &[Child<'_>], new: &[Child<'_>]) -> (bool, bool) {
+    let old: Vec<_> = old.iter().map(|(_, copy)| copy).collect();
+    let new: Vec<_> = new.iter().map(|(_, copy)| copy).collect();
+    let (_, old, new) = matched(old, new, |copy| copy);
+    let (kept, old, new) = matched(old, new, content);
+    let replaced = !old.is_empty() || !new.is_empty();
+    (replaced, kept > 0 || frames(&old) != frames(&new))
 }
 
 fn name<'a>((label, _): &Child<'a>) -> Option<&'a str> {
@@ -319,14 +369,11 @@ impl Found {
                 ([], _) => self.add(Change::Added, place),
                 (_, []) => self.add(Change::Removed, place),
                 _ => {
-                    // The content, and whatever the content does, the flags
-                    // and the frame. Several of one name can also differ in
-                    // which content has which flags.
-                    let content = contents(old) != contents(new);
+                    let (content, other) = attachments(old, new);
                     if content {
                         self.add(Change::Changed, place);
                     }
-                    metadata |= frames(old) != frames(new) || (!content && old != new);
+                    metadata |= other;
                 }
             }
         }
@@ -359,15 +406,11 @@ impl Found {
                     if from.parent != to.parent {
                         self.add(Change::Changed, place(Some(from), Some(to)));
                     }
-                    let mut old = before.group_part(from, foretold[0]);
-                    let mut new = after.group_part(to, foretold[1]);
-                    // The order of the entries and of the groups that both
-                    // sides have in it. One that came or went is listed for
-                    // itself.
-                    let order = reordered(&old.order, &new.order);
-                    old.order.clear();
-                    new.order.clear();
-                    if order || old != new {
+                    // Without the groups and entries in it, so their order
+                    // in the group is not compared: the contract says that
+                    // it is no difference.
+                    let old = before.group_part(from, foretold[0]);
+                    if old != after.group_part(to, foretold[1]) {
                         self.add(Change::Changed, Place::Metadata(group));
                     }
                 }
@@ -410,7 +453,8 @@ impl Found {
 /// spells out are no differences. If a save would damage either, both are
 /// compared as they are.
 pub(super) fn compare(before: &Document, after: &Document) -> Result<Vec<Difference>, Refusal> {
-    let (old, new) = (Side::of(before)?, Side::of(after)?);
+    let stamps = (Stamps::of(before), Stamps::of(after));
+    let (old, new) = (Side::of(before, &stamps.0)?, Side::of(after, &stamps.1)?);
     let foretold = old.savable() && new.savable();
     let mut found = Found { list: Vec::new() };
     found.compare(&old, &new, [foretold; 2]);
@@ -425,12 +469,13 @@ pub(super) fn compare(before: &Document, after: &Document) -> Result<Vec<Differe
 /// bin that is not there or is there twice. A saved document without one
 /// identity for each group and entry is not the source.
 pub(super) fn kept_by_save(source: &Document, saved: &Document) -> Result<bool, &'static str> {
+    let stamps = (Stamps::of(source), Stamps::of(saved));
     // `open` has checked the source, so this cannot fail for it.
-    let old = Side::of(source).map_err(|_| "open")?;
+    let old = Side::of(source, &stamps.0).map_err(|_| "open")?;
     if !old.savable() {
         return Err("recycle-bin");
     }
-    let Ok(new) = Side::of(saved) else {
+    let Ok(new) = Side::of(saved, &stamps.1) else {
         return Ok(false);
     };
     let same = |foretold: bool| {

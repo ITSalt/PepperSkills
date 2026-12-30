@@ -12,9 +12,10 @@
 //! and processing instructions stay with the element whose text they stand
 //! in. A view borrows from its document and copies no value.
 use super::policy::blank;
-use pepper_vault_kdbx_reader::{Anchor, Document, Element, reference_index};
+use pepper_vault_kdbx_reader::{Anchor, Document, Element, digest, reference_index};
+use std::cell::OnceCell;
 use std::collections::HashMap;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Where a child stands under its parent.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -87,14 +88,52 @@ pub(super) struct Mark<'a> {
     content: &'a str,
 }
 
+/// What tells one attachment from another: its length and its SHA-256.
+/// Comparing these is comparing the content, and an attachment that many
+/// places name is gone through once.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Stamp {
+    length: usize,
+    digest: [u8; 32],
+}
+
+impl Stamp {
+    /// In place of a content that is left out of a comparison.
+    pub(super) const NONE: &'static Stamp = &Stamp {
+        length: 0,
+        digest: [0; 32],
+    };
+}
+
+/// The stamps of the attachments of one document, each taken when it is
+/// first asked for and erased with the list.
+pub(super) struct Stamps(Vec<OnceCell<Stamp>>);
+
+impl Stamps {
+    pub(super) fn of(document: &Document) -> Self {
+        Self(document.pool.iter().map(|_| OnceCell::new()).collect())
+    }
+}
+
+impl Drop for Stamps {
+    fn drop(&mut self) {
+        for stamp in &mut self.0 {
+            if let Some(stamp) = stamp.get_mut() {
+                stamp.digest.zeroize();
+            }
+        }
+    }
+}
+
 pub(super) type Child<'a> = (Label<'a>, Node<'a>);
 
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Node<'a> {
-    /// Sorted by name, without `Ref`.
+    /// Sorted by name. The `Value` of a `Binary` is without its `Ref`.
     pub(super) attributes: Vec<(&'a str, &'a str)>,
-    /// The flags and the content of the attachment behind a `Ref`.
-    pub(super) content: Option<(u8, &'a [u8])>,
+    /// For the `Value` of a `Binary`: the flags and the content of the
+    /// attachment that its `Ref` names.
+    pub(super) content: Option<(u8, &'a Stamp)>,
     /// Absent if empty, and for an element with children if it is only
     /// indentation.
     pub(super) text: Option<Text<'a>>,
@@ -103,9 +142,7 @@ pub(super) struct Node<'a> {
     /// The comments and processing instructions in the text of the element
     /// and behind it, in their order.
     pub(super) marks: Vec<Mark<'a>>,
-    /// What stands in an order that counts. In an entry the names of its
-    /// fields. In a group the identities of its entries and then of its
-    /// groups, each among themselves.
+    /// The names of the fields of an entry in their order.
     pub(super) order: Vec<Option<&'a str>>,
     /// Sorted by their labels.
     pub(super) children: Vec<Child<'a>>,
@@ -179,10 +216,12 @@ pub(super) fn kept(element: &Element) -> Option<&str> {
     (keep && !text.is_empty()).then_some(text)
 }
 
-/// Which children go by a key instead of their position.
+/// Which children go by a key instead of their position. A name means
+/// this only under the parent that the format gives it: elsewhere it is an
+/// element like any other.
 fn key<'a>(parent: &str, child: &'a Element) -> Option<Option<&'a str>> {
     let name = match (parent, child.name.as_str()) {
-        (_, "String" | "Binary") | ("CustomData", "Item") => "Key",
+        ("Entry", "String" | "Binary") | ("CustomData", "Item") => "Key",
         ("CustomIcons", "Icon") | ("DeletedObjects", "DeletedObject") => "UUID",
         ("Root" | "Group", "Group") | ("Group", "Entry") => "UUID",
         _ => return None,
@@ -214,6 +253,7 @@ enum Cut {
 /// A document, and its markup by the element that it stands in.
 pub(super) struct Source<'a> {
     pub(super) document: &'a Document,
+    stamps: &'a Stamps,
     /// `None` without markup. Then elements are not numbered either.
     marks: Option<HashMap<u32, Vec<Mark<'a>>>>,
 }
@@ -238,20 +278,24 @@ struct Builder<'s, 'a> {
 }
 
 impl<'a> Builder<'_, 'a> {
-    fn node(&mut self, element: &'a Element, cut: Cut) -> Node<'a> {
+    /// `attached` says that the element is the `Value` of a `Binary`: only
+    /// there a `Ref` names an attachment. Anywhere else it is an attribute
+    /// like any other and stays as it is written.
+    fn node(&mut self, element: &'a Element, cut: Cut, attached: bool) -> Node<'a> {
         let mut result = Node::default();
         if let Some(marks) = &self.source.marks {
             result.marks = marks.get(&self.number).cloned().unwrap_or_default();
             self.number += 1;
         }
         for (name, value) in &element.attributes {
-            if name == "Ref" {
-                // The reader has checked that the attachment is there.
-                let pool = &self.source.document.pool;
-                let attachment = reference_index(value).and_then(|index| pool.get(index));
-                result.content = attachment.map(|found| (found.flags, &found.content[..]));
-            } else {
-                result.attributes.push((name, value));
+            // The reader has checked that the attachment is there.
+            let found = match attached && name == "Ref" {
+                true => reference_index(value).and_then(|index| self.source.attachment(index)),
+                false => None,
+            };
+            match found {
+                Some(found) => result.content = Some(found),
+                None => result.attributes.push((name, value)),
             }
         }
         result.attributes.sort_unstable();
@@ -259,7 +303,6 @@ impl<'a> Builder<'_, 'a> {
         if !blank(&element.tail) {
             result.tail = Some(&element.tail);
         }
-        let mut members = Vec::new();
         for (position, child) in element.children.iter().enumerate() {
             let name = child.name.as_str();
             let left = match cut {
@@ -268,10 +311,6 @@ impl<'a> Builder<'_, 'a> {
                 Cut::Roots | Cut::Nothing => false,
             };
             if left {
-                if cut == Cut::Members {
-                    let identity = key(&element.name, child).flatten();
-                    members.push((name == "Group", identity));
-                }
                 if self.source.marks.is_some() {
                     self.number += size(child);
                 }
@@ -291,14 +330,10 @@ impl<'a> Builder<'_, 'a> {
                 }
                 None => Slot::Index(position),
             };
-            let node = self.node(child, inner);
+            let value = element.name == "Binary" && name == "Value";
+            let node = self.node(child, inner, value);
             result.children.push((Label { name, slot }, node));
         }
-        // Entries before groups, and each kind as it stands in the file.
-        members.sort_by_key(|(group, _)| *group);
-        result
-            .order
-            .extend(members.into_iter().map(|(_, identity)| identity));
         // By name, then by place or by key. Children of one key are sorted
         // by what they hold, so their order in the file does not matter.
         result
@@ -332,7 +367,7 @@ impl<'a> Builder<'_, 'a> {
 }
 
 impl<'a> Source<'a> {
-    pub(super) fn of(document: &'a Document) -> Self {
+    pub(super) fn of(document: &'a Document, stamps: &'a Stamps) -> Self {
         let mut marks: HashMap<u32, Vec<Mark<'a>>> = HashMap::new();
         for item in &document.markup {
             let (number, behind) = match item.anchor {
@@ -349,8 +384,19 @@ impl<'a> Source<'a> {
         }
         Self {
             document,
+            stamps,
             marks: (!document.markup.is_empty()).then_some(marks),
         }
+    }
+
+    /// The flags and the stamp of an attachment of the pool.
+    fn attachment(&self, index: usize) -> Option<(u8, &'a Stamp)> {
+        let found = self.document.pool.get(index)?;
+        let stamp = self.stamps.0.get(index)?.get_or_init(|| Stamp {
+            length: found.content.len(),
+            digest: digest(&found.content),
+        });
+        Some((found.flags, stamp))
     }
 
     /// Whether the elements have to be numbered, to find their markup.
@@ -368,12 +414,12 @@ impl<'a> Source<'a> {
     /// A group without the groups and the entries in it. `number` is the
     /// number of the element in the document, if elements are numbered.
     pub(super) fn group(&self, group: &'a Element, number: u32) -> Node<'a> {
-        self.builder(number).node(group, Cut::Members)
+        self.builder(number).node(group, Cut::Members, false)
     }
 
     /// An entry with everything in it.
     pub(super) fn entry(&self, entry: &'a Element, number: u32) -> Node<'a> {
-        self.builder(number).node(entry, Cut::Nothing)
+        self.builder(number).node(entry, Cut::Nothing, false)
     }
 
     /// Everything of the file that is not a group or an entry.
@@ -390,7 +436,7 @@ impl<'a> Source<'a> {
                 .map(|item| (item.target.as_str(), item.content.as_str()))
                 .collect(),
             name: &document.root.name,
-            root: self.builder(0).node(&document.root, Cut::Roots),
+            root: self.builder(0).node(&document.root, Cut::Roots, false),
         }
     }
 }
@@ -528,7 +574,8 @@ mod tests {
             markup: Vec::new(),
             randoms: [[0; 32]; 4],
         };
-        let source = Source::of(&document);
+        let stamps = Stamps::of(&document);
+        let source = Source::of(&document, &stamps);
         let node = source.entry(&parent, 0);
         assert_eq!(node.text(), None);
         let labels: Vec<_> = node.children.iter().map(|(label, _)| *label).collect();
