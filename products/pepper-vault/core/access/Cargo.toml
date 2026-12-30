@@ -9,10 +9,15 @@ publish = false
 name = "pepper-vault"
 path = "src/main.rs"
 
+[features]
+default = ["controller"]
+# The side of the owner. The command on a server is built without it: see static.sh.
+controller = ["dep:rusqlite"]
+
 [dependencies]
 # For `Secret` and `Uuid` only: no features here.
 pepper-vault-codec = { path = "../codec", default-features = false }
-rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
+rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 

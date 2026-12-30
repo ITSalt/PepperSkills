@@ -14,7 +14,8 @@ answers `disabled`.
 | [controller](./src/controller.rs) | `Controller`: the decisions, for the window and for the agent |
 | [registry](./src/registry.rs) | Profiles, requests and the journal in `access.sqlite` |
 | [traits](./src/traits.rs) | What the neighbours provide: `Subject`, `Values`, `Executor` |
-| [server](./src/server.rs) | The local socket |
+| [server](./src/server.rs) | The local socket, for agents on this computer |
+| [channel](./src/channel.rs), [relay](./src/relay.rs) | The two sides of a connection to a server, for agents there |
 | [wire](./src/wire.rs) | Input, answers, errors and exit codes |
 | [client](./src/client.rs), [mcp](./src/mcp.rs) | The two ways of an agent, both in the command `pepper-vault` |
 
@@ -48,13 +49,51 @@ closed or saved, `attempt_ended` when a session ends.
 | `approve`, then `run` | `approve` gives a `Grant`, and `run` spends it. `run` returns when the program has ended, so it needs a thread of its own |
 | `deny`, `stop_all` | `stop_all` also accepts and runs nothing until the next `start`, even if it cannot be written down. This is not remembered after a restart |
 | `profiles`, `save_profile`, `remove_profile` | A change revokes the requests that wait for the profile |
+| `running` | Actions that have begun and not ended |
 | `unsettled`, `settle` | Actions without a known result, and what the owner has found out |
 | `journal` | By project, attempt, time and state |
 
+## Agents on a server
+
+The database, the decision and the program stay on the computer of the owner. The
+server gets states and errors, nothing else. The application starts the SSH client
+of the system, and that starts `pepper-vault relay` on the server. No port is opened,
+and sshd needs no settings.
+
+```rust,ignore
+let host = Host { name, address, port: None, account, actions, settings: None };
+install(&host, &file, fingerprint)?; // once, and again after `OtherVersion`
+let channel = Channel::start(host, controller.clone()); // until it is dropped
+```
+
+`actions` are the profiles that the owner allows this server. For a change, start a
+new channel. `bash access/static.sh DIRECTORY` builds the `file` on Linux x86_64 and
+writes its SHA-256 next to it. `install` puts it into `~/.local/bin` and needs no root.
+
+| `Channel::link` | Meaning |
+| --- | --- |
+| `Connecting`, `Connected` | |
+| `Waiting` | Lost or not made. The next attempt comes by itself, after 1 to 30 seconds |
+| `Stopped` | The owner has to act: the host key is unknown or has changed, the login is refused, the command is missing or has another version. Then start a new channel |
+
+- **The SSH settings of the owner apply, except where they are too careless.** The host
+  key has to be in `known_hosts` already. No agent, port or display is forwarded, and
+  nothing is asked: a key with a passphrase has to be in the SSH agent.
+- **The agents of an account cannot be told apart.** `Asked::source` names the server and
+  the connection. If `source.verified()` is false, the window has to say that task and
+  attempt are only claimed. Any process of the account can ask for the state of its
+  requests and cancel them.
+- **What waits ends with the connection. What has begun goes on**, and any later
+  connection of the same server and account can ask for the result.
+- **A lost connection is noticed after 10 seconds on the server and 15 here**, if nobody
+  closes it. Without an application the command answers `UNAVAILABLE` at once.
+- **The socket is `~/.pepper-vault/socket`**, for this account and root only. The last
+  relay that was started has it.
+
 ## Ask as an agent
 
-`PEPPER_VAULT_SOCKET` holds the path of the socket. It is not a secret. The command
-reads one object and prints one:
+`PEPPER_VAULT_SOCKET` holds the path of the socket. It is not a secret. On a server the
+command finds the socket without it. The command reads one object and prints one:
 
 ```console
 $ pepper-vault request --json < request.json
@@ -110,6 +149,10 @@ the input of both ways with the same code.
 
 ## Not covered
 
+- An owner on Windows. `Controller::open` refuses there: the rights to the registry are
+  not checked on Windows, and there is no executor. `Channel` itself needs only `ssh`.
+- A server that is not Linux x86_64, and two computers of the owner at one account of a
+  server at once: the agents reach only the last one.
 - An access list on macOS that gives others rights to the registry is not noticed.
 - The registry is never shortened. One attempt can have 16 requests waiting, but it can
   cancel and ask again.

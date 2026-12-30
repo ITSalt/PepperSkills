@@ -1,5 +1,6 @@
 //! Stand-ins for the neighbours, and a directory that goes away.
 #![allow(dead_code)]
+pub mod remote;
 
 use pepper_vault_access::wire::{Answer, Call, Code, Request};
 use pepper_vault_access::*;

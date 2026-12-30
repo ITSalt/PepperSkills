@@ -5,7 +5,8 @@ use std::io::{Read, Write, stdin, stdout};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: pepper-vault capabilities|request|status|cancel --json < input.json
-       pepper-vault mcp";
+       pepper-vault mcp
+       pepper-vault relay";
 
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
@@ -15,6 +16,17 @@ fn main() -> ExitCode {
             return match mcp::serve(stdin().lock(), stdout().lock(), client::call) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => ExitCode::from(Code::Unavailable.exit()),
+            };
+        }
+        // The application of the owner starts this on a server.
+        #[cfg(unix)]
+        ["relay"] => {
+            return match pepper_vault_access::relay::serve(stdin(), stdout()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => {
+                    eprintln!("pepper-vault: the socket for the agents cannot be opened");
+                    ExitCode::from(Code::Unavailable.exit())
+                }
             };
         }
         [name, "--json"] if Method::parse(name).is_some() => {
