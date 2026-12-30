@@ -251,8 +251,29 @@ owner is given therefore change files in one way only, which is [`proof.py`](pro
 - A later process learns the list from a file in the directory, `made.json`, which is
   written through the descriptor of its creation and names the volume and number of the
   directory and of itself. The note of the Windows build does the same for its programs.
+- **A list that agrees with itself proves no more than that.** An earlier run leaves a
+  directory with a list of its own, just as valid. So whoever made the directory reports
+  the volume and number of the directory and of the list over a channel of its own (the
+  probe in a line `MADE` before anything else, the macOS measurement to the journal of the
+  stand), and the clean-up takes only a directory and a list with exactly these numbers.
+  Without that report the directory stays with all that is in it and is named.
+- **The number of a new object is read once**, through the descriptor of the call that made
+  it, and noted before anything else is done with the object. An error of the system at that
+  reading is tried again while the descriptor is open. If the number cannot be read, a new
+  empty directory is taken back and a new file stays without a list entry: it is named later
+  as something that is not on the list.
+- **Not there is not the same as deleted by the stand.** If nothing has the name of a noted
+  object when the clean-up comes to it, the clean-up says so, with the path and with the
+  volume and number that were noted: the object may have been moved, with what the stand
+  made in it. The directory above it stays, and the result is no success.
 
-**What stays open.** The instant between that look and the call. No system that the stands run
+**What stays open.** A directory that the stand made private and under a random name can
+still be exchanged on purpose while the stand works in it, by the owner or an administrator.
+No ordinary, repeated, simultaneous or interrupted run does that, and no failure of the
+system. The stand notices most of it, because it opens a noted directory by its number
+before it publishes into it or changes its rights, but it does not promise to notice all.
+
+And the instant between that look and the call. No system that the stands run
 on can replace or delete "this name, if it is still that object" in one call. Long work
 between the two is not covered by this, and is followed by a new look. And a number proves an
 object only while that object exists: APFS and NTFS, where the stands measure, do not give
@@ -283,11 +304,12 @@ What they leave is compared again before it is used.
 | --- | --- |
 | `new` | Makes the working directory of a compiler and prints its path. The last name ends with its volume and number |
 | `inside PATH` | Tells a script that has entered such a directory whether it stands in that very one |
-| `publish WORK NEW_DIRECTORY NAME...` | Makes a new directory and in it a copy of the named files of a working directory. The name must be free, every directory is held open, every file takes a name that nothing has, and every directory is looked at again afterwards. If one is another by then, what was made is taken back and the command ends with 1 |
-| `discard PATH` | Deletes a working directory with all that is in it, only while the path still leads to that very directory. Otherwise it names what is there, changes nothing and ends with 1 |
+| `publish WORK NEW_DIRECTORY NAME...` | Makes a new directory and in it a copy of the named files of a working directory. The name must be free, every directory is held open, every file takes a name that nothing has, and every directory is looked at again afterwards. If one is another by then, what was made is taken back and the command ends with 1. A new directory inside one from `new` or `place` is made in that very one: it is opened by the volume and number in its name first, and another directory under that name gets nothing |
+| `still PATH` | Tells whether a path from `new` or `place` leads to that very directory now, for a script that is about to use what was built in it. Otherwise it says so and ends with 1 |
+| `discard PATH` | Deletes a working directory with all that is in it, only while the path still leads to that very directory. Otherwise it names what is there, changes nothing and ends with 1. If nothing has the name, it says that as well and ends with 1: nothing was deleted, and a directory that was moved is where it was moved to |
 | `place` | Makes a private directory for what is no product of a compiler: results, a snapshot |
-| `leave PATH` | Deletes such a directory if it is that very one and empty. Otherwise it names what is in it, and all of it stays |
-| `clear PATH` | Deletes what the list `made.json` in a directory names, then the list and the directory. What is not on the list stays and is named |
+| `leave PATH` | Deletes such a directory if it is that very one and empty. Otherwise it names what is in it, and all of it stays. A name that nothing has ends with 1 as for `discard` |
+| `clear PATH DIRECTORY LIST` | Deletes what the list `made.json` in a directory names, then the list and the directory. `DIRECTORY` and `LIST` are the volume and number of the directory and of its list, as `VOLUME:NUMBER`, from whoever made them: another directory under the name stays, also one with a valid list of its own. What is not on the list stays and is named |
 
 ### What the search knows
 

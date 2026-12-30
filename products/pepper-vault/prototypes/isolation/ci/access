@@ -8,6 +8,8 @@ if [[ $(uname) == Darwin ]]; then
     tools=$("$python" -B -m proof new)
     trap '"$python" -B -m proof discard "$tools" || exit 1' EXIT
     bash ci/macos-tools "$tools/signed"
+    # Before the tools are used: the name has to lead to that very directory still.
+    "$python" -B -m proof still "$tools"
     export ACCESS_TOOLS=$tools/signed
     arguments+=(--tools "$ACCESS_TOOLS")
 fi

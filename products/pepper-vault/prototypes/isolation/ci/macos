@@ -13,6 +13,8 @@ bash ci/rights
 builds=$("${PYTHON:-python3}" -B -m proof new)
 bash macos/build "$builds/normal"
 bash macos/build "$builds/robot" --robot
+# Before anything of the builds is used: the name has to lead to that very directory still.
+"${PYTHON:-python3}" -B -m proof still "$builds"
 grep -q 'performClick' "$builds/robot/closed/window"
 if grep -q 'performClick' "$builds/normal/closed/window"; then
     echo 'The normal approval window can press its own buttons' >&2

@@ -21,4 +21,8 @@ if [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
 fi
 bash macos/build "$work/build" ${robot[@]+"${robot[@]}"}
 bash ci/macos-tools "$work/tools"
+# Both builds were published into the directory with the volume and number that this name
+# carries. The compilers took their time: before anything of it is used, the name has to lead
+# to that very directory still.
+"$python" -B -m proof still "$work"
 "$python" -B -m macos.boundary --build "$work/build" --tools "$work/tools" --output "$output"
