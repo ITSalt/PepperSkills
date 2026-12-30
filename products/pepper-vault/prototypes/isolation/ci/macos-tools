@@ -4,19 +4,20 @@
 set -euo pipefail
 destination=$1
 [[ $destination == /* ]] || destination=$PWD/$destination
+python=${PYTHON:-python3}
 proof=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/proof.py
 built=$PWD/target/debug
 rights=$PWD/access/entitlements
-mkdir "$destination"
 cargo build --locked --bins
-# cp and codesign replace files by name, so they work in a new private directory, with names
-# inside it after this script has entered it and seen that it stands in that very directory.
-# It is deleted at the end only while its name still leads to it, see proof.py. The results
-# are then created in the destination, which fails if someone else has put a file there.
-staged=$("${PYTHON:-python3}" -B "$proof" new)
-trap '"${PYTHON:-python3}" -B "$proof" discard "$staged" || exit 1' EXIT
-cd "$staged"
-"${PYTHON:-python3}" -B "$proof" inside "$staged"
+# cp and codesign replace files by name, so they work in a working directory of their own,
+# see proof.py: new, private, entered here after a look that it is that very directory, and
+# deleted at the end with all that is in it. What others use is made by `proof publish` after
+# the build and the signing: a new directory under a name that nothing has, held open, with
+# each helper made in it under a name that nothing has.
+work=$("$python" -B "$proof" new)
+trap '"$python" -B "$proof" discard "$work" || exit 1' EXIT
+cd "$work"
+"$python" -B "$proof" inside "$work"
 cp "$built/access-target" target-open
 cp "$built/access-target" target-closed
 cp "$built/access-taskport" taskport
@@ -24,16 +25,4 @@ sign() { codesign --force --sign - "$@"; }
 sign --entitlements "$rights/target.plist" target-open
 sign --options runtime target-closed
 sign --options runtime --entitlements "$rights/debugger.plist" taskport
-# The build and the signing took their time. The results get names inside the directory that
-# this script enters now. It has to be as empty as the one that was made above: another
-# directory that took the name, or a file that somebody put there, gets nothing.
-cd "$destination"
-if [[ -n $(ls -A) ]]; then
-    echo "$destination is not the empty directory that this build made. It stays as it is" >&2
-    exit 1
-fi
-set -o noclobber
-for name in target-open target-closed taskport; do
-    cat "$staged/$name" > "$name"
-    chmod +x "$name"
-done
+"$python" -B "$proof" publish "$work" "$destination" target-open target-closed taskport

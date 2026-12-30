@@ -908,8 +908,9 @@ class Scripts(unittest.TestCase):
         temporary = TemporaryDirectory(prefix="pv-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(os.path.realpath(temporary.name))
-        self.tools = self.root / "tools"
+        self.tools, self.temporary = self.root / "tools", self.root / "tmp"
         self.tools.mkdir()
+        self.temporary.mkdir()  # Where the scripts make their working directories.
         self.tool("xcrun", FAKE_COMPILER)
         self.tool("codesign", "#!/bin/sh\n")
 
@@ -919,17 +920,12 @@ class Scripts(unittest.TestCase):
 
     def run_script(self, script, *arguments, during=None, **variables):
         environment = {**os.environ, "PATH": f"{self.tools}{os.pathsep}{os.environ['PATH']}",
-                       "PYTHON": sys.executable, **variables}
+                       "PYTHON": sys.executable, "TMPDIR": str(self.temporary), **variables}
         if during:
             (self.root / "during").write_text(during)
             environment["PV_TEST_DURING"] = str(self.root / "during")
         return subprocess.run(["bash", str(script), *map(str, arguments)], cwd=self.root,
                               env=environment, capture_output=True, text=True)
-
-    def swap(self, path):
-        """What another program does: move the directory aside and put its own there."""
-        return (f"mv '{path}' '{path}.aside' && /bin/mkdir '{path}' && "
-                f"printf foreign > '{path}/theirs'\n")
 
     def test_the_build_fills_a_new_directory(self):
         answer = self.run_script(STREAM / "macos" / "build", "made")
@@ -940,36 +936,53 @@ class Scripts(unittest.TestCase):
                           "common/core-sandboxed", "common/forged-client",
                           "common/forged-window", "common/job", "common/probe",
                           "common/target", "open/service", "open/window"])
+        self.assertTrue(os.access(self.root / "made" / "closed" / "service", os.X_OK))
+        # The working directory of the compiler is gone.
+        self.assertEqual(os.listdir(self.temporary), [])
 
     def test_the_build_takes_only_a_free_name(self):
         (self.root / "made").mkdir()
         (self.root / "made" / "theirs").write_bytes(b"foreign")
         answer = self.run_script(STREAM / "macos" / "build", "made")
-        self.assertNotEqual(answer.returncode, 0)
+        self.assertEqual(answer.returncode, 1, answer.stderr)
+        self.assertIn("exists already", answer.stderr)
         self.assertEqual(os.listdir(self.root / "made"), ["theirs"])
+        self.assertEqual(os.listdir(self.temporary), [])
 
-    def test_a_directory_that_was_replaced_during_the_compiler_gets_nothing(self):
+    def test_a_directory_that_took_the_name_during_the_compiler_gets_nothing(self):
+        """F-3. A file under the name of a program, in a directory of the name of the build."""
         made = self.root / "made"
-        answer = self.run_script(STREAM / "macos" / "build", "made", during=self.swap(made))
-        self.assertEqual(answer.returncode, 1, answer.stderr)
-        self.assertIn(f"{made} is not the directory that this build made any more",
-                      " ".join(answer.stderr.split()))
-        self.assertEqual(os.listdir(made), ["theirs"])
-        self.assertEqual((made / "theirs").read_bytes(), b"foreign")
-        # The programs are where the directory of the build was moved to.
-        self.assertTrue((self.root / "made.aside" / "common" / "core").is_file())
+        cases = {"with a file under the name of a program":
+                 f"/bin/mkdir -p '{made}/open' && printf foreign > '{made}/open/service'\n",
+                 "empty": f"/bin/mkdir '{made}'\n"}
+        for case, during in cases.items():
+            with self.subTest(case=case):
+                answer = self.run_script(STREAM / "macos" / "build", "made", during=during)
+                self.assertEqual(answer.returncode, 1, answer.stderr)
+                self.assertIn(f"{made} exists already. Nothing of it was changed", answer.stderr)
+                self.assertEqual(sorted(path.relative_to(made).as_posix()
+                                        for path in made.rglob("*")),
+                                 [] if case == "empty" else ["open", "open/service"])
+                if case != "empty":
+                    self.assertEqual((made / "open" / "service").read_bytes(), b"foreign")
+                self.assertEqual(os.listdir(self.temporary), [])
+                shutil.rmtree(made)
+                os.unlink(f"{self.root / 'during'}.done")
 
-    def test_a_directory_that_took_the_name_right_after_its_creation_gets_nothing(self):
-        made = self.root / "made"
-        # A `mkdir` that lets another program in right after the directory was made.
-        self.tool("mkdir", "#!/bin/sh\n/bin/mkdir \"$@\" || exit 1\n"
-                  f"if [ \"$1\" = '{made}' ]; then\n{self.swap(made)}fi\n")
-        answer = self.run_script(STREAM / "macos" / "build", "made")
+    def test_a_working_directory_that_was_replaced_during_the_compiler_stays(self):
+        """The compiler works for long. Another directory under the name of its own stays."""
+        answer = self.run_script(
+            STREAM / "macos" / "build", "made",
+            during="work=$(pwd -P)\nmv \"$work\" \"$work.aside\" && /bin/mkdir \"$work\" && "
+                   "printf foreign > \"$work/theirs\"\n")
         self.assertEqual(answer.returncode, 1, answer.stderr)
-        self.assertIn(f"{made} is not the directory that this build made",
-                      " ".join(answer.stderr.split()))
-        self.assertEqual(os.listdir(made), ["theirs"])
-        self.assertEqual(os.listdir(self.root / "made.aside"), [])
+        self.assertFalse((self.root / "made").exists())
+        work, aside = sorted(os.listdir(self.temporary))
+        self.assertEqual(aside, work + ".aside")
+        self.assertIn(f"{self.temporary / work} is not the directory that the stand made",
+                      answer.stderr)
+        self.assertEqual(os.listdir(self.temporary / work), ["theirs"])
+        self.assertEqual((self.temporary / work / "theirs").read_bytes(), b"foreign")
 
     def stream(self, boundary):
         """A copy of `macos/run` beside programs of the test in the place of what it starts."""
@@ -991,7 +1004,7 @@ class Scripts(unittest.TestCase):
         answer = self.run_script(self.stream(""), "results", PV_TEST_SEEN=self.root / "seen")
         self.assertEqual(answer.returncode, 0, answer.stderr)
         work = Path((self.root / "seen").read_text())
-        self.assertTrue(proof.CARRIED.search(work.name))
+        self.assertTrue(proof.carried(work, "work"))
         self.assertFalse(work.exists())
 
     def test_the_run_deletes_it_after_a_failure_as_well(self):
