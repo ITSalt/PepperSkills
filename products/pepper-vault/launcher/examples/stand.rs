@@ -99,7 +99,8 @@ fn hold(socket: &str) -> Result<()> {
     let kept = secret();
     println!("{}", std::process::id());
     for stream in window.incoming() {
-        writeln!(stream?, "{}", kept.len())?;
+        // Whoever only knocks is gone already, and the window has to stay for the next one.
+        let _ = writeln!(stream?, "{}", kept.len());
     }
     Ok(())
 }
