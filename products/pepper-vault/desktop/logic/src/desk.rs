@@ -147,6 +147,23 @@ enum Request {
     Remove {
         id: String,
     },
+    /// Into another group, out of the recycle bin too.
+    Move {
+        id: String,
+        group: String,
+    },
+    /// Out of the recycle bin and for good.
+    Purge {
+        id: String,
+    },
+    AddGroup {
+        parent: String,
+        name: Entered,
+    },
+    RenameGroup {
+        group: String,
+        name: Entered,
+    },
     Versions,
     Decide {
         version: String,
@@ -345,6 +362,26 @@ impl<E: Engine> Open<E> {
         let entry = self.outline.entries.iter().find(|entry| entry.id == id);
         entry.ok_or_else(|| Code::NotFound.into())
     }
+
+    fn group(&self, id: Uuid) -> Result<&GroupInfo> {
+        let group = self.outline.groups.iter().find(|group| group.id == id);
+        group.ok_or_else(|| Code::NotFound.into())
+    }
+
+    /// A group that takes entries and groups. One in the recycle bin does not:
+    /// what is put there counts as deleted.
+    fn taking(&self, id: &str) -> Result<Uuid> {
+        let id = uuid(id)?;
+        let mut next = Some(id);
+        while let Some(at) = next {
+            let group = self.group(at)?;
+            if group.bin {
+                return Err(Code::InvalidEdit.into());
+            }
+            next = group.parent;
+        }
+        Ok(id)
+    }
 }
 
 impl<E: Engine, H: Host> Desk<E, H> {
@@ -503,6 +540,10 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 | Request::Add { .. }
                 | Request::Change { .. }
                 | Request::Remove { .. }
+                | Request::Move { .. }
+                | Request::Purge { .. }
+                | Request::AddGroup { .. }
+                | Request::RenameGroup { .. }
                 | Request::Versions
                 | Request::Decide { .. }
                 | Request::History
@@ -643,6 +684,42 @@ impl<E: Engine, H: Host> Desk<E, H> {
                     return Err(Code::NoRecycleBin.into());
                 }
                 self.save(inner, &edit, now)?;
+            }
+            Request::Move { id, group } => {
+                let open = opened(inner)?;
+                let (entry, group) = (open.entry(&id)?.id, open.taking(&group)?);
+                self.save(inner, &[Edit::MoveEntry { entry, group }], now)?;
+            }
+            Request::Purge { id } => {
+                let entry = opened(inner)?.entry(&id)?;
+                // Anywhere else it goes into the recycle bin first.
+                if !entry.in_bin {
+                    return Err(Code::InvalidEdit.into());
+                }
+                let edit = [Edit::RemoveEntry { entry: entry.id }];
+                self.save(inner, &edit, now)?;
+            }
+            Request::AddGroup { parent, name } => {
+                let (group, parent) = (random()?, opened(inner)?.taking(&parent)?);
+                let name = name.0;
+                let edit = Edit::AddGroup {
+                    group,
+                    parent,
+                    name,
+                };
+                self.save(inner, &[edit], now)?;
+                let mut state = self.state(inner);
+                state["created"] = json!(hex(group));
+                return Ok(state);
+            }
+            Request::RenameGroup { group, name } => {
+                let open = opened(inner)?;
+                let known = open.group(uuid(&group)?)?;
+                if known.bin || known.parent.is_none() {
+                    return Err(Code::InvalidEdit.into());
+                }
+                let (group, name) = (known.id, name.0);
+                self.save(inner, &[Edit::RenameGroup { group, name }], now)?;
             }
             Request::Versions => return self.versions(inner),
             Request::Decide { version, .. } => self.decide(inner, &version, now)?,
@@ -882,10 +959,17 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 "mark": secret.then(|| self.mark(&value)),
             }));
         }
+        // Without one the owner has to choose where to return it.
+        let former = match entry.in_bin {
+            true => self.engine.former_groups(&open.snapshot)?,
+            false => Vec::new(),
+        };
+        let former = former.iter().find(|former| former.entry == entry.id);
         Ok(json!({
             "id": hex(entry.id),
             "group": hex(entry.group),
             "in_bin": entry.in_bin,
+            "former": former.map(|former| hex(former.group)),
             "modified": entry.modified,
             "attachments": entry.attachments,
             "fields": fields,
@@ -1236,7 +1320,14 @@ fn compare<E: Engine>(open: &mut Open<E>, version: &str) -> Result<Value> {
         row["damaged"] = json!(refusal.reason == Reason::Damaged);
         return Ok(row);
     }
-    count(&compared.differences?, &mut row);
+    let differences = compared.differences?;
+    count(&differences, &mut row);
+    let group = |difference: &Difference| match &difference.place {
+        Changed::Group { .. } => true,
+        Changed::Metadata(item) => open.group(*item).is_ok(),
+        _ => false,
+    };
+    row["groups"] = json!(differences.iter().any(group));
     Ok(row)
 }
 

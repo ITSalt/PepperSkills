@@ -1,5 +1,6 @@
 use super::*;
 use crate::{Kdbx, Standin};
+use pepper_vault_codec::Codec;
 use std::sync::atomic::AtomicUsize;
 
 const PHRASE: &str = "invented phrase 7319";
@@ -144,21 +145,66 @@ impl<E: Engine + Default> Trial<E> {
     }
 
     fn foreign_field(&self, name: &str, value: &str, protected: bool) {
-        let key = Key {
-            passphrase: PHRASE.to_owned().into(),
-            key_file: None,
-        };
+        self.foreign_edits(|outline| {
+            vec![Edit::SetField {
+                entry: outline.entries[0].id,
+                name: name.into(),
+                value: value.to_owned().into(),
+                protected,
+            }]
+        });
+    }
+
+    fn foreign_edits(&self, edits: impl Fn(&Outline) -> Vec<Edit>) {
         let codec = E::default();
-        let opened = codec.open(&fs::read(self.file()).unwrap(), &key).unwrap();
-        let entry = codec.outline(&opened).unwrap().entries[0].id;
-        let edit = Edit::SetField {
-            entry,
-            name: name.into(),
-            value: value.to_owned().into(),
-            protected,
+        let opened = self.on_disk();
+        let edits = edits(&codec.outline(&opened).unwrap());
+        let new = codec.edit(&opened, &edits, 1).unwrap();
+        fs::write(self.file(), codec.encode(&new, &key()).unwrap()).unwrap();
+    }
+
+    /// What the file holds, read apart from the application.
+    fn on_disk(&self) -> E::Snapshot {
+        let file = fs::read(self.file()).unwrap();
+        E::default().open(&file, &key()).unwrap()
+    }
+
+    /// This program sees the file for the first time.
+    fn first_look(&mut self) {
+        self.ok(json!({ "op": "lock" }));
+        fs::remove_dir_all(self.folder.join("data/state")).unwrap();
+        assert_eq!(unlock(self)["session"], "open");
+    }
+
+    #[track_caller]
+    fn add_group(&mut self, parent: &Value, name: &str) -> Value {
+        self.ok(json!({ "op": "add_group", "parent": parent, "name": name }))["created"].take()
+    }
+
+    /// The groups as the page gets them: the name and the name of the parent.
+    fn groups(&mut self) -> Vec<(String, String)> {
+        let groups = self.ok(json!({ "op": "state" }))["groups"].take();
+        let groups = groups.as_array().unwrap();
+        let name = |id: &Value| {
+            let group = groups.iter().find(|group| group["id"] == *id);
+            group.map_or("", |group| group["name"].as_str().unwrap())
         };
-        let new = codec.edit(&opened, &[edit], 1).unwrap();
-        fs::write(self.file(), codec.encode(&new, &key).unwrap()).unwrap();
+        let pair = |group: &Value| (name(&group["id"]).into(), name(&group["parent"]).into());
+        groups.iter().map(pair).collect()
+    }
+
+    fn root_and_bin(&mut self) -> (Value, Value) {
+        let mut state = self.ok(json!({ "op": "state" }));
+        let mut groups = state["groups"].as_array().unwrap().iter();
+        let bin = groups.find(|group| group["bin"] == true).unwrap()["id"].clone();
+        (state["root"].take(), bin)
+    }
+}
+
+fn key() -> Key {
+    Key {
+        passphrase: PHRASE.to_owned().into(),
+        key_file: None,
     }
 }
 
@@ -302,10 +348,7 @@ fn a_password_without_the_flag_is_a_secret_and_keeps_its_field_as_it_is() {
     let id = trial.add("Mail");
     trial.foreign_field("Password", MARKER, false);
     trial.foreign_field("UserName", "private-user", true);
-    // This program sees the file for the first time.
-    trial.ok(json!({ "op": "lock" }));
-    fs::remove_dir_all(trial.folder.join("data/state")).unwrap();
-    trial.ok(json!({ "op": "unlock", "phrase": PHRASE }));
+    trial.first_look();
 
     let find = |entry: &Value, name: &str| {
         let mut fields = entry["fields"].as_array().unwrap().iter();
@@ -673,7 +716,7 @@ fn earlier_versions<E: Engine + Default>() {
     let found = trial.ok(json!({ "op": "compare", "version": version }));
     assert_eq!(
         found,
-        json!({ "opens": true, "added": 0, "removed": 1, "changed": 1 })
+        json!({ "opens": true, "added": 0, "removed": 1, "changed": 1, "groups": false })
     );
     let state = trial.ok(json!({ "op": "restore", "version": version }));
     assert_eq!(state["session"], "open");
@@ -866,4 +909,225 @@ fn a_request_from_before_an_event_opens_nothing() {
     sent(&mut trial, json!({ "op": "create", "phrase": PHRASE }));
     assert_eq!(trial.session(), "new");
     assert!(!trial.folder.join("base/other.kdbx").exists());
+}
+
+fn groups_are_made_and_renamed<E: Engine + Default>() {
+    let mut trial = Trial::<E>::created();
+    let (root, bin) = trial.root_and_bin();
+    let cards = trial.add_group(&root, "Cards");
+    let name = " <b>Карты</b> & \"co\" ";
+    let inner = trial.add_group(&cards, "Inner");
+    let rename =
+        |group: &Value, name: &str| json!({ "op": "rename_group", "group": group, "name": name });
+    trial.ok(rename(&cards, name));
+
+    // Neither the root nor the bin, no empty name, nothing in the bin.
+    trial.refused(rename(&root, "x"), "invalid_edit");
+    trial.refused(rename(&bin, "x"), "invalid_edit");
+    trial.refused(rename(&inner, ""), "invalid_edit");
+    trial.refused(rename(&json!("ab".repeat(16)), "x"), "not_found");
+    let add = |parent: &Value| json!({ "op": "add_group", "parent": parent, "name": "x" });
+    trial.refused(add(&bin), "invalid_edit");
+    trial.refused(add(&json!("ab".repeat(16))), "not_found");
+
+    trial.ok(json!({ "op": "lock" }));
+    unlock(&mut trial);
+    let groups = trial.groups();
+    assert_eq!(groups.len(), 4);
+    assert!(groups.contains(&(name.into(), "demo".into())), "{groups:?}");
+    assert!(
+        groups.contains(&("Inner".into(), name.into())),
+        "{groups:?}"
+    );
+
+    // A version from before differs in its groups alone.
+    let rows = trial.ok(json!({ "op": "history" }));
+    for version in [&rows[1], &rows[2], &rows[3]] {
+        let compare = json!({ "op": "compare", "version": version["id"] });
+        let found = trial.ok(compare);
+        let same = json!({ "opens": true, "added": 0, "removed": 0, "changed": 0, "groups": true });
+        assert_eq!(found, same);
+    }
+}
+
+#[test]
+fn groups_are_made_and_renamed_and_stay() {
+    groups_are_made_and_renamed::<Standin>();
+}
+
+#[test]
+fn groups_are_made_and_renamed_and_stay_in_a_real_file() {
+    groups_are_made_and_renamed::<Kdbx>();
+}
+
+/// Fields, attachments and earlier versions: a comparison of the whole files
+/// finds the new place of the entry and nothing else.
+#[test]
+fn a_moved_entry_of_a_real_file_keeps_everything() {
+    let mut trial = Trial::<Kdbx>::created();
+    let id = trial.add("Mail");
+    assert!(trial.change(&id, "second value").get("ok").is_some());
+    trial.foreign_edits(|outline| {
+        vec![Edit::SetAttachment {
+            entry: outline.entries[0].id,
+            name: "note.txt".into(),
+            content: MARKER.to_owned().into(),
+        }]
+    });
+    trial.first_look();
+    let (root, bin) = trial.root_and_bin();
+    let cards = trial.add_group(&root, "Cards");
+    let entry = uuid(&id).ok().unwrap();
+    let only_moved = |before: &_, after: &_| {
+        let found = Kdbx.compare(before, after).unwrap();
+        assert!(!found.is_empty());
+        for difference in found {
+            let place = &difference.place;
+            let moved = matches!(place, Changed::Entry { entry: at, .. } if *at == entry);
+            // The time of the move and the former group.
+            assert!(moved || *place == Changed::Metadata(entry), "{place:?}");
+        }
+    };
+    let before = trial.on_disk();
+    let to = |group: &Value| json!({ "op": "move", "id": id, "group": group });
+    trial.ok(to(&cards));
+    only_moved(&before, &trial.on_disk());
+    trial.ok(json!({ "op": "lock" }));
+    unlock(&mut trial);
+    assert_eq!(trial.titles(cards.as_str(), ""), ["Mail"]);
+    assert!(trial.titles(root.as_str(), "").is_empty());
+    let shown = trial.ok(json!({ "op": "entry", "id": id }));
+    assert_eq!((&shown["group"], &shown["former"]), (&cards, &Value::Null));
+    assert_eq!(shown["attachments"], json!(["note.txt"]));
+
+    // Moving is no way around the question about the bin.
+    trial.refused(to(&bin), "invalid_edit");
+    trial.refused(to(&json!("ab".repeat(16))), "not_found");
+    // There and back again.
+    trial.ok(json!({ "op": "remove", "id": id }));
+    let shown = trial.ok(json!({ "op": "entry", "id": id }));
+    assert_eq!((&shown["in_bin"], &shown["former"]), (&json!(true), &cards));
+    trial.ok(to(&shown["former"]));
+    only_moved(&before, &trial.on_disk());
+    assert_eq!(trial.titles(cards.as_str(), ""), ["Mail"]);
+    let reveal = json!({ "op": "reveal", "id": id, "field": "Password" });
+    assert_eq!(trial.ok(reveal), "second value");
+}
+
+/// Another program moved it inside the bin, so its group is not known.
+#[test]
+fn an_entry_without_a_former_group_returns_to_the_chosen_one() {
+    let mut trial = Trial::<Kdbx>::created();
+    let id = trial.add("Mail");
+    trial.ok(json!({ "op": "remove", "id": id }));
+    let inner = Uuid([0xab; 16]);
+    trial.foreign_edits(|outline| {
+        let bin = outline.groups.iter().find(|group| group.bin).unwrap().id;
+        let entry = outline.entries[0].id;
+        let name = "Inner".to_owned().into();
+        vec![
+            Edit::AddGroup {
+                group: inner,
+                parent: bin,
+                name,
+            },
+            Edit::MoveEntry {
+                entry,
+                group: inner,
+            },
+        ]
+    });
+    trial.first_look();
+    let (root, _) = trial.root_and_bin();
+    let cards = trial.add_group(&root, "Cards");
+    let shown = trial.ok(json!({ "op": "entry", "id": id }));
+    assert_eq!(
+        (&shown["in_bin"], &shown["former"]),
+        (&json!(true), &Value::Null)
+    );
+    let to = |group: &str| json!({ "op": "move", "id": id, "group": group });
+    // A group in the bin is in the bin.
+    trial.refused(to(&hex(inner)), "invalid_edit");
+    trial.ok(to(cards.as_str().unwrap()));
+    trial.ok(json!({ "op": "lock" }));
+    unlock(&mut trial);
+    assert_eq!(trial.titles(cards.as_str(), ""), ["Mail"]);
+}
+
+#[test]
+fn only_an_entry_in_the_bin_is_deleted_for_good() {
+    let mut trial = Trial::<Kdbx>::created();
+    let id = trial.add("Mail");
+    trial.add("Shop");
+    let purge = json!({ "op": "purge", "id": id });
+    assert_eq!(trial.refused(purge.clone(), "invalid_edit")["saved"], "no");
+    assert_eq!(trial.titles(None, ""), ["Mail", "Shop"]);
+    trial.ok(json!({ "op": "remove", "id": id }));
+    let (_, bin) = trial.root_and_bin();
+    assert_eq!(trial.titles(bin.as_str(), ""), ["Mail"]);
+    trial.ok(purge.clone());
+    trial.ok(json!({ "op": "lock" }));
+    unlock(&mut trial);
+    assert!(trial.titles(bin.as_str(), "").is_empty());
+    assert_eq!(trial.titles(None, ""), ["Shop"]);
+    trial.refused(purge, "not_found");
+
+    // As the question says: an earlier version still has it.
+    let rows = trial.ok(json!({ "op": "history" }));
+    trial.ok(json!({ "op": "restore", "version": rows[1]["id"] }));
+    assert_eq!(trial.titles(bin.as_str(), ""), ["Mail"]);
+}
+
+/// Each new request, on a database with an entry in a group and one in the bin.
+fn new_requests(trial: &mut Trial<Standin>) -> [Value; 5] {
+    let (root, _) = trial.root_and_bin();
+    let cards = trial.add_group(&root, "Cards");
+    let (kept, gone) = (trial.add("Mail"), trial.add("Shop"));
+    trial.ok(json!({ "op": "remove", "id": gone }));
+    [
+        json!({ "op": "add_group", "parent": cards, "name": "Inner" }),
+        json!({ "op": "rename_group", "group": cards, "name": "Banks" }),
+        json!({ "op": "move", "id": kept, "group": cards }),
+        json!({ "op": "move", "id": gone, "group": cards }),
+        json!({ "op": "purge", "id": gone }),
+    ]
+}
+
+#[test]
+fn a_new_request_writes_over_no_other_program_and_says_that_it_is_not_saved() {
+    for number in 0..5 {
+        let mut trial = Trial::<Standin>::created();
+        let request = new_requests(&mut trial)[number].take();
+        trial.foreign("from another program");
+        let theirs = fs::read(trial.file()).unwrap();
+        let failure = trial.refused(request, "changed_elsewhere");
+        assert_eq!(failure["saved"], "no");
+        assert_eq!(trial.session(), "blocked");
+        assert_eq!(fs::read(trial.file()).unwrap(), theirs);
+    }
+}
+
+#[test]
+fn an_event_during_a_new_request_locks_after_it_is_saved() {
+    for number in 0..5 {
+        let mut trial = Trial::<Standin>::created();
+        let request = new_requests(&mut trial)[number].take();
+        let before = fs::read(trial.file()).unwrap();
+        let (desk, now) = (&trial.desk, trial.now);
+        let answer = std::thread::scope(|scope| {
+            let session = desk.inner();
+            let work = scope.spawn(|| desk.call(request, now));
+            while !desk.working() {
+                std::thread::yield_now();
+            }
+            assert!(!desk.lock_now(), "it must not wait for the request");
+            drop(session);
+            work.join().unwrap()
+        });
+        // The answer names no group of the database that is locked by now.
+        assert_eq!(answer["ok"]["session"], "locked");
+        assert!(answer["ok"].get("groups").is_none() && answer["ok"].get("created").is_none());
+        assert_eq!(trial.session(), "locked");
+        assert_ne!(fs::read(trial.file()).unwrap(), before);
+    }
 }

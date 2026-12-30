@@ -15,6 +15,8 @@ let shownSession = 0;
 let drawn = null;
 /** What to say if the database is locked before a confirmed change is shown. */
 let confirmed = null;
+/** What gets the focus when a long action ends: nothing can take it before. */
+let aim = null;
 
 /** What the owner looks at. Everything from a database is in here. */
 function fresh() {
@@ -90,6 +92,8 @@ async function long(text, action, keepFailure = false) {
   } finally {
     working = false;
     screen.inert = false;
+    if (aim?.isConnected) aim.focus();
+    aim = null;
     document.body.classList.remove('working');
     if (byId('status').dataset.lasting) say('');
   }
@@ -143,6 +147,22 @@ function button(text, action, attributes = {}) {
   return h('button', { type: 'button', tabindex: 0, onclick: action, ...attributes }, text);
 }
 
+/** For how long a question takes no answer, in milliseconds: longer than the
+ *  usual time between the clicks of a double click. */
+const PAUSE = 700;
+
+/** The answer to a question. It needs a gesture of its own, wherever it comes to
+ *  lie: not the rest of a multiple click, and nothing right after the question
+ *  has appeared. It can have the focus meanwhile. */
+function answerButton(text, action, attributes) {
+  const from = performance.now() + PAUSE;
+  const answer = button(text, (event) => {
+    if (event.detail <= 1 && event.timeStamp >= from) action();
+  }, { class: 'primary', 'data-waiting': 'yes', ...attributes });
+  setTimeout(() => answer.removeAttribute('data-waiting'), PAUSE + 20);
+  return answer;
+}
+
 /** No input of this page is remembered, corrected or suggested. */
 const PLAIN = { autocomplete: 'off', autocorrect: 'off', autocapitalize: 'off', spellcheck: 'false' };
 
@@ -150,6 +170,11 @@ function field(id, label, attributes = {}, tag = 'input') {
   return h('div', { class: 'field' },
     h('label', { for: id }, label),
     h(tag, { id, ...PLAIN, ...attributes }));
+}
+
+function focus(element) {
+  if (screen.inert) aim = element;
+  else element?.focus();
 }
 
 function say(text, lasting = false) {
@@ -190,7 +215,7 @@ async function change(op, values, done) {
   }
 }
 
-/** A change of an entry: its failure says whether it was saved. */
+/** A change of an entry or a group: its failure says whether it was saved. */
 async function edit(op, values) {
   try {
     return await change(op, values, 'saved_locked');
@@ -300,7 +325,7 @@ function phraseScreen() {
 
 async function openList() {
   await loadList();
-  byId(view.editor ? 'Title' : 'search')?.focus();
+  byId(!view.editor ? 'search' : view.editor.grouping ? 'group-name' : 'Title')?.focus();
 }
 
 function openScreen() {
@@ -326,7 +351,7 @@ function openScreen() {
       languageButton()),
     state.read_only ? h('p', { class: 'note' }, t('read_only', { cause: t(state.read_only) })) : null,
     h('div', { class: 'columns' },
-      h('nav', { id: 'groups', 'aria-label': t('groups') }, groupList()),
+      h('nav', { id: 'groups', 'aria-label': t('groups') }, groupPane()),
       h('section', { id: 'entries', 'aria-label': t('entries') }),
       h('section', { id: 'card' }, card())),
   ].filter(Boolean);
@@ -336,12 +361,38 @@ function groupName(group) {
   return group.bin ? t('bin') : group.name || t('untitled');
 }
 
+const groupById = (id) => state.groups?.find((one) => one.id === id);
+
+/** The group and those that hold it, the outermost first, without the root. */
+function trail(id) {
+  const found = [];
+  for (let group = groupById(id); group?.parent; group = groupById(group.parent)) found.unshift(group);
+  return found;
+}
+
+const inBin = (id) => trail(id).some((group) => group.bin);
+const groupPath = (id) => trail(id).map(groupName).join(' / ') || t('root');
+/** This group, but never the recycle bin or a group in it. */
+const takingGroup = (id) => (groupById(id) && !inBin(id) ? id : state.root);
+
+function groupPane() {
+  const chosen = groupById(view.group);
+  return [groupList(), state.read_only ? null : h('div', { class: 'actions' },
+    inBin(view.group) ? null : button(t('group_add'), () => editGroup(null), { id: 'add-group' }),
+    chosen?.parent && !chosen.bin ? button(t('group_rename'), () => editGroup(chosen), { id: 'edit-group' }) : null)]
+    .filter(Boolean);
+}
+
+function drawGroups() {
+  byId('groups')?.replaceChildren(...groupPane());
+}
+
 function groupList() {
   const choose = (id) => () => act(async () => {
     view.group = id;
     view.selected = null;
     view.entry = null;
-    byId('groups').replaceChildren(groupList());
+    drawGroups();
     byId('card').replaceChildren(...card());
     await loadList();
     byId('groups').querySelector('[aria-current]').focus();
@@ -419,7 +470,7 @@ async function select(id, keepFocus = false) {
     else row.removeAttribute('aria-current');
   }
   drawCard();
-  if (!keepFocus) byId('entry-title')?.focus();
+  if (!keepFocus) focus(byId('entry-title'));
 }
 
 function drawCard() {
@@ -467,10 +518,11 @@ function card() {
     h('dl', {}, rows),
     entry.attachments.length ? h('p', { class: 'muted' }, t('attachments', { names: entry.attachments.join(', ') })) : null,
     entry.modified ? h('p', { class: 'muted' }, t('modified', { time })) : null,
-    entry.in_bin ? h('p', { class: 'muted' }, t('in_bin')) : null,
-    entry.in_bin || state.read_only ? null : h('div', { class: 'actions', id: 'entry-actions' },
-      button(t('edit'), startEditing, { id: 'edit' }),
-      button(t('remove'), askRemoval, { id: 'remove' })),
+    h('p', { class: 'muted', id: 'entry-group' }, entry.in_bin ? t('in_bin') : t('in_group', { group: groupPath(entry.group) })),
+    state.read_only ? null : h('div', { class: 'actions', id: 'entry-actions' }, entry.in_bin
+      ? [button(t('return'), () => askGroup('return'), { id: 'return' }), button(t('purge'), askPurge, { id: 'purge' })]
+      : [button(t('edit'), startEditing, { id: 'edit' }), button(t('move'), () => askGroup('move'), { id: 'move' }),
+        button(t('remove'), askRemoval, { id: 'remove' })]),
   ].filter(Boolean);
 }
 
@@ -596,24 +648,69 @@ function takeLines(event) {
 document.addEventListener('paste', takeLines, true);
 document.addEventListener('drop', takeLines, true);
 
-function askRemoval() {
-  const { id } = view.entry;
-  byId('entry-actions').replaceChildren(
-    h('p', { role: 'alert' }, t('remove_ask')),
-    button(t('remove_yes'), () => long('saving', async () => {
-      state = await edit('remove', { id });
-      view.selected = null;
-      view.entry = null;
-      drawCard();
-      await loadList();
-      say(t('removed'));
-      byId('search').focus();
-    }), { class: 'primary', id: 'remove-yes' }),
+/** Ask in the place of the buttons before the action of this name begins. */
+function ask(name, content, action, first = `${name}-yes`) {
+  byId('entry-actions').replaceChildren(...content,
+    answerButton(t(`${name}_yes`), action, { id: `${name}-yes` }),
     button(t('cancel'), () => {
       drawCard();
-      byId('remove').focus();
-    }));
-  byId('remove-yes').focus();
+      byId(name).focus();
+    }, { id: 'ask-cancel' }));
+  byId(first).focus();
+}
+
+/** The entry leaves the list and the card. */
+function askAway(name, done, first) {
+  const { id } = view.entry;
+  ask(name, [h('p', { role: 'alert' }, t(`${name}_ask`))], () => long('saving', async () => {
+    state = await edit(name, { id });
+    view.selected = null;
+    view.entry = null;
+    drawCard();
+    await loadList();
+    say(t(done));
+    focus(byId('search'));
+  }), first);
+}
+
+const askRemoval = () => askAway('remove', 'removed');
+/** There is no way back from this one, so the focus is not on it. */
+const askPurge = () => askAway('purge', 'purged', 'ask-cancel');
+
+/** Move an entry, out of the recycle bin too. Its former group is offered,
+ *  and without one the owner chooses. */
+function askGroup(name) {
+  const { id, group, former } = view.entry;
+  const targets = state.groups.filter((one) => one.id !== group && !inBin(one.id))
+    .map((one) => ({ id: one.id, path: groupPath(one.id), root: one.id === state.root }))
+    .sort((one, two) => two.root - one.root || one.path.localeCompare(two.path));
+  if (!targets.length) {
+    say(t('no_other_group'));
+    return;
+  }
+  const offered = former ?? (targets.length === 1 ? targets[0].id : null);
+  const option = (value, text, attributes = {}) => h('option', { value, selected: value === (offered ?? ''), ...attributes }, text);
+  const about = name === 'move' ? null : t(former ? 'return_former' : 'return_choose');
+  ask(name, [
+    about ? h('p', { id: 'return-about' }, about) : null,
+    h('label', { for: 'target' }, t('to_group')),
+    h('select', { id: 'target', 'aria-describedby': about ? 'return-about' : null },
+      option('', t('choose_group'), { disabled: true }),
+      targets.map((one) => option(one.id, one.path))),
+  ].filter(Boolean), () => {
+    const target = byId('target').value;
+    if (!target) {
+      say(t('choose_group'));
+      byId('target').focus();
+      return;
+    }
+    long('saving', async () => {
+      state = await edit('move', { id, group: target });
+      await loadList();
+      await select(id);
+      say(t(name === 'move' ? 'moved' : 'returned', { group: groupPath(target) }));
+    });
+  }, 'target');
 }
 
 // ---------------------------------------------------------------- editor
@@ -621,7 +718,7 @@ function askRemoval() {
 function startAdding() {
   view.selected = null;
   view.entry = null;
-  view.editor = { id: null, values: {}, before: {}, marks: {}, shown: false, open: new Set() };
+  view.editor = { id: null, group: takingGroup(view.group), values: {}, before: {}, marks: {}, shown: false, open: new Set() };
   drawCard();
   drawList();
   byId('Title').focus();
@@ -647,7 +744,8 @@ function startEditing() {
 
 /** The names of the fields that the owner has changed. */
 function changed() {
-  const { values, before, id, clear } = view.editor;
+  const { values, before, id, clear, grouping } = view.editor;
+  if (grouping) return lines(values.name) === lines(before.name) ? [] : ['name'];
   const names = FIELDS.filter((name) => {
     // Only a value that was shown can be here, an empty one too.
     if (name !== 'Password' && before[name] === null) return values[name] !== null;
@@ -661,6 +759,7 @@ function changed() {
  *  the changes of the owner on top. */
 async function rebase() {
   const draft = view.editor;
+  if (draft?.grouping) return rebaseGroup(draft);
   if (!draft?.id) return;
   const own = changed();
   let entry;
@@ -775,6 +874,7 @@ function drawSecret(name) {
 
 function editor() {
   const { editor: draft } = view;
+  if (draft.grouping) return groupEditor(draft);
   const input = (name) => (draft.marks[name] ? h('div', { class: 'password', id: `${name}-box` }) : plainInput(name));
   const kind = (name) => h('label', { class: 'check' },
     h('input', { type: 'checkbox', id: `with-${name}`, checked: true }), t(name));
@@ -787,6 +887,7 @@ function editor() {
   });
   return [h('form', { id: 'editor', onsubmit: save },
     h('h2', {}, t(draft.id ? 'edit_title' : 'add')),
+    draft.id ? null : h('p', { class: 'muted' }, t('in_group', { group: groupPath(takingGroup(draft.group)) })),
     (draft.notes ?? []).map((note) => h('p', { class: 'note' }, note)),
     input('Title'),
     input('UserName'),
@@ -809,10 +910,10 @@ function editor() {
 }
 
 function stopEditing() {
-  const { id } = view.editor;
+  const { id, grouping } = view.editor;
   view.editor = null;
   drawCard();
-  (byId(id ? 'edit' : 'add') ?? byId('search'))?.focus();
+  (byId((id ? 'edit' : 'add') + (grouping ? '-group' : '')) ?? byId('search'))?.focus();
 }
 
 function save(event) {
@@ -829,7 +930,7 @@ function save(event) {
     const id = draft.id
       ? await edit('change', { id: draft.id, fields: names.map((name) => ({ name, value: value(name) })) })
       : await edit('add', {
-        group: groupForNew(),
+        group: takingGroup(draft.group),
         title: value('Title'), username: value('UserName'), password: value('Password'),
         url: value('URL'), notes: value('Notes'),
       });
@@ -841,13 +942,62 @@ function save(event) {
   });
 }
 
-/** The chosen group, but never the recycle bin or a group in it. */
-function groupForNew() {
-  const find = (id) => state.groups.find((one) => one.id === id);
-  for (let group = find(view.group); group; group = find(group.parent)) {
-    if (group.bin) return state.root;
+/** The form of a group takes the place of the card, as that of an entry. */
+function editGroup(group) {
+  const name = group?.name ?? '';
+  view.selected = null;
+  view.entry = null;
+  view.editor = {
+    grouping: true, id: group?.id ?? null, parent: group ? null : takingGroup(view.group),
+    values: { name }, before: { name }, open: new Set(),
+  };
+  drawCard();
+  drawList();
+  byId('group-name').focus();
+}
+
+function groupEditor(draft) {
+  const { id, parent, values } = draft;
+  return [h('form', { id: 'editor', onsubmit: saveGroup },
+    h('h2', {}, t(id ? 'group_rename' : 'group_add')),
+    h('p', { class: 'muted' }, t(id ? 'group_now' : 'group_place', { group: groupPath(id ?? parent) })),
+    (draft.notes ?? []).map((note) => h('p', { class: 'note' }, note)),
+    // Another program may have put several lines here: do not join them.
+    field('group-name', t('group_name'), {
+      value: values.name, oninput: (event) => { values.name = event.target.value; },
+    }, /[\r\n]/.test(values.name) ? 'textarea' : 'input'),
+    h('div', { class: 'actions' },
+      h('button', { type: 'submit', class: 'primary', id: 'save', tabindex: 0 }, t('save')),
+      button(t('cancel'), stopEditing, { id: 'cancel' })))];
+}
+
+function saveGroup(event) {
+  event.preventDefault();
+  const { id, parent, values: { name } } = view.editor;
+  if (!name.trim() || (id && !changed().length)) {
+    say(t(name.trim() ? 'no_changes' : 'group_unnamed'));
+    byId('group-name').focus();
+    return;
   }
-  return find(view.group)?.id ?? state.root;
+  long('saving', async () => {
+    state = id ? await edit('rename_group', { group: id, name }) : await edit('add_group', { parent, name });
+    view.editor = null;
+    view.group = id ?? state.created;
+    drawCard();
+    await loadList();
+    drawGroups();
+    say(t(id ? 'group_renamed' : 'group_added'));
+    focus(byId('groups').querySelector('[aria-current]'));
+  });
+}
+
+/** Another version is the database now, and it may not have this group. */
+function rebaseGroup(draft) {
+  const { id, parent } = draft;
+  if (id && groupById(id)) draft.before.name = groupById(id).name;
+  else if (id || takingGroup(parent) !== parent) {
+    Object.assign(draft, { id: null, parent: state.root, before: { name: '' }, notes: [t('group_gone')] });
+  }
 }
 
 // ---------------------------------------------------------------- versions
@@ -947,10 +1097,11 @@ function historyScreen() {
     return h('div', { class: 'found', id: 'found', tabindex: -1 },
       h('p', {}, !found.opens ? t(found.damaged ? 'history_damaged' : 'version_closed')
         : count ? t('history_differs', { count, ...found }) : t('history_same')),
+      found.groups ? h('p', {}, t('history_groups')) : null,
       !found.opens ? null : asking
         ? h('div', { class: 'actions' },
           h('p', { role: 'alert' }, t('restore_ask')),
-          button(t('restore_yes'), restore, { class: 'primary', id: 'restore-yes' }),
+          answerButton(t('restore_yes'), restore, { id: 'restore-yes' }),
           button(t('cancel'), ask(false, 'restore')))
         : button(t('restore'), ask(true, 'restore-yes'), { id: 'restore' }));
   };
@@ -980,6 +1131,9 @@ function forget() {
   drawn = null;
   screen.replaceChildren();
   clearFailure();
+  // It can name a group or a field. That something works stays there: its end
+  // says what became of it.
+  if (!byId('status').dataset.lasting) say('');
 }
 
 function lock() {
@@ -1040,6 +1194,11 @@ function touch() {
 for (const event of ['keydown', 'pointerdown', 'wheel']) {
   window.addEventListener(event, touch, { passive: true, capture: true });
 }
+// A key that is held down presses a button once: the next one can be the answer
+// to the question that the first press has asked.
+window.addEventListener('keydown', (event) => {
+  if (event.repeat && event.key === 'Enter' && event.target.closest?.('button')) event.preventDefault();
+}, true);
 window.addEventListener('blur', concealAll);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
 
@@ -1062,7 +1221,7 @@ window.addEventListener('keydown', (event) => {
   } else if (command && event.code === 'KeyN' && !state.read_only) {
     event.preventDefault();
     startAdding();
-  }
+  } else if (event.key === 'Escape') byId('ask-cancel')?.click();
 });
 
 async function start() {
