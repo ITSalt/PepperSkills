@@ -25,8 +25,14 @@ pub const CAUSES: &[Cause] = &[
     cause(
         "authentication",
         Reason::Authentication,
-        "the passphrase or the key file is wrong, or the file was changed: check both, then take \
-         an earlier copy of the file",
+        "the passphrase or the key file does not fit this file: check both, and if both are \
+         right, the header of the file was altered, so take an earlier copy",
+    ),
+    cause(
+        "block",
+        Reason::Damaged,
+        "the key fits, but the content of the file is damaged or was changed: the passphrase is \
+         right, take an earlier copy of the file",
     ),
     cause(
         "file-limit",
@@ -43,8 +49,20 @@ pub const CAUSES: &[Cause] = &[
     cause(
         "kdf-limit",
         Reason::Limit,
-        "the key derivation asks for more than 512 MiB, 10 passes or 8 lanes, or for less than \
-         Argon2 takes: lower its cost in the program that wrote the file",
+        "the key derivation asks for more than 512 MiB, 10 passes or 8 lanes: lower its cost in \
+         the program that wrote the file",
+    ),
+    cause(
+        "attribute-limit",
+        Reason::Limit,
+        "an element has more than 16 attributes, where a database has one at most: do not trust \
+         this file, take an earlier copy",
+    ),
+    cause(
+        "field-limit",
+        Reason::Limit,
+        "an entry has more than 1024 fields: move fields to other entries in the program that \
+         wrote the file",
     ),
     cause(
         "depth-limit",
@@ -128,6 +146,12 @@ pub const CAUSES: &[Cause] = &[
          file",
     ),
     cause(
+        "protected-name",
+        Reason::Unsupported,
+        "the name of a field, an attachment or a custom item is encrypted, which no known program \
+         writes: save the file anew in the program that wrote it",
+    ),
+    cause(
         "duplicate-entry",
         Reason::Unsupported,
         "two entries have one identity: remove one of them in the program that wrote the file",
@@ -165,6 +189,13 @@ pub const CAUSES: &[Cause] = &[
         Reason::Damaged,
         "a header field is missing, repeated or has a wrong size: take an earlier copy of the \
          file",
+    ),
+    cause(
+        "kdf-floor",
+        Reason::Damaged,
+        "the key derivation asks for no pass, no lane or less than 8 KiB of memory for each lane, \
+         and no key is derived with that: take an earlier copy of the file, or raise the cost in \
+         the program that wrote it",
     ),
     cause(
         "dictionary",
@@ -244,8 +275,8 @@ pub const CAUSES: &[Cause] = &[
     cause(
         "xml-extension",
         Reason::ReadOnly,
-        "the content holds elements that this program does not know: edit the database in the \
-         program that wrote it",
+        "the content holds elements, attributes, text, comments or instructions that this \
+         program does not know: edit the database in the program that wrote it",
     ),
     cause(
         "profile",

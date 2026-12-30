@@ -55,14 +55,19 @@ fn content(document: &Document) -> String {
 }
 
 /// Codes that the prototype does not tell apart. It has one code for a
-/// profile that it does not read. And it has no rules of its own for the
+/// profile that it does not read. It has no rules of its own for the
 /// shape of the document: an entry without one identity, a second root or an
 /// entry outside the groups is found there only when the library shows
-/// other entries than the prototype counted.
+/// other entries than the prototype counted. It has one code for a key that
+/// does not fit and for a block that is damaged behind a key that fits. And
+/// it has one code for a cost of the key derivation above the limits and for
+/// one that Argon2 does not run with.
 fn prototype(verdict: &str) -> &str {
     match verdict {
         "refused cipher" | "refused kdf" => "refused profile",
         "refused identity" | "refused structure" => "refused reader-disagreement",
+        "refused block" => "refused authentication",
+        "refused kdf-floor" => "refused kdf-limit",
         other => other,
     }
 }

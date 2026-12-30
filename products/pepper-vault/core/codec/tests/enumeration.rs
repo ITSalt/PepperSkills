@@ -1,14 +1,15 @@
 //! `compare` finds a change of every part of a database: every element of
-//! the richest reference is changed, marked with an attribute and removed,
-//! one at a time, and each time the comparison must name exactly the place
-//! that holds the element.
+//! the richest reference is changed, marked with an attribute, removed,
+//! given a comment, a processing instruction and an unknown value of
+//! `Protected`, and changed and marked at once, one element at a time. Each
+//! time the comparison must name exactly the places that hold the element.
 #![cfg(feature = "kdbx")]
 mod support;
 
 use pepper_vault_codec::kdbx::{Kdbx, Snapshot};
 use pepper_vault_codec::{Change, Codec, Difference, Parent, Place, Uuid};
 use pepper_vault_kdbx_reader::{Document, Element, base64, read};
-use support::seal::{PASSPHRASE, Plan, seal, written};
+use support::seal::{Note, PASSPHRASE, Plan, noted, seal};
 use support::{case, code, key};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -16,7 +17,25 @@ enum Kind {
     Text,
     Attribute,
     Remove,
+    /// A comment in the text of the element.
+    Comment,
+    /// A processing instruction right behind the element.
+    Instruction,
+    /// `Protected` with a value that is not `True`.
+    Protected,
+    /// Another text and an attribute at once.
+    Both,
 }
+
+const KINDS: [Kind; 7] = [
+    Kind::Text,
+    Kind::Attribute,
+    Kind::Remove,
+    Kind::Comment,
+    Kind::Instruction,
+    Kind::Protected,
+    Kind::Both,
+];
 
 /// Another text of the same kind, so that the file still opens where it
 /// can: a flag stays a flag, an identity an identity and a time a time.
@@ -51,20 +70,32 @@ fn changed(root: &Element, path: &[usize], kind: Kind) -> Element {
     let parent = parents
         .iter()
         .fold(&mut root, |element, index| &mut element.children[*index]);
-    match kind {
-        Kind::Remove => drop(parent.children.remove(*last)),
-        Kind::Text => {
-            let target = &mut parent.children[*last];
-            target.text = other(&target.text).into();
-        }
-        Kind::Attribute => {
-            let target = &mut parent.children[*last];
-            target
-                .attributes
-                .push(("Marker".into(), "x".to_owned().into()));
-        }
+    if kind == Kind::Remove {
+        parent.children.remove(*last);
+        return root;
     }
+    let target = &mut parent.children[*last];
+    if matches!(kind, Kind::Text | Kind::Both) {
+        target.text = other(&target.text).into();
+    }
+    if matches!(kind, Kind::Attribute | Kind::Both) {
+        let marker = ("Marker".into(), "x".to_owned().into());
+        target.attributes.push(marker);
+    }
+    if kind == Kind::Protected {
+        // In place of `True` where the value is protected. The value is
+        // then written as it is and read as it is, so it stays the same.
+        target.attributes.retain(|(name, _)| name != "Protected");
+        let other = ("Protected".into(), "other".to_owned().into());
+        target.attributes.push(other);
+    }
+    // Comments and processing instructions are written by `open`.
     root
+}
+
+fn at<'a>(root: &'a Element, path: &[usize]) -> &'a Element {
+    path.iter()
+        .fold(root, |element, index| &element.children[*index])
 }
 
 fn identity(element: &Element) -> Uuid {
@@ -120,8 +151,61 @@ fn removed(group: &Element, from: Option<Parent>, recycled: bool, list: &mut Vec
     }
 }
 
-/// The place that holds the element at `path`, told from the document alone.
+/// The entry and the name of a field of a live entry, if `path` leads to
+/// the value of one.
+fn live_value(root: &Element, path: &[usize]) -> Option<(Uuid, String)> {
+    let above = |up: usize| Some(at(root, path.get(..path.len().checked_sub(up)?)?));
+    let (target, field, entry, group) = (above(0)?, above(1)?, above(2)?, above(3)?);
+    let names = [&target.name, &field.name, &entry.name, &group.name];
+    let fits = names.map(|name| name.as_str()) == ["Value", "String", "Entry", "Group"];
+    fits.then(|| (identity(entry), name(field)))
+}
+
+/// The places that hold the element at `path`, told from the document alone.
 fn expected(root: &Element, bin: Uuid, path: &[usize], kind: Kind) -> Expected {
+    let target = at(root, path);
+    match kind {
+        // Markup stands with the element, as an attribute does.
+        Kind::Comment | Kind::Instruction => simple(root, bin, path, Kind::Attribute),
+        Kind::Protected => {
+            let Some((entry, name)) = live_value(root, path) else {
+                return simple(root, bin, path, Kind::Attribute);
+            };
+            let changed = |place| Difference {
+                change: Change::Changed,
+                place,
+            };
+            // The unknown value is of the entry. Where the value was
+            // protected before, it is no longer, and that is listed too.
+            let mut places = vec![changed(Place::Metadata(entry))];
+            if target.protected() {
+                places.push(changed(Place::Protection { entry, name }));
+            }
+            Expected::Places(places)
+        }
+        Kind::Both => {
+            let text = simple(root, bin, path, Kind::Text);
+            let mark = simple(root, bin, path, Kind::Attribute);
+            match (text, mark) {
+                (Expected::Places(mut text), Expected::Places(mark)) => {
+                    // Another name is another field or attachment: the old
+                    // one is removed and the new one added, each as a whole.
+                    let renamed = text.iter().any(|found| found.change != Change::Changed);
+                    let more = mark.into_iter().filter(|place| !text.contains(place));
+                    let more: Vec<_> = more.filter(|_| !renamed).collect();
+                    text.extend(more);
+                    Expected::Places(text)
+                }
+                (text, _) => text,
+            }
+        }
+        Kind::Text | Kind::Attribute | Kind::Remove => simple(root, bin, path, kind),
+    }
+}
+
+/// The place for a change of one kind: another text, an attribute, or no
+/// element.
+fn simple(root: &Element, bin: Uuid, path: &[usize], kind: Kind) -> Expected {
     let one = |change, place| Expected::Places(vec![Difference { change, place }]);
     let metadata = |owner| one(Change::Changed, Place::Metadata(owner));
     let mut owner = Owner::Database;
@@ -193,6 +277,8 @@ fn expected(root: &Element, bin: Uuid, path: &[usize], kind: Kind) -> Expected {
             },
             Kind::Remove => Expected::Refused,
             Kind::Text => Expected::Elsewhere,
+            // `expected` asks for the three simple kinds only.
+            _ => unreachable!(),
         },
         (Owner::Group(group, ..), _) => metadata(group),
         (Owner::Entry(entry, _), [first, rest @ ..]) => match (first.name.as_str(), rest) {
@@ -229,8 +315,16 @@ fn expected(root: &Element, bin: Uuid, path: &[usize], kind: Kind) -> Expected {
 }
 
 fn open(root: &Element, document: &Document) -> Result<Snapshot, pepper_vault_codec::Refusal> {
+    noted_open(root, document, None)
+}
+
+fn noted_open(
+    root: &Element,
+    document: &Document,
+    note: Option<Note<'_>>,
+) -> Result<Snapshot, pepper_vault_codec::Refusal> {
     let mut plan = Plan::new(Vec::new());
-    plan.xml = written(root, &plan.stream);
+    plan.xml = noted(root, &plan.stream, note);
     plan.pool = document
         .pool
         .iter()
@@ -270,13 +364,23 @@ fn every_part_of_the_rich_reference() {
     let (mut found, mut refused, mut elsewhere) = (0, 0, 0);
     let mut wrong = Vec::new();
     for path in &all {
-        for kind in [Kind::Text, Kind::Attribute, Kind::Remove] {
+        for kind in KINDS {
             let names = path.iter().scan(root, |element, index| {
                 *element = &element.children[*index];
                 Some(element.name.as_str())
             });
             let label = format!("{kind:?} {}", names.collect::<Vec<_>>().join("/"));
-            let after = open(&changed(root, path, kind), &document);
+            let other = changed(root, path, kind);
+            let note = |inside, behind| {
+                let at = at(&other, path);
+                Some(Note { at, inside, behind })
+            };
+            let note = match kind {
+                Kind::Comment => note("<!--marker-->", ""),
+                Kind::Instruction => note("", "<?marker trial?>"),
+                _ => None,
+            };
+            let after = noted_open(&other, &document, note);
             match (expected(root, bin, path, kind), after) {
                 (Expected::Elsewhere, _) => elsewhere += 1,
                 (Expected::Refused, Err(_)) => refused += 1,
@@ -296,9 +400,9 @@ fn every_part_of_the_rich_reference() {
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
-    // The reference has not shrunk: 250 elements, each changed in three
+    // The reference has not shrunk: 250 elements, each changed in seven
     // ways. Nearly every change is a difference in its place.
-    assert_eq!((found, refused, elsewhere), (705, 39, 6));
+    assert_eq!((found, refused, elsewhere), (1700, 39, 11));
 }
 
 #[test]
@@ -311,36 +415,43 @@ fn every_attachment_of_the_rich_reference() {
             .try_into()
             .unwrap(),
     );
-    let place = |place| {
-        vec![Difference {
-            change: Change::Changed,
-            place,
-        }]
+    let changed = |place| Difference {
+        change: Change::Changed,
+        place,
     };
-    let live = Place::Attachment {
-        entry,
-        name: "marker-current.bin".into(),
+    let live = || {
+        changed(Place::Attachment {
+            entry,
+            name: "marker-current.bin".into(),
+        })
     };
+    let metadata = || changed(Place::Metadata(entry));
+    let history = || vec![changed(Place::History { entry })];
     // The first attachment belongs to the entry, the second to an earlier
-    // version of it.
+    // version of it. The content, the flags, and both at once: neither
+    // difference hides the other.
     let cases = [
-        (0, false, place(live)),
-        (0, true, place(Place::Metadata(entry))),
-        (1, false, place(Place::History { entry })),
-        (1, true, place(Place::History { entry })),
+        (0, true, false, vec![live()]),
+        (0, false, true, vec![metadata()]),
+        (0, true, true, vec![live(), metadata()]),
+        (1, true, false, history()),
+        (1, false, true, history()),
+        (1, true, true, history()),
     ];
     assert_eq!(document.pool.len(), 2);
-    for (index, flags, expected) in cases {
+    for (index, content, flags, expected) in cases {
         let mut changed = document.clone();
-        match flags {
-            true => changed.pool[index].flags ^= 1,
-            false => changed.pool[index].content[0] ^= 1,
+        if content {
+            changed.pool[index].content[0] ^= 1;
+        }
+        if flags {
+            changed.pool[index].flags ^= 1;
         }
         let after = open(&document.root, &changed).unwrap();
         assert_eq!(
-            Kdbx.compare(&before, &after).unwrap(),
-            expected,
-            "{index} {flags}"
+            sorted(&Kdbx.compare(&before, &after).unwrap()),
+            sorted(&expected),
+            "{index} {content} {flags}"
         );
     }
 }

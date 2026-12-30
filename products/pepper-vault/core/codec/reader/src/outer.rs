@@ -199,13 +199,16 @@ pub fn inspect(file: &[u8]) -> Result<Outer<'_>, Stop> {
         return Err(Stop::Kdf);
     }
     // In bytes, before the division that Argon2 needs: one byte too many is
-    // too many. Below eight blocks for each lane Argon2 does not run.
+    // too many. A cost above a limit is named first, since lowering it is
+    // what the owner has to do, whatever else the header says.
     let (memory, passes, lanes) = derivation.costs;
-    let within = (1..=LANES_LIMIT).contains(&lanes)
-        && (1..=PASSES_LIMIT).contains(&passes)
-        && (8192 * u64::from(lanes)..=MEMORY_LIMIT).contains(&memory);
-    if !within {
+    if lanes > LANES_LIMIT || passes > PASSES_LIMIT || memory > MEMORY_LIMIT {
         return Err(Stop::KdfLimit);
+    }
+    // Without a pass or a lane, or below eight blocks for each lane, Argon2
+    // does not run: no key was ever derived with such a cost.
+    if lanes == 0 || passes == 0 || memory < 8192 * u64::from(lanes) {
+        return Err(Stop::KdfFloor);
     }
     // The blocks: a MAC, a length and that many bytes, up to an empty one.
     if cursor.left() < SEALS {

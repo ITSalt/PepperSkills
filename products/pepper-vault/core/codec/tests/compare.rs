@@ -3,10 +3,10 @@
 mod support;
 
 use pepper_vault_codec::kdbx::{Kdbx, Snapshot};
-use pepper_vault_codec::{Change, Codec, Difference, Parent, Place, Reason, Uuid};
-use pepper_vault_kdbx_reader::Element;
+use pepper_vault_codec::{Change, Codec, Difference, Parent, Place, ReadOnly, Reason, Uuid};
+use pepper_vault_kdbx_reader::{Element, read};
 use support::seal::{PASSPHRASE, PROFILE, Plan, base64, leaf, node, seal, with};
-use support::{code, key};
+use support::{case, code, key, verdict};
 
 const NIL: [u8; 16] = [0; 16];
 /// The first second of 2001.
@@ -527,10 +527,434 @@ fn attachments_differ_by_content_presence_and_flags() {
             plan(named("a.bin", 0), &[(1, b"")]),
             vec![content(10, "a.bin", Change::Changed)],
         ),
+        // Another content and other flags at once: both are listed.
+        (
+            plan(named("a.bin", 0), &[(0, b"two")]),
+            vec![content(10, "a.bin", Change::Changed), metadata()],
+        ),
     ];
     for (after, expected) in cases {
         assert_eq!(compare(&before, &after), sorted(expected));
     }
+
+    // Two attachments of one name. Which content has which flags is not a
+    // difference of the content, and it is not lost either.
+    let twice = |first, second| {
+        let parts = vec![
+            field("Title", "ten"),
+            attachment("a.bin", first),
+            attachment("a.bin", second),
+        ];
+        plan(parts, &[(0, b"one"), (1, b"two"), (1, b"one"), (0, b"two")])
+    };
+    assert_eq!(compare(&twice(0, 1), &twice(1, 0)), Vec::<String>::new());
+    assert_eq!(
+        compare(&twice(0, 1), &twice(2, 3)),
+        sorted(vec![metadata()])
+    );
+    assert_eq!(
+        compare(&twice(0, 1), &twice(0, 0)),
+        sorted(vec![content(10, "a.bin", Change::Changed), metadata()])
+    );
+}
+
+/// The document with `put` in place of the first `find` in its XML.
+fn respelled(root: &Element, find: &str, put: &str) -> Plan {
+    let mut plan = Plan::of(root);
+    let xml = String::from_utf8(plan.xml).unwrap();
+    assert!(xml.contains(find), "{find}");
+    plan.xml = xml.replacen(find, put, 1).into_bytes();
+    plan
+}
+
+#[test]
+fn comments_and_processing_instructions_are_compared_where_they_stand() {
+    let old = node("History", "", vec![entry(10, vec![field("Title", "nine")])]);
+    let live = entry(10, vec![field("Title", "ten"), old]);
+    let root = file(
+        NIL,
+        group(1, vec![group(2, vec![titled(11, "eleven")]), live]),
+    );
+    let plain = Plan::of(&root);
+    let database = || vec![changed(Place::Database)];
+    let of = |owner: u8| vec![changed(Place::Metadata(id(owner)))];
+    let inner = base64(&[2; 16]);
+    // Where the markup is put, and the one place that it belongs to.
+    let places: Vec<(&str, String, Vec<Difference>)> = vec![
+        ("<KeePassFile>", "<!--c--><KeePassFile>".into(), database()),
+        (
+            "</KeePassFile>",
+            "</KeePassFile><!--c-->".into(),
+            database(),
+        ),
+        ("<KeePassFile>", "<KeePassFile><!--c-->".into(), database()),
+        ("<Meta>", "<Meta><?marker trial?>".into(), database()),
+        ("<Generator>", "<Generator><!--c-->".into(), database()),
+        ("</Meta>", "</Meta><!--c-->".into(), database()),
+        ("<Root>", "<Root><!--c-->".into(), database()),
+        // In and behind a group: of that group, not of what it holds.
+        ("<Group>", "<Group><!--c-->".into(), of(1)),
+        ("<Name>group-2", "<Name><!--c-->group-2".into(), of(2)),
+        (
+            "</Group><Entry>",
+            "</Group><?marker trial?><Entry>".into(),
+            of(2),
+        ),
+        // In an entry: of the entry, its field included.
+        ("<Value>eleven", "<Value>ele<!--c-->ven".into(), of(11)),
+        (
+            "<Key>Title</Key><Value>ten",
+            "<Key>Title</Key><!--c--><Value>ten".into(),
+            of(10),
+        ),
+        (
+            "<Value>nine",
+            "<Value><!--c-->nine".into(),
+            vec![changed(Place::History { entry: id(10) })],
+        ),
+        (
+            &inner,
+            format!("{}<!--c-->{}", &inner[..4], &inner[4..]),
+            of(2),
+        ),
+    ];
+    for (find, put, expected) in &places {
+        let marked = respelled(&root, find, put);
+        assert_eq!(compare(&plain, &marked), sorted(expected.clone()), "{put}");
+        assert_eq!(compare(&marked, &plain), sorted(expected.clone()), "{put}");
+        // `check` holds a file to a snapshot by the same rule.
+        let refusal = Kdbx
+            .check(&seal(&marked), &key(PASSPHRASE, None), &open(&plain))
+            .unwrap_err();
+        assert_eq!(refusal.reason, Reason::Mismatch, "{put}");
+        assert_eq!(
+            Kdbx.check(&seal(&marked), &key(PASSPHRASE, None), &open(&marked)),
+            Ok(()),
+            "{put}"
+        );
+    }
+
+    // Two documents that both hold markup: another content, another kind,
+    // another target, another place in the same text, one more.
+    let noted = |put: &str| respelled(&root, "<Value>eleven</Value>", put);
+    let spellings = [
+        "<Value><!--c-->eleven</Value>",
+        "<Value><!--d-->eleven</Value>",
+        "<Value><?c?>eleven</Value>",
+        "<Value><?c d?>eleven</Value>",
+        "<Value><?d c?>eleven</Value>",
+        "<Value>e<!--c-->leven</Value>",
+        "<Value>eleven<!--c--></Value>",
+        "<Value><!--c--><!--c-->eleven</Value>",
+        "<Value><!--c-->eleven</Value><!--c-->",
+        "<Value>eleven</Value><!--c-->",
+    ];
+    for (index, before) in spellings.iter().enumerate() {
+        for (other, after) in spellings.iter().enumerate() {
+            let expected = if index == other { vec![] } else { of(11) };
+            assert_eq!(
+                compare(&noted(before), &noted(after)),
+                sorted(expected),
+                "{before} {after}"
+            );
+        }
+    }
+    // The same comment in another entry is a difference of both.
+    let moved = respelled(&root, "<Value>ten", "<Value><!--c-->ten");
+    let both = vec![
+        changed(Place::Metadata(id(10))),
+        changed(Place::Metadata(id(11))),
+    ];
+    assert_eq!(compare(&noted(spellings[0]), &moved), sorted(both));
+    // Groups and entries in another order keep their markup with them.
+    let turned = file(
+        NIL,
+        group(
+            1,
+            vec![
+                entry(10, vec![field("Title", "ten"), root_history()]),
+                group(2, vec![titled(11, "eleven")]),
+            ],
+        ),
+    );
+    let turned = respelled(&turned, "<Value>eleven</Value>", spellings[0]);
+    assert_eq!(compare(&noted(spellings[0]), &turned), Vec::<String>::new());
+}
+
+fn root_history() -> Element {
+    node("History", "", vec![entry(10, vec![field("Title", "nine")])])
+}
+
+#[test]
+fn the_references_with_markup_differ_from_the_one_without() {
+    // The files of the corpus: one database as it is, with a comment and
+    // with a processing instruction before the times of its root group.
+    let [plain, comment, instruction] = ["release-control", "markup-0", "markup-1"].map(case);
+    let open = |case: &support::Case| case.open().unwrap();
+    let (before, noted) = (open(plain), open(comment));
+    assert_eq!(Kdbx.read_only(&before), None);
+    assert_eq!(Kdbx.read_only(&noted), Some(ReadOnly::UnknownContent));
+    let list = Kdbx.compare(&before, &noted).unwrap();
+    assert!(
+        matches!(
+            &list[..],
+            [Difference {
+                change: Change::Changed,
+                place: Place::Metadata(_)
+            }]
+        ),
+        "{list:?}"
+    );
+    assert_eq!(Kdbx.compare(&noted, &before).unwrap(), list);
+    assert_eq!(Kdbx.compare(&noted, &open(instruction)).unwrap(), list);
+    assert_eq!(Kdbx.compare(&noted, &open(comment)).unwrap(), []);
+    for other in [comment, instruction] {
+        let refusal = Kdbx.check(other.file, &other.key(), &before).unwrap_err();
+        assert_eq!(refusal.reason, Reason::Mismatch, "{}", other.name);
+    }
+    assert_eq!(Kdbx.check(comment.file, &comment.key(), &noted), Ok(()));
+}
+
+#[test]
+fn an_unknown_value_of_protected_is_metadata_of_the_entry() {
+    let spelled = |title: Element, password: Element| {
+        single(vec![
+            node("String", "", vec![leaf("Key", "Title"), title]),
+            node("String", "", vec![leaf("Key", "Password"), password]),
+        ])
+    };
+    let marked = |value: &str, spelling: &str| with(leaf("Value", value), "Protected", spelling);
+    let (plain, secret) = (leaf("Value", "ten"), marked("synthetic-secret", "True"));
+    let before = spelled(plain.clone(), secret.clone());
+    let metadata = || changed(Place::Metadata(id(10)));
+    let protection = |name: &str| {
+        changed(Place::Protection {
+            entry: id(10),
+            name: name.into(),
+        })
+    };
+    let cases = vec![
+        // On a plain value: the value and its protection stay as they are.
+        (
+            spelled(marked("ten", "other"), secret.clone()),
+            vec![metadata()],
+        ),
+        (
+            spelled(marked("ten", "False"), secret.clone()),
+            vec![metadata()],
+        ),
+        (spelled(marked("ten", ""), secret.clone()), vec![metadata()]),
+        // With another value at once: both are listed.
+        (
+            spelled(marked("eleven", "other"), secret.clone()),
+            vec![value(10, "Title", Change::Changed), metadata()],
+        ),
+        // In place of `True`: the value is no longer protected.
+        (
+            spelled(plain.clone(), marked("synthetic-secret", "other")),
+            vec![protection("Password"), metadata()],
+        ),
+        (
+            spelled(plain.clone(), marked("another", "other")),
+            vec![
+                value(10, "Password", Change::Changed),
+                protection("Password"),
+                metadata(),
+            ],
+        ),
+    ];
+    for (after, expected) in cases {
+        assert_eq!(differences(&before, &after), sorted(expected.clone()));
+        assert_eq!(differences(&after, &before), sorted(expected));
+        let refusal = Kdbx
+            .check(
+                &seal(&Plan::of(&after)),
+                &key(PASSPHRASE, None),
+                &open(&Plan::of(&before)),
+            )
+            .unwrap_err();
+        assert_eq!(refusal.reason, Reason::Mismatch);
+    }
+    // Two unknown values differ from each other too.
+    let other = spelled(marked("ten", "other"), secret.clone());
+    let another = spelled(marked("ten", "another"), secret);
+    assert_eq!(differences(&other, &another), sorted(vec![metadata()]));
+}
+
+#[test]
+fn a_reference_with_an_unknown_value_of_protected_differs_from_itself() {
+    // A reference that opens for writing, written anew as it is and with
+    // `Protected="other"` at the plain title of its first entry.
+    let reference = case("ref-v41");
+    let document = read(reference.file, reference.passphrase.as_bytes(), None).unwrap();
+    let sealed = |root: &Element| {
+        let mut plan = Plan::of(root);
+        plan.costs = PROFILE;
+        let pool = document.pool.iter();
+        plan.pool = pool
+            .map(|item| (item.flags, item.content.to_vec()))
+            .collect();
+        seal(&plan)
+    };
+    fn title(element: &mut Element) -> Option<(&mut Element, String)> {
+        if element.name == "Entry" {
+            let identity = element.child("UUID")?.text.to_string();
+            let fields = element.children.iter_mut();
+            let mut titles = fields.filter(|field| {
+                field.name == "String"
+                    && field.child("Key").is_some_and(|key| *key.text == *"Title")
+            });
+            let mut parts = titles.next()?.children.iter_mut();
+            return Some((parts.find(|part| part.name == "Value")?, identity));
+        }
+        element.children.iter_mut().find_map(title)
+    }
+    let mut marked = document.root.clone();
+    let (value, identity) = title(&mut marked).unwrap();
+    assert!(value.attributes.is_empty());
+    let other = ("Protected".into(), "other".to_owned().into());
+    value.attributes.push(other);
+    let entry = Uuid(
+        pepper_vault_kdbx_reader::base64(&identity).unwrap()[..]
+            .try_into()
+            .unwrap(),
+    );
+
+    let key = key(PASSPHRASE, None);
+    let (plain, marked) = (sealed(&document.root), sealed(&marked));
+    let before = Kdbx.open(&plain, &key).unwrap();
+    let after = Kdbx.open(&marked, &key).unwrap();
+    assert_eq!(Kdbx.read_only(&before), None);
+    assert_eq!(after.cause().unwrap().code, "xml-extension");
+    let metadata = vec![changed(Place::Metadata(entry))];
+    assert_eq!(Kdbx.compare(&before, &after).unwrap(), metadata);
+    assert_eq!(
+        Kdbx.check(&marked, &key, &before).unwrap_err().reason,
+        Reason::Mismatch
+    );
+    assert_eq!(Kdbx.check(&plain, &key, &before), Ok(()));
+}
+
+#[test]
+fn differences_at_one_place_do_not_hide_each_other() {
+    let old = |title: &str| node("History", "", vec![entry(10, vec![field("Title", title)])]);
+    let made = |title: &str, color: &str, flags: u8, content: &[u8], earlier: &str, name: &str| {
+        let mut parts = vec![field("Title", title), attachment("a.bin", 0), old(earlier)];
+        parts[1].children[1]
+            .attributes
+            .push(("Marker".into(), color.to_owned().into()));
+        let mut inner = group(2, vec![entry(10, parts)]);
+        inner.children[1].text = name.to_owned().into();
+        let mut plan = Plan::of(&file(NIL, group(1, vec![inner, group(3, vec![])])));
+        plan.pool = vec![(flags, content.to_vec())];
+        plan
+    };
+    let before = made("ten", "x", 1, b"one", "nine", "old");
+    let entry = id(10);
+    let all = [
+        value(10, "Title", Change::Changed),
+        content(10, "a.bin", Change::Changed),
+        changed(Place::History { entry }),
+        changed(Place::Metadata(entry)),
+        changed(Place::Metadata(id(2))),
+    ];
+    // Every one alone, every pair, and all at once.
+    let pick = |mask: u32| {
+        let on = |bit: u32| mask & (1 << bit) != 0;
+        let after = made(
+            if on(0) { "eleven" } else { "ten" },
+            if on(3) { "y" } else { "x" },
+            1,
+            if on(1) { b"two" } else { b"one" },
+            if on(2) { "eight" } else { "nine" },
+            if on(4) { "new" } else { "old" },
+        );
+        let expected = (0..5).filter(|bit| on(*bit));
+        let expected: Vec<_> = expected.map(|bit| all[bit as usize].clone()).collect();
+        (after, expected)
+    };
+    for mask in 0..32 {
+        let (after, expected) = pick(mask);
+        assert_eq!(compare(&before, &after), sorted(expected), "{mask:05b}");
+    }
+    // A group that moves and changes, with an entry that moves with it and
+    // changes: the move, and what changed in each.
+    let placed = |inside: bool, name: &str, title: &str| {
+        let mut moving = group(2, vec![titled(10, title)]);
+        moving.children[1].text = name.to_owned().into();
+        let (first, second) = match inside {
+            true => (vec![moving], vec![]),
+            false => (vec![], vec![moving]),
+        };
+        file([9; 16], group(1, vec![group(3, first), group(9, second)]))
+    };
+    let together = vec![
+        moved_group(2, (3, false), (9, true)),
+        moved_entry(10, (2, false), (2, true)),
+        changed(Place::Metadata(id(2))),
+        value(10, "Title", Change::Changed),
+    ];
+    assert_eq!(
+        differences(&placed(true, "old", "ten"), &placed(false, "new", "eleven")),
+        sorted(together)
+    );
+}
+
+#[test]
+fn a_name_that_is_encrypted_is_refused() {
+    let hidden = |name: &str| with(leaf("Key", name), "Protected", "True");
+    let refused = |parts: Vec<Element>| {
+        let opened = Kdbx.open(&seal(&Plan::of(&single(parts))), &key(PASSPHRASE, None));
+        verdict(&opened)
+    };
+    // The name of the second field is `Title` once it is decrypted: two
+    // fields of one name, which `read` could answer in two ways.
+    let twice = || node("String", "", vec![hidden("Title"), leaf("Value", "other")]);
+    assert_eq!(
+        refused(vec![field("Title", "ten"), twice()]),
+        "refused protected-name"
+    );
+    // In an earlier version of the entry too.
+    let old = entry(10, vec![field("Title", "nine"), twice()]);
+    assert_eq!(
+        refused(vec![field("Title", "ten"), node("History", "", vec![old])]),
+        "refused protected-name"
+    );
+    // And where the name is not repeated: no known program encrypts one.
+    assert_eq!(
+        refused(vec![node(
+            "String",
+            "",
+            vec![hidden("Extra"), leaf("Value", "x")]
+        )]),
+        "refused protected-name"
+    );
+    let file = node(
+        "Binary",
+        "",
+        vec![hidden("a.bin"), with(leaf("Value", ""), "Ref", "0")],
+    );
+    let mut plan = Plan::of(&single(vec![field("Title", "ten"), file]));
+    plan.pool = vec![(1, b"one".to_vec())];
+    let opened = Kdbx.open(&seal(&plan), &key(PASSPHRASE, None));
+    assert_eq!(verdict(&opened), "refused protected-name");
+    // Plain names that differ still open, and two that are equal are
+    // refused as before.
+    assert_eq!(
+        refused(vec![field("Title", "ten"), field("title", "other")]),
+        "read-only profile"
+    );
+    assert_eq!(
+        refused(vec![field("Title", "ten"), field("Title", "other")]),
+        "refused duplicate-field"
+    );
+    let refusal = Kdbx
+        .open(
+            &seal(&Plan::of(&single(vec![field("Title", "ten"), twice()]))),
+            &key(PASSPHRASE, None),
+        )
+        .unwrap_err();
+    assert_eq!(refusal.reason, Reason::Unsupported);
 }
 
 #[test]
@@ -566,6 +990,51 @@ fn history_and_metadata_are_places_of_their_own() {
 }
 
 #[test]
+fn the_order_of_the_members_of_a_group_is_its_metadata() {
+    let inner = |members: Vec<Element>| group(2, members);
+    let made = |order: [usize; 5], inside: Vec<Element>| {
+        let all = [
+            titled(10, "ten"),
+            titled(11, "eleven"),
+            titled(12, "twelve"),
+            inner(inside),
+            group(3, vec![]),
+        ];
+        let members = order.iter().map(|index| all[*index].clone());
+        file(NIL, group(1, members.collect()))
+    };
+    let before = made([0, 1, 2, 3, 4], vec![]);
+    let of_root = sorted(vec![changed(Place::Metadata(id(1)))]);
+    // Two entries exchanged, two groups exchanged, and both.
+    for order in [[1, 0, 2, 3, 4], [0, 1, 2, 4, 3], [2, 1, 0, 4, 3]] {
+        let after = made(order, vec![]);
+        assert_eq!(differences(&before, &after), of_root, "{order:?}");
+        let refusal = Kdbx
+            .check(
+                &seal(&Plan::of(&after)),
+                &key(PASSPHRASE, None),
+                &open(&Plan::of(&before)),
+            )
+            .unwrap_err();
+        assert_eq!(refusal.reason, Reason::Mismatch, "{order:?}");
+    }
+    // An entry that leaves the group is listed for itself: the others stand
+    // as they stood. So is one that comes.
+    let mut fewer = made([0, 2, 3, 4, 4], vec![titled(11, "eleven")]);
+    fewer.children[1].children[0].children.pop();
+    let moved = sorted(vec![moved_entry(11, (1, false), (2, false))]);
+    assert_eq!(differences(&before, &fewer), moved);
+    let back = sorted(vec![moved_entry(11, (2, false), (1, false))]);
+    assert_eq!(differences(&fewer, &before), back);
+    // It leaves, and two that stay change places.
+    let mut both = made([2, 0, 3, 4, 4], vec![titled(11, "eleven")]);
+    both.children[1].children[0].children.pop();
+    let mut expected = vec![moved_entry(11, (1, false), (2, false))];
+    expected.push(changed(Place::Metadata(id(1))));
+    assert_eq!(differences(&before, &both), sorted(expected));
+}
+
+#[test]
 fn order_and_encryption_are_no_differences() {
     let members = || {
         vec![
@@ -576,8 +1045,10 @@ fn order_and_encryption_are_no_differences() {
         ]
     };
     let before = file(NIL, group(1, members()));
+    // The groups before the entries: elements of different names have no
+    // order among each other.
     let mut turned = members();
-    turned.reverse();
+    turned.rotate_left(2);
     let mut after = Plan::of(&file(NIL, group(1, turned)));
     assert_eq!(compare(&Plan::of(&before), &after), Vec::<String>::new());
     // Another version, cost, compression, key of the inner stream and

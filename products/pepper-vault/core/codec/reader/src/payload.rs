@@ -3,7 +3,7 @@
 use crate::keys::Keys;
 use crate::outer::{Outer, field};
 use crate::text::{Crc, base64};
-use crate::{Attachment, Document, Element, INFLATED_LIMIT, Stop, xml};
+use crate::{Attachment, Document, Element, FIELD_LIMIT, INFLATED_LIMIT, Stop, xml};
 use aes::cipher::{BlockDecryptMut, KeyIvInit, StreamCipher};
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
@@ -25,6 +25,10 @@ fn word(bytes: &[u8]) -> u32 {
 
 /// Check the MAC of the header and of every block, the empty last one too,
 /// and only then return the encrypted content in one piece.
+///
+/// The MAC of the header proves the key: `inspect` has held the header to
+/// its checksum already. So a block that fails afterwards is damage behind a
+/// key that fits, and is told apart from a wrong key.
 fn authenticated(file: &[u8], outer: &Outer<'_>, keys: &Keys) -> Result<Bytes, Stop> {
     let header = outer.header;
     let stated = &file[header.len() + 32..header.len() + 64];
@@ -39,7 +43,7 @@ fn authenticated(file: &[u8], outer: &Outer<'_>, keys: &Keys) -> Result<Bytes, S
         let size = word(length) as usize;
         let block = &file[at + 36..at + 36 + size];
         if !keys.authentic(index, &[&index.to_le_bytes(), length, block], tag) {
-            return Err(Stop::Authentication);
+            return Err(Stop::Block);
         }
         if size == 0 {
             break;
@@ -181,13 +185,26 @@ fn inner(plain: &[u8]) -> Result<Inner<'_>, Stop> {
 }
 
 /// What no reader may take in two ways: a value that is compressed by
-/// itself, which only KDBX 3.1 has, and two fields of one name in an entry,
-/// live or in its history.
+/// itself, which only KDBX 3.1 has, a name that is encrypted, and two fields
+/// of one name in an entry, live or in its history.
+///
+/// This runs before the protected values are decrypted, so it sees a name
+/// as the file spells it. Because no `Key` may be protected, that is also
+/// the name after decryption, and the names of an entry are unique in both.
+/// No known program encrypts a name.
 fn unambiguous(element: &Element) -> Result<(), Stop> {
     if element.attribute("Compressed").is_some() {
         return Err(Stop::Compression);
     }
+    if element.name == "Key" && element.protected() {
+        return Err(Stop::ProtectedName);
+    }
     if element.name == "Entry" {
+        // The count first. Whatever reads this entry afterwards, the
+        // library included, then has a bounded number of fields to search.
+        if element.children_named("String").count() > FIELD_LIMIT {
+            return Err(Stop::FieldLimit);
+        }
         let fields = element.children_named("String");
         let keys = fields.flat_map(|field| field.children_named("Key"));
         let mut seen = HashSet::new();

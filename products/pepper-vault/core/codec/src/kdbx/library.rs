@@ -5,7 +5,7 @@
 //! then holds is compared with that reading, part by part, and a trial save
 //! is read back by the own reader. A panic of the library is caught here.
 use super::shape::{identity, leaf};
-use super::{policy, view};
+use super::{compare, policy};
 use ov_kdbx::model::{self, Argon2Type, Cipher, Compression, Database, KdbxVersion, Kdf};
 use pepper_vault_kdbx_reader::{Document, Element, PROFILE, Stop, base64, read, reference_index};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -485,11 +485,9 @@ pub(super) fn trial(
     if document.randoms.iter().zip(&saved.randoms).any(reused) {
         return Err(Trial::ReadOnly("reused-randomness"));
     }
-    let mut foretold = view::view(document);
-    view::as_saved(&mut foretold).map_err(Trial::ReadOnly)?;
-    let saved = view::view(&saved);
-    if saved != foretold && saved != view::view(document) {
-        return Err(Trial::ReadOnly("loss"));
+    // Part by part, as `compare` does it: no whole view of either document.
+    match compare::kept_by_save(document, &saved).map_err(Trial::ReadOnly)? {
+        true => Ok(()),
+        false => Err(Trial::ReadOnly("loss")),
     }
-    Ok(())
 }

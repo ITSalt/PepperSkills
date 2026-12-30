@@ -1,13 +1,19 @@
-//! A document with its parts under their keys, for comparing two of them.
+//! One part of a document with its children under their keys, for comparing
+//! two documents part by part.
 //!
-//! Fields, attachments and custom data go by their name, groups, entries,
-//! icons and deletion marks by their identity, everything else by its
-//! position among the elements of the same name. So the order of groups and
-//! of entries does not matter, and a moved entry is found again. Indentation
-//! is left out. A view borrows from its document and copies no value.
+//! A document has three kinds of parts: each group without the groups and
+//! entries in it, each entry with its earlier versions, and the rest of the
+//! file. A part is viewed when it is compared and dropped afterwards, so a
+//! comparison never holds a second copy of a whole document.
+//!
+//! In a view, fields, attachments and custom data go by their name, icons
+//! and deletion marks by their identity, everything else by its position
+//! among the elements of the same name. Indentation is left out. Comments
+//! and processing instructions stay with the element whose text they stand
+//! in. A view borrows from its document and copies no value.
 use super::policy::blank;
-use pepper_vault_kdbx_reader::{Document, Element, reference_index};
-use std::collections::BTreeMap;
+use pepper_vault_kdbx_reader::{Anchor, Document, Element, reference_index};
+use std::collections::HashMap;
 use zeroize::Zeroizing;
 
 /// Where a child stands under its parent.
@@ -70,6 +76,19 @@ impl Ord for Text<'_> {
     }
 }
 
+/// A comment or a processing instruction where it stands: in the text of
+/// an element or behind the element, and how far into that text.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Mark<'a> {
+    behind: bool,
+    offset: u32,
+    /// Empty for a comment.
+    target: &'a str,
+    content: &'a str,
+}
+
+pub(super) type Child<'a> = (Label<'a>, Node<'a>);
+
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Node<'a> {
     /// Sorted by name, without `Ref`.
@@ -81,66 +100,83 @@ pub(super) struct Node<'a> {
     pub(super) text: Option<Text<'a>>,
     /// Text behind the element that is more than indentation.
     pub(super) tail: Option<&'a str>,
-    /// The names of the fields in their order.
+    /// The comments and processing instructions in the text of the element
+    /// and behind it, in their order.
+    pub(super) marks: Vec<Mark<'a>>,
+    /// What stands in an order that counts. In an entry the names of its
+    /// fields. In a group the identities of its entries and then of its
+    /// groups, each among themselves.
     pub(super) order: Vec<Option<&'a str>>,
-    pub(super) children: BTreeMap<Label<'a>, Node<'a>>,
+    /// Sorted by their labels.
+    pub(super) children: Vec<Child<'a>>,
 }
 
 impl<'a> Node<'a> {
+    fn place(&self, label: &Label<'_>) -> Result<usize, usize> {
+        self.children
+            .binary_search_by(|(found, _)| found.cmp(label))
+    }
+
     pub(super) fn child(&self, name: &'static str) -> Option<&Node<'a>> {
-        self.children.get(&first(name))
+        let at = self.place(&first(name)).ok()?;
+        Some(&self.children[at].1)
+    }
+
+    pub(super) fn child_mut(&mut self, name: &'static str) -> Option<&mut Node<'a>> {
+        let at = self.place(&first(name)).ok()?;
+        Some(&mut self.children[at].1)
     }
 
     pub(super) fn text(&self) -> Option<&str> {
         self.text.as_ref().map(Text::as_str)
     }
 
-    /// The text of the first child of this name.
-    pub(super) fn text_of(&self, name: &'static str) -> Option<&str> {
-        self.child(name)?.text()
+    /// All children of this name: first those that go by their position,
+    /// then those that go by a key.
+    pub(super) fn named(&self, name: &str) -> &[Child<'a>] {
+        let start = self
+            .children
+            .partition_point(|(label, _)| label.name < name);
+        let length = self.children[start..].partition_point(|(label, _)| label.name == name);
+        &self.children[start..start + length]
     }
 
-    /// The children that go by a key and have this name.
-    pub(super) fn keyed<'s>(
-        &'s self,
-        name: &'s str,
-    ) -> impl Iterator<Item = (Option<&'a str>, &'s Node<'a>)> {
-        self.children
-            .iter()
-            .filter_map(move |(label, node)| match label.slot {
-                Slot::Key(key, _) if label.name == name => Some((key, node)),
-                _ => None,
-            })
+    /// The children of this name that go by a key, sorted by it.
+    pub(super) fn keyed(&self, name: &str) -> &[Child<'a>] {
+        let named = self.named(name);
+        let indexed = |(label, _): &Child<'a>| matches!(label.slot, Slot::Index(_));
+        &named[named.partition_point(indexed)..]
     }
 
-    fn keyed_mut<'s>(&'s mut self, name: &'s str) -> impl Iterator<Item = &'s mut Node<'a>> {
-        let keyed =
-            move |label: &Label<'_>| label.name == name && matches!(label.slot, Slot::Key(..));
-        self.children
-            .iter_mut()
-            .filter(move |(label, _)| keyed(label))
-            .map(|(_, node)| node)
+    /// Put a child in the first place of its name, unless one is there.
+    fn default_to(&mut self, name: &'static str, node: impl FnOnce() -> Node<'a>) {
+        if let Err(at) = self.place(&first(name)) {
+            self.children.insert(at, (first(name), node()));
+        }
     }
 
     fn spell(&mut self, name: &'static str, text: Option<&'static str>) {
-        let node = Node {
+        self.default_to(name, || Node {
             text: text.map(Text::Read),
             ..Node::default()
-        };
-        self.children.entry(first(name)).or_insert(node);
+        });
     }
 }
 
-/// A whole file: what its header holds beyond the encryption, and the
-/// document.
-#[derive(PartialEq, Eq)]
-pub(super) struct View<'a> {
-    pub(super) version: u32,
-    pub(super) public: &'a [u8],
-    pub(super) outer: &'a [(u8, Vec<u8>)],
-    pub(super) inner: Vec<(u8, &'a [u8])>,
-    pub(super) name: &'a str,
-    pub(super) root: Node<'a>,
+/// The text of an element as a view keeps it: absent if empty, and for an
+/// element with children if it is only indentation.
+pub(super) fn kept(element: &Element) -> Option<&str> {
+    let text = element.text.as_str();
+    let keep = match element.children.is_empty() {
+        // An empty list of earlier versions or of deletion marks may be
+        // written with a line break inside.
+        true => {
+            let list = matches!(element.name.as_str(), "History" | "DeletedObjects");
+            !(list && element.attributes.is_empty() && blank(text))
+        }
+        false => !blank(text),
+    };
+    (keep && !text.is_empty()).then_some(text)
 }
 
 /// Which children go by a key instead of their position.
@@ -154,73 +190,212 @@ fn key<'a>(parent: &str, child: &'a Element) -> Option<Option<&'a str>> {
     Some(child.child(name).map(|key| key.text.as_str()))
 }
 
-fn node<'a>(element: &'a Element, document: &'a Document) -> Node<'a> {
-    let mut result = Node::default();
-    for (name, value) in &element.attributes {
-        if name == "Ref" {
-            // The reader has checked that the attachment is there.
-            let attachment = reference_index(value).and_then(|index| document.pool.get(index));
-            result.content = attachment.map(|found| (found.flags, &found.content[..]));
-        } else {
-            result.attributes.push((name, value));
+/// How many elements an element is, itself included.
+pub(super) fn size(element: &Element) -> u32 {
+    // The reader bounds the number of elements far below the range.
+    element
+        .children
+        .iter()
+        .fold(1, |sum, child| sum + size(child))
+}
+
+/// What of an element belongs to other parts and is left out of its view.
+#[derive(Clone, Copy, PartialEq)]
+enum Cut {
+    Nothing,
+    /// The groups and the entries directly in a group.
+    Members,
+    /// The groups directly in a `Root` of the file.
+    Roots,
+    /// The groups directly in this `Root`.
+    Root,
+}
+
+/// A document, and its markup by the element that it stands in.
+pub(super) struct Source<'a> {
+    pub(super) document: &'a Document,
+    /// `None` without markup. Then elements are not numbered either.
+    marks: Option<HashMap<u32, Vec<Mark<'a>>>>,
+}
+
+/// The rest of a file: what its headers hold beyond the encryption, and the
+/// document without its groups and entries.
+#[derive(PartialEq, Eq)]
+pub(super) struct Rest<'a> {
+    public: &'a [u8],
+    outer: &'a [(u8, Vec<u8>)],
+    inner: Vec<(u8, &'a [u8])>,
+    /// Comments and processing instructions before the root element.
+    prolog: Vec<(&'a str, &'a str)>,
+    name: &'a str,
+    root: Node<'a>,
+}
+
+struct Builder<'s, 'a> {
+    source: &'s Source<'a>,
+    /// The number of the next element, if elements are numbered.
+    number: u32,
+}
+
+impl<'a> Builder<'_, 'a> {
+    fn node(&mut self, element: &'a Element, cut: Cut) -> Node<'a> {
+        let mut result = Node::default();
+        if let Some(marks) = &self.source.marks {
+            result.marks = marks.get(&self.number).cloned().unwrap_or_default();
+            self.number += 1;
         }
-    }
-    result.attributes.sort_unstable();
-    let leaf = element.children.is_empty();
-    // An empty list of earlier versions or of deletion marks may be written
-    // with a line break inside.
-    let list = matches!(element.name.as_str(), "History" | "DeletedObjects");
-    let text = element.text.as_str();
-    let keep = match leaf {
-        true => !(list && element.attributes.is_empty() && blank(text)),
-        false => !blank(text),
-    };
-    if keep && !text.is_empty() {
-        result.text = Some(Text::Read(text));
-    }
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut keyed: BTreeMap<(&str, Option<&str>), Vec<Node<'a>>> = BTreeMap::new();
-    for child in &element.children {
-        let name = child.name.as_str();
-        let mut inner = node(child, document);
-        if !blank(&child.tail) {
-            inner.tail = Some(&child.tail);
-        }
-        if let Some(key) = key(&element.name, child) {
-            if name == "String" {
-                result.order.push(key);
+        for (name, value) in &element.attributes {
+            if name == "Ref" {
+                // The reader has checked that the attachment is there.
+                let pool = &self.source.document.pool;
+                let attachment = reference_index(value).and_then(|index| pool.get(index));
+                result.content = attachment.map(|found| (found.flags, &found.content[..]));
+            } else {
+                result.attributes.push((name, value));
             }
-            keyed.entry((name, key)).or_default().push(inner);
-            continue;
         }
-        let count = counts.entry(name).or_default();
-        let slot = Slot::Index(*count);
-        *count += 1;
-        result.children.insert(Label { name, slot }, inner);
-    }
-    for ((name, key), mut copies) in keyed {
-        copies.sort_unstable();
-        for (index, copy) in copies.into_iter().enumerate() {
-            let slot = Slot::Key(key, index);
-            result.children.insert(Label { name, slot }, copy);
+        result.attributes.sort_unstable();
+        result.text = kept(element).map(Text::Read);
+        if !blank(&element.tail) {
+            result.tail = Some(&element.tail);
         }
+        let mut members = Vec::new();
+        for (position, child) in element.children.iter().enumerate() {
+            let name = child.name.as_str();
+            let left = match cut {
+                Cut::Members => matches!(name, "Group" | "Entry"),
+                Cut::Root => name == "Group",
+                Cut::Roots | Cut::Nothing => false,
+            };
+            if left {
+                if cut == Cut::Members {
+                    let identity = key(&element.name, child).flatten();
+                    members.push((name == "Group", identity));
+                }
+                if self.source.marks.is_some() {
+                    self.number += size(child);
+                }
+                continue;
+            }
+            let inner = match (cut, name) {
+                (Cut::Roots, "Root") => Cut::Root,
+                _ => Cut::Nothing,
+            };
+            // For now the place in the file and no number among equal keys.
+            let slot = match key(&element.name, child) {
+                Some(key) => {
+                    if name == "String" {
+                        result.order.push(key);
+                    }
+                    Slot::Key(key, 0)
+                }
+                None => Slot::Index(position),
+            };
+            let node = self.node(child, inner);
+            result.children.push((Label { name, slot }, node));
+        }
+        // Entries before groups, and each kind as it stands in the file.
+        members.sort_by_key(|(group, _)| *group);
+        result
+            .order
+            .extend(members.into_iter().map(|(_, identity)| identity));
+        // By name, then by place or by key. Children of one key are sorted
+        // by what they hold, so their order in the file does not matter.
+        result
+            .children
+            .sort_unstable_by(|(label, node), (other, behind)| {
+                label.cmp(other).then_with(|| node.cmp(behind))
+            });
+        // Now the number among those of the same name, or of the same key.
+        let mut run: Option<(Label<'a>, usize)> = None;
+        for (label, _) in &mut result.children {
+            let same = |earlier: &Label<'a>| {
+                earlier.name == label.name
+                    && match (earlier.slot, label.slot) {
+                        (Slot::Index(_), Slot::Index(_)) => true,
+                        (Slot::Key(key, _), Slot::Key(other, _)) => key == other,
+                        _ => false,
+                    }
+            };
+            let count = match &run {
+                Some((earlier, count)) if same(earlier) => count + 1,
+                _ => 0,
+            };
+            run = Some((*label, count));
+            label.slot = match label.slot {
+                Slot::Index(_) => Slot::Index(count),
+                Slot::Key(key, _) => Slot::Key(key, count),
+            };
+        }
+        result
     }
-    result
 }
 
-pub(super) fn view<'a>(document: &'a Document) -> View<'a> {
-    let inner = |(tag, value): &'a (u8, Zeroizing<Vec<u8>>)| (*tag, value.as_slice());
-    View {
-        version: document.version,
-        public: &document.public,
-        outer: &document.outer_unknown,
-        inner: document.inner_unknown.iter().map(inner).collect(),
-        name: &document.root.name,
-        root: node(&document.root, document),
+impl<'a> Source<'a> {
+    pub(super) fn of(document: &'a Document) -> Self {
+        let mut marks: HashMap<u32, Vec<Mark<'a>>> = HashMap::new();
+        for item in &document.markup {
+            let (number, behind) = match item.anchor {
+                Anchor::Prolog => continue,
+                Anchor::Text(number) => (number, false),
+                Anchor::Tail(number) => (number, true),
+            };
+            marks.entry(number).or_default().push(Mark {
+                behind,
+                offset: item.offset,
+                target: &item.target,
+                content: &item.content,
+            });
+        }
+        Self {
+            document,
+            marks: (!document.markup.is_empty()).then_some(marks),
+        }
+    }
+
+    /// Whether the elements have to be numbered, to find their markup.
+    pub(super) fn numbered(&self) -> bool {
+        self.marks.is_some()
+    }
+
+    fn builder(&self, number: u32) -> Builder<'_, 'a> {
+        Builder {
+            source: self,
+            number,
+        }
+    }
+
+    /// A group without the groups and the entries in it. `number` is the
+    /// number of the element in the document, if elements are numbered.
+    pub(super) fn group(&self, group: &'a Element, number: u32) -> Node<'a> {
+        self.builder(number).node(group, Cut::Members)
+    }
+
+    /// An entry with everything in it.
+    pub(super) fn entry(&self, entry: &'a Element, number: u32) -> Node<'a> {
+        self.builder(number).node(entry, Cut::Nothing)
+    }
+
+    /// Everything of the file that is not a group or an entry.
+    pub(super) fn rest(&self) -> Rest<'a> {
+        let document = self.document;
+        let inner = |(tag, value): &'a (u8, Zeroizing<Vec<u8>>)| (*tag, value.as_slice());
+        let before = |item: &&pepper_vault_kdbx_reader::Markup| item.anchor == Anchor::Prolog;
+        let prolog = document.markup.iter().filter(before);
+        Rest {
+            public: &document.public,
+            outer: &document.outer_unknown,
+            inner: document.inner_unknown.iter().map(inner).collect(),
+            prolog: prolog
+                .map(|item| (item.target.as_str(), item.content.as_str()))
+                .collect(),
+            name: &document.root.name,
+            root: self.builder(0).node(&document.root, Cut::Roots),
+        }
     }
 }
 
-const NIL: &str = "AAAAAAAAAAAAAAAAAAAAAA==";
+pub(super) const NIL: &str = "AAAAAAAAAAAAAAAAAAAAAA==";
 /// The time that the library gives a group or an entry without times: the
 /// first second of 1970.
 const START: &str = "APeRdw4AAAA=";
@@ -246,7 +421,7 @@ fn times<'a>() -> Node<'a> {
 /// Only plain names are foretold: anything that could be quoted or escaped
 /// stays as it is, and a save that changes it is a loss.
 fn tags(entry: &mut Node<'_>) {
-    if let Some(node) = entry.children.get_mut(&first("Tags")) {
+    if let Some(node) = entry.child_mut("Tags") {
         let text = node.text().unwrap_or_default();
         let plain = text.contains(',') && !text.contains([';', '\t', '"', '\\']);
         let whole = |part: &str| !part.is_empty() && part == part.trim();
@@ -254,7 +429,7 @@ fn tags(entry: &mut Node<'_>) {
             node.text = Some(Text::Foretold(Zeroizing::new(text.replace(',', ";"))));
         }
     }
-    if let Some(history) = entry.children.get_mut(&first("History")) {
+    if let Some(history) = entry.child_mut("History") {
         let old = history
             .children
             .iter_mut()
@@ -263,39 +438,14 @@ fn tags(entry: &mut Node<'_>) {
     }
 }
 
-/// How a save writes this document, foretold from the document alone and
-/// never from what a save gave. Only what a save may do without losing
-/// anything is foretold: the newer version, defaults spelled out, and the
-/// separators of tags.
-///
-/// Refuses with `recycle-bin` if the settings name a recycle bin that is not
-/// there or is there twice.
-pub(super) fn as_saved(view: &mut View<'_>) -> Result<(), &'static str> {
-    view.version = 0x40001;
-    let bin = view
-        .root
-        .child("Meta")
-        .and_then(|meta| meta.text_of("RecycleBinUUID"));
-    let bin = bin.filter(|bin| *bin != NIL).map(str::to_owned);
-    let mut found = 0usize;
-    if let Some(root) = view.root.children.get_mut(&first("Root")) {
-        for group in root.keyed_mut("Group") {
-            saved_group(group, bin.as_deref(), &mut found)?;
-        }
-    }
-    if bin.is_some() && found == 0 {
-        return Err("recycle-bin");
-    }
-    Ok(())
-}
-
-fn saved_group(
-    group: &mut Node<'_>,
-    bin: Option<&str>,
-    found: &mut usize,
-) -> Result<(), &'static str> {
+/// How a save writes a group, foretold from the document alone and never
+/// from what a save gave. Only what a save may do without losing anything
+/// is foretold: defaults spelled out, and the two flags that can be `null`
+/// in lower case. `bin` says that the settings name this group as the
+/// recycle bin.
+pub(super) fn saved_group(group: &mut Node<'_>, bin: bool) {
     for name in ["EnableSearching", "EnableAutoType"] {
-        if let Some(flag) = group.children.get_mut(&first(name)) {
+        if let Some(flag) = group.child_mut(name) {
             let lower = match flag.text() {
                 Some("True") => "true",
                 Some("False") => "false",
@@ -304,36 +454,116 @@ fn saved_group(
             flag.text = Some(Text::Read(lower));
         }
     }
-    let trash = bin.is_some() && group.text_of("UUID") == bin;
-    if trash {
-        *found += 1;
-        if *found > 1 {
-            return Err("recycle-bin");
-        }
+    if bin {
         // Only the recycle bin gets the defaults of a group spelled out: a
         // program may make it with nothing but a name.
         group.spell("IconID", Some("48"));
         group.spell("IsExpanded", Some("True"));
-        group.children.entry(first("Times")).or_insert_with(times);
+        group.default_to("Times", times);
         group.spell("Notes", None);
         group.spell("DefaultAutoTypeSequence", None);
         group.spell("EnableAutoType", Some("null"));
         group.spell("EnableSearching", Some("null"));
         group.spell("LastTopVisibleEntry", Some(NIL));
     }
-    for entry in group.keyed_mut("Entry") {
-        tags(entry);
-        entry.children.entry(first("History")).or_default();
-        if trash {
-            for name in ["ForegroundColor", "BackgroundColor", "OverrideURL", "Tags"] {
-                entry.spell(name, None);
-            }
-            entry.children.entry(first("Times")).or_insert_with(times);
-            entry.spell("IconID", Some("0"));
+}
+
+/// How a save writes an entry: the separators of its tags and a list of
+/// earlier versions, and for an entry directly in the recycle bin, `binned`,
+/// its defaults spelled out.
+pub(super) fn saved_entry(entry: &mut Node<'_>, binned: bool) {
+    tags(entry);
+    entry.default_to("History", Node::default);
+    if binned {
+        for name in ["ForegroundColor", "BackgroundColor", "OverrideURL", "Tags"] {
+            entry.spell(name, None);
+        }
+        entry.default_to("Times", times);
+        entry.spell("IconID", Some("0"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pepper_vault_kdbx_reader::Name;
+
+    fn element(name: &str, text: &str, children: Vec<Element>) -> Element {
+        Element {
+            name: Name::from(name),
+            text: Zeroizing::new(text.into()),
+            children,
+            ..Element::default()
         }
     }
-    for child in group.keyed_mut("Group") {
-        saved_group(child, bin, found)?;
+
+    #[test]
+    fn children_stand_under_their_name_and_place_or_key() {
+        let item = |key: &str, value: &str| {
+            let pair = vec![element("Key", key, vec![]), element("Value", value, vec![])];
+            element("Item", "", pair)
+        };
+        let parent = element(
+            "CustomData",
+            "\n\t",
+            vec![
+                item("b", "2"),
+                element("Other", "x", vec![]),
+                item("a", "1"),
+                element("Other", "y", vec![]),
+                item("b", "1"),
+            ],
+        );
+        let document = Document {
+            version: 0x40001,
+            public: Vec::new(),
+            public_field: false,
+            outer_unknown: Vec::new(),
+            compressed: true,
+            costs: (0, 0, 0),
+            inner_unknown: Vec::new(),
+            inner_key_length: 64,
+            pool: Vec::new(),
+            root: Element::default(),
+            markup: Vec::new(),
+            randoms: [[0; 32]; 4],
+        };
+        let source = Source::of(&document);
+        let node = source.entry(&parent, 0);
+        assert_eq!(node.text(), None);
+        let labels: Vec<_> = node.children.iter().map(|(label, _)| *label).collect();
+        let label = |name, slot| Label { name, slot };
+        let expected = [
+            label("Item", Slot::Key(Some("a"), 0)),
+            label("Item", Slot::Key(Some("b"), 0)),
+            label("Item", Slot::Key(Some("b"), 1)),
+            label("Other", Slot::Index(0)),
+            label("Other", Slot::Index(1)),
+        ];
+        assert!(labels == expected);
+        // Those of one key are sorted by what they hold.
+        let values: Vec<_> = node
+            .keyed("Item")
+            .iter()
+            .map(|(_, item)| item.child("Value").unwrap().text())
+            .collect();
+        assert_eq!(values, [Some("1"), Some("1"), Some("2")]);
+        assert_eq!(node.named("Other").len(), 2);
+        assert!(node.keyed("Other").is_empty() && node.named("None").is_empty());
+        assert_eq!(node.child("Other").unwrap().text(), Some("x"));
+        assert!(node.child("Item").is_none());
+        // A group leaves out what it holds, an entry leaves out nothing.
+        let group = element(
+            "Group",
+            "",
+            vec![
+                element("Name", "n", vec![]),
+                element("Entry", "", vec![]),
+                element("Group", "", vec![]),
+            ],
+        );
+        assert_eq!(source.group(&group, 0).children.len(), 1);
+        assert_eq!(source.entry(&group, 0).children.len(), 3);
+        assert_eq!(size(&group), 4);
     }
-    Ok(())
 }

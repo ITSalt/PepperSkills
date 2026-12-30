@@ -261,7 +261,22 @@ fn escaped(text: &str, attribute: bool, out: &mut String) {
     }
 }
 
-fn element(element: &Element, stream: &mut chacha20::ChaCha20, out: &mut String) {
+/// Markup to write as it is: `inside` right behind the start tag of the
+/// element `at`, and `behind` right behind its end tag.
+#[derive(Clone, Copy)]
+pub struct Note<'a> {
+    pub at: &'a Element,
+    pub inside: &'a str,
+    pub behind: &'a str,
+}
+
+fn element(
+    element: &Element,
+    stream: &mut chacha20::ChaCha20,
+    note: Option<Note<'_>>,
+    out: &mut String,
+) {
+    let noted = note.filter(|note| std::ptr::eq(note.at, element));
     out.push('<');
     out.push_str(&element.name);
     for (name, value) in &element.attributes {
@@ -270,6 +285,7 @@ fn element(element: &Element, stream: &mut chacha20::ChaCha20, out: &mut String)
         out.push('"');
     }
     out.push('>');
+    out.push_str(noted.map_or("", |note| note.inside));
     if element.protected() {
         let mut value = element.text.as_bytes().to_vec();
         stream.apply_keystream(&mut value);
@@ -278,19 +294,25 @@ fn element(element: &Element, stream: &mut chacha20::ChaCha20, out: &mut String)
         escaped(&element.text, false, out);
     }
     for child in &element.children {
-        self::element(child, stream, out);
+        self::element(child, stream, note, out);
     }
     out.push_str(&format!("</{}>", element.name));
+    out.push_str(noted.map_or("", |note| note.behind));
     escaped(&element.tail, false, out);
 }
 
 /// The document as XML, with protected values encrypted under this key of
 /// the inner stream.
 pub fn written(root: &Element, stream: &[u8]) -> Vec<u8> {
+    noted(root, stream, None)
+}
+
+/// The same with markup at one element of the document.
+pub fn noted(root: &Element, stream: &[u8], note: Option<Note<'_>>) -> Vec<u8> {
     let digest = Sha512::digest(stream);
     let mut stream = chacha20::ChaCha20::new_from_slices(&digest[..32], &digest[32..44]).unwrap();
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?>\n");
-    element(root, &mut stream, &mut out);
+    element(root, &mut stream, note, &mut out);
     out.into_bytes()
 }
 

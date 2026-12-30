@@ -7,13 +7,13 @@
 //! well-formed. Namespaces are not processed: a colon is part of a name, and
 //! the caller refuses such names.
 use crate::text::{push, push_char};
-use crate::{DEPTH_LIMIT, Element, NODE_LIMIT, Stop};
+use crate::{ATTRIBUTE_LIMIT, Anchor, DEPTH_LIMIT, Element, Markup, NODE_LIMIT, Stop};
 use zeroize::Zeroizing;
 
 pub(crate) struct Parsed {
     pub(crate) root: Element,
-    /// A comment or a processing instruction was seen.
-    pub(crate) markup: bool,
+    /// The comments and the processing instructions, in their order.
+    pub(crate) markup: Vec<Markup>,
 }
 
 fn allowed(character: char) -> bool {
@@ -36,7 +36,28 @@ struct Parser<'a> {
     source: &'a str,
     at: usize,
     nodes: usize,
-    markup: bool,
+    /// The start tags so far: the number of the next element.
+    elements: u32,
+    markup: Vec<Markup>,
+}
+
+/// An element that is still open: its number, and the number of the child
+/// that closed last.
+struct Open {
+    element: Element,
+    number: u32,
+    last: u32,
+}
+
+impl Open {
+    /// Where text and markup go now: before the first child, or behind the
+    /// last one.
+    fn anchor(&self) -> Anchor {
+        match self.element.children.is_empty() {
+            true => Anchor::Text(self.number),
+            false => Anchor::Tail(self.last),
+        }
+    }
 }
 
 type Parse<T> = Result<T, Stop>;
@@ -174,23 +195,36 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// A start tag after its `<`. Returns whether the element is closed too.
-    fn start(&mut self) -> Parse<(Element, bool)> {
+    /// A start tag after its `<`. Returns the element with its number, and
+    /// whether it is closed too.
+    fn start(&mut self) -> Parse<(Open, bool)> {
         self.count()?;
-        let mut element = Element {
-            name: self.name()?.to_owned(),
-            ..Element::default()
+        let number = self.elements;
+        // Cannot overflow: the limit of nodes is far below.
+        self.elements += 1;
+        let mut open = Open {
+            element: Element {
+                name: self.name()?.into(),
+                ..Element::default()
+            },
+            number,
+            last: number,
         };
+        let element = &mut open.element;
         loop {
             let spaced = self.spaces();
             if self.eat("/>") {
-                return Ok((element, true));
+                return Ok((open, true));
             }
             if self.eat(">") {
-                return Ok((element, false));
+                return Ok((open, false));
             }
             if !spaced {
                 return Err(Stop::Invalid);
+            }
+            // Before the search below, which looks at every attribute so far.
+            if element.attributes.len() >= ATTRIBUTE_LIMIT {
+                return Err(Stop::AttributeLimit);
             }
             self.count()?;
             let name = self.name()?;
@@ -205,15 +239,31 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// A comment or a processing instruction, after `<!--` or `<?`.
-    fn comment(&mut self) -> Parse<()> {
-        // Two hyphens end a comment and nothing else.
-        self.until("--")?;
-        self.markup = true;
-        self.token(">")
+    /// Keep a comment or a processing instruction with its place. They
+    /// count as nodes, so their number is bounded too.
+    fn keep(&mut self, anchor: Anchor, offset: usize, target: &str, content: &str) -> Parse<()> {
+        self.count()?;
+        let mut kept = Zeroizing::new(String::new());
+        push(&mut kept, content);
+        self.markup.push(Markup {
+            anchor,
+            // The text of a document within the limits is far shorter.
+            offset: u32::try_from(offset).map_err(|_| Stop::Invalid)?,
+            target: target.to_owned(),
+            content: kept,
+        });
+        Ok(())
     }
 
-    fn instruction(&mut self) -> Parse<()> {
+    /// A comment or a processing instruction, after `<!--` or `<?`.
+    fn comment(&mut self, anchor: Anchor, offset: usize) -> Parse<()> {
+        // Two hyphens end a comment and nothing else.
+        let content = self.until("--")?;
+        self.token(">")?;
+        self.keep(anchor, offset, "", content)
+    }
+
+    fn instruction(&mut self, anchor: Anchor, offset: usize) -> Parse<()> {
         let target = self.name()?;
         if target.eq_ignore_ascii_case("xml") {
             return Err(Stop::Invalid);
@@ -221,9 +271,8 @@ impl<'a> Parser<'a> {
         if !self.rest().starts_with("?>") && !self.spaces() {
             return Err(Stop::Invalid);
         }
-        self.until("?>")?;
-        self.markup = true;
-        Ok(())
+        let content = self.until("?>")?;
+        self.keep(anchor, offset, target, content)
     }
 
     /// `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`, if any.
@@ -267,14 +316,18 @@ impl<'a> Parser<'a> {
 
     /// Comments, processing instructions and spaces outside the root.
     fn outside(&mut self, before: bool) -> Parse<()> {
+        let anchor = match before {
+            true => Anchor::Prolog,
+            false => Anchor::Tail(0),
+        };
         loop {
             self.spaces();
             if self.eat("<!--") {
-                self.comment()?;
+                self.comment(anchor, 0)?;
             } else if before && self.rest().starts_with("<!DOCTYPE") {
                 return Err(Stop::Doctype);
             } else if self.eat("<?") {
-                self.instruction()?;
+                self.instruction(anchor, 0)?;
             } else {
                 return Ok(());
             }
@@ -292,6 +345,8 @@ impl<'a> Parser<'a> {
             let depth = open.len();
             // Text goes before the first child, or after the last one.
             let top = open.last_mut().ok_or(Stop::Invalid)?;
+            let anchor = top.anchor();
+            let top = &mut top.element;
             let sink = match top.children.last_mut() {
                 Some(child) => &mut child.tail,
                 None => &mut top.text,
@@ -300,12 +355,18 @@ impl<'a> Parser<'a> {
                 let name = self.name()?;
                 self.spaces();
                 self.token(">")?;
-                let done = open.pop().ok_or(Stop::Invalid)?;
-                if done.name != name {
+                let mut done = open.pop().ok_or(Stop::Invalid)?;
+                if done.element.name != name {
                     return Err(Stop::Invalid);
                 }
+                // A list that grew by doubling holds room for children that
+                // never came, in every element of a large document.
+                done.element.children.shrink_to_fit();
                 match open.last_mut() {
-                    Some(parent) => parent.children.push(done),
+                    Some(parent) => {
+                        parent.last = done.number;
+                        parent.element.children.push(done.element);
+                    }
                     None => {
                         open.push(done);
                         break;
@@ -314,9 +375,11 @@ impl<'a> Parser<'a> {
             } else if self.eat("<![CDATA[") {
                 literal(self.until("]]>")?, sink)?;
             } else if self.eat("<!--") {
-                self.comment()?;
+                let offset = sink.len();
+                self.comment(anchor, offset)?;
             } else if self.eat("<?") {
-                self.instruction()?;
+                let offset = sink.len();
+                self.instruction(anchor, offset)?;
             } else if self.rest().starts_with("<!") {
                 // A document type declaration belongs before the root, and
                 // nothing else starts like this.
@@ -327,7 +390,9 @@ impl<'a> Parser<'a> {
                 }
                 let (child, closed) = self.start()?;
                 if closed {
-                    top.children.push(child);
+                    let top = open.last_mut().ok_or(Stop::Invalid)?;
+                    top.last = child.number;
+                    top.element.children.push(child.element);
                 } else {
                     open.push(child);
                 }
@@ -343,7 +408,7 @@ impl<'a> Parser<'a> {
         if !self.rest().is_empty() {
             return Err(Stop::Invalid);
         }
-        open.pop().ok_or(Stop::Invalid)
+        Ok(open.pop().ok_or(Stop::Invalid)?.element)
     }
 }
 
@@ -378,7 +443,8 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Parsed, Stop> {
         source: source.strip_prefix('\u{feff}').unwrap_or(source),
         at: 0,
         nodes: 0,
-        markup: false,
+        elements: 0,
+        markup: Vec::new(),
     };
     let root = parser.document()?;
     Ok(Parsed {
@@ -410,7 +476,7 @@ mod tests {
             <a x='1' y=\"two\r\nlines\t&#10;&lt;\"> lead <b>inner</b> tail <c/>last<![CDATA[<&]]></a>\n";
         let parsed = parse(source.as_bytes()).unwrap();
         let root = parsed.root;
-        assert!(!parsed.markup);
+        assert!(parsed.markup.is_empty());
         assert_eq!((root.name.as_str(), root.text.as_str()), ("a", " lead "));
         assert_eq!(root.attribute("x"), Some("1"));
         // A written line end is one space, a referenced one stays.
@@ -437,17 +503,85 @@ mod tests {
         assert_eq!(text("<a>]]&gt;</a>").unwrap(), "]]>");
     }
 
+    /// The markup of a document: where, how far into that text, the target
+    /// and the content.
+    fn markup(source: &str) -> Vec<(Anchor, u32, String, String)> {
+        let parsed = parse(source.as_bytes()).unwrap();
+        let kept = |item: &Markup| {
+            let (target, content) = (item.target.clone(), item.content.to_string());
+            (item.anchor, item.offset, target, content)
+        };
+        parsed.markup.iter().map(kept).collect()
+    }
+
     #[test]
-    fn markup_is_reported() {
-        for source in [
-            "<!--c--><a/>",
-            "<a><!--c--></a>",
-            "<a/><?p x?>",
-            "<a><?p?></a>",
-            "<?p ?><a/>",
-        ] {
-            assert!(parse(source.as_bytes()).unwrap().markup, "{source}");
-        }
+    fn markup_is_kept_with_its_place() {
+        let comment =
+            |anchor, offset, content: &str| (anchor, offset, String::new(), content.to_owned());
+        let instruction = |anchor, offset, target: &str, content: &str| {
+            (anchor, offset, target.to_owned(), content.to_owned())
+        };
+        assert_eq!(markup("<a/>"), []);
+        assert_eq!(markup("<!--c--><a/>"), [comment(Anchor::Prolog, 0, "c")]);
+        assert_eq!(
+            markup("<a><!--c--></a>"),
+            [comment(Anchor::Text(0), 0, "c")]
+        );
+        assert_eq!(
+            markup("<a/><?p x?>"),
+            [instruction(Anchor::Tail(0), 0, "p", "x")]
+        );
+        assert_eq!(
+            markup("<a><?p?></a>"),
+            [instruction(Anchor::Text(0), 0, "p", "")]
+        );
+        assert_eq!(
+            markup("<?p ?><a/>"),
+            [instruction(Anchor::Prolog, 0, "p", "")]
+        );
+        // Elements are numbered by their start tags. Markup stands in the
+        // text before the first child or behind the child that closed last,
+        // as far in as that text has come.
+        let source = "<!-- one --><a>xy<!--two-->z<b><c/><!--three--></b> t<?p four?><d>\u{96ea}\
+            <!--five--></d></a><!--six-->";
+        assert_eq!(
+            markup(source),
+            [
+                comment(Anchor::Prolog, 0, " one "),
+                comment(Anchor::Text(0), 2, "two"),
+                comment(Anchor::Tail(2), 0, "three"),
+                instruction(Anchor::Tail(1), 2, "p", "four"),
+                comment(Anchor::Text(3), 3, "five"),
+                comment(Anchor::Tail(0), 0, "six"),
+            ]
+        );
+        // The same markup in another place is other markup.
+        assert_ne!(markup("<a>x<!--c-->y</a>"), markup("<a>xy<!--c--></a>"));
+        assert_ne!(
+            markup("<a><b/><!--c--><c/></a>"),
+            markup("<a><b/><c/><!--c--></a>")
+        );
+    }
+
+    #[test]
+    fn attributes_of_one_element_are_bounded() {
+        let attributes =
+            |count: usize| -> String { (0..count).map(|index| format!(" a{index}='x'")).collect() };
+        let wide = |count: usize| {
+            let attributes = attributes(count);
+            format!("<a><b{attributes}/><b{attributes}></b></a>")
+        };
+        // Sixteen times what a KDBX element has.
+        assert_eq!(ATTRIBUTE_LIMIT, 16);
+        let parsed = parse(wide(16).as_bytes()).unwrap();
+        assert_eq!(parsed.root.children[1].attributes.len(), 16);
+        assert_eq!(parse(wide(17).as_bytes()).err(), Some(Stop::AttributeLimit));
+        // Refused by the count, before the names are compared: a name that
+        // is repeated beyond the limit is not looked for.
+        let late = format!("<a{} a0='y'/>", attributes(16));
+        assert_eq!(parse(late.as_bytes()).err(), Some(Stop::AttributeLimit));
+        let early = format!("<a{} a0='y'/>", attributes(15));
+        assert_eq!(parse(early.as_bytes()).err(), Some(Stop::Invalid));
     }
 
     #[test]
@@ -538,6 +672,13 @@ mod tests {
         assert!(parse(wide(NODE_LIMIT - 1).as_bytes()).is_ok());
         assert_eq!(
             parse(wide(NODE_LIMIT).as_bytes()).err(),
+            Some(Stop::NodeLimit)
+        );
+        // Comments and processing instructions are kept, so they count.
+        let noted = |count: usize| format!("<a>{}</a>", "<!----><?p?>".repeat(count / 2));
+        assert!(parse(noted(NODE_LIMIT - 2).as_bytes()).is_ok());
+        assert_eq!(
+            parse(noted(NODE_LIMIT).as_bytes()).err(),
             Some(Stop::NodeLimit)
         );
     }

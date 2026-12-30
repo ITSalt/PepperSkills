@@ -19,7 +19,7 @@ pub(super) fn leaf<'a>(element: &'a Element, name: &'a str) -> Option<&'a Elemen
 }
 
 /// The identity of a group or of an entry: exactly one `UUID`.
-fn own(element: &Element) -> Result<Uuid, &'static str> {
+pub(super) fn own(element: &Element) -> Result<Uuid, &'static str> {
     leaf(element, "UUID")
         .and_then(|child| identity(&child.text))
         .ok_or("identity")

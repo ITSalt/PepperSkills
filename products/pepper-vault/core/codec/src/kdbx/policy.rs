@@ -181,7 +181,8 @@ pub(super) fn reason(document: &Document, output: bool) -> Option<&'static str> 
         return Some("inner-extension");
     }
     let root = &document.root;
-    if document.markup || root.name != "KeePassFile" || !blank(&root.tail) || !known(root, "") {
+    let markup = !document.markup.is_empty();
+    if markup || root.name != "KeePassFile" || !blank(&root.tail) || !known(root, "") {
         return Some("xml-extension");
     }
     None
