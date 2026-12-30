@@ -120,7 +120,10 @@ What an edit changes besides the place that it names:
   twice.
 - A value has to be text in UTF-8, and a name must not be empty. An edit
   whose result does not read back as it was entered is refused as
-  `edit-lost`.
+  `edit-lost`: a control character in a value that is not protected, which
+  XML cannot hold. Line ends of every kind, tabs, spaces at the ends and
+  characters outside ASCII come back as they were entered, and so does any
+  text in a protected value ([save.rs](./tests/save.rs)).
 
 Known and left as it is: an attachment that no entry names. The library
 writes it back, `compare` leaves it out, and a save keeps it
@@ -326,7 +329,7 @@ Nothing read from a file is ever put into a message.
 | `edit-name` | `InvalidEdit` | a field or an attachment has no name: give it one |
 | `identity-in-use` | `InvalidEdit` | the new entry has no identity of its own, or one that the database knows already: nothing was changed, add the entry again |
 | `no-recycle-bin` | `InvalidEdit` | the database keeps a recycle bin but has none yet, so the entry has nowhere to go: remove any entry once in the program that wrote the database, which makes the recycle bin, then remove this one again |
-| `edit-lost` | `InvalidEdit` | the database would not hold the change as it was entered, as with a control character in a value: remove such characters and try again, and if there are none, report this to the developers |
+| `edit-lost` | `InvalidEdit` | the database would not hold the change as it was entered, as with a control character in a value that is not protected: remove such characters or protect the field, and if there are none, report this to the developers |
 | `no-entry` | `NotFound` | the entry is not in the database any more: open the database again and repeat the change |
 | `no-group` | `NotFound` | the group is not in the database any more: open the database again and choose another group |
 | `no-field` | `NotFound` | the entry has no field of this name: open the entry again |

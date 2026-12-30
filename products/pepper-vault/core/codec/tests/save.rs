@@ -698,3 +698,64 @@ fn every_writable_file_of_the_corpus_is_edited_and_saved() {
     }
     assert!(count >= 40, "{count}");
 }
+
+#[test]
+fn values_come_back_as_they_were_entered() {
+    let (_, file, key) = bases().remove(0);
+    let base = open(&file, &key);
+    let root = Kdbx.outline(&base).unwrap().root;
+    let values = [
+        "",
+        " ",
+        "  spaces at both ends  ",
+        "two\nlines",
+        "windows\r\nlines",
+        "a lone\rreturn",
+        "a\ttab",
+        "\n",
+        "<markup> & \"quotes\" 'too' ]]> &amp; &#10;",
+        "кириллица, 日本語, emoji 🔑, combining e\u{301}",
+        "a no-break\u{a0}space and a zero\u{200b}width one",
+    ];
+    let mut edits = vec![add(NEW, root)];
+    for (index, value) in values.iter().enumerate() {
+        edits.push(set(NEW, &format!("Plain{index}"), value, false));
+        edits.push(set(NEW, &format!("Protected{index}"), value, true));
+    }
+    let edited = saved(&Kdbx.edit(&base, &edits, NOW).unwrap(), &key);
+    for (index, value) in values.iter().enumerate() {
+        for name in [format!("Plain{index}"), format!("Protected{index}")] {
+            let read = Kdbx.read(&edited, NEW, &name).unwrap();
+            assert_eq!(text(&read), *value, "{name}");
+        }
+    }
+
+    // A plain value stands in the XML as text, which cannot hold a control
+    // character: such an edit is refused, and nothing is changed. A
+    // protected value is encrypted first and comes back as it is.
+    for value in ["a\u{1}control", "a\u{0}zero", "\u{ffff}"] {
+        let edits = [add(NEW, root), set(NEW, "Odd", value, false)];
+        let refusal = Kdbx.edit(&base, &edits, NOW).unwrap_err();
+        assert_eq!(
+            (refusal.reason, code(&refusal)),
+            (Reason::InvalidEdit, "edit-lost"),
+            "{value:?}"
+        );
+        let edits = [add(NEW, root), set(NEW, "Odd", value, true)];
+        let odd = saved(&Kdbx.edit(&base, &edits, NOW).unwrap(), &key);
+        assert_eq!(text(&Kdbx.read(&odd, NEW, "Odd").unwrap()), value);
+    }
+    let binary = Edit::SetField {
+        entry: NEW,
+        name: "Odd".into(),
+        value: Secret::from(vec![0xff, 0xfe]),
+        protected: true,
+    };
+    let refusal = Kdbx
+        .edit(&base, &[add(NEW, root), binary], NOW)
+        .unwrap_err();
+    assert_eq!(
+        (refusal.reason, code(&refusal)),
+        (Reason::InvalidEdit, "value-text")
+    );
+}

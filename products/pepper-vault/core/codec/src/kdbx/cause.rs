@@ -294,8 +294,8 @@ pub const CAUSES: &[Cause] = &[
         "edit-lost",
         Reason::InvalidEdit,
         "the database would not hold the change as it was entered, as with a control character \
-         in a value: remove such characters and try again, and if there are none, report this \
-         to the developers",
+         in a value that is not protected: remove such characters or protect the field, and if \
+         there are none, report this to the developers",
     ),
     cause(
         "no-entry",
