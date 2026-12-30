@@ -2371,9 +2371,18 @@ version = "0.0.0"
 dependencies = [
  "getrandom 0.4.4",
  "pepper-vault-codec",
+ "pepper-vault-import",
  "pepper-vault-store",
  "serde",
  "serde_json",
+ "zeroize",
+]
+
+[[package]]
+name = "pepper-vault-import"
+version = "0.0.0"
+dependencies = [
+ "pepper-vault-codec",
  "zeroize",
 ]
 

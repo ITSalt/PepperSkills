@@ -2,7 +2,7 @@
 // Chromium or Chrome: set CHROME to its path.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
@@ -87,8 +87,8 @@ async function open(language = 'ru', codec = ['standin']) {
     assert.fail(`${expression}: ${await page.run('document.body.innerText')}`);
   };
   page.press = async (selector) => {
-    // A question takes no answer in its first moment.
-    if (selector.endsWith('-yes')) await page.until(`!document.querySelector('${selector}').dataset.waiting`);
+    // A question takes no answer in its first moment, and none before its outcome is shown.
+    if (selector.endsWith('-yes')) await page.until(`!document.querySelector('${selector}').matches('[data-waiting], [aria-disabled=true]')`);
     await page.run(`document.querySelector(${JSON.stringify(selector)}).click()`);
   };
   /** Real clicks at one place, each with its number in a multiple click. */
@@ -121,6 +121,7 @@ async function open(language = 'ru', codec = ['standin']) {
     await page.type('#again', PHRASE);
     await page.press('form [type=submit]');
     await page.at('open');
+    await page.until(`document.querySelector('#entries p') !== null`);
   };
   /** Open a database that another program wrote, with these fields: name, value, flag. */
   page.foreign = async (fields) => {
@@ -154,6 +155,16 @@ async function open(language = 'ru', codec = ['standin']) {
     await page.until(`document.querySelector('#card h2')?.textContent === '${title}' && document.querySelector('#edit') !== null
       && !document.body.classList.contains('working')`);
   };
+  /** Choose a file with old passwords and read it. */
+  page.import = async (name, text) => {
+    mkdirSync(join(folder, 'old'), { recursive: true });
+    writeFileSync(join(folder, 'old', name), text);
+    await ask('/test/import', name);
+    await page.press('#import');
+    await page.at('import');
+    await page.press('#import-read');
+    await page.until(`document.querySelector('#import-counts') !== null`);
+  };
   page.close = async () => {
     await browser.send('Target.closeTarget', { targetId });
     server.kill();
@@ -184,14 +195,18 @@ after(async () => {
 test('the whole path of the owner, without a request to anywhere else', async () => {
   // With the codec of the application, on a real file.
   const page = await open('ru', []);
+  mkdirSync(join(page.folder, 'old'));
+  writeFileSync(join(page.folder, 'old/passwords.txt'), MIXED);
   try {
     const report = await page.run(`${read('walk.js')}\nwalk(() => fetch('/test/event', { method: 'POST' }))`);
     assert.equal(report.failed, null, JSON.stringify(report));
     assert.equal(report.interrupted, 'Правка сохранена. База закрыта');
     assert.equal(report.purged, 'Запись удалена из текущей базы. В прежних версиях она осталась');
+    assert.match(report.imported, /^Строк в файле: 27\. Стали полями: 19, заметками: 2\./);
+    assert.equal(readFileSync(join(page.folder, 'old/passwords.txt'), 'utf8'), MIXED);
     const file = readFileSync(join(page.folder, 'base/demo.kdbx'));
     assert.equal(file.subarray(0, 8).toString('hex'), '03d9a29a67fb4bb5');
-    for (const text of ['demo-user', 'synthetic-first', 'second line', 'Synthetic bank']) assert.ok(!file.includes(text), text);
+    for (const text of ['demo-user', 'synthetic-first', 'second line', 'Synthetic bank', 'invented-import']) assert.ok(!file.includes(text), text);
     if (process.env.TIMES) console.log(report.milliseconds);
     for (const url of page.requests) assert.ok(url.startsWith(`${page.address}/`), url);
     // A refusal of the policy or an error of the script would be here.
@@ -1408,7 +1423,7 @@ test('a new group, a move and the way back need no mouse', async () => {
     await enter();
     await at('target');
     await tab('move-yes');
-    await page.until(`!document.activeElement.dataset.waiting`);
+    await page.until(`!document.activeElement.matches("[data-waiting], [aria-disabled=true]")`);
     await enter();
     await page.until(`document.querySelector('#entry-group')?.textContent === 'Group: Banks'`);
     await at('entry-title');
@@ -1417,6 +1432,551 @@ test('a new group, a move and the way back need no mouse', async () => {
     await at('remove-yes');
     await page.key('Escape', 'Escape');
     await at('remove');
+  } finally {
+    await page.close();
+  }
+});
+
+/** Take what the page offers until no question is left. Counts the answers. */
+async function settle(page) {
+  for (let count = 0; count < 20; count += 1) {
+    if (!await page.run(`document.querySelector('#apply-yes') !== null`)) return count;
+    await page.answered(() => page.press('#apply-yes'));
+  }
+  return assert.fail('the questions do not end');
+}
+
+/** What the window says that a place of the question becomes: its title, then
+    its parts. */
+async function foreseen(page, at, expected) {
+  const now = () => page.run(`[document.querySelector('[data-name-of="${at}"]')?.textContent,
+    ...[...document.querySelectorAll('[data-place="${at}"] > div')].map((one) => one.textContent)]`);
+  for (let count = 0; count < 100; count += 1) {
+    if (JSON.stringify(await now()) === JSON.stringify(expected)) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.deepEqual(await now(), expected);
+}
+
+/** Wait until the screen of the import was drawn anew. */
+function answering(page) {
+  page.answered = async (action) => {
+    await page.run(`document.querySelector('#import-counts').dataset.old = 'yes'`);
+    await action();
+    await page.until(`document.querySelector('#import-counts:not([data-old])') !== null`);
+  };
+}
+
+const MIXED = read('import.txt');
+const files = (folder) => readdirSync(folder, { recursive: true, withFileTypes: true }).filter((one) => one.isFile())
+  .map((one) => join(one.parentPath, one.name)).sort();
+const showAll = `document.querySelectorAll('#screen [data-show]').forEach((one) => one.click())`;
+
+test('a mixed file: cancelled it changes nothing, confirmed it accounts for every line', async () => {
+  const page = await open('en');
+  answering(page);
+  const base = join(page.folder, 'base/demo.kdbx');
+  const source = join(page.folder, 'old/passwords.txt');
+  try {
+    await page.create();
+    await page.add('Mail');
+    // Cancelled in the dialog.
+    await page.ask('/test/import', null);
+    await page.press('#import');
+    await page.at('open');
+    const [content, before] = [readFileSync(base), files(page.folder)];
+
+    await page.import('passwords.txt', MIXED);
+    const values = ['invented-import', 'invented import', 'shop-admin', 'stage_user', 'root', 'aW52'];
+    const html = () => page.run('document.documentElement.outerHTML');
+    for (const value of values) assert.ok(!(await html()).includes(value), `${value} is shown unasked`);
+    assert.match(await page.text('#import-counts'), /^Lines in the file: 27\..*waiting for an answer: 1\.$/);
+    assert.match(await page.text('#import-open'), /line 27/);
+    assert.match(await page.text('#import-left'), /Lines without an answer: 1\./);
+    assert.equal(await page.run(`document.querySelector('#import-yes')`), null, 'no save before the answers');
+    await page.run(showAll);
+    await page.until(`document.querySelector('#import-open .secret').textContent === 'invented words without a name'`);
+    await page.run(`window.dispatchEvent(new Event('blur'))`);
+    assert.equal(await page.run(`document.querySelectorAll('[data-open]').length`), 0, 'the window is left');
+    assert.ok(!(await html()).includes('invented words'));
+    assert.equal(await settle(page), 3);
+    await page.press('#import-cancel');
+    await page.at('open');
+    await page.until(`document.querySelectorAll('#entries [data-id]').length === 1`);
+    assert.deepEqual(readFileSync(base), content);
+    assert.deepEqual(files(page.folder), [...before, source].sort());
+
+    await page.import('passwords.txt', MIXED);
+    await settle(page);
+    const titles = await page.run(`[...document.querySelectorAll('.draft h3')].map((one) => one.textContent)`);
+    assert.deepEqual(titles, ['Example shop', 'Example database (stage)', 'Example server', 'Example database (prod)']);
+    await page.press('#import-yes');
+    await page.until(`document.querySelector('#import-done') !== null && !document.body.classList.contains('working')`);
+    assert.equal(await page.text('#import-result'),
+      'Lines in the file: 27. Became fields: 19, notes: 2. Left out: comments 3, skipped by you 0, blank 3.');
+    assert.match(await page.text('#screen'), /delete it yourself/);
+    assert.equal(readFileSync(source, 'utf8'), MIXED);
+    for (const file of files(page.folder)) {
+      // The stand-in encrypts nothing: only the database may hold a value.
+      if (file !== source && !file.endsWith('.kdbx')) assert.ok(!readFileSync(file).includes('invented-import'), file);
+    }
+    await page.press('#import-close');
+    await page.at('open');
+    await page.until(`document.querySelectorAll('#entries [data-id]').length === 4`);
+    assert.equal(await page.text('#groups [aria-current]'), 'passwords');
+    await page.run(`[...document.querySelectorAll('#entries [data-id]')].find((one) => one.textContent.includes('Example server')).click()`);
+    await page.until(`document.querySelector('#entry-title')?.textContent === 'Example server'`);
+    assert.equal(await page.reveal('Password'), 'invented-import-two');
+    assert.equal(await page.run(`document.querySelector('[data-show="Password 2"]') !== null`), true);
+    assert.equal(await page.reveal('ключ'), MIXED.split('\n').slice(21, 26).join('\n'));
+    assert.deepEqual(page.messages, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('ten services without names and ten lines with two values take at most five answers', async () => {
+  const page = await open('ru');
+  answering(page);
+  try {
+    await page.create();
+    const services = Array.from({ length: 10 }, (_, at) => `Service ${at}\nivan${at}\nQwerty;1/${at}\n\n`).join('');
+    const mails = Array.from({ length: 10 }, (_, at) => `Gmail ${at}: demo${at} / pass-${at}\n`).join('');
+    await page.import('list.txt', services + mails);
+    assert.equal(await page.text('#import-scope'), 'Отмечено: 10. Всего в них строк: 30. Ответ применится ко всем отмеченным.');
+    assert.equal(await page.run(`document.querySelector('label[for=place-1]').textContent`), 'Строка 2 в записи');
+    // The owner sees what each part becomes before the answer, and no password.
+    await foreseen(page, 0, ['Service 0', 'Логин: ivan0', 'Пароль: ••••••••']);
+    await foreseen(page, 9, ['Service 9', 'Логин: ivan9', 'Пароль: ••••••••']);
+    assert.ok(!(await page.run('document.documentElement.outerHTML')).includes('Qwerty;1'));
+    await page.press('[data-show=item-0]');
+    await foreseen(page, 0, ['Service 0', 'Логин: ivan0', 'Пароль: Qwerty;1/0']);
+    await foreseen(page, 1, ['Service 1', 'Логин: ivan1', 'Пароль: ••••••••']);
+    // Copied by the keys, it goes through the program like any shown secret.
+    await page.run(`getSelection().selectAllChildren(document.querySelector('.places [data-open]'))`);
+    await page.command('copy');
+    await page.until(`document.getElementById('status').textContent.includes('30')`);
+    assert.match(await page.ask('/test/clipboard'), /Qwerty;1\/0/);
+    const answers = await settle(page);
+    assert.ok(answers >= 1 && answers <= 5, `${answers} answers`);
+    assert.equal(await page.run(`document.querySelectorAll('.draft').length`), 20);
+    await page.press('#import-yes');
+    await page.until(`document.querySelector('#import-done') !== null && !document.body.classList.contains('working')`);
+    await page.press('#import-close');
+    await page.until(`document.querySelectorAll('#entries [data-id]').length === 20`);
+    for (const [title, user, password] of [['Service 7', 'ivan7', 'Qwerty;1/7'], ['Gmail 3', 'demo3', 'pass-3']]) {
+      await page.run(`[...document.querySelectorAll('#entries [data-id]')].find((one) => one.textContent.includes('${title}')).click()`);
+      await page.until(`document.querySelector('#entry-title')?.textContent === '${title}'`);
+      assert.equal(await page.text('[data-value=UserName]'), user);
+      assert.equal(await page.reveal('Password'), password);
+    }
+  } finally {
+    await page.close();
+  }
+});
+
+test('an answer is for the ticked places, follows the choice and can be taken back', async () => {
+  const page = await open('en');
+  answering(page);
+  const choose = (id, value) => page.run(`{ const one = document.getElementById('${id}'); one.value = '${value}';
+    if (one.value !== '${value}') throw new Error('not offered'); one.dispatchEvent(new Event('change', { bubbles: true })); }`);
+  try {
+    await page.create();
+    await page.import('list.txt', 'A: ivan / Q1\nB: petr / Q2\nC: olga / Q3\n');
+    assert.equal(await page.text('#import-scope'), 'Ticked: 3, with 3 lines in all. The answer applies to every ticked one.');
+    await page.press('[data-item="2"]');
+    assert.equal(await page.text('#import-scope'), 'Ticked: 2, with 2 lines in all. The answer applies to every ticked one.');
+    await foreseen(page, 2, ['Untitled', 'Not ticked, stays a question']);
+    await foreseen(page, 1, ['B', 'Login: petr', 'Password: ••••••••']);
+    await page.press('[data-show=item-0]');
+    await foreseen(page, 0, ['A', 'Login: ivan', 'Password: Q1']);
+    // Swapped, the login is hidden and the password would be in the open.
+    await choose('part-0-1', 'password');
+    await foreseen(page, 0, ['Untitled', 'This answer does not fit here. Choose something else.']);
+    await choose('part-0-2', 'login');
+    await foreseen(page, 0, ['A', 'Password: ivan', 'Login: Q1']);
+    await foreseen(page, 1, ['B', 'Password: ••••••••', 'Login: Q2']);
+    await choose('place-0', 'note');
+    await foreseen(page, 0, ['Untitled', 'Notes: A: ivan / Q1']);
+    // Leaving the window hides it, also if an answer of the program comes later.
+    await page.run(`window.dispatchEvent(new Event('blur'))`);
+    await choose('place-0', 'three');
+    await foreseen(page, 0, ['A', 'Login: ivan', 'Password: ••••••••']);
+    await page.answered(() => page.press('#apply-yes'));
+    assert.equal(await page.run(`document.querySelectorAll('.draft').length`), 2);
+    assert.equal(await page.text('#import-scope'), 'Lines in this answer: 1.');
+
+    // Nothing ticked is no answer, and neither is a click right after a question.
+    await page.answered(() => page.press('#import-undo'));
+    assert.equal(await page.run(`document.querySelectorAll('.draft').length`), 0);
+    await page.run(`document.querySelectorAll('[data-item]').forEach((one) => one.click())`);
+    await page.press('#apply-yes');
+    assert.equal(await page.text('#status'), 'Tick at least one place');
+    await page.run(`document.querySelectorAll('[data-item]').forEach((one) => one.click())`);
+    await page.answered(() => page.press('#apply-yes'));
+    const place = await page.run(`{ const box = document.querySelector('#import-yes').getBoundingClientRect();
+      ({ x: box.x + box.width / 2, y: box.y + box.height / 2 }); }`);
+    await page.until(`!document.querySelector('#import-yes').dataset.waiting`);
+    await page.click(place, 2);
+    assert.equal(await page.run(`document.body.classList.contains('working') || document.querySelector('#import-done') !== null`), false,
+      'the rest of a double click saves nothing');
+
+    // A correction that is not applied is not lost without a word.
+    await page.press('[data-correct]');
+    await page.type('#draft-title', 'Shop');
+    await page.press('#import-yes');
+    assert.equal(await page.text('#status'), 'Apply or cancel the correction of the entry first.');
+    await page.run(`document.querySelector('#draft-environment').value = 'stage'`);
+    await page.answered(() => page.press('#correct-yes'));
+    assert.equal(await page.text('.draft h3'), 'Shop (stage)');
+    assert.equal(await page.text('.draft .environment'), 'stage, staging');
+
+    // Both values of a line can be corrected.
+    await page.press('[data-correct]');
+    assert.equal(await page.run(`[...document.querySelectorAll('[data-part] option')].some((one) => ['title', 'note'].includes(one.value))`), false);
+    await choose('field-0', 'password');
+    await choose('field-1', 'login');
+    await page.answered(() => page.press('#correct-yes'));
+    await page.press('.draft [data-show=Password]');
+    await page.until(`document.querySelector('.draft [data-open]')?.textContent === 'ivan'`);
+
+    // To read the file again takes the answers away, and says so before.
+    await page.press('#import-again');
+    assert.match(await page.text('#screen'), /all your answers are lost/);
+    await page.press('#import-back');
+    assert.equal(await page.text('.draft h3'), 'Shop (stage)');
+    await page.press('#import-again');
+    await page.run(`document.querySelector('#kind').value = 'dotenv'`);
+    await page.press('#import-read');
+    await page.until(`document.querySelector('#import-counts') !== null`);
+    assert.equal(await page.run(`document.querySelector('#import-undo')`), null);
+    await page.press('#import-again');
+    await choose('letters', 'utf16le');
+    await page.press('#import-read');
+    await page.until(`document.querySelector('#failure p') !== null`);
+    assert.match(await page.text('#failure'), /cannot be read in this encoding/);
+    assert.equal(await page.run(`document.querySelector('#import-form') !== null`), true);
+  } finally {
+    await page.close();
+  }
+});
+
+test('every kind of question has its words, in both languages', async () => {
+  const dotenv = `# a\nAPI_KEY=one # two\nB='d\\' # e\nC="f\\tg"\nD="h" i\nE="j\nF=k"\nG=$(echo 'l # m')\nG=n\nwords\nZ="open\n`;
+  const blocks = 'Mail\nlogin: a\n\npassword: b\n\nMail\nlogin: c\n\nlogin: d\npassword: e\npassword: f\n\nBank\nlogin: g password: h\n\nShop\n# stage\nA_KEY=1\n# prod\nA_KEY=2\n';
+  for (const language of ['ru', 'en']) {
+    const page = await open(language);
+    answering(page);
+    try {
+      await page.create();
+      const asked = new Set();
+      for (const [name, text] of [['app.env', dotenv], ['list.txt', blocks]]) {
+        await page.import(name, text);
+        for (let count = 0; await page.run(`document.querySelector('#apply-yes') !== null`); count += 1) {
+          assert.ok(count < 20);
+          asked.add(await page.text('#question-title'));
+          await page.run(showAll);
+          assert.doesNotMatch(await page.text('#screen'), /undefined|\{\w+\}|null/);
+          await page.answered(() => page.press('#apply-yes'));
+        }
+        await page.press('#import-cancel');
+        await page.at('open');
+      }
+      const words = Object.entries(all).filter(([key]) => /^ask_(?!offer|block)/.test(key)).map(([, pair]) => pair[language === 'ru' ? 0 : 1]);
+      assert.deepEqual(words.filter((one) => !asked.has(one)), []);
+      assert.deepEqual(page.messages, []);
+    } finally {
+      await page.close();
+    }
+  }
+});
+
+test('an import that cannot be saved says so and is not lost', async () => {
+  const page = await open('en');
+  answering(page);
+  try {
+    await page.create();
+    await page.add('Mail');
+    await page.import('passwords.txt', MIXED);
+    await settle(page);
+    // The program has looked at the saved database and has taken it back.
+    await page.run(`{ const invoke = window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke = async (command, values) => {
+        if (values.request.op !== 'import_save') return invoke(command, values);
+        window.__TAURI__.core.invoke = invoke;
+        return { failure: { code: 'import_mismatch', saved: 'no', detail: '' } };
+      }; }`);
+    await page.press('#import-yes');
+    await page.until(`document.querySelector('#failure p') !== null && !document.body.classList.contains('working')`);
+    assert.match(await page.text('#failure'), /^The change was not saved\. .*as it was before the import/);
+    assert.equal(await page.run(`document.querySelectorAll('.draft').length`), 4);
+
+    // Another program was faster: the import waits for the choice.
+    await page.ask('/test/foreign', { phrase: PHRASE, fields: [['Title', 'Theirs', false]] });
+    const theirs = readFileSync(join(page.folder, 'base/demo.kdbx'));
+    await page.press('#import-yes');
+    await page.at('blocked');
+    await page.until(`document.querySelector('[data-version=version_disk]') !== null`);
+    assert.match(await page.text('#failure'), /^The change was not saved\./);
+    assert.match(await page.text('#screen'), /The import is not lost/);
+    assert.deepEqual(readFileSync(join(page.folder, 'base/demo.kdbx')), theirs);
+    await page.press('[data-version=version_disk]');
+    await page.at('import');
+    assert.equal(await page.run(`document.querySelectorAll('.draft').length`), 4);
+    await page.press('#import-yes');
+    await page.until(`document.querySelector('#import-done') !== null && !document.body.classList.contains('working')`);
+    await page.press('#import-close');
+    await page.at('open');
+    await page.run(`document.querySelector('#groups li button').click()`);
+    await page.until(`document.querySelectorAll('#entries [data-id]').length === 5`);
+  } finally {
+    await page.close();
+  }
+});
+
+test('an answer waits until what it does is on the screen', async () => {
+  const page = await open('en');
+  answering(page);
+  const choose = (id, value) => page.run(`{ const one = document.getElementById('${id}'); one.value = '${value}';
+    one.dispatchEvent(new Event('change', { bubbles: true })); }`);
+  const blocked = () => page.run(`document.querySelector('#apply-yes').getAttribute('aria-disabled') === 'true'`);
+  /** Press it as it is, and see that nothing was applied. */
+  const nothing = async (why) => {
+    assert.equal(await blocked(), true, why);
+    await page.run(`document.querySelector('#apply-yes').focus()`);
+    await page.run(`document.querySelector('#apply-yes').click()`);
+    await page.key('Enter', 'Enter');
+    assert.equal(await page.run(`document.activeElement.id`), 'apply-yes', 'the focus stays');
+    assert.equal(await page.run('window.replies'), 0, why);
+  };
+  /** Let the preview number `at` of those that wait come back. */
+  const release = async (at) => {
+    await page.until(`window.held.length > ${at}`);
+    await page.run(`window.held[${at}]()`);
+  };
+  try {
+    await page.create();
+    // The replies of the previews wait here. They can also fail.
+    await page.run(`{ const invoke = window.__TAURI__.core.invoke; window.held = []; window.replies = 0; window.broken = false;
+      window.__TAURI__.core.invoke = async (command, values) => {
+        if (values.request.op === 'import_reply') window.replies += 1;
+        if (values.request.op !== 'import_preview') return invoke(command, values);
+        const answer = window.broken ? { failure: { code: 'internal', saved: 'no', detail: '' } } : await invoke(command, values);
+        await new Promise((resolve) => window.held.push(resolve));
+        return answer;
+      }; }`);
+    await page.import('list.txt', 'A: ivan / Q1\nB: petr / Q2\nC: olga / Q3\n');
+    await page.until(`!document.querySelector('#apply-yes').dataset.waiting`);
+    await nothing('no preview yet');
+    assert.match(await page.text('#import-sight'), /^Preparing what this answer would do/);
+    await release(0);
+    await foreseen(page, 0, ['A', 'Login: ivan', 'Password: ••••••••']);
+    assert.equal(await blocked(), false);
+    assert.equal(await page.text('#import-sight') + await page.text('#status'), '');
+
+    // A choice and a tick take it back, and a late reply for a former choice does not count.
+    await choose('place-0', 'note');
+    await nothing('another reading');
+    await page.press('[data-item="2"]');
+    await nothing('another tick');
+    await release(1);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await nothing('the reply for a former choice');
+    await foreseen(page, 0, ['A', 'Login: ivan', 'Password: ••••••••']);
+    await release(2);
+    await foreseen(page, 0, ['Untitled', 'Notes: ••••••••']);
+    assert.equal(await blocked(), false);
+
+    // It cannot be made: the window says so and offers to try again.
+    await page.run('window.broken = true');
+    await choose('place-0', 'three');
+    await release(3);
+    await page.until(`document.querySelector('#import-retry') !== null`);
+    assert.match(await page.text('#import-sight'), /^What this answer would do cannot be shown/);
+    assert.notEqual(await page.text('#failure'), '');
+    await nothing('no preview at all');
+    await page.run('window.broken = false');
+    await page.run(`document.querySelector('#import-retry').focus()`);
+    await page.press('#import-retry');
+    assert.equal(await page.run(`document.activeElement.id`), 'apply-yes', 'the focus has a place');
+    await release(4);
+    await foreseen(page, 0, ['A', 'Login: ivan', 'Password: ••••••••']);
+    await page.answered(() => page.press('#apply-yes'));
+    assert.equal(await page.run('window.replies'), 1);
+    assert.equal(await page.run(`document.querySelectorAll('.draft').length`), 2);
+  } finally {
+    await page.close();
+  }
+});
+
+test('a sign that is in no value is named before the answer', async () => {
+  const page = await open('en');
+  answering(page);
+  try {
+    await page.create();
+    await page.import('list.txt', 'password: Qw(1), login: ivan\n');
+    await foreseen(page, 0, ['Untitled', 'Password: ••••••••', 'Login: ivan', 'Goes into no value: ,']);
+  } finally {
+    await page.close();
+  }
+});
+
+test('after the import the list has nothing of what was open before', async () => {
+  const page = await open('en');
+  answering(page);
+  try {
+    await page.create();
+    await page.add('Mail');
+    await page.type('#search', 'Mail');
+    await page.until(`document.querySelectorAll('#entries [data-id]').length === 1`);
+    await page.import('list.txt', 'Shop: ivan / Q1\nBank: petr / Q2\n');
+    await settle(page);
+    await page.press('#import-yes');
+    await page.until(`document.querySelector('#import-done') !== null && !document.body.classList.contains('working')`);
+    await page.press('#import-close');
+    await page.until(`document.querySelectorAll('#entries [data-id]').length === 2`);
+    assert.equal(await page.value('#search'), '');
+    assert.equal(await page.text('#card h2'), '');
+    assert.equal(await page.run(`document.querySelector('#entries [aria-current]')`), null);
+
+    // It is in the database, but could not be checked: it is not offered again.
+    await page.import('more.txt', 'Shop: ivan / Q1\nBank: petr / Q2\n');
+    await settle(page);
+    await page.run(`{ const invoke = window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke = async (command, values) => {
+        const answer = await invoke(command, values);
+        if (values.request.op !== 'import_save') return answer;
+        window.__TAURI__.core.invoke = invoke;
+        return { failure: { code: 'import_unchecked', saved: 'yes', detail: '' } };
+      }; }`);
+    await page.press('#import-yes');
+    await page.until(`document.querySelector('#failure p') !== null && !document.body.classList.contains('working')`);
+    assert.match(await page.text('#failure'), /The import is in the database, but it could not be checked/);
+    assert.equal(await page.run(`document.querySelector('#import-yes')`), null);
+    await page.until(`document.querySelectorAll('#entries [data-id]').length === 5`);
+  } finally {
+    await page.close();
+  }
+});
+
+test('a line with two names is a question of its own, and an address with a password is hidden', async () => {
+  const page = await open('en');
+  answering(page);
+  try {
+    await page.create();
+    await page.import('list.txt', 'Shop\nlogin: ivan password: Q-1\nword: Q-2\n\nBank\nlogin: petr\nurl: "https://petr:Q-3@example.org"\n');
+    const seen = [];
+    while (await page.run(`document.querySelector('#apply-yes') !== null`)) {
+      await page.until(`document.querySelector('[data-place="0"] > div') !== null`);
+      seen.push([await page.text('#question-title'), await page.text('[data-place="0"]')]);
+      assert.doesNotMatch(await page.run('document.documentElement.outerHTML'), /Q-\d/);
+      await page.answered(() => page.press('#apply-yes'));
+    }
+    const answer = (start) => seen.find(([title]) => title.startsWith(start))?.[1];
+    assert.equal(answer('The line names several values'), 'Login: ivanPassword: ••••••••');
+    assert.equal(answer('Do the quotes'), 'Address (hidden): ••••••••');
+    assert.match(await page.text('#drafts'), /Address \(hidden\)/);
+  } finally {
+    await page.close();
+  }
+});
+
+test('a lock during an import leaves nothing of the file on the page', async () => {
+  const page = await open('en');
+  answering(page);
+  const held = async () => {
+    page.heap = '';
+    await page.send('HeapProfiler.collectGarbage');
+    await page.send('HeapProfiler.takeHeapSnapshot', { reportProgress: false });
+    return page.heap.includes(MARKER) || (await page.run('document.documentElement.outerHTML')).includes(MARKER);
+  };
+  const ways = {
+    button: () => page.press('#lock'),
+    idle: () => page.ask('/test/later', 301),
+    event: async () => {
+      await page.ask('/test/event');
+      assert.equal(await page.run(`window.pepperVaultSecured(); document.getElementById('screen').textContent`), '');
+    },
+  };
+  try {
+    await page.create();
+    for (const [way, lock] of Object.entries(ways)) {
+      // Titles, values in a question, values in the table and typed text.
+      await page.import('list.txt', `${MARKER}-shop\nlogin: a\npassword: ${MARKER}-one\n\n${MARKER}-bank\nlogin: b\n\n${MARKER}-x: ${MARKER}-y / ${MARKER}-z\n`);
+      await page.run(showAll);
+      await page.until(`document.querySelectorAll('[data-open]').length > 0
+        && [...document.querySelectorAll('[data-show]:not([hidden])')].every((one) => one.closest('.row').querySelector('[data-open]'))`);
+      await page.press('[data-correct]');
+      await page.type('#draft-title', `${MARKER}-typed`);
+      if (way === 'button') assert.ok(await held(), 'this check finds a value that is there');
+      // The browser can hold elements of the former screen until it paints again.
+      // Hold them all, so that this does not depend on the moment.
+      await page.run(`window.kept = [...document.querySelectorAll('#screen *')]; window.kept.length`);
+      await lock();
+      await page.at('locked');
+      assert.equal(await held(), false, way);
+      // The snapshot does not have the text of an element.
+      const kept = await page.run(`window.kept.map((one) => one.outerHTML + (one.value ?? '')).join('')`);
+      assert.ok(kept.length > 1000 && !kept.includes(MARKER), way);
+      await page.type('#phrase', PHRASE);
+      await page.press('form [type=submit]');
+      await page.at('open');
+      await page.until(`document.querySelector('#import') !== null`);
+      assert.equal(await page.text('#entries [data-id]'), '', 'nothing was saved');
+    }
+
+    // The lock comes while the import is saved: that ends first, and is told.
+    const { event, locked, status } = await between(page);
+    await page.import('list.txt', `Shop\nlogin: a\npassword: ${MARKER}-one\n`);
+    await event('after', 'import_save', () => page.press('#import-yes'));
+    await locked();
+    await status('The import is saved and checked. The database is locked');
+  } finally {
+    await page.close();
+  }
+});
+
+test('an import needs no mouse', async () => {
+  const page = await open('en');
+  const at = (id) => page.until(`document.activeElement.id === '${id}' && !document.body.classList.contains('working')`);
+  const tab = async (id) => {
+    for (let count = 0; count < 40; count += 1) {
+      if (await page.run('document.activeElement.id') === id) return;
+      await page.key('Tab', 'Tab');
+    }
+    assert.fail(`no way to ${id} by the tab key`);
+  };
+  const enter = () => page.key('Enter', 'Enter');
+  const answer = async (id) => {
+    await tab(id);
+    await page.until(`!document.activeElement.matches("[data-waiting], [aria-disabled=true]")`);
+    await enter();
+  };
+  try {
+    await page.create();
+    mkdirSync(join(page.folder, 'old'));
+    writeFileSync(join(page.folder, 'old/passwords.txt'), 'Shop: ivan / Q1\n');
+    await tab('import');
+    await enter();
+    await at('kind');
+    await tab('import-read');
+    await enter();
+    await at('question-title');
+    // Escape would drop the answers: it does nothing here.
+    await page.key('Escape', 'Escape');
+    await at('question-title');
+    const unnamed = await page.run(`[...document.querySelectorAll('input, button, textarea, select')]
+      .filter((one) => !(one.labels?.length || one.textContent || one.ariaLabel)).length`);
+    assert.equal(unnamed, 0);
+    await answer('apply-yes');
+    await at('import-ready');
+    await answer('import-yes');
+    await at('import-done');
+    await tab('import-close');
+    await enter();
+    await page.until(`document.activeElement.textContent === 'passwords'`);
+    await page.key('l', 'KeyL', 2);
+    await page.at('locked');
   } finally {
     await page.close();
   }
@@ -1462,13 +2022,20 @@ test('every text is there in both languages, and every failure has one', () => {
   const codes = [...read('../logic/src/failure.rs').matchAll(/^ {4}\w+ = "(\w+)",$/gm)].map((match) => match[1]);
   assert.ok(codes.length > 25);
   assert.deepEqual(Object.keys(failure).filter((code) => code !== 'lost').sort(), codes.sort());
-  const script = read('../page/app.js');
-  for (const [, key] of script.matchAll(/\bt\('(\w+)'/g)) assert.ok(key in texts, key);
+  for (const name of ['app.js', 'import.js']) {
+    const keys = [...read(`../page/${name}`).matchAll(/\bt\('(\w+)'/g)];
+    assert.ok(keys.length > 20, name);
+    for (const [, key] of keys) assert.ok(key in texts, key);
+  }
+  const environments = [...read('../logic/src/importing.rs').matchAll(/^ {4}\("(\w+)", Environment::/gm)].map((match) => match[1]);
+  assert.ok(environments.length > 5);
+  for (const code of environments) assert.ok(`environment_${code}` in texts, code);
+  assert.equal(Object.keys(texts).filter((key) => key.startsWith('environment_')).length, environments.length + 1);
 });
 
 test('the page has no way to the network, to files or to markup', () => {
-  assert.deepEqual(readdirSync(join(here, '../page')).sort(), ['app.js', 'index.html', 'style.css', 'texts.js']);
-  for (const name of ['app.js', 'texts.js', 'index.html', 'style.css']) {
+  assert.deepEqual(readdirSync(join(here, '../page')).sort(), ['app.js', 'import.js', 'index.html', 'style.css', 'texts.js']);
+  for (const name of ['app.js', 'import.js', 'texts.js', 'index.html', 'style.css']) {
     const text = read(`../page/${name}`);
     assert.doesNotMatch(text, /https?:|fetch\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|url\(|import\(/, name);
     assert.doesNotMatch(text, /innerHTML|insertAdjacentHTML|document\.write|\beval\b|localStorage|sessionStorage|indexedDB|console\./, name);

@@ -59,6 +59,13 @@ codes! {
     // A save that did not simply fail.
     SavedNotFinished = "saved_not_finished",
     MaybeSaved = "maybe_saved",
+    // The import.
+    ImportUnreadable = "import_unreadable",
+    ImportTooLarge = "import_too_large",
+    ImportEncoding = "import_encoding",
+    ImportAnswer = "import_answer",
+    ImportMismatch = "import_mismatch",
+    ImportUnchecked = "import_unchecked",
     // The rest.
     VersionGone = "version_gone",
     TooManyVersions = "too_many_versions",

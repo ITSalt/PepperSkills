@@ -9,12 +9,14 @@ mod desk;
 mod engine;
 mod failure;
 mod generator;
+mod importing;
 mod settings;
+mod shape;
 #[cfg(any(test, feature = "standin"))]
 mod standin;
 
 pub use clip::Clipboard;
-pub use desk::{CLIPBOARD_SECONDS, Desk, Host, IDLE_SECONDS, Moment};
+pub use desk::{CLIPBOARD_SECONDS, Desk, Host, IDLE_SECONDS, Moment, Pick};
 pub use engine::Engine;
 pub use failure::{CODES, Code, Failure, Saved};
 pub use pepper_vault_codec::kdbx::Kdbx;

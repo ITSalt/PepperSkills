@@ -13,9 +13,9 @@ async function walk(event) {
     if (!button) throw new Error(`no ${selector}`);
     button.click();
   };
-  /** A question takes no answer in its first moment. */
+  /** A question takes no answer in its first moment, and none before its outcome is shown. */
   const answer = async (selector) => {
-    while (get(selector)?.dataset.waiting) await new Promise((resolve) => setTimeout(resolve, 50));
+    while (get(selector)?.matches('[data-waiting], [aria-disabled=true]')) await new Promise((resolve) => setTimeout(resolve, 50));
     press(selector);
   };
   const type = (selector, text) => {
@@ -203,6 +203,47 @@ async function walk(event) {
     await answer('#purge-yes');
     await until('the entry gone for good', () => idle() && get('#entries p') && !get('#entries li'));
     report.purged = status();
+
+    // A file with old passwords: cancelled once, then saved and checked.
+    const chosen = async (time) => {
+      press('#import');
+      await until(`the chosen file, ${time}`, () => at('import') && get('#import-read'));
+      press('#import-read');
+      await until(`the table, ${time}`, () => idle() && get('#import-counts'));
+      if (document.body.textContent.includes('invented-import')) throw new Error('a value of the file is shown unasked');
+    };
+    const settled = async (time) => {
+      for (let count = 1; get('#apply-yes'); count += 1) {
+        if (count > 5) throw new Error('too many questions');
+        get('#import-counts').dataset.old = 'yes';
+        await answer('#apply-yes');
+        await until(`answer ${count}, ${time}`, () => get('#import-counts:not([data-old])'));
+      }
+    };
+    await chosen('first');
+    await settled('first');
+    press('#import-cancel');
+    await until('the cancelled import', () => at('open') && get('#entries p') && !get('#entries li') && !groups().includes('passwords'));
+    await chosen('second');
+    press('#import-open [data-show]');
+    await until('an open line after asking', () => get('#import-open').textContent.includes('invented words'));
+    await event('screen');
+    await until('locked during an import', () => at('locked'));
+    if (document.documentElement.outerHTML.includes('invented words')) throw new Error('a line of the file stays after locking');
+    await unlock(PHRASE);
+    await until('the database without the import', () => at('open') && get('#entries p') && !groups().includes('passwords'));
+    await chosen('third');
+    await settled('third');
+    await answer('#import-yes');
+    await until('the saved import', () => idle() && get('#import-result'));
+    report.imported = get('#import-result').textContent;
+    press('#import-close');
+    await until('the imported entries', () => at('open') && document.querySelectorAll('#entries li').length === 4);
+    [...document.querySelectorAll('#entries li button')].find((one) => one.textContent.includes('Example shop')).click();
+    await until('an imported entry', () => card().includes('shop-admin'));
+    press('[data-show=Password]');
+    await until('an imported password', () => card().includes('invented-import-one'));
+
     press('#lock');
     await until('the end', () => at('locked'));
     report.failed = null;

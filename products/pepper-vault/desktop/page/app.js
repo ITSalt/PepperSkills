@@ -1,6 +1,7 @@
 // The page. It asks the program for everything and keeps only what it shows.
 // When the database locks, the screen and the values in here are dropped.
 import { speak, t, failureText } from './texts.js';
+import { importScreen, openImport, startImport } from './import.js';
 
 const FIELDS = ['Title', 'UserName', 'Password', 'URL', 'Notes'];
 const byId = (id) => document.getElementById(id);
@@ -20,7 +21,7 @@ let aim = null;
 
 /** What the owner looks at. Everything from a database is in here. */
 function fresh() {
-  return { group: null, query: '', selected: null, entry: null, editor: null, list: null, versions: null, history: null };
+  return { group: null, query: '', selected: null, entry: null, editor: null, list: null, versions: null, history: null, importing: null };
 }
 
 // ---------------------------------------------------------------- program
@@ -122,19 +123,23 @@ function enter() {
   view = fresh();
   view.editor = draft;
   render();
-  if (state.session === 'open') return act(openList);
+  // An import waits while the owner chooses a version.
+  if (state.session === 'open') return act(state.importing ? openImport : openList);
   // An action that is still running does it when it ends.
   if (state.session === 'blocked' && !working) return compare();
 }
 
 // ---------------------------------------------------------------- elements
 
+/** Ends every action of the elements on the screen. */
+let actions = new AbortController();
+
 /** Text only ever becomes a text node: nothing from a database is markup. */
 function h(tag, attributes = {}, ...children) {
   const element = document.createElement(tag);
   for (const [name, value] of Object.entries(attributes)) {
     if (value === null || value === undefined || value === false) continue;
-    if (name.startsWith('on')) element.addEventListener(name.slice(2), value);
+    if (name.startsWith('on')) element.addEventListener(name.slice(2), value, { signal: actions.signal });
     else if (name === 'value') element.value = value;
     else element.setAttribute(name, value === true ? '' : value);
   }
@@ -150,6 +155,9 @@ function button(text, action, attributes = {}) {
 /** For how long a question takes no answer, in milliseconds: longer than the
  *  usual time between the clicks of a double click. */
 const PAUSE = 700;
+/** The timers of these moments. Each holds its answer with all it knows, so a
+ *  lock ends them: a computer that falls asleep would keep them. */
+const pauses = new Set();
 
 /** The answer to a question. It needs a gesture of its own, wherever it comes to
  *  lie: not the rest of a multiple click, and nothing right after the question
@@ -159,7 +167,11 @@ function answerButton(text, action, attributes) {
   const answer = button(text, (event) => {
     if (event.detail <= 1 && event.timeStamp >= from) action();
   }, { class: 'primary', 'data-waiting': 'yes', ...attributes });
-  setTimeout(() => answer.removeAttribute('data-waiting'), PAUSE + 20);
+  const pause = setTimeout(() => {
+    pauses.delete(pause);
+    answer.removeAttribute('data-waiting');
+  }, PAUSE + 20);
+  pauses.add(pause);
   return answer;
 }
 
@@ -237,9 +249,9 @@ function render() {
     blocked: versionsScreen,
   };
   drawn = state.session;
-  const history = drawn === 'open' && view.history;
-  screen.className = history ? 'history' : drawn;
-  screen.replaceChildren(...(history ? historyScreen() : screens[drawn]()));
+  const over = drawn !== 'open' ? null : view.importing ? 'import' : view.history ? 'history' : null;
+  screen.className = over ?? drawn;
+  screen.replaceChildren(...(over === 'import' ? importScreen() : over ? historyScreen() : screens[drawn]()));
   if (view.editor) drawCard();
   const first = screen.querySelector('[data-first]') ?? screen;
   first.focus();
@@ -346,6 +358,7 @@ function openScreen() {
       h('h1', {}, state.file.name),
       searching,
       state.read_only ? null : button(t('add'), startAdding, { class: 'primary', id: 'add' }),
+      state.read_only ? null : button(t('import'), startImport, { id: 'import' }),
       button(t('history'), () => long('looking', openHistory), { id: 'history' }),
       button(t('lock'), lock, { id: 'lock' }),
       languageButton()),
@@ -481,13 +494,16 @@ function drawCard() {
     for (const name of FIELDS) if (name !== 'Password') drawSecret(name);
   }
   // Locking stays possible at any time.
-  for (const part of [byId('groups'), byId('entries'), byId('add'), byId('history'), byId('language'), screen.querySelector('.search')]) {
+  for (const part of [byId('groups'), byId('entries'), byId('add'), byId('import'), byId('history'), byId('language'), screen.querySelector('.search')]) {
     if (part) part.inert = editing;
   }
 }
 
 function fieldName(name) {
-  return FIELDS.includes(name) ? t(name) : name;
+  if (FIELDS.includes(name)) return t(name);
+  // The import hides a login or an address with a password in it.
+  const covered = name.endsWith(' (hidden)') ? name.slice(0, -9) : '';
+  return ['Title', 'UserName', 'URL'].includes(covered) ? t('name_hidden', { name: t(covered) }) : name;
 }
 
 function card() {
@@ -549,6 +565,7 @@ function concealAll() {
   for (const shown of screen.querySelectorAll('[data-open]')) {
     conceal(shown, shown.closest('.row').querySelector('[data-show]'));
   }
+  view.importing?.open.clear();
   const draft = view.editor;
   if (!draft) return;
   if (draft.shown) {
@@ -1050,6 +1067,7 @@ function versionsScreen() {
     broken ? h('p', { class: 'muted path' }, t('folder', { folder: state.file.folder })) : null,
     h('p', { id: 'versions-about' }, t(`${what}_about`)),
     view.editor ? h('p', { class: 'note' }, t('versions_draft')) : null,
+    state.importing ? h('p', { class: 'note' }, t('versions_import')) : null,
     h('ul', {}, rows),
   ].filter(Boolean);
 }
@@ -1124,12 +1142,29 @@ function historyScreen() {
 
 // ---------------------------------------------------------------- locking
 
+/** The browser can hold an element until it paints again, which can take long in a
+ *  window that nobody sees. So what is left of the screen holds nothing: no text,
+ *  no other element and no action, which knows what it is about. */
+function dismantle() {
+  actions.abort();
+  actions = new AbortController();
+  for (const element of screen.querySelectorAll('*')) {
+    if (element.matches('input, textarea')) element.value = '';
+    element.replaceChildren();
+    // A label for a screen reader can name an entry.
+    for (const name of element.getAttributeNames()) element.removeAttribute(name);
+  }
+  screen.replaceChildren();
+}
+
 /** Forget everything from the database before anything else happens. */
 function forget() {
   shownSession += 1;
   view = fresh();
   drawn = null;
-  screen.replaceChildren();
+  for (const pause of pauses) clearTimeout(pause);
+  pauses.clear();
+  dismantle();
   clearFailure();
   // It can name a group or a field. That something works stays there: its end
   // says what became of it.
@@ -1209,6 +1244,8 @@ window.addEventListener('keydown', (event) => {
   if (command && event.code === 'KeyL') {
     event.preventDefault();
     lock();
+  } else if (view.importing) {
+    // Escape would drop every answer: only the button cancels an import.
   } else if (view.history) {
     if (event.key === 'Escape') closeHistory();
   } else if (view.editor) {
@@ -1223,6 +1260,16 @@ window.addEventListener('keydown', (event) => {
     startAdding();
   } else if (event.key === 'Escape') byId('ask-cancel')?.click();
 });
+
+/** The session as the program says it is now. */
+function become(next) {
+  state = next;
+}
+
+export {
+  act, answerButton, become, button, byId, call, change, conceal, drawGroups, fieldName, focus, h, loadList, lock, long,
+  render, say, screen, state, view, PLAIN, Refused,
+};
 
 async function start() {
   const first = await call('state').catch(() => null);
