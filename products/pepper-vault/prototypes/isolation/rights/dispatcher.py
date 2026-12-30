@@ -28,6 +28,8 @@ PATIENCE = 60  # Seconds for one component.
 MARK = "PV_RIGHTS_MARK"  # A variable of the launcher that no component may see.
 # Among the answers of a component that ended: its exit code. No step has this name.
 ENDED = "ended"
+# The word of a line in which a component reports a file that it made. See part.rs.
+MADE = "made"
 # A component that opens a port tells its number in an answer whose name ends like this. The
 # launcher then tries to connect, and what happened is among the answers under KNOCK: one of
 # the three words below and a detail.
@@ -435,6 +437,9 @@ class Running:
 
     def __init__(self, process, source, log):
         self.process, self.lines, self.raw = process, {}, []
+        # What the component says that it made: the volume and number of each file, by the
+        # name of the step. It read them from the descriptor of its exclusive creation.
+        self.made = {}
         self.news = threading.Condition()
         self.ended = False
         self.reader = threading.Thread(target=self.read, args=(source, log), daemon=True)
@@ -449,7 +454,13 @@ class Running:
                 fields = line.decode(errors="replace").rstrip("\r\n").split("\t", 2)
                 with self.news:
                     self.raw.append(line)
-                    if len(fields) == 3:
+                    if len(fields) == 3 and fields[1] == MADE:
+                        # No answer of a step. A line that was cut off names nothing.
+                        numbers = fields[2].split()
+                        if line.endswith(b"\n") and len(numbers) == 2 and all(
+                                number.isdecimal() for number in numbers):
+                            self.made[fields[0]] = [int(number) for number in numbers]
+                    elif len(fields) == 3:
                         self.lines.setdefault(fields[0], (fields[1], fields[2]))
                     self.news.notify_all()
                 if len(fields) == 3 and fields[0].endswith((PORT, BOX)):

@@ -774,7 +774,8 @@ class Decisions(unittest.TestCase):
         with self.assertRaises(dispatcher.Refused) as caught:
             self.stand.launch("closed", part, [])
         self.assertEqual(caught.exception.about, "directory")
-        self.assertEqual(stand.discard(self.stand.root, self.stand.made), [])
+        # The clean-up goes by the list, which the moved directory took along.
+        self.assertEqual(self.stand.clear(), [])
         self.assertFalse(self.stand.root.exists())
 
     def test_a_copy_of_a_key_is_found(self):
@@ -1205,18 +1206,23 @@ class Registrations(unittest.TestCase):
 
 
 class Directory(unittest.TestCase):
-    """F-12. The clean-up deletes what the run made and names everything else."""
+    """F-12, and F-2 of the review of the one way. The clean-up deletes what the run made.
+
+    It goes by the volume and number that were noted when a file or a directory was made, and
+    walks that list. A directory of the run does not make what lies in it the run's own.
+    """
 
     def setUp(self):
         self.temporary = TemporaryDirectory(prefix="pv-rights-")
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(os.path.realpath(self.temporary.name)) / "run"
-        self.root.mkdir()
-        self.made = {}
+        self.stand = stand.Stand(PROGRAMS, proof.Directory.new(self.root),
+                                 dispatcher.Bare(PROGRAMS / "start"))
+        self.addCleanup(self.stand.close)
         for name in ("", "registry", "logs", "programs", "programs/part"):
-            (self.root / name).mkdir(exist_ok=True)
-            self.made[str(self.root / name)] = dispatcher.identity(self.root / name)
-            (self.root / name / "file.bin").write_bytes(b"synthetic")
+            if name:
+                self.stand.make(self.root / name)
+            self.stand.place(self.root / name).create("file.bin", b"synthetic")
         self.aside = Path(os.path.realpath(self.temporary.name)) / "aside"
         self.aside.mkdir()
 
@@ -1227,6 +1233,11 @@ class Directory(unittest.TestCase):
         self.doCleanups()
 
     def replace(self, name, link=False):
+        """Another directory under a name of the run, after the run let go of its own.
+
+        Windows keeps the name of a directory for as long as the run holds it open.
+        """
+        self.stand.close()
         path = self.root / name
         path.rename(self.aside / path.name)
         foreign = self.aside / f"foreign-{path.name}" if link else path
@@ -1238,21 +1249,23 @@ class Directory(unittest.TestCase):
 
     def test_what_the_run_made_goes(self):
         for _ in self.each():
-            self.assertEqual(stand.discard(self.root, self.made), [])
+            self.assertEqual(self.stand.clear(), [])
             self.assertFalse(self.root.exists())
 
     def test_only_the_directory_that_the_run_made_is_deleted(self):
         for _ in self.each():
             foreign = self.replace("")
-            kept = stand.discard(self.root, self.made)
+            kept = self.stand.clear()
             self.assertEqual(len(kept), 1)
-            self.assertIn("run is not the directory that this run made", kept[0])
+            self.assertIn("run is not the directory that the stand made", kept[0])
             self.assertEqual((foreign / "papers.txt").read_bytes(), b"of a person")
             shutil.rmtree(self.root)
-            self.assertIn("could not be deleted: FileNotFoundError",
-                          stand.discard(self.root, self.made)[0])
+            # Nothing has the name: nothing stays, and the directory of the run is elsewhere.
+            self.assertEqual(self.stand.clear(), [])
+            self.assertEqual(sorted(os.listdir(self.aside / "run")),
+                             ["file.bin", "logs", "programs", "registry"])
             (self.aside / "run").rename(self.root)
-            self.assertEqual(stand.discard(self.root, self.made), [])
+            self.assertEqual(self.stand.clear(), [])
             self.assertFalse(self.root.exists())
 
     @unittest.skipUnless(POSIX, "links to directories, on POSIX systems")
@@ -1263,9 +1276,9 @@ class Directory(unittest.TestCase):
                 for _ in self.each():
                     with self.subTest(name=name, link=link):
                         foreign = self.replace(name, link)
-                        kept = stand.discard(self.root, self.made)
+                        kept = self.stand.clear()
                         self.assertEqual(len(kept), 1, kept)
-                        self.assertIn(f"{self.root / name} is not the directory that this run "
+                        self.assertIn(f"{self.root / name} is not the directory that the stand "
                                       "made. It stays with all that is in it", kept[0])
                         self.assertEqual(os.listdir(foreign), ["papers.txt"])
                         self.assertEqual((foreign / "papers.txt").read_bytes(), b"of a person")
@@ -1276,46 +1289,80 @@ class Directory(unittest.TestCase):
                         if name == "programs/part":
                             self.assertEqual(os.listdir(self.root / "programs"), ["part"])
 
-    def test_a_directory_that_the_run_did_not_note_stays(self):
+    def test_what_the_run_did_not_note_stays(self):
+        """A directory of the run does not make a file in it the run's own."""
         for _ in self.each():
             (self.root / "logs" / "more").mkdir()
             (self.root / "logs" / "more" / "papers.txt").write_bytes(b"of a person")
-            # A file that somebody put into a directory of the run is in that directory.
-            (self.root / "registry" / "added.txt").write_bytes(b"synthetic")
-            kept = stand.discard(self.root, self.made)
-            self.assertEqual(len(kept), 1, kept)
-            self.assertIn(f"{self.root / 'logs' / 'more'} is no directory that this run made",
-                          kept[0])
-            self.assertEqual(sorted(os.listdir(self.root)), ["logs"])
+            (self.root / "registry" / "added.txt").write_bytes(b"of a person")
+            kept = self.stand.clear()
+            self.assertEqual(kept, [
+                f"{self.root / 'logs' / name} is not on the list of what the stand made here. "
+                "It stays" for name in ["more"]] + [
+                f"{self.root / 'registry' / 'added.txt'} is not on the list of what the stand "
+                "made here. It stays"])
+            # What leads to them stays, and everything that the run made is gone.
+            self.assertEqual(sorted(os.listdir(self.root)), ["logs", "registry"])
             self.assertEqual(os.listdir(self.root / "logs"), ["more"])
+            self.assertEqual(os.listdir(self.root / "logs" / "more"), ["papers.txt"])
+            self.assertEqual((self.root / "registry" / "added.txt").read_bytes(), b"of a person")
+
+    def test_a_file_that_took_the_name_of_one_of_the_run_stays(self):
+        """F-2: the clean-up took every file in a directory of the run for one of the run.
+
+        Also one with the same bytes as the file of the run: only the number tells them apart.
+        """
+        for data in (b"of a person", b"synthetic", b""):
+            for _ in self.each():
+                with self.subTest(data=data):
+                    file = self.root / "programs" / "part" / "file.bin"
+                    file.rename(self.aside / "file.bin")
+                    file.write_bytes(data)
+                    kept = self.stand.clear()
+                    self.assertEqual(kept, [f"{file} is not the file that the stand made. It "
+                                            "stays"])
+                    self.assertEqual(file.read_bytes(), data)
+                    self.assertEqual(sorted(os.listdir(self.root)), ["programs"])
+                    self.assertEqual(os.listdir(self.root / "programs"), ["part"])
+                    self.assertEqual(os.listdir(file.parent), ["file.bin"])
+                    # The file of the run is where somebody put it, and nobody followed it.
+                    self.assertEqual((self.aside / "file.bin").read_bytes(), b"synthetic")
 
     @unittest.skipUnless(POSIX, "a link, on POSIX systems")
-    def test_a_link_in_a_directory_of_the_run_goes_and_not_what_it_leads_to(self):
+    def test_a_link_in_a_directory_of_the_run_stays_and_is_not_followed(self):
         for _ in self.each():
             (self.aside / "papers.txt").write_bytes(b"of a person")
             (self.root / "logs" / "link").symlink_to(self.aside / "papers.txt")
             (self.root / "logs" / "there").symlink_to(self.aside, target_is_directory=True)
-            self.assertEqual(stand.discard(self.root, self.made), [])
+            kept = self.stand.clear()
+            self.assertEqual(len(kept), 2, kept)
+            for name, line in zip(("link", "there"), kept):
+                self.assertIn(f"{self.root / 'logs' / name} is not on the list", line)
+            self.assertEqual(sorted(os.listdir(self.root / "logs")), ["link", "there"])
             self.assertEqual((self.aside / "papers.txt").read_bytes(), b"of a person")
 
     @unittest.skipUnless(POSIX, "Windows keeps the name of a directory that is being emptied")
     def test_a_directory_that_is_replaced_during_the_clean_up(self):
         """Asked again right before a name goes."""
         part, unlink, moved = self.root / "programs" / "part", os.unlink, []
-        (part / "more.bin").write_bytes(b"synthetic")
+        self.stand.place(part).create("more.bin", b"synthetic")
 
         def unlinked(name, *, dir_fd=None):  # The test itself deletes nothing else.
             unlink(name, dir_fd=dir_fd)
             # After the first file of the directory went.
             if not moved and Path(name).name == "file.bin" and not (
                     part / "file.bin").exists():
-                moved.append(self.replace("programs/part"))
+                part.rename(self.aside / "part")
+                part.mkdir()
+                (part / "papers.txt").write_bytes(b"of a person")
+                moved.append(part)
         with mock.patch.object(os, "unlink", unlinked):
-            kept = stand.discard(self.root, self.made)
+            kept = self.stand.clear()
         self.assertEqual(len(kept), 1, kept)
         # Through the open directory the rest of its own files went too, and nothing of the
         # directory that took its name.
-        self.assertIn("part is not the directory that was emptied. It stays", kept[0])
+        self.assertIn(f"{part} could not be deleted: {part} is not the directory that the "
+                      "stand made. It stays", kept[0])
         self.assertEqual(os.listdir(moved[0]), ["papers.txt"])
         self.assertEqual(os.listdir(self.aside / "part"), [])
 
@@ -1333,9 +1380,54 @@ class Directory(unittest.TestCase):
                     seen.append("kept")
             return remove(name, at, known, directory)
         with mock.patch.object(proof, "remove", removed):
-            self.assertEqual(stand.discard(self.root, self.made), [])
+            self.assertEqual(self.stand.clear(), [])
         self.assertEqual(seen, ["kept"])
         self.assertFalse(self.root.exists())
+
+    @unittest.skipUnless(POSIX, "the launcher without a profile, on POSIX systems")
+    def test_a_file_of_a_component_goes_only_by_its_own_report(self):
+        """A component says which file it made, from the descriptor that made it.
+
+        Without that line the file is on no list. Nobody looks for it in the directory: it
+        stays, and the clean-up names it.
+        """
+        for said in (True, False):
+            for _ in self.each():
+                with self.subTest(said=said):
+                    self.stand.make(self.root / "agent")
+                    part = self.stand.add("executor-check", self.stand.executor_files())
+                    made = self.root / "agent" / "made.bin"
+                    running = self.stand.launch("open", part, [["write", "write", made]])
+                    facts = running.finish()
+                    self.assertEqual(facts["write"], (GRANTED, "create a file: allowed"))
+                    self.assertEqual(running.made, {"write": proof.mark(proof.look(str(made)))})
+                    if not said:
+                        running.made.clear()  # As if the line was lost or cut off.
+                    self.stand.reported(running, "write", made)
+                    kept = self.stand.clear()
+                    if said:
+                        self.assertEqual(kept, [])
+                        self.assertFalse(self.root.exists())
+                    else:
+                        self.assertEqual(kept, [f"{made} is not on the list of what the stand "
+                                                "made here. It stays"])
+                        self.assertEqual(made.read_bytes(), b"synthetic")
+
+    def test_a_report_that_was_cut_off_names_nothing(self):
+        """A component that was killed in the middle of its line reported no file."""
+        lines = ((b"write\tmade\t5 17\n", {"write": [5, 17]}), (b"write\tmade\t5 17", {}),
+                 (b"write\tmade\t5\n", {}), (b"write\tmade\t5 x\n", {}),
+                 (b"write\tmade\t5 17 4\n", {}))
+        for number, (line, known) in enumerate(lines):
+            with self.subTest(line=line):
+                source, target = os.pipe()
+                log = self.stand.place(self.root / "logs").writer(f"{number}.out")
+                os.write(target, line)
+                os.close(target)
+                running = dispatcher.Running(mock.Mock(returncode=0), source, log)
+                running.finish()
+                self.assertEqual(running.made, known)
+                self.assertNotIn("write", running.lines)
 
     def test_the_whole_way_from_a_refused_start_to_the_end_of_the_clean_up(self):
         """The registry is another directory when the controller is to start. The run goes on
@@ -1372,8 +1464,8 @@ class Directory(unittest.TestCase):
                       str(ended.exception))
         registry = measured.root / "registry"
         self.addCleanup(shutil.rmtree, measured.root, True)
-        self.assertIn(f"{registry} is not the directory that this run made. It stays with all "
-                      "that is in it", said.getvalue())
+        self.assertIn(f"{registry} is not the directory that the stand made. It stays with "
+                      "all that is in it", said.getvalue())
         self.assertIn("controller: not started, registry is not the directory that the stand "
                       "made", said.getvalue())
         # The directory of a person and the way to it are all that is left.
@@ -1428,16 +1520,16 @@ class Substituted(unittest.TestCase):
             (directory / name).write_bytes(b"of a person")
         return directory
 
-    def during(self, function, count, action):
+    def during(self, function, count, action, where=proof):
         """Patch a call of `proof`: `action` runs right before its call number `count`."""
-        real, calls = getattr(proof, function), []
+        real, calls = getattr(where, function), []
 
         def patched(*arguments, **more):
             calls.append(arguments)
             if len(calls) == count:
                 action()
             return real(*arguments, **more)
-        return mock.patch.object(proof, function, patched)
+        return mock.patch.object(where, function, patched)
 
     def test_a_program_directory_that_is_replaced_during_the_copying_gets_nothing(self):
         """RB-104: the next copy overwrote the library in the directory of a person."""
@@ -1588,12 +1680,16 @@ class Substituted(unittest.TestCase):
     def test_a_component_that_was_installed_in_part_is_removed(self):
         """RB-102: the directory was noted only after the installation, so its part stayed.
 
-        Each step of the installation fails once: making the directory, each copy, and the
-        look after the copying.
+        Each step of the installation fails once: making the directory, the look into the new
+        directory, each copy, and the look after the copying. F-7 of the review of the one
+        way: an error of the look into the new directory left it on no list, and it stayed
+        with the directories above it.
         """
-        steps = {"the directory": ("opened", 1), "the first copy": ("create", 1),
-                 "the second copy": ("create", 2), "the look after the copying": ("same", 1)}
-        for step, (function, count) in steps.items():
+        steps = {"the directory": ("opened", 1, proof),
+                 "the look into the new directory": ("listdir", 1, os),
+                 "the first copy": ("create", 1, proof), "the second copy": ("create", 2, proof),
+                 "the look after the copying": ("same", 1, proof)}
+        for step, (function, count, where) in steps.items():
             with self.subTest(step=step):
                 root = self.work / f"run-{function}-{count}"
                 root.mkdir()
@@ -1602,12 +1698,69 @@ class Substituted(unittest.TestCase):
 
                 def fail():
                     raise OSError("synthetic failure")
-                with self.during(function, count, fail), self.assertRaises(
+                with self.during(function, count, fail, where), self.assertRaises(
                         (OSError, proof.NotOurs)):
                     measured.add("executor-check", self.files)
-                measured.close()
-                self.assertEqual(stand.discard(root, measured.made), [])
+                self.assertEqual(measured.clear(), [])
                 self.assertFalse(root.exists())
+
+    @unittest.skipUnless(POSIX, "the launcher without a profile, on POSIX systems")
+    def test_a_new_directory_that_cannot_be_taken_back_is_on_the_list(self):
+        """F-7: noted right after the call that made it, whatever goes wrong afterwards.
+
+        The look into the new directory fails, and so does taking it back. It is on the list
+        of the directory above all the same, and the clean-up of the run deletes it.
+        """
+        root = self.work / "run"
+        root.mkdir()
+        measured = stand.Stand(PROGRAMS, root, dispatcher.Bare(PROGRAMS / "start"))
+        measured.make(root / "programs")
+
+        def fail(*_, **more):
+            raise OSError("synthetic failure")
+        with mock.patch.object(os, "listdir", fail), mock.patch.object(proof, "rmdir", fail), \
+                self.assertRaises(OSError):
+            measured.add("executor-check", self.files)
+        self.assertEqual(os.listdir(root / "programs"), ["executor-check"])
+        self.assertEqual(measured.clear(), [])
+        self.assertFalse(root.exists())
+
+    @unittest.skipUnless(POSIX, "the launcher without a profile, on POSIX systems")
+    def test_a_program_that_was_replaced_in_its_directory_stays(self):
+        """F-2: the clean-up deleted the file of a person under the name of a program."""
+        root = self.work / "run"
+        root.mkdir()
+        measured = stand.Stand(PROGRAMS, root, dispatcher.Bare(PROGRAMS / "start"))
+        measured.install()
+        program = root / "programs" / "executor-check" / measured.program
+        program.rename(self.work / "program-of-the-stand")
+        program.write_bytes(b"of a person")
+        kept = measured.clear()
+        self.assertEqual(kept, [f"{program} is not the file that the stand made. It stays"])
+        self.assertEqual(program.read_bytes(), b"of a person")
+        # The directories on the way to it stay, and nothing else of the run.
+        self.assertEqual(os.listdir(root), ["programs"])
+        self.assertEqual(os.listdir(root / "programs"), ["executor-check"])
+        self.assertEqual(os.listdir(program.parent), [measured.program])
+
+    @unittest.skipUnless(POSIX, "Windows renames no file that is held open for writing")
+    def test_a_validator_file_that_was_replaced_stays_after_the_clean_up(self):
+        """F-2: the check said that the file under the name stays, and the clean-up took it."""
+        root = self.work / "run"
+        root.mkdir()
+        measured = stand.Stand(PROGRAMS, root, dispatcher.Bare(PROGRAMS / "start"))
+        place = measured.places[str(root)]
+        with self.validator():
+            probes.validate(self.record(1), place)
+            (root / "run.json").rename(self.work / "run-of-the-stand.json")
+            (root / "run.json").write_bytes(b"of a person")
+            with self.assertRaisesRegex(SystemExit, "What is under this name stays as it is"):
+                probes.validate(self.record(2), place)
+        kept = measured.clear()
+        self.assertEqual(kept, [f"{root / 'run.json'} is not the file that the stand made. It "
+                                "stays"])
+        self.assertEqual((root / "run.json").read_bytes(), b"of a person")
+        self.assertEqual(os.listdir(root), ["run.json"])
 
 
 class Findings(unittest.TestCase):

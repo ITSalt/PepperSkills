@@ -44,6 +44,8 @@ pub const SILENT: &str = "silent";
 pub const CLOSED: &str = "closed";
 /// The program has no code for the step. Not an answer of the operating system.
 pub const ABSENT: &str = "absent";
+/// No outcome: the line reports a file that this program made. See `write`.
+const MADE: &str = "made";
 const MARK: &str = "PV_RIGHTS_MARK";
 
 pub type Answer = (&'static str, String);
@@ -103,9 +105,20 @@ fn list(path: &str) -> Answer {
     }
 }
 
-fn write(path: &str) -> Answer {
+/// Make a file under a name that nothing has.
+///
+/// The launcher deletes a file of a component only if the component itself reported it: the
+/// volume and the number, read from the descriptor of this very creation and said in a line
+/// of their own before the first byte is written. A look at the name afterwards would prove
+/// nothing. Without that line the file stays where it is.
+fn write(name: &str, path: &str) -> Answer {
     let made = OpenOptions::new().write(true).create_new(true).open(path);
-    match made.and_then(|mut file| file.write_all(b"synthetic")) {
+    match made.and_then(|mut file| {
+        if let Some((volume, number)) = os::numbers(&file) {
+            say(name, MADE, &format!("{volume} {number}"));
+        }
+        file.write_all(b"synthetic")
+    }) {
         Ok(()) => (GRANTED, "create a file: allowed".into()),
         Err(error) => refused(&error, "create a file"),
     }
@@ -510,7 +523,7 @@ impl Part {
             "token" => os::token(),
             "read" => read(first),
             "list" => list(first),
-            "write" => write(first),
+            "write" => write(name, first),
             "connect" => connect(first),
             "listen" => listen(name),
             "datagram" => datagram(first, rest.get(1).map_or("", String::as_str)),
@@ -615,6 +628,12 @@ mod os {
 
     pub fn standard() -> [u64; 3] {
         [0, 1, 2]
+    }
+
+    /// The volume and the number of an open file, as the system says them for the descriptor.
+    pub fn numbers(file: &File) -> Option<(u64, u64)> {
+        let found = file.metadata().ok()?;
+        Some((found.dev(), found.ino()))
     }
 
     pub fn file(number: u64) -> File {
@@ -797,7 +816,7 @@ mod os {
     use std::ffi::c_void;
     use std::fs::File;
     use std::io;
-    use std::os::windows::io::FromRawHandle;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::ptr::null_mut;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -818,6 +837,21 @@ mod os {
     pub fn standard() -> [u64; 3] {
         [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
             .map(|which| unsafe { GetStdHandle(which) } as usize as u64)
+    }
+
+    /// The volume and the number of an open file, as the system says them for the handle.
+    ///
+    /// The short forms: the serial number of the volume in 32 bits and the index of the file
+    /// in 64. The launcher compares them with the same bits of what it sees itself.
+    pub fn numbers(file: &File) -> Option<(u64, u64)> {
+        let mut found: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut found) } == 0 {
+            return None;
+        }
+        Some((
+            u64::from(found.dwVolumeSerialNumber),
+            (u64::from(found.nFileIndexHigh) << 32) | u64::from(found.nFileIndexLow),
+        ))
     }
 
     pub fn file(number: u64) -> File {

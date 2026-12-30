@@ -238,6 +238,8 @@ class Stand:
         # Each directory of the stand, by what it was right after its creation, and held
         # open since then. Nothing is created, replaced or deleted in a directory that is not
         # in here or is another by now, and what is done goes through the open directory.
+        # Each of them keeps the list of what was made in it, and the clean-up walks that.
+        self.top = held
         self.made, self.places = {str(root): held.mark}, {str(root): held}
         self.count = 0
         self.planted = {}
@@ -293,9 +295,34 @@ class Stand:
 
     def close(self):
         """Let go of the directories. Windows deletes none that is held open."""
-        for place in self.places.values():
-            place.close()
+        self.top.release()
         self.places = {}
+
+    def clear(self):
+        """Delete the directory of the run. Return a reason for everything that stays.
+
+        Only what the stand made goes, by the volume and number that were noted when it was
+        made: the directories, the files that the stand wrote, and the files of which a
+        component reported that it made them. A file that somebody put into a directory of
+        the stand, one that took the name of a file of the stand, and a directory that took
+        the name of one stay with all that is in them and are named, up to the root.
+        """
+        self.close()
+        return self.top.clear()
+
+    def reported(self, running, name, path):
+        """Note a file that a component made, by what the component itself said about it.
+
+        The component reads the volume and number from the descriptor of its exclusive
+        creation and says them on its own pipe. Without that line the file is on no list:
+        it stays, the clean-up names it, and nobody looks for it in the directory.
+        """
+        known = running.made.get(name) if running else None
+        if known is not None:
+            try:
+                self.places[str(path.parent)].adopt(path.name, known)
+            except (OSError, proof.NotOurs) as error:
+                self.problems.append(f"{path.name}: {proof.why(error)}")
 
     def intact(self):
         """Every directory of the stand is still the one that the stand made.
@@ -487,6 +514,10 @@ class Stand:
                     os.write(controls[store], f"{pid[1] if pid else 0}\n".encode())
             for name, part in parts.items():
                 facts[name] = part.finish() if part else {}
+                self.reported(part, *(
+                    ("registry", self.root / "registry" / f"journal-{scene}.bin")
+                    if name == "controller"
+                    else ("agent-directory-write", self.written_by(scene, name))))
             for store in stores:
                 if cores[store]:
                     cores[store].reached("done")
@@ -932,8 +963,8 @@ class Stand:
             # The installed directory has another name now, and its name another directory.
             del self.made[str(part.directory)]
             self.made[str(moved)] = known
+            # The same object again, with the list of what was installed in it.
             self.places[str(moved)] = above.enter(moved.name, known)
-            self.places[str(moved)].files = held.files
             self.make(part.directory)
             new = self.places[str(part.directory)]
             for name in self.places[str(moved)].names():
@@ -1176,72 +1207,6 @@ def forget(programs, note):
     return problems
 
 
-def discard(root, made):
-    """Delete the directory of a run. Return a reason for everything that stays.
-
-    `made` names every directory that the run made, by what it was right after its creation.
-    A directory goes only if it is one of them and still that very directory, a file only if
-    it lies in such a directory. Whatever else is found stays with all that is in it, up to
-    the root, and is named. Each directory is opened and compared before anything in it goes,
-    and what is in it is deleted through that open directory, so that a name cannot lead
-    elsewhere. Windows has no such call: there the open directory keeps its name, and every
-    object is deleted through a handle on which its number was compared.
-    """
-    kept = []
-
-    def stays(path, why):
-        kept.append(f"{path} {why}")
-        return False
-
-    def empty(path, above):
-        """Delete one directory with what is in it. False if it stays, which was said then."""
-        known = made.get(str(path))
-        if known is None:
-            return stays(path, "is no directory that this run made. It stays with all that is "
-                               "in it")
-        name = str(path) if above is None else path.name
-        other = "is not the directory that this run made. It stays with all that is in it"
-        opened = None
-        try:
-            found = proof.look(name, above)
-            if found is None:
-                return stays(path, "could not be deleted: FileNotFoundError")
-            if not proof.plain(found):
-                return stays(path, other)  # A link, for example. It is not followed.
-            opened = proof.opened(name, above)
-            if proof.mark(opened) != known:
-                return stays(path, other)
-            clean = True
-            for entry in sorted(os.listdir(path if proof.WINDOWS else opened)):
-                item, at = (str(path / entry), None) if proof.WINDOWS else (entry, opened)
-                seen = proof.look(item, at)
-                if seen is None:
-                    continue
-                # Under a name that the run noted, only that directory is expected.
-                if str(path / entry) in made or stat.S_ISDIR(seen.st_mode):
-                    clean = empty(path / entry, at) and clean
-                else:
-                    proof.remove(item, at, proof.mark(seen))
-            if not clean:
-                return False
-            if proof.WINDOWS:
-                os.close(opened)  # Windows deletes no directory that is held open.
-                opened = None
-            # The name goes only while it still leads to the directory that was emptied.
-            if not proof.same(str(path), None, known) or not proof.rmdir(name, above, known):
-                return stays(path, "is not the directory that was emptied. It stays")
-            return True
-        except proof.NotOurs:
-            return stays(path, "is not the directory that was emptied. It stays")
-        except OSError as error:
-            return stays(path, f"could not be deleted: {type(error).__name__}")
-        finally:
-            if opened is not None:
-                os.close(opened)
-    empty(Path(root), None)
-    return kept
-
-
 def save(place, name, text):
     """Write a file of results into the directory that this run made. Return why not, if not.
 
@@ -1305,7 +1270,6 @@ def main():
     # macOS names its temporary directory through a link. The profile needs the real path,
     # which this gives.
     stand = Stand(programs, proof.Directory.temporary("pv-rights-"), guard)
-    root = stand.root
     try:
         try:
             stand.measure()
@@ -1343,8 +1307,7 @@ def main():
             probes.validate(item, stand.places[str(stand.root)])
     finally:
         guard.release()
-        stand.close()
-        kept = discard(root, stand.made)
+        kept = stand.clear()
         print("\n".join(kept))
     if kept:
         raise SystemExit("The temporary directory of the run was not deleted as a whole. What "
