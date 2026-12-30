@@ -3,7 +3,8 @@
 //! transaction.
 use crate::controller::Moment;
 use crate::profile::{Address, Profile};
-use crate::wire::Code;
+use crate::traits::Source;
+use crate::wire::{Code, State};
 use pepper_vault_codec::Uuid;
 use rusqlite::types::Value;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction, params};
@@ -13,17 +14,17 @@ use std::path::Path;
 
 const FILE: &str = "access.sqlite";
 const APPLICATION: i32 = 0x5056_4131;
-const SCHEMA: i32 = 1;
+const SCHEMA: i32 = 2;
 const TABLES: &str = "
     CREATE TABLE profile (address TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL,
         body TEXT NOT NULL) STRICT;
     CREATE TABLE request (id TEXT PRIMARY KEY NOT NULL, account TEXT NOT NULL,
         attempt TEXT NOT NULL, task TEXT NOT NULL, address TEXT NOT NULL, state TEXT NOT NULL,
         profile INTEGER NOT NULL, base TEXT NOT NULL, revision TEXT NOT NULL, at INTEGER NOT NULL,
-        running INTEGER NOT NULL, wall INTEGER NOT NULL) STRICT;
+        running INTEGER NOT NULL, wall INTEGER NOT NULL, server TEXT, connection INTEGER) STRICT;
     CREATE TABLE event (number INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
         address TEXT NOT NULL, request TEXT, account TEXT, attempt TEXT, task TEXT, state TEXT,
-        reason TEXT NOT NULL, given TEXT) STRICT;";
+        reason TEXT NOT NULL, given TEXT, server TEXT, connection INTEGER) STRICT;";
 
 /// As in the store. One process holds the file for as long as it is open.
 const SETTINGS: [(&str, &str); 7] = [
@@ -92,51 +93,6 @@ impl From<rusqlite::Error> for Code {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum State {
-    Pending,
-    Approved,
-    Executing,
-    Succeeded,
-    Failed,
-    Denied,
-    Expired,
-    Revoked,
-    Unknown,
-}
-
-impl State {
-    const ALL: [Self; 9] = [
-        Self::Pending,
-        Self::Approved,
-        Self::Executing,
-        Self::Succeeded,
-        Self::Failed,
-        Self::Denied,
-        Self::Expired,
-        Self::Revoked,
-        Self::Unknown,
-    ];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Approved => "approved",
-            Self::Executing => "executing",
-            Self::Succeeded => "succeeded",
-            Self::Failed => "failed",
-            Self::Denied => "denied",
-            Self::Expired => "expired",
-            Self::Revoked => "revoked",
-            Self::Unknown => "unknown",
-        }
-    }
-
-    pub(crate) fn parse(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|state| state.name() == name)
-    }
-}
-
 /// Which values an action was given. Names only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Given {
@@ -160,8 +116,9 @@ pub struct Event {
     /// Unix seconds.
     pub at: i64,
     pub address: Address,
-    /// `None` for a change of a profile, and so are the next four.
+    /// `None` for a change of a profile, and so are the next five.
     pub request: Option<String>,
+    pub source: Option<Source>,
     pub account: Option<String>,
     pub attempt: Option<String>,
     pub task: Option<String>,
@@ -185,6 +142,7 @@ pub struct Filter {
 /// A row of the table `request`.
 pub(crate) struct Record {
     pub id: String,
+    pub source: Source,
     pub account: String,
     pub attempt: String,
     pub task: String,
@@ -337,9 +295,26 @@ pub(crate) fn profile(
     Ok(all.pop())
 }
 
+fn source(row: &Row) -> rusqlite::Result<Source> {
+    Ok(match row.get("server")? {
+        None => Source::Session,
+        Some(name) => Source::Server {
+            name,
+            connection: row.get("connection")?,
+        },
+    })
+}
+
+/// No request has come over a connection with a higher number.
+pub(crate) fn last_connection(tx: &Transaction) -> rusqlite::Result<i64> {
+    let query = "SELECT coalesce(max(connection), 0) FROM request";
+    tx.query_row(query, [], |row| row.get(0))
+}
+
 fn record(row: &Row) -> rusqlite::Result<Record> {
     Ok(Record {
         id: row.get("id")?,
+        source: source(row)?,
         account: row.get("account")?,
         attempt: row.get("attempt")?,
         task: row.get("task")?,
@@ -378,8 +353,13 @@ pub(crate) fn add(
     now: Moment,
 ) -> rusqlite::Result<()> {
     let (running, wall) = new.until.store();
+    let (server, connection) = match &new.source {
+        Source::Session => (None, None),
+        Source::Server { name, connection } => (Some(name), Some(connection)),
+    };
     tx.execute(
-        "INSERT INTO request VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        "INSERT INTO request
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             new.id,
             new.account,
@@ -392,7 +372,9 @@ pub(crate) fn add(
             new.revision,
             new.at,
             running,
-            wall
+            wall,
+            server,
+            connection
         ],
     )?;
     log(tx, &new.id, reason, None, now)
@@ -443,8 +425,10 @@ fn log(
         .transpose()
         .map_err(|_| damaged())?;
     tx.execute(
-        "INSERT INTO event (at, address, request, account, attempt, task, state, reason, given)
-         SELECT ?2, address, id, account, attempt, task, state, ?3, ?4 FROM request WHERE id = ?1",
+        "INSERT INTO event (at, address, request, account, attempt, task, state, reason, given,
+             server, connection)
+         SELECT ?2, address, id, account, attempt, task, state, ?3, ?4, server, connection
+         FROM request WHERE id = ?1",
         params![id, now.unix(), reason, given],
     )?;
     Ok(())
@@ -482,11 +466,13 @@ pub(crate) fn journal(
                 .transpose()
                 .map_err(|_| damaged())?;
             let known: Option<String> = row.get("state")?;
+            let request: Option<String> = row.get("request")?;
             Ok(Event {
                 number: row.get("number")?,
                 at: row.get("at")?,
                 address: address(&row.get::<_, String>("address")?)?,
-                request: row.get("request")?,
+                source: request.is_some().then(|| source(row)).transpose()?,
+                request,
                 account: row.get("account")?,
                 attempt: row.get("attempt")?,
                 task: row.get("task")?,

@@ -91,6 +91,7 @@ impl Setup {
 
     fn call(&self, call: &Call) -> Result<State, Code> {
         let caller = Caller {
+            source: Source::Session,
             account: "agent".into(),
             attempt: "A".into(),
             task: "T".into(),
@@ -175,4 +176,83 @@ fn a_stop_that_cannot_be_written_stops_all_the_same() {
     controller.start().unwrap();
     assert_eq!(setup.status(IDS[2]), Ok(State::Pending));
     assert_eq!(setup.calls(), 0);
+}
+
+const CLAIMED: &str = "f83e37d8-66d4-4fd7-8cb4-aab4dac13b98";
+
+/// Somebody on a server, over this connection.
+fn on_server(connection: i64) -> Caller {
+    Caller {
+        source: Source::Server {
+            name: "one".into(),
+            connection,
+        },
+        account: "agent".into(),
+        attempt: String::new(),
+        task: String::new(),
+        actions: vec![address()],
+    }
+}
+
+fn claim(setup: &Setup, caller: &Caller, number: usize, attempt: &str) -> Result<State, Code> {
+    let request = Request {
+        id: format!("{number:08x}-ab20-4191-9694-a2c7d7a11ede"),
+        task: "T".into(),
+        attempt: attempt.into(),
+        address: address(),
+    };
+    match setup.controller.answer(caller, &Call::Request(request))? {
+        Answer::Status { state, .. } => Ok(state),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn what_an_agent_on_a_server_claims_changes_nothing() {
+    let setup = Setup::new("claims");
+    let caller = on_server(setup.controller.connection_began());
+    assert_eq!(claim(&setup, &caller, 0, CLAIMED), Ok(State::Pending));
+    assert_eq!(claim(&setup, &caller, 0, IDS[0]), Err(Code::Conflict));
+    // Another attempt gives no more room.
+    for number in 1..WAITING {
+        assert_eq!(claim(&setup, &caller, number, IDS[0]), Ok(State::Pending));
+    }
+    assert_eq!(claim(&setup, &caller, WAITING, IDS[1]), Err(Code::Busy));
+    // Neither another account nor a session of this computer finds them.
+    let mut other = caller.clone();
+    other.account = "other".into();
+    assert_eq!(claim(&setup, &other, 0, CLAIMED), Err(Code::NotFound));
+    let id = "00000000-ab20-4191-9694-a2c7d7a11ede";
+    assert_eq!(setup.status(id), Err(Code::NotFound));
+}
+
+#[test]
+fn a_connection_that_has_ended_brings_nothing_more() {
+    let setup = Setup::new("connections");
+    let controller = &setup.controller;
+    let (first, second) = (controller.connection_began(), controller.connection_began());
+    assert_eq!(
+        claim(&setup, &on_server(first), 1, CLAIMED),
+        Ok(State::Pending)
+    );
+    assert_eq!(
+        claim(&setup, &on_server(second), 2, CLAIMED),
+        Ok(State::Pending)
+    );
+    let grant = controller.approve(IDS[0]).unwrap();
+    setup.writable(false);
+    assert!(controller.connection_ended(first).is_err());
+    setup.writable(true);
+    // It could not be written down, and it holds all the same.
+    assert_eq!(controller.run(grant), Ok(State::Revoked));
+    assert_eq!(
+        claim(&setup, &on_server(first), 3, CLAIMED),
+        Err(Code::Forbidden)
+    );
+    assert_eq!(controller.waiting().unwrap().len(), 1);
+    assert_eq!(setup.calls(), 0);
+
+    // The numbers go on after a restart.
+    let last = controller.within(|tx, _| registry::last_connection(tx));
+    assert_eq!(last, Ok(second));
 }

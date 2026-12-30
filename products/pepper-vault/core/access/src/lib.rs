@@ -10,13 +10,16 @@ mod quiet;
 mod registry;
 #[cfg(unix)]
 mod server;
+#[cfg(unix)]
+mod socket;
 mod traits;
 pub mod wire;
 
 pub use controller::{Asked, Controller, Grant, Moment, Parts, Waiting};
 pub use profile::{Address, Delivery, Environment, Field, Fingerprint, Profile, Program, Rule};
 pub use quiet::quietly;
-pub use registry::{Error, Event, Filter, Given, State};
+pub use registry::{Error, Event, Filter, Given};
 #[cfg(unix)]
 pub use server::Server;
-pub use traits::{Caller, Executor, Input, Outcome, Subject, Values};
+pub use traits::{Caller, Executor, Input, Outcome, Source, Subject, Values};
+pub use wire::State;

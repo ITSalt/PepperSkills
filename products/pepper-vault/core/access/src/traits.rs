@@ -3,12 +3,35 @@
 use crate::profile::{Address, Delivery, Program};
 use pepper_vault_codec::{Secret, Uuid};
 
+/// Where a request comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// A session that the launcher has started. Its attempt and task are known.
+    Session,
+    /// Some process of the account on a server of the owner. The agents there
+    /// cannot be told apart, so attempt and task are only what it claims.
+    Server {
+        name: String,
+        /// Each connection has a number of its own.
+        connection: i64,
+    },
+}
+
+impl Source {
+    /// If not, the window has to say so next to the attempt and the task.
+    pub fn verified(&self) -> bool {
+        *self == Self::Session
+    }
+}
+
 /// Who asks, as the system and the launcher know it. Nothing here comes from
 /// the request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Caller {
+    pub source: Source,
     /// The verified account of the system.
     pub account: String,
+    /// Of a session. A server has neither.
     pub attempt: String,
     pub task: String,
     /// The actions that the owner allowed this attempt to ask for. Any other
