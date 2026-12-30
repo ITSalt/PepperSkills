@@ -1,0 +1,4 @@
+[workspace]
+members = ["logic", "dev", "shell"]
+default-members = ["logic", "dev"]
+resolver = "3"

@@ -1,0 +1,1007 @@
+//! The state of the window and the requests of the page.
+use crate::browse::{Engine, EntryInfo, Outline};
+use crate::clip::{Clip, Clipboard};
+use crate::failure::{Code, Failure, Result, Saved, decidable};
+use crate::generator::{Recipe, generate};
+use crate::settings::{Language, Settings};
+use pepper_vault_codec::{Change, Edit, Key, Place as Changed, ReadOnly, Secret, Uuid};
+use pepper_vault_store::{
+    Accepted, Block, Choice, Decision, Digest, Disk, Error, Opened, Place, Side, Vault,
+};
+use serde::{Deserialize, Deserializer};
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const IDLE_SECONDS: u64 = 5 * 60;
+pub const CLIPBOARD_SECONDS: u64 = 30;
+const SHORTEST_PHRASE: usize = 8;
+/// More rows than this do not help the owner to find an entry.
+const ROWS: usize = 500;
+/// The fields that this version can change.
+const EDITABLE: [&str; 5] = ["Title", "UserName", "Password", "URL", "Notes"];
+
+/// A time on two clocks. One stands still while the computer sleeps, and the
+/// other can be set back. Whichever says that the time is over counts.
+#[derive(Clone, Copy, Debug)]
+pub struct Moment {
+    running: Duration,
+    wall: Duration,
+}
+
+impl Moment {
+    pub fn new(running: Duration, wall: Duration) -> Self {
+        Self { running, wall }
+    }
+
+    pub fn now(start: Instant) -> Self {
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH);
+        Self::new(start.elapsed(), wall.unwrap_or_default())
+    }
+
+    pub fn after(self, seconds: u64) -> Self {
+        let more = Duration::from_secs(seconds);
+        Self::new(self.running + more, self.wall + more)
+    }
+
+    pub fn reached(self, until: Self) -> bool {
+        self.running >= until.running || self.wall >= until.wall
+    }
+
+    fn unix(self) -> i64 {
+        i64::try_from(self.wall.as_secs()).unwrap_or(i64::MAX)
+    }
+}
+
+/// What the application needs from the system.
+pub trait Host: Clipboard {
+    /// The dialog of the system: a place for a new file or an existing one.
+    /// `None` if the owner cancelled.
+    fn pick(&self, new: bool, language: Language) -> Option<PathBuf>;
+}
+
+/// A value from the page. It takes over the buffer that the JSON parser made.
+struct Entered(Secret);
+
+impl<'de> Deserialize<'de> for Entered {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> std::result::Result<Self, D::Error> {
+        String::deserialize(from).map(|text| Self(text.into()))
+    }
+}
+
+#[derive(Deserialize)]
+struct FieldChange {
+    name: String,
+    value: Entered,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum Request {
+    /// Does not count as activity.
+    State,
+    Touch,
+    Language {
+        language: Language,
+    },
+    Pick {
+        new: bool,
+    },
+    Recent {
+        index: usize,
+    },
+    Forget {
+        index: usize,
+    },
+    Back,
+    Create {
+        phrase: Entered,
+    },
+    Unlock {
+        phrase: Entered,
+    },
+    Lock,
+    List {
+        group: Option<String>,
+        query: String,
+    },
+    Entry {
+        id: String,
+    },
+    Reveal {
+        id: String,
+        field: String,
+    },
+    Copy {
+        id: String,
+        field: String,
+    },
+    Generate(Recipe),
+    Add {
+        group: String,
+        title: Entered,
+        username: Entered,
+        password: Entered,
+        url: Entered,
+        notes: Entered,
+    },
+    Change {
+        id: String,
+        fields: Vec<FieldChange>,
+    },
+    Remove {
+        id: String,
+    },
+    Versions,
+    Decide {
+        version: String,
+    },
+}
+
+struct Open<E: Engine> {
+    vault: Vault<E>,
+    key: Key,
+    accepted: Accepted,
+    snapshot: E::Snapshot,
+    outline: Outline,
+}
+
+/// The file is not the version that this computer accepted last. Nothing is
+/// shown or saved until the owner has chosen.
+struct Blocked<E: Engine> {
+    vault: Vault<E>,
+    key: Key,
+    /// What the owner was shown. The decision counts for exactly this.
+    seen: Option<Seen>,
+}
+
+struct Seen {
+    file: Disk,
+    conflicts: Vec<pepper_vault_store::Conflict>,
+    new_registry: bool,
+    choices: Vec<Digest>,
+}
+
+enum Session<E: Engine> {
+    Start,
+    /// A file is chosen: a new one, or an existing one that is locked.
+    Chosen {
+        file: PathBuf,
+        new: bool,
+    },
+    Open {
+        file: PathBuf,
+        open: Box<Open<E>>,
+    },
+    Blocked {
+        file: PathBuf,
+        blocked: Box<Blocked<E>>,
+    },
+}
+
+struct Inner<E: Engine> {
+    settings: Settings,
+    session: Session<E>,
+    idle_from: Moment,
+}
+
+pub struct Desk<E: Engine, H> {
+    engine: E,
+    host: H,
+    directory: PathBuf,
+    inner: Mutex<Inner<E>>,
+    clip: Mutex<Clip>,
+    /// Opening, saving or comparing takes seconds: every other request is
+    /// refused meanwhile, and the window does not close.
+    working: AtomicBool,
+}
+
+/// A request that takes long. Other requests are refused while it lives.
+struct Work<'a>(&'a AtomicBool);
+
+impl Drop for Work<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn hex(id: Uuid) -> String {
+    id.0.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn uuid(text: &str) -> Result<Uuid> {
+    let mut id = [0; 16];
+    if text.len() != 32 || !text.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+        return Err(Code::Internal.into());
+    }
+    for (index, byte) in id.iter_mut().enumerate() {
+        let digits = &text[2 * index..][..2];
+        *byte = u8::from_str_radix(digits, 16).map_err(|_| Code::Internal)?;
+    }
+    Ok(Uuid(id))
+}
+
+fn text(secret: &Secret) -> Result<&str> {
+    std::str::from_utf8(secret.expose()).map_err(|_| Failure::new(Code::Damaged, "not UTF-8"))
+}
+
+fn shown(secret: &Secret) -> String {
+    String::from_utf8_lossy(secret.expose()).into_owned()
+}
+
+fn random() -> Result<Uuid> {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).map_err(|error| Failure::new(Code::Internal, error))?;
+    Ok(Uuid(id))
+}
+
+fn name(file: &Path) -> String {
+    let name = file.file_stem().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
+fn cause(cause: ReadOnly) -> &'static str {
+    match cause {
+        ReadOnly::PublicData => "public_data",
+        ReadOnly::UnknownContent => "unknown_content",
+        ReadOnly::Profile => "profile",
+        ReadOnly::Loss => "loss",
+    }
+}
+
+/// The store takes every file whose name begins like that of the database
+/// for a conflict copy. A new file must not become one, nor find one.
+fn similar(file: &Path) -> std::io::Result<Option<String>> {
+    let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+    let (own, stem) = (
+        lower(Path::new(file.file_name().unwrap_or_default())),
+        lower(Path::new(file.file_stem().unwrap_or_default())),
+    );
+    for entry in fs::read_dir(file.parent().unwrap_or(file))? {
+        let path = PathBuf::from(entry?.file_name());
+        let other = lower(&path);
+        if other == own || !other.ends_with(".kdbx") {
+            continue;
+        }
+        let other_stem = lower(Path::new(path.file_stem().unwrap_or_default()));
+        if other_stem.starts_with(&stem) || stem.starts_with(&other_stem) {
+            return Ok(Some(path.to_string_lossy().into_owned()));
+        }
+    }
+    Ok(None)
+}
+
+fn write_new(file: &Path, bytes: &[u8]) -> Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut new = options.open(file).map_err(|error| match error.kind() {
+        ErrorKind::AlreadyExists => Failure::new(Code::Exists, error),
+        ErrorKind::NotFound => Failure::new(Code::FolderMissing, error),
+        _ => Failure::new(Code::Disk, error),
+    })?;
+    let written = new.write_all(bytes).and_then(|()| new.sync_all());
+    drop(new);
+    written.map_err(|error| {
+        // It was not there before this call.
+        let _ = fs::remove_file(file);
+        Failure::new(Code::Disk, error)
+    })
+}
+
+impl<E: Engine> Open<E> {
+    fn new(engine: &E, vault: Vault<E>, key: Key, opened: Opened<E::Snapshot>) -> Result<Self> {
+        Ok(Self {
+            outline: engine.outline(&opened.snapshot)?,
+            vault,
+            key,
+            accepted: opened.accepted,
+            snapshot: opened.snapshot,
+        })
+    }
+
+    fn entry(&self, id: &str) -> Result<&EntryInfo> {
+        let id = uuid(id)?;
+        let entry = self.outline.entries.iter().find(|entry| entry.id == id);
+        entry.ok_or_else(|| Code::NotFound.into())
+    }
+}
+
+impl<E: Engine, H: Host> Desk<E, H> {
+    /// `directory` holds the settings and the state of each database. It
+    /// belongs to this application alone.
+    pub fn new(engine: E, host: H, directory: PathBuf, now: Moment) -> std::io::Result<Self> {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&directory)?;
+        Ok(Self {
+            engine,
+            host,
+            inner: Mutex::new(Inner {
+                settings: Settings::load(&directory),
+                session: Session::Start,
+                idle_from: now,
+            }),
+            directory,
+            clip: Mutex::default(),
+            working: AtomicBool::new(false),
+        })
+    }
+
+    pub fn host(&self) -> &H {
+        &self.host
+    }
+
+    /// A database is being opened or saved: the window must not close.
+    pub fn working(&self) -> bool {
+        self.working.load(Ordering::Acquire)
+    }
+
+    pub fn language(&self) -> Option<Language> {
+        self.inner().settings.language
+    }
+
+    /// Call this about once a second. True if this call has locked.
+    pub fn tick(&self, now: Moment) -> bool {
+        self.clip().tick(&self.host, now);
+        !self.working() && self.expire(&mut self.inner(), now)
+    }
+
+    /// The application ends: forget everything.
+    pub fn close(&self) {
+        self.clip().clear(&self.host);
+        lock(&mut self.inner().session);
+    }
+
+    /// Answer one request of the page: `{"ok": …}` or `{"failure": …}`.
+    pub fn call(&self, request: Value, now: Moment) -> Value {
+        // The message of the parser could quote a value.
+        let answer = match serde_json::from_value(request) {
+            Ok(request) => self.answer(request, now),
+            Err(_) => Err(Failure::new(Code::Internal, "unknown request")),
+        };
+        match answer {
+            Ok(answer) => json!({ "ok": answer }),
+            Err(failure) => json!({ "failure": failure }),
+        }
+    }
+
+    /// A request that died in the middle left the session in an unknown
+    /// state. The file is safe with the store, so forget the session.
+    fn inner(&self) -> MutexGuard<'_, Inner<E>> {
+        self.inner.lock().unwrap_or_else(|poisoned| {
+            let mut inner = poisoned.into_inner();
+            lock(&mut inner.session);
+            self.inner.clear_poison();
+            inner
+        })
+    }
+
+    fn clip(&self) -> MutexGuard<'_, Clip> {
+        self.clip.lock().unwrap_or_else(|poisoned| {
+            self.clip.clear_poison();
+            poisoned.into_inner()
+        })
+    }
+
+    fn work(&self) -> Result<Work<'_>> {
+        match self.working.swap(true, Ordering::AcqRel) {
+            true => Err(Code::Busy.into()),
+            false => Ok(Work(&self.working)),
+        }
+    }
+
+    fn expire(&self, inner: &mut Inner<E>, now: Moment) -> bool {
+        let unlocked = matches!(
+            inner.session,
+            Session::Open { .. } | Session::Blocked { .. }
+        );
+        let over = unlocked && now.reached(inner.idle_from.after(IDLE_SECONDS));
+        if over {
+            lock(&mut inner.session);
+        }
+        over
+    }
+
+    fn answer(&self, request: Request, now: Moment) -> Result<Value> {
+        if matches!(request, Request::State) && self.working() {
+            return Ok(json!({ "session": "working" }));
+        }
+        // The dialog is open for as long as the owner likes.
+        if let Request::Pick { new } = request {
+            let _work = self.work()?;
+            let language = self.language().unwrap_or(Language::En);
+            let picked = self.host.pick(new, language);
+            let mut inner = self.inner();
+            inner.idle_from = now;
+            if let Some(file) = picked {
+                self.choose(&mut inner, file, new)?;
+            }
+            return Ok(self.state(&inner));
+        }
+        let long = matches!(
+            request,
+            Request::Create { .. }
+                | Request::Unlock { .. }
+                | Request::Add { .. }
+                | Request::Change { .. }
+                | Request::Remove { .. }
+                | Request::Versions
+                | Request::Decide { .. }
+        );
+        let _work = match long {
+            true => Some(self.work()?),
+            false if self.working() => return Err(Code::Busy.into()),
+            false => None,
+        };
+        let mut inner = self.inner();
+        // The owner came back too late: whatever this is, it is locked first.
+        self.expire(&mut inner, now);
+        if !matches!(request, Request::State) {
+            inner.idle_from = now;
+        }
+        let started = Instant::now();
+        let answer = self.carry_out(&mut inner, request, now);
+        if long {
+            // The time that the owner has waited is not idleness.
+            let worked = started.elapsed();
+            inner.idle_from = Moment::new(now.running + worked, now.wall + worked);
+        }
+        answer
+    }
+
+    fn carry_out(&self, inner: &mut Inner<E>, request: Request, now: Moment) -> Result<Value> {
+        match request {
+            Request::State | Request::Touch => (),
+            // Answered before.
+            Request::Pick { .. } => return Err(Code::Internal.into()),
+            Request::Language { language } => {
+                inner.settings.language = Some(language);
+                self.keep_settings(inner);
+            }
+            Request::Recent { index } => {
+                let file = inner.settings.recent.get(index).cloned();
+                self.choose(inner, file.ok_or(Code::Internal)?, false)?;
+            }
+            Request::Forget { index } => {
+                if index < inner.settings.recent.len() {
+                    inner.settings.recent.remove(index);
+                    self.keep_settings(inner);
+                }
+            }
+            Request::Back => inner.session = Session::Start,
+            Request::Lock => lock(&mut inner.session),
+            Request::Create { phrase } => self.create(inner, phrase.0, now)?,
+            Request::Unlock { phrase } => self.unlock(inner, phrase.0)?,
+            Request::List { group, query } => return list(opened(inner)?, group, &query),
+            Request::Entry { id } => return self.entry(opened(inner)?, &id),
+            Request::Reveal { id, field } => {
+                let value = self.value(opened(inner)?, &id, &field)?;
+                return Ok(json!(text(&value)?));
+            }
+            Request::Copy { id, field } => {
+                let value = self.value(opened(inner)?, &id, &field)?;
+                let until = now.after(CLIPBOARD_SECONDS);
+                let copied = self.clip().copy(&self.host, text(&value)?, until);
+                copied.map_err(|error| Failure::new(Code::Clipboard, error))?;
+                return Ok(json!(CLIPBOARD_SECONDS));
+            }
+            Request::Generate(recipe) => {
+                return Ok(json!(generate(recipe).ok_or(Code::Recipe)?.as_str()));
+            }
+            Request::Add {
+                group,
+                title,
+                username,
+                password,
+                url,
+                notes,
+            } => {
+                let entry = random()?;
+                let edit = Edit::AddEntry {
+                    entry,
+                    group: uuid(&group)?,
+                    title: title.0,
+                    username: username.0,
+                    password: password.0,
+                    url: url.0,
+                    notes: notes.0,
+                };
+                self.save(inner, &[edit], now)?;
+                return Ok(json!(hex(entry)));
+            }
+            Request::Change { id, fields } => {
+                let entry = opened(inner)?.entry(&id)?;
+                let mut edits = Vec::new();
+                for FieldChange { name, value } in fields {
+                    if !EDITABLE.contains(&name.as_str()) {
+                        return Err(Code::InvalidEdit.into());
+                    }
+                    let known = entry.fields.iter().find(|field| field.name == name);
+                    edits.push(Edit::SetField {
+                        entry: entry.id,
+                        protected: known.map_or(name == "Password", |field| field.protected),
+                        name,
+                        value: value.0,
+                    });
+                }
+                self.save(inner, &edits, now)?;
+                return Ok(json!(id));
+            }
+            Request::Remove { id } => {
+                let entry = opened(inner)?.entry(&id)?;
+                // There it would be gone for good.
+                if entry.in_bin {
+                    return Err(Code::InvalidEdit.into());
+                }
+                let edit = Edit::RemoveEntry { entry: entry.id };
+                self.save(inner, &[edit], now)?;
+            }
+            Request::Versions => return self.versions(inner),
+            Request::Decide { version } => self.decide(inner, &version)?,
+        }
+        Ok(self.state(inner))
+    }
+
+    fn state(&self, inner: &Inner<E>) -> Value {
+        let (session, file) = match &inner.session {
+            Session::Start => ("start", None),
+            Session::Chosen { file, new: true } => ("new", Some(file)),
+            Session::Chosen { file, new: false } => ("locked", Some(file)),
+            Session::Open { file, .. } => ("open", Some(file)),
+            Session::Blocked { file, .. } => ("blocked", Some(file)),
+        };
+        let mut state = json!({
+            "session": session,
+            "language": inner.settings.language,
+            "encrypts": E::ENCRYPTS,
+            "clipboard": self.clip().pending(),
+        });
+        if let Some(file) = file {
+            let place = file.parent().unwrap_or(file).to_string_lossy();
+            state["file"] = json!({ "name": name(file), "folder": place });
+        } else {
+            let names: Vec<_> = inner
+                .settings
+                .recent
+                .iter()
+                .map(|file| name(file))
+                .collect();
+            state["recent"] = json!(names);
+        }
+        if let Session::Open { open, .. } = &inner.session {
+            let read_only = self.engine.read_only(&open.snapshot).map(cause);
+            state["read_only"] = json!(read_only);
+            state["root"] = json!(hex(open.outline.root));
+            let group = |group: &crate::GroupInfo| {
+                json!({
+                    "id": hex(group.id),
+                    "parent": group.parent.map(hex),
+                    "name": shown(&group.name),
+                    "bin": group.bin,
+                })
+            };
+            let groups: Vec<_> = open.outline.groups.iter().map(group).collect();
+            state["groups"] = json!(groups);
+        }
+        state
+    }
+
+    fn keep_settings(&self, inner: &Inner<E>) {
+        // The list of recent files is a convenience: no failure of a request.
+        let _ = inner.settings.save(&self.directory);
+    }
+
+    fn choose(&self, inner: &mut Inner<E>, file: PathBuf, new: bool) -> Result<()> {
+        let disk = |error| Failure::new(Code::Disk, error);
+        let mut file = std::path::absolute(file).map_err(disk)?;
+        if new {
+            let ending = file
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("kdbx"));
+            if !ending {
+                file.as_mut_os_string().push(".kdbx");
+            }
+            self.free(&file)?;
+        }
+        inner.session = Session::Chosen { file, new };
+        Ok(())
+    }
+
+    /// Nothing is in this place, and nothing next to it has a similar name.
+    fn free(&self, file: &Path) -> Result<()> {
+        let disk = |error| Failure::new(Code::Disk, error);
+        if fs::symlink_metadata(file).is_ok() {
+            return Err(Code::Exists.into());
+        }
+        match similar(file).map_err(disk)? {
+            Some(other) => Err(Failure::new(Code::SimilarName, other)),
+            None => Ok(()),
+        }
+    }
+
+    /// One file always gets the same state directory. Where the system does
+    /// not tell upper from lower case, neither does this.
+    fn place(&self, file: &Path) -> Result<Place> {
+        let folder = file.parent().unwrap_or(file);
+        let folder = fs::canonicalize(folder).map_err(|error| match error.kind() {
+            ErrorKind::NotFound => Failure::new(Code::FolderMissing, error),
+            _ => Failure::new(Code::Disk, error),
+        })?;
+        let full = folder.join(file.file_name().unwrap_or_default());
+        let mut named = full.to_string_lossy().into_owned();
+        if cfg!(any(windows, target_os = "macos")) {
+            named = named.to_lowercase();
+        }
+        let id = Digest::of(named.as_bytes()).to_string();
+        Ok(Place {
+            file: file.to_owned(),
+            state: self.directory.join("state").join(&id[..32]),
+        })
+    }
+
+    fn create(&self, inner: &mut Inner<E>, phrase: Secret, now: Moment) -> Result<()> {
+        let Session::Chosen { file, new: true } = &inner.session else {
+            return Err(Code::NotOpen.into());
+        };
+        let file = file.clone();
+        if text(&phrase)?.chars().count() < SHORTEST_PHRASE {
+            return Err(Code::ShortPhrase.into());
+        }
+        self.free(&file)?;
+        let place = self.place(&file)?;
+        // Left from a database that was here before and is gone. Its copies
+        // stay under another name.
+        if fs::symlink_metadata(&place.state).is_ok() {
+            let aside = place
+                .state
+                .with_extension(format!("old-{}", hex(random()?)));
+            fs::rename(&place.state, aside).map_err(|e| Failure::new(Code::Disk, e))?;
+        }
+        let states = place.state.parent().unwrap_or(&self.directory);
+        fs::create_dir_all(states).map_err(|e| Failure::new(Code::Disk, e))?;
+        let key = Key {
+            passphrase: phrase,
+            key_file: None,
+        };
+        let bytes = self.engine.create(&key, &name(&file), now.unix())?;
+        write_new(&file, &bytes)?;
+        let (vault, opened) = match Vault::set_up(place, self.engine.clone(), &key) {
+            Ok(done) => done,
+            Err(error) => {
+                // The owner tries again: take back only what was just made.
+                if fs::read(&file).is_ok_and(|found| found == bytes) {
+                    let _ = fs::remove_file(&file);
+                }
+                return Err(error.into());
+            }
+        };
+        let open = Box::new(Open::new(&self.engine, vault, key, opened)?);
+        self.opened(inner, file, open);
+        Ok(())
+    }
+
+    fn opened(&self, inner: &mut Inner<E>, file: PathBuf, open: Box<Open<E>>) {
+        inner.settings.remember(&file);
+        self.keep_settings(inner);
+        inner.session = Session::Open { file, open };
+    }
+
+    fn unlock(&self, inner: &mut Inner<E>, phrase: Secret) -> Result<()> {
+        let Session::Chosen { file, new: false } = &inner.session else {
+            return Err(Code::NotOpen.into());
+        };
+        let file = file.clone();
+        let place = self.place(&file)?;
+        let states = place.state.parent().unwrap_or(&self.directory);
+        fs::create_dir_all(states).map_err(|e| Failure::new(Code::Disk, e))?;
+        let key = Key {
+            passphrase: phrase,
+            key_file: None,
+        };
+        let first = |blocks: &[Block]| matches!(blocks, [Block::NotSetUp]);
+        let (vault, opened) = match Vault::open(place.clone(), self.engine.clone()) {
+            Ok(mut vault) => match vault.read(&key) {
+                Ok(opened) => (vault, opened),
+                Err(Error::Blocked(blocks)) if blocks.iter().all(decidable) => {
+                    let blocked = Box::new(Blocked {
+                        vault,
+                        key,
+                        seen: None,
+                    });
+                    inner.session = Session::Blocked { file, blocked };
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            },
+            Err(Error::Blocked(blocks)) if first(&blocks) => {
+                Vault::set_up(place, self.engine.clone(), &key)?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let open = Box::new(Open::new(&self.engine, vault, key, opened)?);
+        self.opened(inner, file, open);
+        Ok(())
+    }
+
+    fn value(&self, open: &Open<E>, id: &str, field: &str) -> Result<Secret> {
+        Ok(self
+            .engine
+            .read(&open.snapshot, open.entry(id)?.id, field)?)
+    }
+
+    fn entry(&self, open: &Open<E>, id: &str) -> Result<Value> {
+        let entry = open.entry(id)?;
+        let mut fields = Vec::new();
+        for field in &entry.fields {
+            let value = match field.protected {
+                true => None,
+                false => Some(self.engine.read(&open.snapshot, entry.id, &field.name)?),
+            };
+            fields.push(json!({
+                "name": field.name,
+                "protected": field.protected,
+                "value": value.as_ref().map(shown),
+            }));
+        }
+        Ok(json!({
+            "id": hex(entry.id),
+            "group": hex(entry.group),
+            "in_bin": entry.in_bin,
+            "modified": entry.modified,
+            "attachments": entry.attachments,
+            "fields": fields,
+        }))
+    }
+
+    /// `Ok` means that the store has confirmed the new version. After
+    /// anything else the page says what is known, and the session holds what
+    /// the disk holds.
+    fn save(&self, inner: &mut Inner<E>, edits: &[Edit], now: Moment) -> Result<()> {
+        let open = opened(inner)?;
+        let error = match open
+            .vault
+            .save(&open.key, &open.accepted, edits, now.unix())
+        {
+            Ok(saved) => {
+                // The list comes first: a failure must not leave a mixture.
+                match self.engine.outline(&saved.snapshot) {
+                    Ok(outline) => {
+                        open.accepted = saved.accepted;
+                        open.snapshot = saved.snapshot;
+                        open.outline = outline;
+                        return Ok(());
+                    }
+                    Err(refusal) => {
+                        lock(&mut inner.session);
+                        let mut failure = Failure::from(refusal);
+                        failure.saved = Saved::Yes;
+                        return Err(failure);
+                    }
+                }
+            }
+            Err(error) => error,
+        };
+        // The codec refused in memory: nothing on the disk was touched.
+        if matches!(error, Error::Refused(_)) {
+            return Err(error.into());
+        }
+        let mut failure = Failure::from(error);
+        match open.vault.read(&open.key) {
+            Ok(again) => {
+                if let Ok(outline) = self.engine.outline(&again.snapshot) {
+                    // An uncertain answer of the store is settled by this look.
+                    if failure.saved == Saved::Unknown {
+                        failure.saved = match again.accepted == open.accepted {
+                            true => Saved::No,
+                            false => Saved::Yes,
+                        };
+                    }
+                    open.accepted = again.accepted;
+                    open.snapshot = again.snapshot;
+                    open.outline = outline;
+                }
+            }
+            Err(Error::Blocked(blocks)) if blocks.iter().all(decidable) => {
+                let before = std::mem::replace(&mut inner.session, Session::Start);
+                if let Session::Open { file, open } = before {
+                    let blocked = Box::new(Blocked {
+                        vault: open.vault,
+                        key: open.key,
+                        seen: None,
+                    });
+                    inner.session = Session::Blocked { file, blocked };
+                }
+            }
+            // Still the last known version. The next save meets it again.
+            Err(_) => (),
+        }
+        Err(failure)
+    }
+
+    /// The versions that the owner can choose from, each against the accepted
+    /// one.
+    fn versions(&self, inner: &mut Inner<E>) -> Result<Value> {
+        let Session::Blocked { file, blocked } = &mut inner.session else {
+            return Err(Code::NotOpen.into());
+        };
+        blocked.seen = None;
+        let status = blocked.vault.status();
+        if let Some(block) = status.blocks.iter().find(|block| !decidable(block)) {
+            return Err(Error::Blocked(vec![block.clone()]).into());
+        }
+        let on_disk = status.file.ok_or(Code::FileUnreadable)?;
+        let accepted = status.accepted.map(|accepted| accepted.id);
+        let mut conflicts = Vec::new();
+        let mut ids = Vec::new();
+        if let Disk::Version(id) = on_disk {
+            ids.push(id);
+        }
+        ids.extend(accepted);
+        for block in &status.blocks {
+            if let Block::Conflict(conflict) = block {
+                ids.push(conflict.ours);
+                ids.extend(&conflict.theirs);
+                conflicts.push(conflict.clone());
+            }
+        }
+        let mut choices: Vec<Digest> = Vec::new();
+        let mut rows = Vec::new();
+        for id in ids {
+            if choices.contains(&id) {
+                continue;
+            }
+            let side = |choice| Side {
+                choice,
+                key: &blocked.key,
+            };
+            let base = accepted.unwrap_or(id);
+            let sides = (side(Choice::Known(base)), side(Choice::Known(id)));
+            let compared = match blocked.vault.compare(sides.0, sides.1) {
+                Ok(compared) => compared,
+                // Another version may still be good.
+                Err(Error::UnknownVersion(_) | Error::DamagedCopy { .. }) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let opens = compared.second.refusal.is_none();
+            let mut row = json!({
+                "id": id.to_string(),
+                "on_disk": on_disk == Disk::Version(id),
+                "accepted": accepted == Some(id),
+                "opens": opens,
+            });
+            if let Ok(differences) = &compared.differences {
+                // Each entry once, whatever changed in it.
+                let mut entries = [Vec::new(), Vec::new(), Vec::new()];
+                for difference in differences {
+                    let (kind, entry) = match (&difference.place, difference.change) {
+                        (Changed::Entry { entry, .. }, Change::Added) => (0, entry),
+                        (Changed::Entry { entry, .. }, Change::Removed) => (1, entry),
+                        (
+                            Changed::Entry { entry, .. }
+                            | Changed::Field { entry, .. }
+                            | Changed::Protection { entry, .. }
+                            | Changed::Attachment { entry, .. },
+                            _,
+                        ) => (2, entry),
+                        _ => continue,
+                    };
+                    if !entries[kind].contains(entry) {
+                        entries[kind].push(*entry);
+                    }
+                }
+                let [added, removed, changed] = entries.map(|entries| entries.len());
+                row["added"] = json!(added);
+                row["removed"] = json!(removed);
+                row["changed"] = json!(changed);
+            }
+            choices.push(id);
+            rows.push(row);
+        }
+        // With a wrong phrase no version opens: ask for it again.
+        if !rows.is_empty() && rows.iter().all(|row| row["opens"] == false) {
+            let file = file.clone();
+            inner.session = Session::Chosen { file, new: false };
+            return Err(Code::WrongPhrase.into());
+        }
+        blocked.seen = Some(Seen {
+            file: on_disk,
+            conflicts,
+            new_registry: status.blocks.contains(&Block::RegistryMissing),
+            choices,
+        });
+        Ok(json!(rows))
+    }
+
+    fn decide(&self, inner: &mut Inner<E>, version: &str) -> Result<()> {
+        let Session::Blocked { file, blocked } = &mut inner.session else {
+            return Err(Code::NotOpen.into());
+        };
+        // Whatever comes of it, the owner looks again before the next choice.
+        let seen = blocked.seen.take().ok_or(Code::Internal)?;
+        let accept = Digest::parse(version).ok_or(Code::Internal)?;
+        if !seen.choices.contains(&accept) {
+            return Err(Code::Internal.into());
+        }
+        let decision = Decision {
+            accept,
+            replacing: Some(seen.file),
+            conflicts: seen.conflicts,
+            new_registry: seen.new_registry,
+        };
+        let opened = blocked.vault.decide(&blocked.key, &decision)?;
+        let file = file.clone();
+        let Session::Blocked { blocked, .. } =
+            std::mem::replace(&mut inner.session, Session::Start)
+        else {
+            return Err(Code::Internal.into());
+        };
+        let Blocked { vault, key, .. } = *blocked;
+        let open = Box::new(Open::new(&self.engine, vault, key, opened)?);
+        self.opened(inner, file, open);
+        Ok(())
+    }
+}
+
+/// Forget the key, the content and the lock of the file. The file stays
+/// chosen.
+fn lock<E: Engine>(session: &mut Session<E>) {
+    if let Session::Open { file, .. } | Session::Blocked { file, .. } = session {
+        let file = std::mem::take(file);
+        *session = Session::Chosen { file, new: false };
+    }
+}
+
+fn opened<E: Engine>(inner: &mut Inner<E>) -> Result<&mut Open<E>> {
+    match &mut inner.session {
+        Session::Open { open, .. } => Ok(open),
+        Session::Blocked { .. } => Err(Code::ChangedElsewhere.into()),
+        _ => Err(Code::NotOpen.into()),
+    }
+}
+
+/// The entries of a group, or of the whole database without its recycle bin.
+/// Every word of the query has to be in the title, the user name or the
+/// address.
+fn list<E: Engine>(open: &Open<E>, group: Option<String>, query: &str) -> Result<Value> {
+    let group = group.as_deref().map(uuid).transpose()?;
+    let query = query.to_lowercase();
+    let words: Vec<_> = query.split_whitespace().collect();
+    let mut found = Vec::new();
+    for entry in &open.outline.entries {
+        let here = match group {
+            Some(group) => entry.group == group,
+            None => !entry.in_bin,
+        };
+        if !here {
+            continue;
+        }
+        let row = [&entry.title, &entry.username, &entry.url].map(shown);
+        let lower = row.each_ref().map(|value| value.to_lowercase());
+        if words
+            .iter()
+            .all(|word| lower.iter().any(|value| value.contains(word)))
+        {
+            found.push((lower, row, entry.id));
+        }
+    }
+    found.sort_by(|one, two| one.0.cmp(&two.0));
+    let rows: Vec<_> = found
+        .iter()
+        .take(ROWS)
+        .map(|(_, [title, username, url], id)| {
+            json!({ "id": hex(*id), "title": title, "username": username, "url": url })
+        })
+        .collect();
+    Ok(json!({ "total": found.len(), "rows": rows }))
+}
+
+#[cfg(test)]
+mod tests;

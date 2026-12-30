@@ -1,0 +1,19 @@
+[package]
+name = "pepper-vault-desktop"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", default-features = false }
+
+[dependencies]
+pepper-vault-desktop-logic = { path = "../logic", features = ["standin"] }
+serde_json = "1"
+tauri = { version = "2", default-features = false, features = ["custom-protocol", "wry", "compression"] }
+
+# The window needs no Linux build: see ../README.md.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+arboard = { version = "3", default-features = false }
+rfd = { version = "0.17", default-features = false }
