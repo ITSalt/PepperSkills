@@ -226,8 +226,9 @@ of each side is viewed, compared and dropped, so a comparison holds no second
 copy of a database. In a part, the fields and attachments of an entry and
 custom data go by their name, icons and deletion marks by their identity,
 everything else by its position among the elements of the same name. A name
-means this only under the parent that the format gives it: a `String` outside
-an entry is an element like any other. Both sides are taken as a save would
+means this only at the place that the format gives it, from the root of the
+document down: a `String` outside an entry, or anything inside an element
+that no program knows, is an element like any other. Both sides are taken as a save would
 write them, so that defaults which a save only spells out are no differences.
 If a save would damage either side, both are compared as they are.
 
@@ -252,7 +253,10 @@ If a save would damage either side, both are compared as they are.
   changed. What is left then has a content that came, went or was replaced.
   So a content that is replaced never hides what changed at an attachment
   that stayed.
-- A `Ref` means an attachment only at the `Value` of a `Binary`. There the
+- A `Ref` means an attachment only at the `Value` of a `Binary` that stands
+  directly in an entry or in an earlier version of one. The reader holds it
+  to the pool only there, and the agreement with the library and the
+  comparison go by the same rule (`Place` in the reader). There the
   content and the flags behind it are compared, by length and SHA-256, taken
   once for each attachment however many places name it. On any other element
   a `Ref` is an attribute like any other and stays as it is written.

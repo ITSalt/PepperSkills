@@ -7,7 +7,9 @@
 use super::shape::{identity, leaf};
 use super::{compare, policy};
 use ov_kdbx::model::{self, Argon2Type, Cipher, Compression, Database, KdbxVersion, Kdf};
-use pepper_vault_kdbx_reader::{Document, Element, PROFILE, Stop, base64, read, reference_index};
+use pepper_vault_kdbx_reader::{
+    Document, Element, PROFILE, Place, Stop, base64, read, reference_index,
+};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::str::FromStr;
 
@@ -351,11 +353,14 @@ impl Agreement {
             self.must(found.protected() == value.protected);
         }
 
-        let attachments: Vec<_> = entry.children_named("Binary").collect();
+        // What an attachment is and where its value stands, by the rule
+        // that the reader and the comparison go by.
+        let attachments: Vec<_> = entry.placed(Place::Entry, Place::Attachment).collect();
         self.must(attachments.len() == value.binaries.len());
         for (attachment, value) in attachments.into_iter().zip(&value.binaries) {
-            let (Some(key), Some(found)) = (pair(attachment, "Key"), pair(attachment, "Value"))
-            else {
+            let mut values = attachment.placed(Place::Attachment, Place::Content);
+            let found = values.next().filter(|_| values.next().is_none());
+            let (Some(key), Some(found)) = (pair(attachment, "Key"), found) else {
                 self.must(false);
                 continue;
             };
@@ -384,9 +389,9 @@ impl Agreement {
             }
         }
 
-        let lists = entry.children_named("History");
+        let lists = entry.placed(Place::Entry, Place::History);
         let history: Vec<_> = lists
-            .flat_map(|list| list.children_named("Entry"))
+            .flat_map(|list| list.placed(Place::History, Place::Entry))
             .collect();
         self.must(history.len() == value.history.len());
         for (old, value) in history.into_iter().zip(&value.history) {

@@ -12,7 +12,7 @@
 //! and processing instructions stay with the element whose text they stand
 //! in. A view borrows from its document and copies no value.
 use super::policy::blank;
-use pepper_vault_kdbx_reader::{Anchor, Document, Element, digest, reference_index};
+use pepper_vault_kdbx_reader::{Anchor, Document, Element, Place, digest, reference_index};
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use zeroize::{Zeroize, Zeroizing};
@@ -217,13 +217,13 @@ pub(super) fn kept(element: &Element) -> Option<&str> {
 }
 
 /// Which children go by a key instead of their position. A name means
-/// this only under the parent that the format gives it: elsewhere it is an
-/// element like any other.
-fn key<'a>(parent: &str, child: &'a Element) -> Option<Option<&'a str>> {
+/// this only at the place that the format gives it. In an extension it is
+/// an element like any other and stands where it is written. Groups and
+/// entries are parts of their own and never children in a view.
+fn key<'a>(parent: Place, child: &'a Element) -> Option<Option<&'a str>> {
     let name = match (parent, child.name.as_str()) {
-        ("Entry", "String" | "Binary") | ("CustomData", "Item") => "Key",
-        ("CustomIcons", "Icon") | ("DeletedObjects", "DeletedObject") => "UUID",
-        ("Root" | "Group", "Group") | ("Group", "Entry") => "UUID",
+        (Place::Entry, "String" | "Binary") | (Place::CustomData, "Item") => "Key",
+        (Place::CustomIcons, "Icon") | (Place::DeletedObjects, "DeletedObject") => "UUID",
         _ => return None,
     };
     Some(child.child(name).map(|key| key.text.as_str()))
@@ -278,10 +278,11 @@ struct Builder<'s, 'a> {
 }
 
 impl<'a> Builder<'_, 'a> {
-    /// `attached` says that the element is the `Value` of a `Binary`: only
-    /// there a `Ref` names an attachment. Anywhere else it is an attribute
-    /// like any other and stays as it is written.
-    fn node(&mut self, element: &'a Element, cut: Cut, attached: bool) -> Node<'a> {
+    /// `place` is where the element stands in the document. Only in the
+    /// value of an attachment of an entry a `Ref` names an attachment.
+    /// Anywhere else it is an attribute like any other and stays as it is
+    /// written.
+    fn node(&mut self, element: &'a Element, cut: Cut, place: Place) -> Node<'a> {
         let mut result = Node::default();
         if let Some(marks) = &self.source.marks {
             result.marks = marks.get(&self.number).cloned().unwrap_or_default();
@@ -289,7 +290,7 @@ impl<'a> Builder<'_, 'a> {
         }
         for (name, value) in &element.attributes {
             // The reader has checked that the attachment is there.
-            let found = match attached && name == "Ref" {
+            let found = match place == Place::Content && name == "Ref" {
                 true => reference_index(value).and_then(|index| self.source.attachment(index)),
                 false => None,
             };
@@ -321,7 +322,7 @@ impl<'a> Builder<'_, 'a> {
                 _ => Cut::Nothing,
             };
             // For now the place in the file and no number among equal keys.
-            let slot = match key(&element.name, child) {
+            let slot = match key(place, child) {
                 Some(key) => {
                     if name == "String" {
                         result.order.push(key);
@@ -330,8 +331,7 @@ impl<'a> Builder<'_, 'a> {
                 }
                 None => Slot::Index(position),
             };
-            let value = element.name == "Binary" && name == "Value";
-            let node = self.node(child, inner, value);
+            let node = self.node(child, inner, place.child(name));
             result.children.push((Label { name, slot }, node));
         }
         // By name, then by place or by key. Children of one key are sorted
@@ -414,12 +414,12 @@ impl<'a> Source<'a> {
     /// A group without the groups and the entries in it. `number` is the
     /// number of the element in the document, if elements are numbered.
     pub(super) fn group(&self, group: &'a Element, number: u32) -> Node<'a> {
-        self.builder(number).node(group, Cut::Members, false)
+        self.builder(number).node(group, Cut::Members, Place::Group)
     }
 
     /// An entry with everything in it.
     pub(super) fn entry(&self, entry: &'a Element, number: u32) -> Node<'a> {
-        self.builder(number).node(entry, Cut::Nothing, false)
+        self.builder(number).node(entry, Cut::Nothing, Place::Entry)
     }
 
     /// Everything of the file that is not a group or an entry.
@@ -436,7 +436,9 @@ impl<'a> Source<'a> {
                 .map(|item| (item.target.as_str(), item.content.as_str()))
                 .collect(),
             name: &document.root.name,
-            root: self.builder(0).node(&document.root, Cut::Roots, false),
+            root: self
+                .builder(0)
+                .node(&document.root, Cut::Roots, Place::File),
         }
     }
 }
@@ -576,7 +578,8 @@ mod tests {
         };
         let stamps = Stamps::of(&document);
         let source = Source::of(&document, &stamps);
-        let node = source.entry(&parent, 0);
+        let mut builder = source.builder(0);
+        let node = builder.node(&parent, Cut::Nothing, Place::CustomData);
         assert_eq!(node.text(), None);
         let labels: Vec<_> = node.children.iter().map(|(label, _)| *label).collect();
         let label = |name, slot| Label { name, slot };

@@ -3,7 +3,7 @@
 use crate::keys::Keys;
 use crate::outer::{Outer, field};
 use crate::text::{Crc, base64};
-use crate::{Attachment, Document, Element, FIELD_LIMIT, INFLATED_LIMIT, Stop, xml};
+use crate::{Attachment, Document, Element, FIELD_LIMIT, INFLATED_LIMIT, Place, Stop, xml};
 use aes::cipher::{BlockDecryptMut, KeyIvInit, StreamCipher};
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
@@ -235,17 +235,19 @@ fn reveal(element: &mut Element, stream: &mut chacha20::ChaCha20) -> Result<(), 
     children.try_for_each(|child| reveal(child, stream))
 }
 
-/// Every `Ref` must name an attachment that is there.
-fn attached(element: &Element, pool: usize) -> Result<(), Stop> {
-    if let Some(reference) = element.attribute("Ref") {
+/// The `Ref` of every attachment must name one of the pool that is there.
+/// A `Ref` at any other place is an attribute of an extension: it may say
+/// anything and is kept as it is written.
+fn attached(element: &Element, place: Place, pool: usize) -> Result<(), Stop> {
+    if place == Place::Content
+        && let Some(reference) = element.attribute("Ref")
+    {
         reference_index(reference)
             .filter(|index| *index < pool)
             .ok_or(Stop::Invalid)?;
     }
-    element
-        .children
-        .iter()
-        .try_for_each(|child| attached(child, pool))
+    let mut children = element.children.iter();
+    children.try_for_each(|child| attached(child, place.child(&child.name), pool))
 }
 
 /// SHA-256, to tell whether two attachments are the same without going
@@ -284,7 +286,7 @@ pub(crate) fn open(file: &[u8], outer: &Outer<'_>, keys: &Keys) -> Result<Docume
     let mut stream = chacha20::ChaCha20::new_from_slices(&digest[..32], &digest[32..44])
         .map_err(|_| Stop::Invalid)?;
     reveal(&mut root, &mut stream)?;
-    attached(&root, inner.pool.len())?;
+    attached(&root, Place::File, inner.pool.len())?;
     let mut pool = Vec::new();
     for value in &inner.pool {
         let mut content = reserve(value.len() - 1)?;

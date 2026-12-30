@@ -232,6 +232,67 @@ impl Element {
     pub fn protected(&self) -> bool {
         self.attribute("Protected") == Some("True")
     }
+
+    /// The children that stand at `place`, if this element stands at `own`.
+    pub fn placed(&self, own: Place, place: Place) -> impl Iterator<Item = &Element> {
+        let stands = move |child: &&Element| own.child(&child.name) == place;
+        self.children.iter().filter(stands)
+    }
+}
+
+/// What an element is by where it stands in the document, from the root
+/// down. The format gives a name its meaning at one place only: a `Binary`
+/// is an attachment directly in an entry or in an earlier version of one,
+/// and nowhere else. This is the one rule for it. The reader, the agreement
+/// with the library and the comparison all go by it.
+///
+/// What stands at none of these places is [`Place::Other`], and so is
+/// everything inside it: an extension, which is kept as it is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// The root element.
+    File,
+    /// `Meta` in the root: the settings.
+    Meta,
+    /// `Root` in the root.
+    Root,
+    /// A group: in `Root` or in a group.
+    Group,
+    /// An entry in a group, or an earlier version in the `History` of one.
+    Entry,
+    /// `History` in an entry.
+    History,
+    /// `Binary` in an entry: an attachment.
+    Attachment,
+    /// `Value` in an attachment. Its `Ref` names an attachment of the pool.
+    Content,
+    /// `CustomData` in the settings, in a group or in an entry.
+    CustomData,
+    /// `CustomIcons` in the settings.
+    CustomIcons,
+    /// `DeletedObjects` in `Root`.
+    DeletedObjects,
+    /// Anything else, and everything inside it.
+    Other,
+}
+
+impl Place {
+    /// The place of a child of this name in an element at this place.
+    pub fn child(self, name: &str) -> Self {
+        match (self, name) {
+            (Self::File, "Meta") => Self::Meta,
+            (Self::File, "Root") => Self::Root,
+            (Self::Root | Self::Group, "Group") => Self::Group,
+            (Self::Group | Self::History, "Entry") => Self::Entry,
+            (Self::Entry, "History") => Self::History,
+            (Self::Entry, "Binary") => Self::Attachment,
+            (Self::Attachment, "Value") => Self::Content,
+            (Self::Meta | Self::Group | Self::Entry, "CustomData") => Self::CustomData,
+            (Self::Meta, "CustomIcons") => Self::CustomIcons,
+            (Self::Root, "DeletedObjects") => Self::DeletedObjects,
+            _ => Self::Other,
+        }
+    }
 }
 
 impl std::fmt::Debug for Element {

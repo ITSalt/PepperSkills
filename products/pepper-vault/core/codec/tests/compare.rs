@@ -1239,6 +1239,215 @@ fn a_ref_means_an_attachment_only_in_the_value_of_one() {
     assert_eq!(compare(&turned(0, 1), &turned(1, 0)), Vec::<String>::new());
 }
 
+/// An element that no program knows, with a `Binary` of its own whose value
+/// has a `Ref`: the choice of the extension, and no attachment.
+fn choice(reference: &str) -> Element {
+    let value = with(leaf("Value", "choice"), "Ref", reference);
+    node("Extra", "", vec![node("Binary", "", vec![value])])
+}
+
+/// Where the extension of `choice` stands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stands {
+    Live,
+    Earlier,
+    Group,
+    Settings,
+}
+
+/// An entry with two attachments, in its live and in its earlier version,
+/// that name these two places of the pool, and one extension with a `Ref`.
+fn extended(at: Stands, reference: &str, places: [usize; 2], pool: [&[u8]; 2]) -> Plan {
+    let parts = |title: &str, stands: Stands| {
+        let mut parts = vec![
+            field("Title", title),
+            attachment("a.bin", places[0]),
+            attachment("b.bin", places[1]),
+        ];
+        if at == stands {
+            parts.push(choice(reference));
+        }
+        parts
+    };
+    let mut live = parts("ten", Stands::Live);
+    let earlier = entry(10, parts("nine", Stands::Earlier));
+    live.push(node("History", "", vec![earlier]));
+    let mut inner = group(1, vec![entry(10, live)]);
+    if at == Stands::Group {
+        inner.children.push(choice(reference));
+    }
+    let mut whole = file(NIL, inner);
+    if at == Stands::Settings {
+        whole.children[0].children.push(choice(reference));
+    }
+    let mut plan = Plan::of(&whole);
+    plan.pool = pool.map(|content| (1, content.to_vec())).to_vec();
+    plan
+}
+
+#[test]
+fn a_binary_in_an_extension_is_no_attachment() {
+    let key = key(PASSPHRASE, None);
+    let places = [
+        (Stands::Live, Place::Metadata(id(10))),
+        (Stands::Earlier, Place::History { entry: id(10) }),
+        (Stands::Group, Place::Metadata(id(1))),
+        (Stands::Settings, Place::Database),
+    ];
+    for (at, place) in places {
+        // One direction: the two places of the pool hold the same bytes
+        // and flags, and only the `Ref` of the extension changes. It names
+        // no attachment, so it is compared as it is written.
+        let same: [&[u8]; 2] = [b"same", b"same"];
+        let (old, new) = (
+            extended(at, "0", [0, 1], same),
+            extended(at, "1", [0, 1], same),
+        );
+        let expected = sorted(vec![changed(place)]);
+        assert_eq!(compare(&old, &new), expected, "{at:?}");
+        assert_eq!(compare(&new, &old), expected, "{at:?}");
+        let refusal = Kdbx.check(&seal(&new), &key, &open(&old)).unwrap_err();
+        assert_eq!(refusal.reason, Reason::Mismatch, "{at:?}");
+
+        // The other direction: the pool is numbered anew and the real
+        // attachments follow it. The extension is written as before, and
+        // nothing differs.
+        let (old, new) = (
+            extended(at, "0", [0, 1], [b"one", b"two"]),
+            extended(at, "0", [1, 0], [b"two", b"one"]),
+        );
+        assert_eq!(compare(&old, &new), Vec::<String>::new(), "{at:?}");
+        assert_eq!(compare(&new, &old), Vec::<String>::new(), "{at:?}");
+        Kdbx.check(&seal(&new), &key, &open(&old)).unwrap();
+        // The control: a real attachment that takes another content.
+        let other = extended(at, "0", [1, 1], [b"one", b"two"]);
+        let mut expected = vec![content(10, "a.bin", Change::Changed)];
+        expected.push(changed(Place::History { entry: id(10) }));
+        assert_eq!(compare(&old, &other), sorted(expected), "{at:?}");
+    }
+
+    // In the profile that the codec writes, such a file opens for reading
+    // and says why.
+    let profile = |reference: &str| {
+        let mut plan = extended(Stands::Live, reference, [0, 1], [b"same", b"same"]);
+        plan.costs = PROFILE;
+        plan
+    };
+    let (old, new) = (open(&profile("0")), seal(&profile("1")));
+    assert_eq!(old.cause().unwrap().code, "xml-extension");
+    let other = Kdbx.open(&new, &key).unwrap();
+    assert_eq!(
+        Kdbx.compare(&old, &other).unwrap(),
+        [changed(Place::Metadata(id(10)))]
+    );
+    assert_eq!(
+        Kdbx.check(&new, &key, &old).unwrap_err().reason,
+        Reason::Mismatch
+    );
+
+    // An earlier version inside an extension is no earlier version, so
+    // its `Binary` is no attachment either: `History` means one directly
+    // in an entry only.
+    let nested = |reference: &str| {
+        let value = with(leaf("Value", ""), "Ref", reference);
+        let binary = node("Binary", "", vec![leaf("Key", "a.bin"), value]);
+        let old = entry(10, vec![field("Title", "nine"), binary]);
+        let list = node("History", "", vec![old]);
+        let parts = vec![
+            field("Title", "ten"),
+            attachment("a.bin", 0),
+            attachment("b.bin", 1),
+            node("Extra", "", vec![list]),
+        ];
+        let mut plan = Plan::of(&single(parts));
+        plan.pool = vec![(1, b"same".to_vec()), (1, b"same".to_vec())];
+        plan
+    };
+    assert_eq!(
+        compare(&nested("0"), &nested("1")),
+        sorted(vec![changed(Place::Metadata(id(10)))])
+    );
+}
+
+#[test]
+fn a_ref_is_held_to_the_pool_only_at_an_attachment() {
+    let key = key(PASSPHRASE, None);
+    let opened = |parts: Vec<Element>| {
+        let mut plan = Plan::of(&single(parts));
+        plan.pool = vec![(1, b"one".to_vec()), (1, b"two".to_vec())];
+        plan.costs = PROFILE;
+        verdict(&Kdbx.open(&seal(&plan), &key))
+    };
+    let real = |reference: &str| {
+        let value = with(leaf("Value", ""), "Ref", reference);
+        node("Binary", "", vec![leaf("Key", "a.bin"), value])
+    };
+    // The `Ref` of an extension may say anything: a word, nothing, a
+    // number beyond the pool. The file opens for reading, since it holds
+    // what no program knows.
+    for reference in ["literal", "", "2", "-1", "0"] {
+        let extra = with(leaf("Extra", ""), "Ref", reference);
+        let live = vec![field("Title", "ten"), real("0"), extra.clone()];
+        assert_eq!(opened(live), "read-only xml-extension", "{reference}");
+        let live = vec![field("Title", "ten"), real("0"), choice(reference)];
+        assert_eq!(opened(live), "read-only xml-extension", "{reference}");
+        let old = entry(10, vec![field("Title", "nine"), extra]);
+        let live = vec![field("Title", "ten"), node("History", "", vec![old])];
+        assert_eq!(opened(live), "read-only xml-extension", "{reference}");
+    }
+    // And it is compared as it is written.
+    let literal = |reference: &str| {
+        let extra = with(leaf("Extra", ""), "Ref", reference);
+        Plan::of(&single(vec![field("Title", "ten"), extra]))
+    };
+    assert_eq!(
+        compare(&literal("literal"), &literal("other")),
+        sorted(vec![changed(Place::Metadata(id(10)))])
+    );
+
+    // The `Ref` of an attachment has to name one that is there, in a live
+    // entry and in an earlier version.
+    // The files of this test are sparse and open for reading for that
+    // reason alone, so the control is that the file opens at all.
+    let both = vec![field("Title", "ten"), real("1"), attachment("b.bin", 0)];
+    assert_eq!(opened(both), "read-only loss");
+    for reference in ["literal", "", "2", "-1", "+1", " 1", "1 "] {
+        let live = vec![field("Title", "ten"), real(reference)];
+        assert_eq!(opened(live), "refused invalid", "{reference}");
+        let old = entry(10, vec![field("Title", "nine"), real(reference)]);
+        let live = vec![field("Title", "ten"), node("History", "", vec![old])];
+        assert_eq!(opened(live), "refused invalid", "{reference}");
+    }
+}
+
+#[test]
+fn a_content_that_comes_or_goes_under_a_name_that_stays_is_listed() {
+    let made = |pool: &[(u8, &[u8])]| {
+        let mut parts = vec![field("Title", "ten")];
+        parts.extend((0..pool.len()).map(|index| attachment("a.bin", index)));
+        let mut plan = Plan::of(&single(parts));
+        plan.pool = pool
+            .iter()
+            .map(|(flags, content)| (*flags, content.to_vec()))
+            .collect();
+        plan
+    };
+    let key = key(PASSPHRASE, None);
+    let one = made(&[(1, b"one")]);
+    // A second content under the name of the first, with the same flags or
+    // with others, and a second copy of the same content.
+    for second in [(1, &b"two"[..]), (0, b"two"), (0, b"one")] {
+        let two = made(&[(1, b"one"), second]);
+        let list = compare(&one, &two);
+        let attachment = sorted(vec![content(10, "a.bin", Change::Changed)]);
+        assert!(list.contains(&attachment[0]), "{second:?}: {list:?}");
+        let back = compare(&two, &one);
+        assert!(back.contains(&attachment[0]), "{second:?}: {back:?}");
+        let refusal = Kdbx.check(&seal(&two), &key, &open(&one)).unwrap_err();
+        assert_eq!(refusal.reason, Reason::Mismatch);
+    }
+}
+
 #[test]
 fn order_and_encryption_are_no_differences() {
     let members = || {
