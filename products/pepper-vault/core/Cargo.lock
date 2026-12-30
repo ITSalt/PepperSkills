@@ -522,6 +522,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pepper-vault-import"
+version = "0.0.0"
+dependencies = [
+ "pepper-vault-codec",
+ "zeroize",
+]
+
+[[package]]
 name = "pepper-vault-kdbx-reader"
 version = "0.0.0"
 dependencies = [
