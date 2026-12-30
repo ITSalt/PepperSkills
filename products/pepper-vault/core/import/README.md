@@ -93,10 +93,11 @@ Environments are found in headings, comments, names and settings such as
 [environment.rs](./src/environment.rs). Lines below a mark such as `# prod` get its
 environment. A comment after a value is about its own line only.
 
-`Split` gives lines without an environment a draft of their own. Open lines go
-along, so it does not matter what is decided first. From then on a line and its
-draft have one environment: `Environment` moves the line to the right part, and
-what is put into a draft gets the environment of that draft.
+`Split` gives lines without an environment a draft of their own, also where the
+others have a single one. Open lines go along, so it does not matter what is decided
+first. From then on a line and its draft have one environment: `Environment` moves
+the line to the right part, and what is put into a draft gets the environment of
+that draft.
 
 `Two` makes two fields of one line, such as `a / b`, `a | b`, `a, b`, `a; b` or `a b`.
 The owner, or a proposal of the window, says which characters are which. The line

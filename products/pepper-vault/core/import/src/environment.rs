@@ -76,9 +76,19 @@ fn address(word: &str) -> bool {
 
 /// Addresses in the text are left out: `dev.example.com` can be anything.
 pub(crate) fn named(text: &str) -> Named {
+    find(text, address)
+}
+
+/// The same for the name of a field. One with dots, such as `stage.db.key`, is
+/// not the name of a host.
+fn named_by(name: &str) -> Named {
+    find(name, |word| word.contains("://") || word.contains('@'))
+}
+
+fn find(text: &str, skip: impl Fn(&str) -> bool) -> Named {
     let lower = Zeroizing::new(text.to_lowercase());
     let (mut found, mut count, mut before) = (Vec::new(), 0, "");
-    let words = lower.split_whitespace().filter(|word| !address(word));
+    let words = lower.split_whitespace().filter(|word| !skip(word));
     let words = words.flat_map(|word| word.split(|c: char| !c.is_alphanumeric()));
     for word in words.filter(|word| !word.is_empty()) {
         count += 1;
@@ -155,7 +165,7 @@ impl Tracker {
     /// A line with a name and a value, and with what the comment after the
     /// value names. Such a comment is about its own line only.
     pub fn pair(&mut self, name: &str, value: &str, comment: &Named) -> Option<Environment> {
-        let own = self.see(&named(name).found);
+        let own = self.see(&named_by(name).found);
         let remark = self.see(&comment.found);
         let own = own.or(remark.filter(|_| comment.words <= SHORT));
         let lower = Zeroizing::new(name.to_lowercase());

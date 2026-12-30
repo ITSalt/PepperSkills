@@ -42,7 +42,7 @@ pub(crate) fn read(import: &mut Import) {
                     }
                     Ok(read) => {
                         taken = read.lines;
-                        comment = named(read.comment.unwrap_or_else(|| value::remark(first)));
+                        comment = named(read.comment.unwrap_or(""));
                         match (read.doubt, Name::new(name)) {
                             (Some(doubt), _) => place = Place::Open(doubt),
                             (None, None) => place = Place::Open(Doubt::UnknownName),

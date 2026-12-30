@@ -391,3 +391,125 @@ fn a_split_is_completed_by_what_comes_after_it() {
     import.decide(&Decision::Split).unwrap();
     assert_eq!((import.report(), import.drafts()), once);
 }
+
+/// F-6: what stands inside a value names no environment, only a comment does.
+#[test]
+fn a_sign_inside_a_value_names_no_environment() {
+    let dotenv_source = "# stage\nID_KEY=one\nAPI_KEY=\"a # prod\"\n# prod\nDB_PASS=two\n";
+    let txt_source = format!("Example\n{dotenv_source}");
+    for (mut import, first) in [(dotenv(dotenv_source), 0), (txt(&txt_source), 1)] {
+        let expected = [STAGE, STAGE, STAGE, PRODUCTION, PRODUCTION];
+        assert_eq!(environments(&import)[first..], expected);
+        import.decide(&Decision::Split).unwrap();
+        let drafts = import.finish().unwrap();
+        assert_eq!(drafts.len(), 2);
+        assert_eq!(drafts[0].environment, STAGE);
+        let fields = shown(&drafts[0]);
+        assert!(fields.contains(&("API_KEY".into(), "a # prod".into())));
+    }
+    // The same for values that wait for a decision.
+    for value in [
+        "$(a 'b # prod')",
+        "\"a # prod\"b",
+        "\"a\\t # prod\"",
+        "'a # prod",
+    ] {
+        let source = format!("# stage\nA_KEY={value}\n");
+        assert_eq!(environments(&dotenv(&source)), [STAGE, STAGE], "{value}");
+        let source = format!("Example\n# stage\nA_KEY={value}\n");
+        assert_eq!(environments(&txt(&source))[2], STAGE, "{value}");
+    }
+}
+
+/// F-7: a name with dots is not an address.
+#[test]
+fn names_with_dots_name_an_environment() {
+    for (stage, production) in [
+        ("stage.db.key", "prod.db.key"),
+        ("db.stage.password", "db.prod.password"),
+        ("STAGE.DB.KEY", "PROD.DB.KEY"),
+    ] {
+        let source = format!("{stage}=one\n{production}=two\n");
+        let mut import = dotenv(&source);
+        assert!(mixed(&import), "{source}");
+        assert_eq!(environments(&import), [STAGE, PRODUCTION]);
+        import.decide(&Decision::Split).unwrap();
+        assert_eq!(import.finish().unwrap().len(), 2);
+
+        let import = txt(&format!("Example\n{source}"));
+        assert!(mixed(&import), "{source}");
+        assert_eq!(environments(&import), [None, STAGE, PRODUCTION]);
+    }
+}
+
+/// F-8: a line without an environment is a part of its own next to one with.
+#[test]
+fn an_environment_that_is_cleared_stays_cleared() {
+    let source = "Mail stage\nAPI_KEY=one\nSHARED_KEY=both\n\nMail prod\nAPI_KEY=two\n";
+    let clear = |lines| Decision::Environment {
+        lines,
+        environment: None,
+    };
+    let decided = |decisions: [Decision; 2]| {
+        let mut import = txt(source);
+        for decision in &decisions {
+            import.decide(decision).unwrap();
+            balanced(&import, source);
+        }
+        let drafts = import.finish().unwrap();
+        let drafts = drafts.iter().map(|draft| (draft.environment, shown(draft)));
+        let mut drafts: Vec<_> = drafts.collect();
+        drafts.sort();
+        drafts
+    };
+    let part = |environment, title, fields: &[(&str, &str)]| {
+        let title = [("Title", title)];
+        (environment, pairs(&[&title, fields].concat()))
+    };
+    for (lines, expected) in [
+        (
+            vec![3],
+            vec![
+                part(None, "Mail stage", &[("SHARED_KEY", "both")]),
+                part(PRODUCTION, "Mail prod", &[("API_KEY", "two")]),
+                part(STAGE, "Mail stage", &[("API_KEY", "one")]),
+            ],
+        ),
+        (
+            vec![2],
+            vec![
+                part(None, "Mail stage", &[("API_KEY", "one")]),
+                part(PRODUCTION, "Mail prod", &[("API_KEY", "two")]),
+                part(STAGE, "Mail stage", &[("SHARED_KEY", "both")]),
+            ],
+        ),
+        // The whole draft, with its heading and without.
+        (
+            vec![1, 2, 3],
+            vec![
+                part(
+                    None,
+                    "Mail stage",
+                    &[("API_KEY", "one"), ("SHARED_KEY", "both")],
+                ),
+                part(PRODUCTION, "Mail prod", &[("API_KEY", "two")]),
+            ],
+        ),
+        (
+            vec![2, 3],
+            vec![
+                part(
+                    None,
+                    "Mail stage",
+                    &[("API_KEY", "one"), ("SHARED_KEY", "both")],
+                ),
+                part(PRODUCTION, "Mail prod", &[("API_KEY", "two")]),
+            ],
+        ),
+    ] {
+        let before = decided([clear(lines.clone()), Decision::Split]);
+        let after = decided([Decision::Split, clear(lines.clone())]);
+        assert_eq!(before, expected, "before, {lines:?}");
+        assert_eq!(after, expected, "after, {lines:?}");
+    }
+}

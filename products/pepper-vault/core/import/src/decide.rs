@@ -63,7 +63,7 @@ pub enum Decision {
         environment: Option<Environment>,
     },
     /// Make of every draft with several environments one for each. Lines
-    /// without an environment go into one more. The parts share the title. Open
+    /// without an environment go into one more, also next to a single one. The parts share the title. Open
     /// lines go along. What is put into a draft later gets its environment.
     Split,
     /// Leave the drafts as they are, although the file names several
@@ -543,11 +543,14 @@ impl Import {
         let mut environment = state.environment;
         let origin = state.origin.unwrap_or(draft);
         if !divided {
-            let named: Vec<_> = parts.iter().filter_map(|(own, _)| *own).collect();
-            if named.len() < 2 {
+            if parts.len() < 2 {
                 let title = titles.first().and_then(|at| self.lines.get(*at));
                 let title = title.and_then(|line| line.environment);
-                let one = named.first().copied().or(title).or(environment);
+                // Also none, if the lines have none: the owner may have said so.
+                let one = match parts.first() {
+                    Some((own, _)) => *own,
+                    None => title.or(environment),
+                };
                 if let Some(state) = self.drafts.get_mut(draft) {
                     state.environment = one;
                 }

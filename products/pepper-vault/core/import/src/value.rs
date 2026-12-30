@@ -249,10 +249,9 @@ fn signs(text: &str) -> impl Iterator<Item = usize> {
     })
 }
 
-/// What may be a comment in a line that was not read.
+/// The comment in a line whose value was not read. Text in quotes is none.
 pub(crate) fn remark(text: &str) -> &str {
-    let last = signs(text).last();
-    last.and_then(|at| text.get(at..)).unwrap_or("")
+    unquoted(text).comment.unwrap_or("")
 }
 
 const QUOTES: [char; 3] = ['"', '\'', '`'];

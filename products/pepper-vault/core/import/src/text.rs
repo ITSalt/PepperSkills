@@ -197,7 +197,7 @@ fn unit(source: &Lines, at: usize, first: bool, comment: &mut Named) -> (usize, 
             return (1, Unit::Open(doubt));
         }
     };
-    *comment = named(read.comment.unwrap_or_else(|| value::remark(after)));
+    *comment = named(read.comment.unwrap_or(""));
     let quoted = after.trim_start().starts_with(['"', '\'']);
     let doubt = if name.is_none() {
         Some(Doubt::UnknownName)
