@@ -1,0 +1,232 @@
+//! The window. Everything it does is in the logic crate: this only connects
+//! it to the system. See ../../README.md.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod probe;
+
+use arboard::Clipboard as System;
+use pepper_vault_desktop_logic::{Clipboard, Desk, Host, Kdbx, Language, Moment};
+use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+use tauri::webview::NewWindowResponse;
+use tauri::{AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+
+struct Desktop {
+    app: AppHandle,
+    /// Instead of the dialog, for the trial of a build.
+    picked: Option<PathBuf>,
+}
+
+struct Shared {
+    desk: Desk<Kdbx, Desktop>,
+    start: Instant,
+}
+
+impl Shared {
+    fn now(&self) -> Moment {
+        Moment::now(self.start)
+    }
+}
+
+impl Clipboard for Desktop {
+    fn set(&self, text: &str) -> Result<(), String> {
+        let mut system = System::new().map_err(|error| error.to_string())?;
+        let set = system.set();
+        // Programs that keep a history are asked to leave this out.
+        #[cfg(target_os = "macos")]
+        let set = arboard::SetExtApple::exclude_from_history(set);
+        #[cfg(windows)]
+        let set = arboard::SetExtWindows::exclude_from_monitoring(set);
+        set.text(text).map_err(|error| error.to_string())
+    }
+
+    fn get(&self) -> Result<Option<String>, String> {
+        let text = System::new().and_then(|mut system| system.get_text());
+        match text {
+            Ok(text) => Ok(Some(text)),
+            Err(arboard::Error::ContentNotAvailable) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn clear(&self) -> Result<(), String> {
+        let cleared = System::new().and_then(|mut system| system.clear());
+        cleared.map_err(|error| error.to_string())
+    }
+}
+
+impl Host for Desktop {
+    fn pick(&self, new: bool, language: Language) -> Option<PathBuf> {
+        if self.picked.is_some() {
+            return self.picked.clone();
+        }
+        let window = self.app.get_webview_window("main")?;
+        let (send, receive) = mpsc::channel();
+        // macOS shows dialogs on the main thread only.
+        let shown = self.app.run_on_main_thread(move || {
+            let (title, kind, name) = match language {
+                Language::Ru => ("База Pepper Vault", "База KDBX", "Моя база.kdbx"),
+                Language::En => ("Pepper Vault database", "KDBX database", "My vault.kdbx"),
+            };
+            let dialog = rfd::FileDialog::new()
+                .set_parent(&window)
+                .set_title(title)
+                .add_filter(kind, &["kdbx"]);
+            let picked = match new {
+                true => dialog.set_file_name(name).save_file(),
+                false => dialog.pick_file(),
+            };
+            let _ = send.send(picked);
+        });
+        shown.ok()?;
+        receive.recv().ok()?
+    }
+}
+
+/// The only way from the page into the program. It runs outside the thread
+/// of the window: opening and saving take seconds.
+#[tauri::command(async)]
+fn call(app: AppHandle, shared: State<'_, Shared>, request: Value) -> Value {
+    let language = shared.desk.language();
+    let answer = shared.desk.call(request, shared.now());
+    if shared.desk.language() != language {
+        menu(&app, shared.desk.language());
+    }
+    answer
+}
+
+/// The menu of macOS. Without it the keys for copying and pasting do nothing.
+#[cfg(target_os = "macos")]
+fn menu(app: &AppHandle, language: Option<Language>) {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem as Item, Submenu};
+    let word = |ru, en| match language {
+        Some(Language::Ru) => ru,
+        _ => en,
+    };
+    let make = || {
+        let own = Submenu::with_items(
+            app,
+            "Pepper Vault",
+            true,
+            &[
+                &Item::hide(app, Some(word("Скрыть Pepper Vault", "Hide Pepper Vault")))?,
+                &Item::separator(app)?,
+                &MenuItem::with_id(
+                    app,
+                    "quit",
+                    word("Завершить Pepper Vault", "Quit Pepper Vault"),
+                    true,
+                    Some("Cmd+Q"),
+                )?,
+            ],
+        )?;
+        let edit = Submenu::with_items(
+            app,
+            word("Правка", "Edit"),
+            true,
+            &[
+                &Item::undo(app, Some(word("Отменить", "Undo")))?,
+                &Item::redo(app, Some(word("Повторить", "Redo")))?,
+                &Item::separator(app)?,
+                &Item::cut(app, Some(word("Вырезать", "Cut")))?,
+                &Item::copy(app, Some(word("Скопировать", "Copy")))?,
+                &Item::paste(app, Some(word("Вставить", "Paste")))?,
+                &Item::select_all(app, Some(word("Выбрать все", "Select All")))?,
+            ],
+        )?;
+        app.set_menu(Menu::with_items(app, &[&own, &edit])?)
+    };
+    let _ = make();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn menu(_app: &AppHandle, _language: Option<Language>) {}
+
+fn main() {
+    let trial = probe::requested();
+    let folder = trial.clone();
+    let built = tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![call, probe::probe])
+        .manage(probe::Trial(trial))
+        .setup(move |app| {
+            let data = match &folder {
+                Some(folder) => folder.clone(),
+                None => app.path().app_local_data_dir()?,
+            };
+            let desktop = Desktop {
+                app: app.handle().clone(),
+                picked: folder.as_ref().map(|folder| probe::file(folder)),
+            };
+            let start = Instant::now();
+            let desk = Desk::new(Kdbx, desktop, data.join("data"), Moment::now(start))?;
+            menu(app.handle(), desk.language());
+            app.manage(Shared { desk, start });
+
+            let trial = folder.is_some();
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                .title("Pepper Vault")
+                .inner_size(1080.0, 720.0)
+                .min_inner_size(720.0, 480.0)
+                // Nothing that is typed stays on the disk with the browser.
+                .incognito(true)
+                .general_autofill_enabled(false)
+                .on_navigation(|url| {
+                    url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost")
+                })
+                .on_new_window(|_, _| NewWindowResponse::Deny)
+                .on_page_load(move |window, load| {
+                    if trial && load.event() == tauri::webview::PageLoadEvent::Finished {
+                        probe::start(&window);
+                    }
+                })
+                .build()?;
+
+            let app = app.handle().clone();
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                    let shared = app.state::<Shared>();
+                    // The timers of a hidden page are slow, so tell it.
+                    if shared.desk.tick(shared.now())
+                        && let Some(window) = app.get_webview_window("main")
+                    {
+                        let _ = window.eval("window.pepperVaultLocked?.()");
+                    }
+                }
+            });
+            Ok(())
+        })
+        .on_menu_event(|app, event| {
+            if event.id() == "quit"
+                && let Some(window) = app.get_webview_window("main")
+            {
+                let _ = window.close();
+            }
+        })
+        .on_window_event(|window, event| {
+            // A save is under way: the page says so.
+            if let WindowEvent::CloseRequested { api, .. } = event
+                && window.state::<Shared>().desk.working()
+            {
+                api.prevent_close();
+            }
+        })
+        .build(tauri::generate_context!());
+    match built {
+        Ok(app) => app.run(|app, event| {
+            if let RunEvent::Exit = event {
+                app.state::<Shared>().desk.close();
+            }
+        }),
+        Err(error) => {
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("Pepper Vault")
+                .set_description(error.to_string())
+                .show();
+            std::process::exit(1);
+        }
+    }
+}

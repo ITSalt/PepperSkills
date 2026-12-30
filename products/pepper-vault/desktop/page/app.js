@@ -1,0 +1,941 @@
+// The page. It asks the program for everything and keeps only what it shows.
+// When the database locks, the screen and the values in here are dropped.
+import { speak, t, failureText } from './texts.js';
+
+const FIELDS = ['Title', 'UserName', 'Password', 'URL', 'Notes'];
+const byId = (id) => document.getElementById(id);
+const screen = byId('screen');
+
+let state = { session: 'start', recent: [] };
+let view = fresh();
+let working = false;
+/** Counts the sessions that the page has shown. */
+let shownSession = 0;
+
+/** What the owner looks at. Everything from a database is in here. */
+function fresh() {
+  return { group: null, query: '', selected: null, entry: null, editor: null, list: null, versions: null };
+}
+
+// ---------------------------------------------------------------- program
+
+class Refused extends Error {
+  constructor(failure) {
+    super(failure.code);
+    this.failure = failure;
+  }
+}
+
+/** The answer to a question of a session that is over. */
+class Late extends Error {}
+
+/** Every question to the program. An answer that comes after the database was
+ *  locked or replaced is dropped here, before anybody can keep it. */
+async function call(op, values = {}) {
+  const asked = shownSession;
+  let answer;
+  try {
+    answer = await window.__TAURI__.core.invoke('call', { request: { op, ...values } });
+  } catch {
+    answer = { failure: { code: 'lost', saved: 'no', detail: '' } };
+  }
+  if (asked !== shownSession) throw new Late();
+  if (answer.failure) throw new Refused(answer.failure);
+  return answer.ok;
+}
+
+/** Run an action of the owner and show how it failed. */
+async function act(action, keepFailure = false) {
+  if (!keepFailure) clearFailure();
+  try {
+    await action();
+  } catch (error) {
+    if (error instanceof Late) return;
+    if (!(error instanceof Refused)) throw error;
+    await refresh();
+    showFailure(error.failure);
+  }
+}
+
+/** An action that takes seconds. Nothing else can be started meanwhile. */
+async function long(text, action, keepFailure = false) {
+  if (working) return;
+  working = true;
+  screen.inert = true;
+  document.body.classList.add('working');
+  say(t(text), true);
+  try {
+    await act(action, keepFailure);
+  } finally {
+    working = false;
+    screen.inert = false;
+    document.body.classList.remove('working');
+    if (byId('status').dataset.lasting) say('');
+  }
+  if (state.session === 'blocked' && !view.versions) await compare();
+}
+
+/** What failed before stays on the screen: it is why the owner is here. */
+function compare() {
+  view.versions = [];
+  return long('comparing', loadVersions, true);
+}
+
+async function refresh() {
+  const before = state.session;
+  const next = await call('state').catch(() => null);
+  if (!next || next.session === 'working') return;
+  state = next;
+  if (state.session !== before) enter();
+}
+
+/** Another session state: drop what belonged to the former one. */
+function enter() {
+  const draft = state.session === 'blocked' || state.session === 'open' ? view.editor : null;
+  shownSession += 1;
+  view = fresh();
+  view.editor = draft;
+  render();
+  if (state.session === 'open') return act(openList);
+  // An action that is still running does it when it ends.
+  if (state.session === 'blocked' && !working) return compare();
+}
+
+// ---------------------------------------------------------------- elements
+
+/** Text only ever becomes a text node: nothing from a database is markup. */
+function h(tag, attributes = {}, ...children) {
+  const element = document.createElement(tag);
+  for (const [name, value] of Object.entries(attributes)) {
+    if (value === null || value === undefined || value === false) continue;
+    if (name.startsWith('on')) element.addEventListener(name.slice(2), value);
+    else if (name === 'value') element.value = value;
+    else element.setAttribute(name, value === true ? '' : value);
+  }
+  element.append(...children.flat().filter((child) => child !== null && child !== undefined));
+  return element;
+}
+
+function button(text, action, attributes = {}) {
+  // Without the explicit index the tab key passes over buttons on a Mac.
+  return h('button', { type: 'button', tabindex: 0, onclick: action, ...attributes }, text);
+}
+
+/** No input of this page is remembered, corrected or suggested. */
+const PLAIN = { autocomplete: 'off', autocorrect: 'off', autocapitalize: 'off', spellcheck: 'false' };
+
+function field(id, label, attributes = {}, tag = 'input') {
+  return h('div', { class: 'field' },
+    h('label', { for: id }, label),
+    h(tag, { id, ...PLAIN, ...attributes }));
+}
+
+function say(text, lasting = false) {
+  const status = byId('status');
+  status.textContent = text;
+  if (lasting) status.dataset.lasting = 'yes';
+  else delete status.dataset.lasting;
+}
+
+function clearFailure() {
+  byId('failure').replaceChildren();
+}
+
+function showFailure({ code, saved, detail, edit }) {
+  const known = edit || saved !== 'no' ? t(`saved_${saved}`) + ' ' : '';
+  byId('failure').replaceChildren(
+    h('p', {}, known + failureText(code, { detail })),
+    detail ? h('details', {}, h('summary', { tabindex: 0 }, t('details')), h('code', {}, detail)) : '',
+    button(t('close'), clearFailure));
+}
+
+/** The page itself has refused something. */
+function warn(text) {
+  byId('failure').replaceChildren(h('p', {}, text), button(t('close'), clearFailure));
+}
+
+/** A change of the database: its failure says whether it was saved. */
+async function edit(op, values) {
+  try {
+    return await call(op, values);
+  } catch (error) {
+    if (error instanceof Refused) error.failure.edit = true;
+    throw error;
+  }
+}
+
+// ---------------------------------------------------------------- screens
+
+function render() {
+  byId('preview').replaceChildren(h('strong', {}, t('preview')));
+  const screens = {
+    start: startScreen,
+    new: phraseScreen,
+    locked: phraseScreen,
+    open: openScreen,
+    blocked: versionsScreen,
+  };
+  screen.className = state.session;
+  screen.replaceChildren(...screens[state.session]());
+  if (view.editor) drawCard();
+  const first = screen.querySelector('[data-first]') ?? screen;
+  first.focus();
+}
+
+function languageButton() {
+  return button(t('language'), () => act(async () => {
+    state = await call('language', { language: document.documentElement.lang === 'ru' ? 'en' : 'ru' });
+    speak(state.language);
+    clearFailure();
+    say('');
+    render();
+    if (state.session === 'open') await loadList();
+  }), { id: 'language', class: 'quiet', lang: t('language') === 'English' ? 'en' : 'ru' });
+}
+
+async function pick(isNew) {
+  state = await call('pick', { new: isNew });
+  enter();
+}
+
+function startScreen() {
+  const recent = (state.recent ?? []).map((name, index) => h('li', {},
+    button(name, () => act(async () => {
+      state = await call('recent', { index });
+      enter();
+    }), { class: 'recent' }),
+    button(t('forget_short'), () => act(async () => {
+      state = await call('forget', { index });
+      render();
+    }), { class: 'quiet', 'aria-label': t('forget', { name }) })));
+  return [
+    h('header', {}, h('h1', {}, t('start_title')), languageButton()),
+    h('div', { class: 'actions' },
+      button(t('create_new'), () => act(() => pick(true)), { class: 'primary', 'data-first': true }),
+      button(t('open_file'), () => act(() => pick(false)))),
+    recent.length
+      ? h('section', { 'aria-labelledby': 'recent' }, h('h2', { id: 'recent' }, t('recent')), h('ul', {}, recent))
+      : h('p', { class: 'muted' }, t('start_empty')),
+  ];
+}
+
+function phraseScreen() {
+  const isNew = state.session === 'new';
+  const { name, folder } = state.file;
+  const submit = (event) => {
+    event.preventDefault();
+    const phrase = byId('phrase').value;
+    if (isNew && phrase !== byId('again').value) {
+      say(t('phrases_differ'));
+      byId('again').select();
+      return;
+    }
+    long(isNew ? 'creating' : 'opening', async () => {
+      try {
+        state = await call(isNew ? 'create' : 'unlock', { phrase });
+      } finally {
+        for (const input of screen.querySelectorAll('input')) input.value = '';
+      }
+      enter();
+    }).then(() => byId('phrase')?.focus());
+  };
+  return [
+    h('header', {},
+      h('h1', {}, t(isNew ? 'new_title' : 'locked_title', { name })), languageButton()),
+    h('p', { class: 'muted path' }, t('folder', { folder })),
+    isNew ? h('p', {}, t('new_about')) : null,
+    isNew ? h('p', {}, t('new_backup')) : null,
+    h('form', { onsubmit: submit },
+      field('phrase', t(isNew ? 'phrase_new' : 'phrase'), { type: 'password', required: true, 'data-first': true }),
+      isNew ? field('again', t('phrase_again'), { type: 'password', required: true }) : null,
+      h('div', { class: 'actions' },
+        h('button', { type: 'submit', class: 'primary', tabindex: 0 }, t(isNew ? 'create' : 'unlock')),
+        button(t('back'), () => act(async () => {
+          state = await call('back');
+          enter();
+        })))),
+  ].filter(Boolean);
+}
+
+// ---------------------------------------------------------------- entries
+
+async function openList() {
+  await loadList();
+  byId(view.editor ? 'Title' : 'search')?.focus();
+}
+
+function openScreen() {
+  const searching = h('div', { class: 'search' },
+    h('label', { for: 'search' }, t('search')),
+    h('input', {
+      id: 'search', type: 'search', ...PLAIN, value: view.query, 'data-first': true,
+      oninput: (event) => {
+        view.query = event.target.value;
+        act(loadList);
+      },
+      onkeydown: (event) => {
+        if (event.key === 'ArrowDown') moveTo(event, screen.querySelector('#entries button'));
+      },
+    }));
+  return [
+    h('header', {},
+      h('h1', {}, state.file.name),
+      searching,
+      state.read_only ? null : button(t('add'), startAdding, { class: 'primary', id: 'add' }),
+      button(t('lock'), lock, { id: 'lock' }),
+      languageButton()),
+    state.read_only ? h('p', { class: 'note' }, t('read_only', { cause: t(state.read_only) })) : null,
+    h('div', { class: 'columns' },
+      h('nav', { id: 'groups', 'aria-label': t('groups') }, groupList()),
+      h('section', { id: 'entries', 'aria-label': t('entries') }),
+      h('section', { id: 'card' }, card())),
+  ].filter(Boolean);
+}
+
+function groupName(group) {
+  return group.bin ? t('bin') : group.name || t('untitled');
+}
+
+function groupList() {
+  const choose = (id) => () => act(async () => {
+    view.group = id;
+    view.selected = null;
+    view.entry = null;
+    byId('groups').replaceChildren(groupList());
+    byId('card').replaceChildren(...card());
+    await loadList();
+    byId('groups').querySelector('[aria-current]').focus();
+  });
+  const row = (id, name, depth) => {
+    const item = h('li', {}, button(name, choose(id), { 'aria-current': view.group === id ? 'true' : null }));
+    item.classList.add(`depth-${Math.min(depth, 6)}`);
+    return item;
+  };
+  const rows = [row(null, t('all'), 0)];
+  const add = (parent, depth) => {
+    const children = state.groups.filter((group) => group.parent === parent);
+    children.sort((one, two) => one.bin - two.bin || groupName(one).localeCompare(groupName(two)));
+    for (const group of children) {
+      rows.push(row(group.id, groupName(group), depth));
+      add(group.id, depth + 1);
+    }
+  };
+  // The root itself is a row only if it is not all there is.
+  add(state.root, 0);
+  return h('ul', { onkeydown: arrows }, rows);
+}
+
+let listing = 0;
+
+async function loadList() {
+  const own = ++listing;
+  const list = await call('list', { group: view.group, query: view.query });
+  // A later question may have been answered first.
+  if (own !== listing || state.session !== 'open') return;
+  view.list = list;
+  drawList();
+}
+
+function drawList() {
+  const { rows, total } = view.list;
+  const items = rows.map(({ id }) => h('li', {},
+    button('', () => act(() => select(id)), { 'data-id': id, 'aria-current': view.selected === id ? 'true' : null })));
+  items.forEach((item, index) => {
+    const { title, username, url } = rows[index];
+    item.firstChild.append(
+      h('span', { class: 'title' }, title === null ? t('title_hidden') : title || t('untitled')),
+      h('span', { class: 'under' }, (username ?? t('hidden')) || (url ?? t('hidden'))));
+  });
+  byId('entries')?.replaceChildren(
+    rows.length
+      ? h('ul', { onkeydown: arrows }, items)
+      : h('p', { class: 'muted' }, t(view.query ? 'none_found' : 'none')),
+    total > rows.length ? h('p', { class: 'muted' }, t('more', { shown: rows.length, total })) : '');
+}
+
+function moveTo(event, target) {
+  if (!target) return;
+  event.preventDefault();
+  target.focus();
+}
+
+/** Up and down go through a list, as in other programs. */
+function arrows(event) {
+  const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+  if (!step) return;
+  const buttons = [...event.currentTarget.querySelectorAll('button')];
+  const next = buttons[buttons.indexOf(document.activeElement) + step];
+  if (next) moveTo(event, next);
+  else if (step < 0) moveTo(event, byId('search'));
+}
+
+async function select(id, keepFocus = false) {
+  const entry = await call('entry', { id });
+  view.selected = id;
+  view.entry = entry;
+  view.editor = null;
+  for (const row of screen.querySelectorAll('#entries [data-id]')) {
+    if (row.dataset.id === id) row.setAttribute('aria-current', 'true');
+    else row.removeAttribute('aria-current');
+  }
+  drawCard();
+  if (!keepFocus) byId('entry-title')?.focus();
+}
+
+function drawCard() {
+  byId('card')?.replaceChildren(...card());
+  const editing = Boolean(view.editor);
+  if (editing) {
+    drawPassword();
+    for (const name of FIELDS) if (name !== 'Password') drawSecret(name);
+  }
+  // Locking stays possible at any time.
+  for (const part of [byId('groups'), byId('entries'), byId('add'), byId('language'), screen.querySelector('.search')]) {
+    if (part) part.inert = editing;
+  }
+}
+
+function fieldName(name) {
+  return FIELDS.includes(name) ? t(name) : name;
+}
+
+function card() {
+  if (view.editor) return editor();
+  const { entry } = view;
+  if (!entry) return [h('p', { class: 'muted' }, t('pick_entry'))];
+  const title = entry.fields.find(({ name }) => name === 'Title');
+  const time = new Date(entry.modified * 1000).toLocaleString(document.documentElement.lang);
+  const rows = entry.fields.filter((one) => one !== title || one.secret).map((one) => {
+    const label = fieldName(one.name);
+    const named = (action) => ({ 'aria-label': t('of_field', { action: t(action), field: label }) });
+    const shown = h('span', { class: one.secret ? 'secret' : 'value', 'data-value': one.name },
+      one.secret ? '••••••••' : one.value || t('empty'));
+    if (one.secret) shown.setAttribute('aria-label', t('hidden'));
+    else if (!one.value) shown.classList.add('muted');
+    const show = one.secret
+      ? button(t('show'), () => act(() => reveal(one.name, shown, show)), { 'data-show': one.name, ...named('show') })
+      : null;
+    const copy = one.secret || one.value
+      ? button(t('copy'), () => act(async () => {
+        copied(label, await call('copy', { id: entry.id, field: one.name }));
+      }), { 'data-copy': one.name, ...named('copy') })
+      : null;
+    return h('div', { class: 'row' }, h('dt', {}, label), h('dd', {}, shown), h('div', { class: 'tools' }, show, copy));
+  });
+  return [
+    h('h2', { id: 'entry-title', tabindex: -1 }, title?.secret ? t('title_hidden') : title?.value || t('untitled')),
+    h('dl', {}, rows),
+    entry.attachments.length ? h('p', { class: 'muted' }, t('attachments', { names: entry.attachments.join(', ') })) : null,
+    entry.modified ? h('p', { class: 'muted' }, t('modified', { time })) : null,
+    entry.in_bin ? h('p', { class: 'muted' }, t('in_bin')) : null,
+    entry.in_bin || state.read_only ? null : h('div', { class: 'actions', id: 'entry-actions' },
+      button(t('edit'), startEditing, { id: 'edit' }),
+      button(t('remove'), askRemoval, { id: 'remove' })),
+  ].filter(Boolean);
+}
+
+async function reveal(name, shown, show) {
+  if (shown.dataset.open) return conceal(shown, show);
+  const value = await call('reveal', { id: view.entry.id, field: name });
+  if (!shown.isConnected) return;
+  shown.textContent = value || t('empty');
+  shown.dataset.open = 'yes';
+  shown.removeAttribute('aria-label');
+  show.textContent = t('hide');
+  show.setAttribute('aria-label', t('of_field', { action: t('hide'), field: fieldName(name) }));
+}
+
+function conceal(shown, show) {
+  shown.textContent = '••••••••';
+  delete shown.dataset.open;
+  shown.setAttribute('aria-label', t('hidden'));
+  show.textContent = t('show');
+  show.setAttribute('aria-label', t('of_field', { action: t('show'), field: fieldName(shown.dataset.value) }));
+}
+
+function concealAll() {
+  for (const shown of screen.querySelectorAll('[data-open]')) {
+    conceal(shown, shown.closest('.row').querySelector('[data-show]'));
+  }
+  const draft = view.editor;
+  if (!draft) return;
+  if (draft.shown) {
+    draft.shown = false;
+    drawPassword();
+  }
+  for (const name of [...draft.open]) {
+    draft.open.delete(name);
+    drawSecret(name);
+  }
+}
+
+// ---------------------------------------------------------------- clipboard
+
+function copied(label, seconds) {
+  state.clipboard = true;
+  say(t('copied', { field: label, seconds }));
+}
+
+/** The part of a secret that is selected: in the editor or on the card. */
+function selectedSecret(target) {
+  if (target.dataset?.secret) {
+    const { selectionStart: from, selectionEnd: to } = target;
+    return from === to ? null : { input: target, name: target.id, from, to, text: target.value.slice(from, to) };
+  }
+  const selection = getSelection();
+  if (selection.isCollapsed || !selection.rangeCount) return null;
+  const range = selection.getRangeAt(0);
+  const inside = [...screen.querySelectorAll('[data-open]')].find((shown) => {
+    if (!range.intersectsNode(shown)) return false;
+    const part = document.createRange();
+    part.selectNodeContents(shown);
+    if (range.compareBoundaryPoints(Range.START_TO_START, part) > 0) part.setStart(range.startContainer, range.startOffset);
+    if (range.compareBoundaryPoints(Range.END_TO_END, part) < 0) part.setEnd(range.endContainer, range.endOffset);
+    return part.toString() !== '';
+  });
+  return inside ? { name: inside.dataset.value, text: selection.toString() } : null;
+}
+
+/** Copying and cutting by the keys or a menu: a secret takes the same way as
+ *  with the button, so that it leaves the clipboard again. */
+function copySelected(event) {
+  const secret = selectedSecret(event.target);
+  if (!secret) return;
+  event.preventDefault();
+  const { input, name, from, to, text } = secret;
+  act(async () => {
+    // A browser may empty the clipboard at the end of a refused copy. Wait for
+    // that, or it could take the value of the program with it.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    copied(fieldName(name), await call('copy_shown', { text }));
+    if (event.type !== 'cut' || !input?.isConnected || input.value.slice(from, to) !== text) return;
+    input.setRangeText('', from, to, 'end');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+document.addEventListener('copy', copySelected, true);
+document.addEventListener('cut', copySelected, true);
+document.addEventListener('dragstart', (event) => {
+  if (selectedSecret(event.target)) event.preventDefault();
+}, true);
+// The menu of the system also looks a selection up or searches the web for it.
+document.addEventListener('contextmenu', (event) => {
+  const onShown = event.target.closest?.('[data-open]')
+    || (event.target.dataset?.secret === 'shown' && event.target.value);
+  if (!onShown && !selectedSecret(event.target)) return;
+  event.preventDefault();
+  say(t('menu_secret'));
+}, true);
+
+const lines = (text) => (text ?? '').replace(/\r\n?/g, '\n');
+
+/** An input of one line would silently join several. The password takes them,
+ *  every other input refuses. */
+function takeLines(event) {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement)) return;
+  const text = lines((event.clipboardData ?? event.dataTransfer)?.getData('text/plain'));
+  if (input.readOnly && text) {
+    event.preventDefault();
+    warn(t('show_first', { field: input.labels[0].textContent }));
+  } else if (text.includes('\n')) {
+    event.preventDefault();
+    if (input.id !== 'Password' || event.type !== 'paste') {
+      warn(t('one_line', { field: input.labels[0].textContent }));
+      return;
+    }
+    clearFailure();
+    const value = input.value.slice(0, input.selectionStart) + text + input.value.slice(input.selectionEnd);
+    view.editor.values.Password = value;
+    drawPassword();
+    say(t('pasted_lines', { count: value.split('\n').length }));
+  }
+}
+
+document.addEventListener('paste', takeLines, true);
+document.addEventListener('drop', takeLines, true);
+
+function askRemoval() {
+  const { id } = view.entry;
+  byId('entry-actions').replaceChildren(
+    h('p', { role: 'alert' }, t('remove_ask')),
+    button(t('remove_yes'), () => long('saving', async () => {
+      state = await edit('remove', { id });
+      view.selected = null;
+      view.entry = null;
+      drawCard();
+      await loadList();
+      say(t('removed'));
+      byId('search').focus();
+    }), { class: 'primary', id: 'remove-yes' }),
+    button(t('cancel'), () => {
+      drawCard();
+      byId('remove').focus();
+    }));
+  byId('remove-yes').focus();
+}
+
+// ---------------------------------------------------------------- editor
+
+function startAdding() {
+  view.selected = null;
+  view.entry = null;
+  view.editor = { id: null, values: {}, before: {}, marks: {}, shown: false, open: new Set() };
+  drawCard();
+  drawList();
+  byId('Title').focus();
+}
+
+/** What the form shows of an entry. For a secret the value is null: the page
+ *  does not hold it, which is not the same as an empty field. Its mark tells
+ *  only whether it has changed. */
+function formValues(entry) {
+  const find = (name) => entry.fields.find((one) => one.name === name);
+  return {
+    values: Object.fromEntries(FIELDS.map((name) => [name, find(name) ? find(name).value : ''])),
+    marks: Object.fromEntries(FIELDS.map((name) => [name, find(name)?.mark ?? null])),
+  };
+}
+
+function startEditing() {
+  const { values, marks } = formValues(view.entry);
+  view.editor = { id: view.entry.id, values, before: { ...values }, marks, clear: false, shown: false, open: new Set() };
+  drawCard();
+  byId('Title').focus();
+}
+
+/** The names of the fields that the owner has changed. */
+function changed() {
+  const { values, before, id, clear } = view.editor;
+  const names = FIELDS.filter((name) => {
+    // Only a value that was shown can be here, an empty one too.
+    if (name !== 'Password' && before[name] === null) return values[name] !== null;
+    return lines(values[name]) !== lines(before[name]);
+  });
+  if (id && clear && !values.Password) names.push('Password');
+  return names;
+}
+
+/** Another version is the database now: the form shows its entry, with only
+ *  the changes of the owner on top. */
+async function rebase() {
+  const draft = view.editor;
+  if (!draft?.id) return;
+  const own = changed();
+  let entry;
+  try {
+    entry = await call('entry', { id: draft.id });
+  } catch (error) {
+    if (!(error instanceof Refused) || error.failure.code !== 'not_found') throw error;
+    draft.notes = [t('rebased_gone')];
+    return;
+  }
+  const { values, marks } = formValues(entry);
+  const both = own.filter((name) => marks[name] !== draft.marks[name]
+    || (marks[name] === null && lines(values[name]) !== lines(draft.before[name]) && lines(values[name]) !== lines(draft.values[name])));
+  draft.before = { ...values };
+  for (const name of own) values[name] = draft.values[name];
+  Object.assign(draft, { values, marks, open: new Set() });
+  draft.notes = [t('rebased')];
+  if (both.length) draft.notes.push(t('rebased_both', { fields: both.map(fieldName).join(', ') }));
+}
+
+/** Hidden, the password is an input of the system for passwords. Shown, it is
+ *  a text area, since keys can have several lines. */
+function drawPassword() {
+  const draft = view.editor;
+  const box = byId('password-box');
+  // The versions are on the screen, and the form waits behind them.
+  if (!box) return;
+  const focused = document.activeElement?.id === 'Password';
+  const value = draft.values.Password ?? '';
+  const count = value.split('\n').length;
+  const rows = (text) => Math.min(text.split('\n').length, 10);
+  const attributes = {
+    'data-secret': draft.shown ? 'shown' : 'hidden',
+    'aria-describedby': draft.id ? 'unchanged' : null,
+    oninput: (event) => {
+      draft.values.Password = event.target.value;
+      if (draft.shown) event.target.rows = rows(event.target.value);
+    },
+  };
+  const input = draft.shown
+    ? field('Password', t('Password'), {
+      ...attributes,
+      rows: rows(value),
+      value,
+      // Return saves, as in the other fields, until there are several lines.
+      onkeydown: (event) => {
+        if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.target.value.includes('\n')) return;
+        event.preventDefault();
+        byId('editor').requestSubmit();
+      },
+    }, 'textarea')
+    : field('Password', t('Password'), {
+      ...attributes,
+      type: 'password',
+      autocomplete: 'new-password',
+      readonly: count > 1,
+      placeholder: count > 1 ? t('many_lines', { count }) : null,
+      value: count > 1 ? '' : value,
+    });
+  const action = t(draft.shown ? 'hide' : 'show');
+  box.replaceChildren(input, button(action, () => {
+    draft.shown = !draft.shown;
+    drawPassword();
+    byId('show-password').focus();
+  }, { id: 'show-password', 'aria-label': t('of_field', { action, field: t('Password') }) }));
+  if (focused) byId('Password').focus();
+}
+
+/** An input for a value that the page holds. */
+function plainInput(name, attributes = {}) {
+  const draft = view.editor;
+  const value = draft.values[name] ?? '';
+  // Another program may have put several lines here: do not join them.
+  const large = name === 'Notes' || /[\r\n]/.test(value);
+  return field(name, t(name), {
+    rows: name === 'Notes' ? 6 : null,
+    ...attributes,
+    value,
+    oninput: (event) => { draft.values[name] = event.target.value; },
+  }, large ? 'textarea' : 'input');
+}
+
+/** A secret other than the password. Hidden, it says so and takes no text:
+ *  whoever adds to it or replaces it has seen what is there. */
+function drawSecret(name) {
+  const draft = view.editor;
+  const box = byId(`${name}-box`);
+  if (!box) return;
+  const focused = document.activeElement?.id === name;
+  const open = draft.open.has(name);
+  const action = t(open ? 'hide' : 'show');
+  const toggle = () => act(async () => {
+    if (open) draft.open.delete(name);
+    else {
+      if (draft.values[name] === null) {
+        const value = await call('reveal', { id: draft.id, field: name });
+        if (view.editor !== draft || draft.values[name] !== null) return;
+        draft.values[name] = value;
+        draft.before[name] = value;
+      }
+      draft.open.add(name);
+    }
+    drawSecret(name);
+    byId(`show-${name}`)?.focus();
+  });
+  box.replaceChildren(
+    open ? plainInput(name, { 'data-secret': 'shown' })
+      : field(name, t(name), { 'data-secret': 'hidden', readonly: true, placeholder: t('hidden_value') }),
+    button(action, toggle, { id: `show-${name}`, 'aria-label': t('of_field', { action, field: t(name) }) }));
+  if (focused) byId(name).focus();
+}
+
+function editor() {
+  const { editor: draft } = view;
+  const input = (name) => (draft.marks[name] ? h('div', { class: 'password', id: `${name}-box` }) : plainInput(name));
+  const kind = (name) => h('label', { class: 'check' },
+    h('input', { type: 'checkbox', id: `with-${name}`, checked: true }), t(name));
+  const make = () => act(async () => {
+    const recipe = { length: Number(byId('length').value) || 0 };
+    for (const name of ['lower', 'upper', 'digits', 'symbols']) recipe[name] = byId(`with-${name}`).checked;
+    draft.values.Password = await call('generate', recipe);
+    draft.shown = true;
+    drawPassword();
+  });
+  return [h('form', { id: 'editor', onsubmit: save },
+    h('h2', {}, t(draft.id ? 'edit_title' : 'add')),
+    (draft.notes ?? []).map((note) => h('p', { class: 'note' }, note)),
+    input('Title'),
+    input('UserName'),
+    h('div', { class: 'password', id: 'password-box' }),
+    draft.id ? h('p', { class: 'muted', id: 'unchanged' }, t('unchanged')) : null,
+    draft.id ? h('label', { class: 'check' },
+      h('input', { type: 'checkbox', id: 'clear', checked: draft.clear, onchange: (event) => { draft.clear = event.target.checked; } }),
+      t('clear_password')) : null,
+    h('fieldset', { class: 'generator' },
+      h('legend', {}, t('generate')),
+      h('label', { class: 'check' }, t('length'),
+        h('input', { type: 'number', id: 'length', min: 8, max: 128, value: 20 })),
+      kind('lower'), kind('upper'), kind('digits'), kind('symbols'),
+      button(t('generate'), make, { id: 'generate' })),
+    input('URL'),
+    input('Notes'),
+    h('div', { class: 'actions' },
+      h('button', { type: 'submit', class: 'primary', id: 'save', tabindex: 0 }, t('save')),
+      button(t('cancel'), stopEditing, { id: 'cancel' })))];
+}
+
+function stopEditing() {
+  const { id } = view.editor;
+  view.editor = null;
+  drawCard();
+  (byId(id ? 'edit' : 'add') ?? byId('search'))?.focus();
+}
+
+function save(event) {
+  event.preventDefault();
+  const draft = view.editor;
+  const names = changed();
+  if (draft.id && !names.length) {
+    say(t('no_changes'));
+    return;
+  }
+  long('saving', async () => {
+    const { values } = draft;
+    const value = (name) => values[name] ?? '';
+    const id = draft.id
+      ? await edit('change', { id: draft.id, fields: names.map((name) => ({ name, value: value(name) })) })
+      : await edit('add', {
+        group: groupForNew(),
+        title: value('Title'), username: value('UserName'), password: value('Password'),
+        url: value('URL'), notes: value('Notes'),
+      });
+    view.editor = null;
+    await loadList();
+    await select(id);
+    // Only here has the store confirmed the new version.
+    say(t('saved'));
+  });
+}
+
+/** The chosen group, but never the recycle bin or a group in it. */
+function groupForNew() {
+  const find = (id) => state.groups.find((one) => one.id === id);
+  for (let group = find(view.group); group; group = find(group.parent)) {
+    if (group.bin) return state.root;
+  }
+  return find(view.group)?.id ?? state.root;
+}
+
+// ---------------------------------------------------------------- versions
+
+async function loadVersions() {
+  view.versions = await call('versions');
+  render();
+}
+
+function versionsScreen() {
+  const rows = (view.versions ?? []).map((version) => {
+    const name = version.on_disk && version.accepted ? 'version_both'
+      : version.accepted ? 'version_accepted'
+        : version.on_disk ? 'version_disk' : 'version_other';
+    return h('li', { class: 'version' },
+      h('h2', {}, t(name)),
+      version.accepted || version.added === undefined ? null : h('p', {}, t('version_differs', version)),
+      version.opens
+        ? button(t('version_choose'), () => long('saving', async () => {
+          try {
+            state = await call('decide', { version: version.id });
+          } catch (error) {
+            await loadVersions().catch(() => {});
+            throw error;
+          }
+          await rebase();
+          await enter();
+          say(t('version_done'));
+        }), { 'data-version': name, 'aria-label': `${t('version_choose')}: ${t(name)}` })
+        : h('p', { class: 'muted' }, t('version_closed')));
+  });
+  return [
+    h('header', {}, h('h1', {}, t('versions_title', { name: state.file.name })), button(t('lock'), lock, { id: 'lock' })),
+    h('p', {}, t('versions_about')),
+    view.editor ? h('p', { class: 'note' }, t('versions_draft')) : null,
+    h('ul', {}, rows),
+  ].filter(Boolean);
+}
+
+// ---------------------------------------------------------------- locking
+
+/** Forget everything from the database before anything else happens. */
+function forget() {
+  shownSession += 1;
+  view = fresh();
+  screen.replaceChildren();
+  clearFailure();
+}
+
+function lock() {
+  return act(async () => {
+    const next = await call('lock');
+    forget();
+    state = next;
+    render();
+    say(t('locked_now'));
+  });
+}
+
+/** The program has locked by itself, or something else has changed. */
+async function poll() {
+  if (working) return;
+  const next = await call('state').catch(() => null);
+  if (!next || working || next.session === 'working') return;
+  if (state.clipboard && !next.clipboard) say(t('cleared'));
+  state.clipboard = next.clipboard;
+  if (next.session === state.session) return;
+  if (next.session === 'locked') {
+    forget();
+    state = next;
+    render();
+    say(t('locked_now'));
+  } else {
+    state = next;
+    enter();
+  }
+}
+
+window.pepperVaultLocked = poll;
+
+async function pollAlways() {
+  await poll();
+  setTimeout(pollAlways, 1000);
+}
+
+let touched = 0;
+
+/** The owner is here. The program counts the idle minutes. */
+function touch() {
+  if (working || state.session !== 'open' || Date.now() - touched < 5000) return;
+  touched = Date.now();
+  call('touch').catch(() => {});
+}
+
+for (const event of ['keydown', 'pointerdown', 'wheel']) {
+  window.addEventListener(event, touch, { passive: true, capture: true });
+}
+window.addEventListener('blur', concealAll);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
+
+window.addEventListener('keydown', (event) => {
+  if (working || state.session !== 'open') return;
+  const command = (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey;
+  // By the place of the key, so that it works in the Russian layout too.
+  if (command && event.code === 'KeyL') {
+    event.preventDefault();
+    lock();
+  } else if (view.editor) {
+    if (event.key !== 'Escape') return;
+    if (changed().length) say(t('unsaved'));
+    else stopEditing();
+  } else if (command && event.code === 'KeyF') {
+    event.preventDefault();
+    byId('search').select();
+  } else if (command && event.code === 'KeyN' && !state.read_only) {
+    event.preventDefault();
+    startAdding();
+  }
+});
+
+async function start() {
+  const first = await call('state').catch(() => null);
+  if (first && first.session !== 'working') state = first;
+  const language = state.language ?? (navigator.language.startsWith('ru') ? 'ru' : 'en');
+  speak(language);
+  if (!state.language) await call('language', { language }).catch(() => {});
+  enter();
+  pollAlways();
+}
+
+start();

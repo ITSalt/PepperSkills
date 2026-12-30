@@ -1,0 +1,18 @@
+[package]
+name = "pepper-vault-desktop-logic"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+getrandom = "0.4"
+pepper-vault-codec = { path = "../../core/codec", features = ["kdbx"] }
+pepper-vault-store = { path = "../../core/store" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+[features]
+# The stand-in codec for tests of the page. Never in the application.
+standin = []

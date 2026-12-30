@@ -1,0 +1,644 @@
+// The page in Chromium over the development server. Needs only Node and a
+// Chromium or Chrome: set CHROME to its path.
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, describe, test } from 'node:test';
+import { all } from '../page/texts.js';
+
+const here = import.meta.dirname;
+const read = (path) => readFileSync(join(here, path), 'utf8');
+const MARKER = 'synthetic-marker-7319';
+const PHRASE = 'invented phrase 7319';
+let browser;
+
+const chrome = process.env.CHROME || ['google-chrome', 'chromium', 'chromium-browser'].find((name) => {
+  try {
+    return execFileSync('which', [name], { stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch {
+    return false;
+  }
+});
+
+/** The commands of Chromium over its pipe: no port and no library. */
+function connect(profile) {
+  const process = spawn(chrome, ['--headless=new', '--no-sandbox', '--disable-gpu', '--no-first-run',
+    '--disable-background-networking', `--user-data-dir=${profile}`, '--remote-debugging-pipe', 'about:blank'],
+  { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
+  const waiting = new Map();
+  const listeners = [];
+  let number = 0;
+  let rest = '';
+  process.stdio[4].setEncoding('utf8').on('data', (data) => {
+    const messages = (rest + data).split('\0');
+    rest = messages.pop();
+    for (const text of messages) {
+      const message = JSON.parse(text);
+      if (message.id) {
+        const [resolve, reject] = waiting.get(message.id);
+        waiting.delete(message.id);
+        if (message.error) reject(new Error(message.error.message));
+        else resolve(message.result);
+      } else for (const listener of listeners) listener(message);
+    }
+  });
+  const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+    waiting.set(++number, [resolve, reject]);
+    process.stdio[3].write(`${JSON.stringify({ id: number, method, params, sessionId })}\0`);
+  });
+  return { process, send, listeners };
+}
+
+/** A server with an empty folder, and the page on it. The stand-in codec is
+    fast, and a test can change its file like another program. */
+async function open(language = 'ru', codec = ['standin']) {
+  const folder = mkdtempSync(join(tmpdir(), 'pepper-vault-page-'));
+  const binary = process.env.DEV_SERVER ?? join(here, '../target/debug/pepper-vault-desktop-dev');
+  const server = spawn(binary, [folder, ...codec], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const address = await new Promise((resolve, reject) => {
+    server.stdout.setEncoding('utf8').once('data', (text) => resolve(text.trim()));
+    server.once('error', reject);
+  });
+  const ask = async (path, body) => (await fetch(address + path, { method: 'POST', body: JSON.stringify(body ?? null) })).json();
+  await ask('/call', { op: 'language', language });
+  const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank' });
+  const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
+  const send = (method, params) => browser.send(method, params, sessionId);
+  const page = { folder, address, ask, send, requests: [], messages: [], heap: '' };
+  browser.listeners.push((message) => {
+    if (message.sessionId !== sessionId) return;
+    if (message.method === 'Network.requestWillBeSent') page.requests.push(message.params.request.url);
+    if (message.method === 'Runtime.consoleAPICalled' || message.method === 'Runtime.exceptionThrown'
+      || message.method === 'Log.entryAdded') page.messages.push(JSON.stringify(message.params));
+    if (message.method === 'HeapProfiler.addHeapSnapshotChunk') page.heap += message.params.chunk;
+  });
+  page.run = async (expression) => {
+    const answer = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    if (answer.exceptionDetails) throw new Error(JSON.stringify(answer.exceptionDetails));
+    return answer.result.value;
+  };
+  page.until = async (expression) => {
+    for (let count = 0; count < 1200; count += 1) {
+      if (await page.run(expression)) return;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.fail(`${expression}: ${await page.run('document.body.innerText')}`);
+  };
+  page.press = (selector) => page.run(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  page.type = (selector, text) => page.run(`{ const input = document.querySelector(${JSON.stringify(selector)});
+    input.value = ${JSON.stringify(text)}; input.dispatchEvent(new Event('input', { bubbles: true })); }`);
+  page.key = async (key, code, modifiers = 0) => {
+    const params = { key, code, modifiers, windowsVirtualKeyCode: { Tab: 9, Enter: 13, Escape: 27, ArrowDown: 40 }[key] ?? 0 };
+    if (key === 'Enter') params.text = '\r';
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', ...params });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', ...params });
+  };
+  page.command = (name) => send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'x', commands: [name] });
+  page.text = (selector) => page.run(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ''`);
+  page.value = (selector) => page.run(`document.querySelector(${JSON.stringify(selector)})?.value`);
+  page.at = (session) => page.until(`document.getElementById('screen').className === '${session}'
+    && !document.body.classList.contains('working')`);
+  page.create = async () => {
+    await page.at('start');
+    await page.press('.actions .primary');
+    await page.at('new');
+    await page.type('#phrase', PHRASE);
+    await page.type('#again', PHRASE);
+    await page.press('form [type=submit]');
+    await page.at('open');
+  };
+  /** Open a database that another program wrote, with these fields: name, value, flag. */
+  page.foreign = async (fields) => {
+    await ask('/test/foreign', { phrase: PHRASE, fields });
+    await page.at('start');
+    await page.press('.actions button:not(.primary)');
+    await page.at('locked');
+    await page.type('#phrase', PHRASE);
+    await page.press('form [type=submit]');
+    await page.at('open');
+    await page.until(`document.querySelector('#entries [data-id]') !== null`);
+    await page.press('#entries [data-id]');
+    await page.until(`document.querySelector('#edit') !== null`);
+  };
+  page.reveal = async (name) => {
+    await page.press(`[data-show=${name}]`);
+    await page.until(`document.querySelector('[data-value=${name}][data-open]') !== null`);
+    return page.text(`[data-value=${name}]`);
+  };
+  page.saved = async () => {
+    await page.press('#save');
+    await page.until(`document.getElementById('status').textContent === 'Saved'`);
+  };
+  page.add = async (title) => {
+    await page.press('#add');
+    await page.type('#Title', title);
+    await page.type('#UserName', `${MARKER}-user`);
+    await page.type('#Password', `${MARKER}-password`);
+    await page.type('#Notes', `${MARKER}-notes`);
+    await page.press('#save');
+    await page.until(`document.querySelector('#card h2')?.textContent === '${title}' && document.querySelector('#edit') !== null
+      && !document.body.classList.contains('working')`);
+  };
+  page.close = async () => {
+    await browser.send('Target.closeTarget', { targetId });
+    server.kill();
+    rmSync(folder, { recursive: true, force: true });
+  };
+  await send('Emulation.setFocusEmulationEnabled', { enabled: true });
+  for (const domain of ['Network', 'Runtime', 'Log', 'Page']) await send(`${domain}.enable`);
+  await send('Page.navigate', { url: address });
+  await page.until(`document.querySelector('#preview strong') !== null`);
+  return page;
+}
+
+// Each test has its own server and page, so they run at the same time.
+describe('the page', { concurrency: true }, () => {
+before(() => {
+  assert.ok(chrome, 'no Chromium found: set CHROME');
+  const profile = mkdtempSync(join(tmpdir(), 'pepper-vault-chrome-'));
+  browser = { ...connect(profile), profile };
+});
+
+after(async () => {
+  const ended = new Promise((resolve) => browser.process.once('exit', resolve));
+  await browser.send('Browser.close').catch(() => {});
+  await ended;
+  rmSync(browser.profile, { recursive: true, force: true, maxRetries: 5 });
+});
+
+test('the whole path of the owner, without a request to anywhere else', async () => {
+  // With the codec of the application, on a real file.
+  const page = await open('ru', []);
+  try {
+    const report = await page.run(`${read('walk.js')}\nwalk()`);
+    assert.equal(report.failed, null, JSON.stringify(report));
+    const file = readFileSync(join(page.folder, 'base/demo.kdbx'));
+    assert.equal(file.subarray(0, 8).toString('hex'), '03d9a29a67fb4bb5');
+    for (const text of ['demo-user', 'synthetic-first', 'second line']) assert.ok(!file.includes(text), text);
+    if (process.env.TIMES) console.log(report.milliseconds);
+    for (const url of page.requests) assert.ok(url.startsWith(`${page.address}/`), url);
+    // A refusal of the policy or an error of the script would be here.
+    assert.deepEqual(page.messages, []);
+    await page.run(`fetch('https://example.com/').catch(() => 0)`);
+    assert.ok(page.messages.some((text) => text.includes('Content Security Policy')), 'the policy lets requests out');
+  } finally {
+    await page.close();
+  }
+});
+
+test('after locking, by hand or by idleness, the page holds no value', async () => {
+  const page = await open();
+  try {
+    await page.create();
+    await page.add('Mail');
+    const values = async () => {
+      page.heap = '';
+      await page.send('HeapProfiler.collectGarbage');
+      await page.send('HeapProfiler.takeHeapSnapshot', { reportProgress: false });
+      return page.heap.includes(MARKER) || (await page.run('document.documentElement.outerHTML')).includes(MARKER);
+    };
+    await page.press('[data-show=Password]');
+    await page.until(`document.querySelector('[data-open]') !== null`);
+    assert.ok(await values(), 'this check finds a value that is there');
+    await page.press('[data-copy=Password]');
+    await page.until(`document.getElementById('status').textContent.includes('30')`);
+    assert.equal(await page.ask('/test/clipboard'), `${MARKER}-password`);
+    await page.ask('/test/later', 31);
+    assert.equal(await page.ask('/test/clipboard'), null);
+    await page.press('#lock');
+    await page.at('locked');
+    assert.equal(await values(), false, 'after the button');
+
+    await page.type('#phrase', PHRASE);
+    await page.press('form [type=submit]');
+    await page.at('open');
+    await page.until(`document.querySelector('#entries li button') !== null`);
+    // An unsaved change is a value too.
+    await page.press('#add');
+    await page.type('#Password', `${MARKER}-unsaved`);
+    await page.ask('/test/later', 301);
+    await page.at('locked');
+    assert.equal(await values(), false, 'after five minutes');
+  } finally {
+    await page.close();
+  }
+});
+
+test('a change by another program is shown and not written over', async () => {
+  const page = await open('en');
+  const file = join(page.folder, 'base/demo.kdbx');
+  const read = (path) => readFileSync(path, 'utf8');
+  try {
+    await page.create();
+    await page.add('Mail');
+    const theirs = read(file).replace(`${MARKER}-notes`, 'from another program');
+    writeFileSync(file, theirs);
+    await page.press('#edit');
+    await page.type('#Password', 'own value');
+    await page.press('#save');
+    await page.at('blocked');
+    await page.until(`document.querySelector('[data-version=version_disk]') !== null`);
+    assert.equal(read(file), theirs);
+    assert.match(await page.run(`document.getElementById('failure').textContent`), /^The change was not saved\./);
+    await page.press('[data-version=version_disk]');
+    await page.at('open');
+    // The change is still in the form, and only the changed field is sent.
+    await page.until(`document.querySelector('#Password')?.value === 'own value'`);
+    await page.press('#save');
+    await page.until(`document.querySelector('#card')?.textContent.includes('from another program')`);
+    assert.ok(read(file).includes('own value'));
+  } finally {
+    await page.close();
+  }
+});
+
+test('after a choice of version the form has its entry with only the own changes on top (F-4)', async () => {
+  const page = await open('en');
+  const file = join(page.folder, 'base/demo.kdbx');
+  const foreign = async (own, change) => {
+    await page.press('#edit');
+    for (const [selector, value] of Object.entries(own)) await page.type(selector, value);
+    writeFileSync(file, change(readFileSync(file, 'utf8')));
+    await page.press('#save');
+    await page.at('blocked');
+    await page.until(`document.querySelector('[data-version=version_disk]') !== null`);
+    await page.press('[data-version=version_disk]');
+    await page.at('open');
+    await page.until(`document.querySelector('#editor') !== null`);
+  };
+  try {
+    await page.create();
+    await page.add('Mail');
+    await foreign({ '#Password': 'own value' }, (text) => text.replace(`${MARKER}-notes`, 'external notes'));
+    assert.equal(await page.value('#Notes'), 'external notes');
+    assert.equal(await page.value('#Password'), 'own value');
+    assert.doesNotMatch(await page.text('#editor'), /Changed both/);
+    await page.type('#Notes', 'external notes and more');
+    await page.press('#save');
+    await page.until(`document.querySelector('#card').textContent.includes('external notes and more')`);
+
+    // The same fields on both sides, the hidden one included.
+    await foreign({ '#Password': 'mine', '#Notes': 'my notes' }, (text) => text
+      .replace('external notes and more', 'other notes').replace('own value', 'other value')
+      .replace(`${MARKER}-user`, 'other\\nuser'));
+    assert.match(await page.text('#editor'), /Changed both by you and in the chosen version: Password, Notes\./);
+    assert.deepEqual([await page.value('#Password'), await page.value('#Notes'), await page.value('#UserName')],
+      ['mine', 'my notes', 'other\nuser']);
+  } finally {
+    await page.close();
+  }
+});
+
+test('an answer to a session that is over is dropped (F-5)', async () => {
+  const page = await open();
+  try {
+    await page.create();
+    await page.add('Mail');
+    // Holds back the answers to one kind of question.
+    await page.run(`{ const invoke = window.__TAURI__.core.invoke; window.held = []; window.hold = null;
+      window.__TAURI__.core.invoke = async (command, values) => {
+        const answer = await invoke(command, values);
+        if (values.request.op === window.hold) await new Promise((go) => window.held.push(go));
+        return answer;
+      }; }`);
+    // One would put values back, the other the whole open screen.
+    for (const [question, ask] of [
+      ['entry', `document.querySelector('#entries [data-id]').click()`],
+      ['state', `void window.pepperVaultLocked()`]]) {
+      await page.run(`window.hold = '${question}'; ${ask}`);
+      await page.until('window.held.length > 0');
+      await page.press('#lock');
+      await page.at('locked');
+      await page.run(`window.screens = []; new MutationObserver(() => window.screens.push(document.getElementById('screen').className))
+        .observe(document.getElementById('screen'), { attributes: true });
+        window.hold = null; window.held.splice(0).forEach((go) => go())`);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.deepEqual(await page.run('window.screens'), [], question);
+      page.heap = '';
+      await page.send('HeapProfiler.collectGarbage');
+      await page.send('HeapProfiler.takeHeapSnapshot', { reportProgress: false });
+      assert.ok(!page.heap.includes(MARKER), `${question}: a value came back after locking`);
+      await page.type('#phrase', PHRASE);
+      await page.press('form [type=submit]');
+      await page.at('open');
+      await page.until(`document.querySelector('#entries [data-id]') !== null`);
+    }
+  } finally {
+    await page.close();
+  }
+});
+
+test('the lock button works while an entry is edited (F-6)', async () => {
+  const page = await open();
+  try {
+    await page.create();
+    await page.add('Mail');
+    await page.press('#edit');
+    // A real click: a script could press an inert button too.
+    const { x, y } = await page.run(`(() => { const { x, y, width, height } = document.getElementById('lock').getBoundingClientRect();
+      return { x: x + width / 2, y: y + height / 2 }; })()`);
+    for (const type of ['mousePressed', 'mouseReleased']) {
+      await page.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
+    }
+    await page.at('locked');
+  } finally {
+    await page.close();
+  }
+});
+
+test('a hidden field is not an empty one: only a shown value is changed (F-8)', async () => {
+  const page = await open('en', []);
+  const fields = { Title: 'demo-title', UserName: 'demo-user', URL: 'https://demo.invalid/', Notes: 'demo-private-notes\nsecond' };
+  const holds = (text) => page.run(`document.documentElement.outerHTML.includes(${JSON.stringify(text)})`);
+  try {
+    await page.foreign([...Object.entries(fields).map((field) => [...field, true]), ['Password', 'demo-password', true]]);
+    assert.match(await page.text('#entries'), /Title is hidden/);
+    await page.press('#edit');
+    for (const [name, value] of Object.entries(fields)) {
+      assert.equal(await holds(value.split('\n')[0]), false, name);
+      assert.deepEqual(await page.run(`(({ value, readOnly, placeholder }) => [value, readOnly, placeholder])(document.getElementById('${name}'))`),
+        ['', true, 'Hidden. To change it, choose Show'], name);
+    }
+    await page.press('#save');
+    await page.until(`document.getElementById('status').textContent === 'Nothing has changed'`);
+
+    // An addition needs the value on the screen. Hiding it again loses nothing.
+    await page.press('#show-Notes');
+    await page.until(`document.getElementById('Notes').value !== ''`);
+    assert.equal(await page.value('#Notes'), fields.Notes);
+    await page.type('#Notes', `${fields.Notes} and more`);
+    await page.run(`window.dispatchEvent(new Event('blur'))`);
+    assert.deepEqual([await page.value('#Notes'), await holds('and more')], ['', false]);
+    // Emptied on purpose, once it was seen.
+    await page.press('#show-URL');
+    await page.until(`document.getElementById('URL').value !== ''`);
+    await page.type('#URL', '');
+    await page.saved();
+    assert.equal(await page.reveal('Notes'), `${fields.Notes} and more`);
+    assert.equal(await page.reveal('URL'), 'empty');
+    assert.equal(await page.reveal('Title'), fields.Title);
+    assert.equal(await page.reveal('UserName'), fields.UserName);
+    assert.equal(await page.reveal('Password'), 'demo-password');
+  } finally {
+    await page.close();
+  }
+});
+
+test('a hidden field that was emptied stays so after a choice of version (F-8)', async () => {
+  const page = await open('en');
+  const file = join(page.folder, 'base/demo.kdbx');
+  try {
+    await page.foreign([['Title', 'Mail', false], ['UserName', 'demo-user', true], ['Notes', 'demo-notes', true]]);
+    await page.press('#edit');
+    for (const name of ['UserName', 'Notes']) {
+      await page.press(`#show-${name}`);
+      await page.until(`document.getElementById('${name}').value !== ''`);
+    }
+    await page.type('#Notes', '');
+    writeFileSync(file, readFileSync(file, 'utf8').replace('demo-user', 'other-user'));
+    await page.press('#save');
+    await page.at('blocked');
+    await page.until(`document.querySelector('[data-version=version_disk]') !== null`);
+    await page.press('[data-version=version_disk]');
+    await page.at('open');
+    await page.until(`document.querySelector('#editor') !== null`);
+    assert.doesNotMatch(await page.text('#editor'), /Changed both/);
+    assert.equal(await page.value('#UserName'), '');
+    await page.saved();
+    assert.equal(await page.reveal('Notes'), 'empty');
+    assert.equal(await page.reveal('UserName'), 'other-user');
+  } finally {
+    await page.close();
+  }
+});
+
+// Chromium has one clipboard for all pages, so these come one after another.
+describe('with the clipboard of the browser', { concurrency: 1 }, () => {
+  const system = (page) => page.run('navigator.clipboard.readText()');
+  const put = (page, text) => page.run(`navigator.clipboard.writeText(${JSON.stringify(text)})`);
+  const select = (page, selector) => page.run(`getSelection().selectAllChildren(document.querySelector('${selector}'))`);
+  const managed = (page) => page.ask('/test/clipboard');
+  const prepared = async () => {
+    const page = await open('en');
+    await browser.send('Browser.grantPermissions', { origin: page.address, permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] });
+    await page.create();
+    return page;
+  };
+
+  test('a secret is never copied past the program (F-2)', async () => {
+    const page = await prepared();
+    const secret = `${MARKER}-password`;
+    const prevented = (selector, type) => page.run(`!document.querySelector('${selector}').dispatchEvent(
+      new ${type === 'dragstart' ? 'DragEvent' : 'MouseEvent'}('${type}', { bubbles: true, cancelable: true }))`);
+    const taken = async (text) => {
+      await page.until(`document.getElementById('status').textContent.startsWith('Copied')`);
+      assert.equal(await managed(page), text);
+      assert.equal(await system(page), 'before');
+      await page.ask('/test/later', 31);
+      assert.equal(await managed(page), null);
+      await page.run(`document.getElementById('status').textContent = ''`);
+    };
+    try {
+      await page.add('Mail');
+      await put(page, 'before');
+      await page.press('[data-show=Password]');
+      await page.until(`document.querySelector('[data-open]') !== null`);
+      await select(page, '[data-value=Password]');
+      assert.ok(await prevented('[data-value=Password]', 'dragstart'));
+      assert.ok(await prevented('[data-value=Password]', 'contextmenu'));
+      await page.command('copy');
+      await taken(secret);
+
+      // Ordinary text goes as in any program, unless a secret is among it.
+      await select(page, '[data-value=UserName]');
+      assert.equal(await prevented('[data-value=UserName]', 'dragstart'), false);
+      assert.equal(await prevented('[data-value=UserName]', 'contextmenu'), false);
+      await page.command('copy');
+      assert.equal(await system(page), `${MARKER}-user`);
+      assert.equal(await managed(page), null);
+      await put(page, 'before');
+      await select(page, '#card');
+      await page.command('copy');
+      await page.until(`document.getElementById('status').textContent.startsWith('Copied')`);
+      assert.ok((await managed(page)).includes(secret));
+      assert.equal(await system(page), 'before');
+      await page.ask('/test/later', 31);
+
+      await page.press('#edit');
+      await page.press('#generate');
+      await page.until(`document.querySelector('#Password').value.length === 20`);
+      const generated = await page.value('#Password');
+      const all = `document.querySelector('#Password').focus(); document.querySelector('#Password').select()`;
+      await page.run(all);
+      assert.ok(await prevented('#Password', 'dragstart'));
+      assert.ok(await prevented('#Password', 'contextmenu'));
+      await page.command('copy');
+      await taken(generated);
+      await page.run(all);
+      await page.command('cut');
+      await taken(generated);
+      assert.equal(await page.value('#Password'), '');
+    } finally {
+      await page.close();
+    }
+  });
+
+  test('a password without the flag of the file is a secret all the same (F-7)', async () => {
+    const page = await open('en', []);
+    await browser.send('Browser.grantPermissions', { origin: page.address, permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] });
+    const taken = async (text) => {
+      await page.command('copy');
+      await page.until(`document.getElementById('status').textContent.startsWith('Copied')`);
+      assert.deepEqual([await managed(page), await system(page)], [text, 'before']);
+      await page.ask('/test/later', 31);
+      assert.equal(await managed(page), null);
+      await page.run(`document.getElementById('status').textContent = ''`);
+    };
+    try {
+      await page.foreign([['Title', 'Mail', false], ['Password', 'demo-open-password', false], ['Notes', 'demo-private-notes', true]]);
+      await put(page, 'before');
+      assert.equal(await page.run(`document.documentElement.outerHTML.includes('demo-open-password')`), false);
+      assert.equal(await page.reveal('Password'), 'demo-open-password');
+      await select(page, '[data-value=Password]');
+      await taken('demo-open-password');
+      // The same for any other secret that the form shows.
+      await page.press('#edit');
+      await page.press('#show-Notes');
+      await page.until(`document.getElementById('Notes').value !== ''`);
+      await page.run(`document.getElementById('Notes').focus(); document.getElementById('Notes').select()`);
+      await taken('demo-private-notes');
+    } finally {
+      await page.close();
+    }
+  });
+
+  test('several lines are kept in the password and refused elsewhere (F-3)', async () => {
+    const page = await prepared();
+    const key = 'first-line\nsecond-line\n';
+    const paste = async (selector, text) => {
+      await put(page, text);
+      await page.run(`document.querySelector('${selector}').focus()`);
+      await page.command('paste');
+    };
+    try {
+      await page.press('#add');
+      for (const selector of ['#Title', '#UserName', '#URL']) {
+        await page.type(selector, 'kept');
+        await paste(selector, key);
+        await page.until(`document.getElementById('failure').textContent.includes('Nothing was pasted')`);
+        assert.equal(await page.value(selector), 'kept');
+      }
+      await paste('#Password', key);
+      await page.until(`document.getElementById('status').textContent.includes('Several lines')`);
+      assert.equal(await page.run(`document.querySelector('#editor').innerHTML.includes('second-line')`), false);
+      // Hidden, it can neither be changed by accident nor lost.
+      await paste('#Password', 'other');
+      await page.until(`document.getElementById('failure').textContent.includes('Nothing was changed')`);
+      await page.press('#show-password');
+      assert.equal(await page.value('#Password'), key);
+      await page.press('#save');
+      await page.until(`document.querySelector('[data-show=Password]') !== null && !document.body.classList.contains('working')`);
+      await page.press('#lock');
+      await page.at('locked');
+      await paste('#phrase', `${PHRASE}\nmore`);
+      await page.until(`document.getElementById('failure').textContent.includes('Nothing was pasted')`);
+      assert.equal(await page.value('#phrase'), '');
+      await page.type('#phrase', PHRASE);
+      await page.press('form [type=submit]');
+      await page.at('open');
+      await page.until(`document.querySelector('#entries [data-id]') !== null`);
+      await page.press('#entries [data-id]');
+      await page.until(`document.querySelector('[data-show=Password]') !== null`);
+      await page.press('[data-show=Password]');
+      await page.until(`document.querySelector('[data-open]') !== null`);
+      assert.equal(await page.text('[data-value=Password]'), key);
+
+      const file = join(page.folder, 'base/demo.kdbx');
+      assert.ok(readFileSync(file, 'utf8').includes('first-line\\nsecond-line\\n'));
+    } finally {
+      await page.close();
+    }
+  });
+});
+
+test('a group in the bin takes no new entry, and an unknown time is not shown', async () => {
+  const page = await open('en');
+  try {
+    // A database of another program: a group in the bin, an entry without a time.
+    await page.run(`{ const invoke = window.__TAURI__.core.invoke; window.added = [];
+      window.__TAURI__.core.invoke = async (command, values) => {
+        if (values.request.op === 'add') window.added.push(values.request.group);
+        const answer = await invoke(command, values);
+        const bin = answer.ok?.groups?.find((group) => group.bin);
+        if (bin) answer.ok.groups.push({ id: 'ab'.repeat(16), parent: bin.id, name: 'Inner', bin: false });
+        if (values.request.op === 'entry') answer.ok.modified = 0;
+        return answer;
+      }; }`);
+    await page.create();
+    const inner = `[...document.querySelectorAll('#groups button')].find((one) => one.textContent === 'Inner')`;
+    await page.until(`${inner} !== undefined`);
+    await page.run(`${inner}.click()`);
+    await page.until(`${inner}.getAttribute('aria-current') === 'true'`);
+    await page.add('Mail');
+    assert.deepEqual(await page.run('window.added'), ['09'.repeat(16)]);
+    assert.doesNotMatch(await page.text('#card'), /Changed|1970/);
+  } finally {
+    await page.close();
+  }
+});
+
+test('the keyboard is enough', async () => {
+  const page = await open('en');
+  const focused = () => page.run(`document.activeElement.id || document.activeElement.textContent`);
+  try {
+    await page.create();
+    await page.add('Mail');
+    await page.key('f', 'KeyF', 2);
+    assert.equal(await focused(), 'search');
+    await page.key('ArrowDown', 'ArrowDown');
+    await page.key('Enter', 'Enter');
+    await page.until(`document.activeElement.id === 'entry-title'`);
+    const outline = `getComputedStyle(document.activeElement).outlineStyle`;
+    await page.key('Tab', 'Tab');
+    assert.equal(await page.run(outline), 'solid', 'the focus is visible');
+    await page.key('n', 'KeyN', 2);
+    assert.equal(await focused(), 'Title');
+    await page.key('Escape', 'Escape');
+    await page.until(`document.querySelector('#editor') === null`);
+    await page.key('l', 'KeyL', 2);
+    await page.at('locked');
+    assert.equal(await focused(), 'phrase');
+    const unnamed = await page.run(`[...document.querySelectorAll('input, button, textarea')]
+      .filter((one) => !(one.labels?.length || one.textContent || one.ariaLabel)).length`);
+    assert.equal(unnamed, 0);
+  } finally {
+    await page.close();
+  }
+});
+
+test('every text is there in both languages, and every failure has one', () => {
+  const { failure, ...texts } = all;
+  const holes = (text) => [...new Set(text.match(/\{\w+\}/g))].sort();
+  for (const [key, pair] of [...Object.entries(texts), ...Object.entries(failure)]) {
+    assert.equal(pair.length, 2, key);
+    assert.ok(pair.every((text) => text.trim()), key);
+    assert.deepEqual(holes(pair[0]), holes(pair[1]), key);
+  }
+  const codes = [...read('../logic/src/failure.rs').matchAll(/^ {4}\w+ = "(\w+)",$/gm)].map((match) => match[1]);
+  assert.ok(codes.length > 25);
+  assert.deepEqual(Object.keys(failure).filter((code) => code !== 'lost').sort(), codes.sort());
+  const script = read('../page/app.js');
+  for (const [, key] of script.matchAll(/\bt\('(\w+)'/g)) assert.ok(key in texts, key);
+});
+
+test('the page has no way to the network, to files or to markup', () => {
+  assert.deepEqual(readdirSync(join(here, '../page')).sort(), ['app.js', 'index.html', 'style.css', 'texts.js']);
+  for (const name of ['app.js', 'texts.js', 'index.html', 'style.css']) {
+    const text = read(`../page/${name}`);
+    assert.doesNotMatch(text, /https?:|fetch\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|url\(|import\(/, name);
+    assert.doesNotMatch(text, /innerHTML|insertAdjacentHTML|document\.write|\beval\b|localStorage|sessionStorage|indexedDB|console\./, name);
+  }
+});
+});

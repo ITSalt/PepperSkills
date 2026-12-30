@@ -1,0 +1,4 @@
+# The application is one file: it must not need the C++ runtime on the
+# computer of the owner.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

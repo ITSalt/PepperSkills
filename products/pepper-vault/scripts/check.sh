@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-features=
+features= packages=--workspace tested=--workspace
 case ${1:-} in
     storage|isolation|receiver) workspace=prototypes/$1 scripts=../../scripts ;;
     # Optional parts of the product must not escape the audit and the checks.
     core) workspace=core scripts=../scripts features=--all-features ;;
-    *) echo 'usage: check.sh storage|isolation|receiver|core' >&2; exit 2 ;;
+    desktop)
+        workspace=desktop scripts=../scripts
+        # The window needs the WebKit of the system on Linux. The audit covers
+        # it all the same: it reads the whole lockfile. It has no tests of its
+        # own on any system: the finished application is started instead.
+        tested+=' --exclude pepper-vault-desktop'
+        [[ $(uname) != Linux ]] || packages=$tested ;;
+    *) echo 'usage: check.sh storage|isolation|receiver|core|desktop' >&2; exit 2 ;;
 esac
 if ! command -v cargo >/dev/null; then
     export PATH="$HOME/.cargo/bin:$PATH"
@@ -27,5 +34,7 @@ fi
 }
 "${PYTHON:-python3}" "$scripts"/dependencies.py ${features:+"$features"}
 cargo fmt --all -- --check
-cargo clippy --locked --workspace ${features:+"$features"} --all-targets -- -D warnings
-cargo test --locked --workspace ${features:+"$features"} | "${PYTHON:-python3}" "$scripts"/test_results.py
+# shellcheck disable=SC2086
+cargo clippy --locked $packages ${features:+"$features"} --all-targets -- -D warnings
+# shellcheck disable=SC2086
+cargo test --locked $tested ${features:+"$features"} | "${PYTHON:-python3}" "$scripts"/test_results.py

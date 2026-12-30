@@ -1,0 +1,207 @@
+//! Every way in which a request can fail, as a code. The texts for the owner
+//! are in page/texts.js: what happened, whether the data is intact, what to do.
+use pepper_vault_codec::kdbx::CAUSES;
+use pepper_vault_codec::{Reason, Refusal};
+use pepper_vault_store::{Block, Error, FileError};
+use serde::Serialize;
+
+/// What is known about the change that was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Saved {
+    No,
+    Yes,
+    Unknown,
+}
+
+macro_rules! codes {
+    ($($code:ident = $text:literal,)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+        pub enum Code { $(#[serde(rename = $text)] $code,)* }
+
+        /// The names as the page gets them.
+        pub const CODES: &[&str] = &[$($text,)*];
+    };
+}
+
+codes! {
+    // The request came at the wrong time or makes no sense.
+    Busy = "busy",
+    NotOpen = "not_open",
+    Internal = "internal",
+    // Before a database is opened.
+    ShortPhrase = "short_phrase",
+    Exists = "exists",
+    SimilarName = "similar_name",
+    // The codec.
+    WrongPhrase = "wrong_phrase",
+    Damaged = "damaged",
+    Unsupported = "unsupported",
+    TooLarge = "too_large",
+    ReadOnly = "read_only",
+    NotFound = "not_found",
+    InvalidEdit = "invalid_edit",
+    NoRecycleBin = "no_recycle_bin",
+    Clock = "clock",
+    CheckFailed = "check_failed",
+    // The file and the state of the store.
+    UsedElsewhere = "used_elsewhere",
+    ChangedElsewhere = "changed_elsewhere",
+    ConflictCopy = "conflict_copy",
+    OthersCanChange = "others_can_change",
+    FolderMissing = "folder_missing",
+    FileMissing = "file_missing",
+    FileUnreadable = "file_unreadable",
+    InCloud = "in_cloud",
+    StateUnusable = "state_unusable",
+    Disk = "disk",
+    // A save that did not simply fail.
+    SavedNotFinished = "saved_not_finished",
+    MaybeSaved = "maybe_saved",
+    // The rest.
+    VersionGone = "version_gone",
+    TooManyVersions = "too_many_versions",
+    Recipe = "recipe",
+    Clipboard = "clipboard",
+}
+
+/// What the page gets instead of an answer. `detail` is for a report about a
+/// defect. It is made of texts of the program and the system, names of files
+/// and fingerprints, never of a value.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Failure {
+    pub code: Code,
+    pub saved: Saved,
+    pub detail: String,
+}
+
+pub type Result<T> = std::result::Result<T, Failure>;
+
+impl Failure {
+    pub fn new(code: Code, detail: impl std::fmt::Display) -> Self {
+        Self {
+            code,
+            saved: Saved::No,
+            detail: detail.to_string(),
+        }
+    }
+}
+
+impl From<Code> for Failure {
+    fn from(code: Code) -> Self {
+        Self::new(code, "")
+    }
+}
+
+/// The codec tells some causes apart that the owner settles in different ways.
+fn refused(refusal: &Refusal) -> Code {
+    let cause = CAUSES.iter().find(|cause| cause.detail == refusal.detail);
+    match cause.map(|cause| cause.code) {
+        Some("no-recycle-bin") => return Code::NoRecycleBin,
+        Some("edit-time") => return Code::Clock,
+        _ => (),
+    }
+    match refusal.reason {
+        Reason::Authentication => Code::WrongPhrase,
+        Reason::Damaged => Code::Damaged,
+        Reason::Unsupported => Code::Unsupported,
+        Reason::Limit => Code::TooLarge,
+        Reason::ReadOnly => Code::ReadOnly,
+        Reason::NotFound => Code::NotFound,
+        Reason::InvalidEdit => Code::InvalidEdit,
+        Reason::Mismatch | Reason::Failed => Code::CheckFailed,
+    }
+}
+
+impl From<Refusal> for Failure {
+    fn from(refusal: Refusal) -> Self {
+        Self::new(refused(&refusal), refusal)
+    }
+}
+
+/// `decide` can settle this block.
+pub fn decidable(block: &Block) -> bool {
+    matches!(
+        block,
+        Block::RegistryMissing
+            | Block::NotAccepted
+            | Block::CopyMissing(_)
+            | Block::CopyDamaged(_)
+            | Block::FileMissing
+            | Block::ExternalChange(_)
+            | Block::OldVersion(_)
+            | Block::Conflict(_)
+    )
+}
+
+fn block(block: &Block) -> Code {
+    match block {
+        Block::NotSetUp => Code::Internal,
+        Block::Busy => Code::UsedElsewhere,
+        Block::OthersCanChange(_) => Code::OthersCanChange,
+        Block::DirectoryMissing => Code::FolderMissing,
+        Block::OtherFile | Block::StateNotApart | Block::State(_) | Block::Registry(_) => {
+            Code::StateUnusable
+        }
+        Block::FileUnreadable(_) => Code::FileUnreadable,
+        Block::FileMissing => Code::FileMissing,
+        Block::ConflictCopy(_) => Code::ConflictCopy,
+        block if decidable(block) => Code::ChangedElsewhere,
+        _ => Code::StateUnusable,
+    }
+}
+
+fn file(error: &FileError) -> Code {
+    match error {
+        FileError::Busy => Code::UsedElsewhere,
+        FileError::Evicted => Code::InCloud,
+        FileError::NotRegular => Code::FileUnreadable,
+        FileError::TooLarge => Code::TooLarge,
+        FileError::NoDirectory => Code::FolderMissing,
+        FileError::OtherFile | FileError::StateNotApart | FileError::Damaged(_) => {
+            Code::StateUnusable
+        }
+        FileError::OthersCanChange(_) => Code::OthersCanChange,
+        FileError::Rejected(_) => Code::CheckFailed,
+        FileError::Conflict(_) | FileError::Unsettled | FileError::Appeared => {
+            Code::ChangedElsewhere
+        }
+        // The file may hold the new version, and nothing is accepted.
+        FileError::Unconfirmed(_) => Code::MaybeSaved,
+        _ => Code::Disk,
+    }
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        let (code, saved) = match &error {
+            // What no decision can settle comes first: it has to go before.
+            Error::Blocked(blocks) => {
+                let first = blocks.iter().find(|found| !decidable(found));
+                let first = first.or(blocks.first());
+                (first.map_or(Code::Internal, block), Saved::No)
+            }
+            Error::Refused(failure) => (refused(&failure.refusal), Saved::No),
+            Error::Stale(_) | Error::FileChanged { .. } => (Code::ChangedElsewhere, Saved::No),
+            Error::Conflict(_) => (Code::ChangedElsewhere, Saved::Unknown),
+            Error::ChangedAfter { .. } => (Code::ChangedElsewhere, Saved::Yes),
+            Error::AfterAcceptance { .. } => (Code::SavedNotFinished, Saved::Yes),
+            Error::Unaccepted { .. } | Error::Uncertain { .. } => {
+                (Code::MaybeSaved, Saved::Unknown)
+            }
+            Error::AlreadySetUp => (Code::StateUnusable, Saved::No),
+            Error::UnknownVersion(_) | Error::DamagedCopy { .. } => (Code::VersionGone, Saved::No),
+            Error::WaitingFull(_) => (Code::TooManyVersions, Saved::No),
+            Error::File(error) => match file(error) {
+                Code::MaybeSaved => (Code::MaybeSaved, Saved::Unknown),
+                code => (code, Saved::No),
+            },
+            Error::Registry(_) => (Code::StateUnusable, Saved::No),
+        };
+        Self {
+            code,
+            saved,
+            detail: error.to_string(),
+        }
+    }
+}

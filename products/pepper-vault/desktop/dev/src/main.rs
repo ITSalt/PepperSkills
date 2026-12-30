@@ -1,0 +1,212 @@
+//! Shows the page in a browser on this computer, over the same logic as the
+//! application. For development and the page test: no part of the build.
+//!
+//! `pepper-vault-desktop-dev FOLDER [standin]` prints its address. With
+//! `standin` the file is readable JSON and nothing is encrypted. The dialog picks
+//! `base/demo.kdbx` in that folder, the clipboard is a variable, and
+//! `/test/…` moves the clock, reads the clipboard and writes the database as
+//! another program would.
+use pepper_vault_codec::{Edit, Key, Uuid};
+use pepper_vault_desktop_logic::{Clipboard, Desk, Engine, Host, Kdbx, Language, Moment, Standin};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const BRIDGE: &str = "window.__TAURI__ = { core: { invoke: async (command, { request }) => \
+    (await fetch('/' + command, { method: 'POST', body: JSON.stringify(request) })).json() } };";
+
+struct Browser {
+    file: PathBuf,
+    clipboard: Mutex<Option<String>>,
+}
+
+impl Clipboard for Browser {
+    fn set(&self, text: &str) -> Result<(), String> {
+        *self.clipboard.lock().unwrap() = Some(text.into());
+        Ok(())
+    }
+
+    fn get(&self) -> Result<Option<String>, String> {
+        Ok(self.clipboard.lock().unwrap().clone())
+    }
+
+    fn clear(&self) -> Result<(), String> {
+        *self.clipboard.lock().unwrap() = None;
+        Ok(())
+    }
+}
+
+impl Host for Browser {
+    fn pick(&self, _new: bool, _language: Language) -> Option<PathBuf> {
+        Some(self.file.clone())
+    }
+}
+
+struct Server<E: Engine> {
+    engine: E,
+    desk: Desk<E, Browser>,
+    start: Instant,
+    /// Seconds that a test has added to the clock.
+    later: AtomicU64,
+    page: PathBuf,
+    policy: String,
+}
+
+impl<E: Engine> Server<E> {
+    fn now(&self) -> Moment {
+        Moment::now(self.start).after(self.later.load(Ordering::Relaxed))
+    }
+
+    /// A new database with one entry, whose fields have the flags of another
+    /// program: `{"phrase": …, "fields": [[name, value, protected], …]}`.
+    fn foreign(&self, wanted: &Value) -> Option<()> {
+        let key = Key {
+            passphrase: wanted["phrase"].as_str()?.to_owned().into(),
+            key_file: None,
+        };
+        let (entry, now) = (Uuid([0x4e; 16]), 1_800_000_000);
+        let empty = || String::new().into();
+        let new = self.engine.create(&key, "demo", now).ok()?;
+        let new = self.engine.open(&new, &key).ok()?;
+        let mut edits = vec![Edit::AddEntry {
+            entry,
+            group: self.engine.outline(&new).ok()?.root,
+            title: empty(),
+            username: empty(),
+            password: empty(),
+            url: empty(),
+            notes: empty(),
+        }];
+        for field in wanted["fields"].as_array()? {
+            edits.push(Edit::SetField {
+                entry,
+                name: field[0].as_str()?.into(),
+                value: field[1].as_str()?.to_owned().into(),
+                protected: field[2].as_bool()?,
+            });
+        }
+        let new = self.engine.edit(&new, &edits, now).ok()?;
+        let new = self.engine.encode(&new, &key).ok()?;
+        std::fs::write(&self.desk.host().file, new).ok()
+    }
+
+    fn answer(&self, path: &str, body: &[u8]) -> Option<(&'static str, Vec<u8>)> {
+        let json = |value: Value| Some(("application/json", value.to_string().into_bytes()));
+        match path {
+            "/" => {
+                let page = std::fs::read_to_string(self.page.join("index.html")).ok()?;
+                let bridge = "<script src=\"bridge.js\"></script>\n  <script type";
+                let page = page.replacen("<script type", bridge, 1);
+                Some(("text/html", page.into_bytes()))
+            }
+            // The browser asks for it by itself.
+            "/favicon.ico" => Some(("image/x-icon", Vec::new())),
+            "/bridge.js" => Some(("text/javascript", BRIDGE.into())),
+            "/call" => {
+                let request = serde_json::from_slice(body).ok()?;
+                json(self.desk.call(request, self.now()))
+            }
+            "/test/later" => {
+                let seconds: u64 = serde_json::from_slice(body).ok()?;
+                self.later.fetch_add(seconds, Ordering::Relaxed);
+                self.desk.tick(self.now());
+                json(json!(null))
+            }
+            "/test/foreign" => json(json!(self.foreign(&serde_json::from_slice(body).ok()?)?)),
+            "/test/clipboard" => json(json!(self.desk.host().get().ok()?)),
+            _ => {
+                let kind = match path {
+                    "/style.css" => "text/css",
+                    "/app.js" | "/texts.js" => "text/javascript",
+                    _ => return None,
+                };
+                Some((kind, std::fs::read(self.page.join(&path[1..])).ok()?))
+            }
+        }
+    }
+
+    fn serve(&self, mut stream: TcpStream) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut first = String::new();
+        reader.read_line(&mut first)?;
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? <= 2 {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body)?;
+        let path = first.split(' ').nth(1).unwrap_or("/");
+        let (status, kind, content) = match self.answer(path, &body) {
+            Some((kind, content)) => ("200 OK", kind, content),
+            None => ("404 Not Found", "text/plain", Vec::new()),
+        };
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: {kind}; charset=utf-8\r\nContent-Length: {}\r\n\
+             Content-Security-Policy: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            content.len(),
+            self.policy
+        )?;
+        stream.write_all(&content)
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    match std::env::args().nth(2).as_deref() {
+        None => run(Kdbx),
+        Some("standin") => run(Standin),
+        Some(_) => Err("FOLDER [standin]".into()),
+    }
+}
+
+fn run<E: Engine + Sync>(engine: E) -> Result<(), Box<dyn std::error::Error>> {
+    let folder = std::env::args_os().nth(1).ok_or("which folder?")?;
+    let folder = PathBuf::from(folder);
+    std::fs::create_dir_all(folder.join("base"))?;
+    let desktop = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    // The policy of the application. Only the bridge needs more.
+    let config = std::fs::read(desktop.join("shell/tauri.conf.json"))?;
+    let config: Value = serde_json::from_slice(&config)?;
+    let policy = config["app"]["security"]["csp"]
+        .as_str()
+        .ok_or("no policy")?;
+    let start = Instant::now();
+    let browser = Browser {
+        file: folder.join("base/demo.kdbx"),
+        clipboard: Mutex::default(),
+    };
+    let server = Arc::new(Server {
+        engine: engine.clone(),
+        desk: Desk::new(engine, browser, folder.join("data"), Moment::now(start))?,
+        start,
+        later: AtomicU64::new(0),
+        page: desktop.join("page"),
+        policy: policy.replace("connect-src", "connect-src 'self'"),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    println!("http://{}", listener.local_addr()?);
+    let ticking = server.clone();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            ticking.desk.tick(ticking.now());
+        }
+    });
+    for stream in listener.incoming() {
+        let server = server.clone();
+        std::thread::spawn(move || stream.and_then(|stream| server.serve(stream)));
+    }
+    Ok(())
+}

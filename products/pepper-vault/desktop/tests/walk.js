@@ -1,0 +1,101 @@
+// The owner's path through the page, by its own buttons. The page test runs
+// it in Chromium, and `--probe` in the finished application. Invented data.
+async function walk() {
+  const PHRASE = 'invented phrase 7319';
+  const FIRST = 'synthetic-first-7319';
+  const report = { page: location.href, title: document.title, language: document.documentElement.lang, steps: [], milliseconds: {} };
+  const screen = document.getElementById('screen');
+  const get = (selector) => document.querySelector(selector);
+  const press = (selector) => {
+    const button = get(selector);
+    if (!button) throw new Error(`no ${selector}`);
+    button.click();
+  };
+  const type = (selector, text) => {
+    const input = get(selector);
+    if (!input) throw new Error(`no ${selector}`);
+    input.value = text;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const until = async (what, check) => {
+    const start = Date.now();
+    const end = start + 60000;
+    while (!check()) {
+      if (Date.now() > end) {
+        const failure = document.getElementById('failure').textContent;
+        throw new Error(`waited for: ${what}; ${screen.className}; ${failure}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    report.steps.push(what);
+    report.milliseconds[what] = Date.now() - start;
+  };
+  const idle = () => !document.body.classList.contains('working');
+  const at = (session) => screen.className === session && idle();
+  const status = () => document.getElementById('status').textContent;
+  const card = () => document.getElementById('card')?.textContent ?? '';
+  const unlock = async (phrase) => {
+    type('#phrase', phrase);
+    press('form [type=submit]');
+  };
+  try {
+    await until('the start screen', () => at('start') && get('.actions .primary'));
+    report.styled = getComputedStyle(document.body).display === 'flex';
+    if (!report.styled) throw new Error('no styles');
+    press('.actions .primary');
+    await until('the form of a new database', () => at('new'));
+    type('#phrase', PHRASE);
+    type('#again', PHRASE);
+    press('form [type=submit]');
+    await until('the new database', () => at('open') && get('#entries p'));
+
+    press('#add');
+    type('#Title', 'Mail');
+    type('#UserName', 'demo-user');
+    type('#Password', FIRST);
+    press('#save');
+    await until('the new entry', () => idle() && card().includes('demo-user') && status() !== '');
+    if (document.body.textContent.includes(FIRST)) throw new Error('the password is shown unasked');
+
+    press('[data-show=Password]');
+    await until('the password after asking', () => card().includes(FIRST));
+    press('[data-copy=Password]');
+    await until('the copied password', () => status().includes('30'));
+
+    press('#edit');
+    press('#generate');
+    await until('a generated password', () => get('#Password').value.length === 20);
+    const generated = get('#Password').value;
+    type('#Notes', 'first line\nsecond line');
+    press('#save');
+    await until('the changed entry', () => idle() && card().includes('second line'));
+
+    type('#search', 'nothing like this');
+    await until('an empty search', () => !get('#entries li'));
+    type('#search', 'MAIL demo');
+    await until('a search that finds', () => document.querySelectorAll('#entries li').length === 1);
+
+    press('#lock');
+    await until('the locked screen', () => at('locked'));
+    for (const value of [FIRST, generated, 'demo-user', 'second line']) {
+      if (document.documentElement.outerHTML.includes(value)) throw new Error('a value stays after locking');
+    }
+    await unlock('another phrase');
+    await until('the refusal of a wrong phrase', () => at('locked') && get('#failure p'));
+    await unlock(PHRASE);
+    await until('the database again', () => at('open') && get('#entries li button'));
+    press('#entries li button');
+    await until('the entry again', () => card().includes('second line'));
+    press('[data-show=Password]');
+    await until('the generated password again', () => card().includes(generated));
+    press('#remove');
+    press('#remove-yes');
+    await until('the entry in the recycle bin', () => idle() && get('#entries p') && !get('#entries li'));
+    press('#lock');
+    await until('the end', () => at('locked'));
+    report.failed = null;
+  } catch (error) {
+    report.failed = String(error.message ?? error);
+  }
+  return report;
+}
