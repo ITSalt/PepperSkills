@@ -43,6 +43,8 @@ PYTHON_TESTS = {
     # They use /proc and process limits: Linux only, as check.sh runs them.
     "hostile-input": ["test_limits", "test_fuzz"] if sys.platform == "linux" else [],
 }
+# The one test of test_release that runs the Linux worker with its process limits.
+LINUX_TEST = "test_worker_code"
 AUTOMATIC = ("fixtures", "kdbx", "durable-write", "save-chain", "hostile-input", "keepassxc-roundtrip")
 HOSTILE = ("file-over", "inflated-over", "M-over", "I-over", "P-over", "header-auth", "corrupt", "truncated",
            "wrong-key", "unknown-kdf", "unknown-cipher", "dtd", "external")
@@ -306,8 +308,15 @@ class Run:
         if name in PYTHON_TESTS:
             # One process per module: one that cannot run on this system says so by name.
             for module in PYTHON_TESTS[name]:
-                code, _ = self.program(log, [sys.executable, "-B", "-m", "unittest", "-v", module],
-                                       cwd=STORAGE / "compat", env=environment)
+                command = [sys.executable, "-B", "-m", "unittest", "-v", module]
+                if module == "test_release" and sys.platform != "linux":
+                    command = [sys.executable, "-B", STORAGE / "device/run.py", "--portable-release"]
+                    self.log(log, f"NOT RUN: {module}.{LINUX_TEST}, it needs Linux")
+                # The dry run of CI is short of time: its slowest module runs there only on request.
+                if module == "test_edit" and self.quick:
+                    self.log(log, f"NOT RUN: {module}, shortened dry run")
+                    continue
+                code, _ = self.program(log, command, cwd=STORAGE / "compat", env=environment)
                 parts[module] = code
         if name == "hostile-input":
             code, _ = self.program(log, [sys.executable, "-B", STORAGE / "device/run.py", "--hostile"],
@@ -639,6 +648,20 @@ def hostile():
     return 1 if failed else 0
 
 
+def portable_release():
+    """test_release without the test of the Linux worker, which the module imports."""
+    import types
+    import unittest
+    if sys.platform != "linux":
+        # Windows lacks what worker.py imports. Only the left out test calls it.
+        sys.modules.setdefault("worker", types.ModuleType("worker"))
+    import test_release
+    loader = unittest.TestLoader()
+    suite = unittest.TestSuite(
+        test_release.Release(name) for name in loader.getTestCaseNames(test_release.Release) if name != LINUX_TEST)
+    return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
+
+
 def cleanup(run):
     if run.owner.choose(f"Удалить тестовую папку pv-device-{run.platform} из Google Drive? "
                         "(Результаты уже сохранены на компьютере.)", [("yes", "да, удалить"), ("no", "нет")],
@@ -656,9 +679,12 @@ def main():
     parser.add_argument("--quick", action="store_true", help="shorter KeePassXC exchange, dry run only")
     parser.add_argument("--no-phone", action="store_true")
     parser.add_argument("--hostile", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--portable-release", action="store_true", help=argparse.SUPPRESS)
     arguments = parser.parse_args()
     if arguments.hostile:
         return hostile()
+    if arguments.portable_release:
+        return portable_release()
     name = system_name()
     if arguments.self_test:
         name = f"dry-{name}"
@@ -680,6 +706,11 @@ def main():
         automatic = {key: step["parts"] for key, step in run.state["steps"].items()
                      if key.startswith("auto:") and step["status"] == "done"}
         print("self-test:", json.dumps({"failed_steps": failed, "automatic": automatic}, ensure_ascii=False))
+        # CI keeps only what is printed.
+        for key, parts in automatic.items():
+            if any(code not in (0, "unavailable") for code in parts.values()):
+                log = run.results / "logs" / f"{key.replace(':', '-')}.txt"
+                print(f"--- {key}\n" + log.read_text(encoding="utf-8")[-6000:])
         broken = [key for key, parts in automatic.items() if any(code not in (0, "unavailable")
                                                                   for code in parts.values())]
         return 1 if failed or broken else 0
