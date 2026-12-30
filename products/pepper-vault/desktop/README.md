@@ -70,13 +70,20 @@ only, not signed.** Instructions for trying a build are in
 - An import only reads its file, up to 1 MB, and leaves it where it is. The bytes and
   everything read from them belong to the session: every way to lock drops them, also
   while the dialog is open, and nothing of them is written down. The page gets titles,
-  names of fields and numbers of lines, and a line or a value only after Show. A title
-  is not hidden, so a password that was taken for a title shows until it is corrected.
+  names of fields and numbers of lines, and a line or a value only after Show.
+- Before an answer, each place of a question shows its title and what becomes of its
+  parts. The title, the login and the address are in the open, as in the entry later,
+  so a password that is offered as one of them is seen before it is applied.
+- An address with a login or a password in it, and a login or an address from the file
+  that cannot be one, go to a protected field: `URL (hidden)` or `UserName (hidden)`.
+  This holds for offers, for the removal of quotes and for corrections.
 - What the import cannot tell is a question, and a reading on offer counts only after
   the owner applies it. One answer is for all places that are alike. Undo reads the
   bytes anew and repeats every answer but the last.
 - An import is one save into a new group. Then the database is opened anew and compared
-  with the table: if a value differs, the former version comes back. Every field is
+  with the table: if a value differs or the database cannot be read, the former version
+  comes back, unless another program has changed the file meanwhile. If the import stays
+  in the database, the window says so and does not offer it again. Every field is
   protected except the title, the user name and the address. While the owner chooses a
   version, an import waits like an entry in the form.
 - A name of a group that is not saved yet waits for the choice of a version, like an

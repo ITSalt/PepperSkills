@@ -98,6 +98,7 @@ form { display: grid; gap: .9rem; }
 .import .row { grid-template-columns: minmax(8.5rem, 16rem) 1fr auto; }
 .import .row dt { overflow-wrap: anywhere; }
 .where { display: block; font-size: .9em; }
+.name { display: block; color: var(--ink); }
 #drafts { display: grid; gap: 1rem; }
 .draft { padding: .8rem 1.2rem; border: 1px solid var(--line); border-radius: 7px; }
 .draft .environment { margin-right: auto; color: var(--soft); }

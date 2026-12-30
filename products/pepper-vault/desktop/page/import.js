@@ -1,21 +1,29 @@
 // The import of a TXT or dotenv file. The program reads the file, finds the
 // places that are alike and offers a reading. Nothing counts before the owner
-// has confirmed it. Values are hidden until Show, as on a card.
+// has confirmed it, and before that each place says what becomes of it. A title,
+// a login and an address are in the open, as on a card. Show opens the rest.
 import { t } from './texts.js';
 import {
   act, answerButton, become, button, byId, call, change, conceal, drawGroups, fieldName, focus, h, loadList, lock, long,
-  render, say, screen, state, view, PLAIN,
+  render, say, screen, state, view, PLAIN, Refused,
 } from './app.js';
 
 /** So many entries are drawn at first. */
 const ROWS = 100;
 const ENVIRONMENTS = ['prod', 'preprod', 'stage', 'test', 'qa', 'uat', 'sandbox', 'dev', 'local'];
 const FIELD_PARTS = ['title', 'login', 'password', 'url', 'note', 'skip'];
+/** What one of two values in a line can be. */
+const HALF_PARTS = ['login', 'password', 'url', 'skip'];
+/** Before the answer to these, each place says what becomes of it. */
+const FORESEEN = ['lines', 'labels', 'value', 'repeated'];
+/** Questions about what lines are. */
+const READING = ['lines', 'labels'];
 
-/** `texts` holds the lines that are shown now. It is emptied with the rest. */
+/** `open` holds the places that are shown now. It is emptied with the rest. */
 function show(look, more = {}) {
-  view.importing = { look, texts: new Map(), rows: ROWS, editing: null, form: !look.table, done: null, ...more };
+  view.importing = { look, open: new Set(), rows: ROWS, editing: null, form: !look.table, done: null, ...more };
   render();
+  foresee();
 }
 
 export function startImport() {
@@ -218,7 +226,6 @@ function leftOut(key, lines) {
 function correction(table, draft, redrawn) {
   const mixed = draft.environments.length > 1;
   const now = draft.environments[0] ?? '';
-  const fields = draft.fields.filter(({ two }) => !two);
   const standard = { Title: 'title', UserName: 'login', Password: 'password', URL: 'url' };
   const leave = () => {
     view.importing.editing = null;
@@ -230,7 +237,7 @@ function correction(table, draft, redrawn) {
     const title = byId('draft-title').value;
     const environment = byId('draft-environment').value;
     const parts = [...screen.querySelectorAll('[data-part]')].filter((one) => one.value !== one.dataset.part)
-      .map((one) => [Number(one.dataset.of), one.value]);
+      .map((one) => [Number(one.dataset.of), one.dataset.name, one.value]);
     const values = { step: table.step, draft: draft.id, parts };
     if (title.trim() && title !== (draft.entered ?? '')) values.title = title;
     if (environment !== (mixed ? '*' : now)) values.environment = environment;
@@ -246,10 +253,12 @@ function correction(table, draft, redrawn) {
     choice('draft-environment', t('environment'), [
       ...(mixed ? [['*', draft.environments.map(environmentName).join(', ')]] : []),
       ['', t('environment_none')], ...ENVIRONMENTS.map((code) => [code, environmentName(code)])], mixed ? '*' : now),
-    fields.map(({ name, lines }) => {
+    draft.fields.map(({ name, lines, two }, at) => {
       const part = standard[name] ?? 'own';
-      const options = [...(part === 'own' ? [['own', name]] : []), ...FIELD_PARTS.map((one) => [one, t(`part_${one}`)])];
-      return choice(`part-${lines[0]}`, `${fieldName(name)}, ${numbered(lines)}`, options, part, { 'data-part': part, 'data-of': lines[0] });
+      const options = [...(part === 'own' ? [['own', fieldName(name)]] : []),
+        ...(two ? HALF_PARTS : FIELD_PARTS).map((one) => [one, t(`part_${one}`)])];
+      return choice(`field-${at}`, `${fieldName(name)}, ${numbered(lines)}`, options, part,
+        { 'data-part': part, 'data-of': lines[0], 'data-name': name });
     }),
     h('div', { class: 'actions' },
       h('button', { type: 'submit', class: 'primary', tabindex: 0, id: 'correct-yes' }, t('import_apply')),
@@ -261,46 +270,36 @@ function correction(table, draft, redrawn) {
 function questionPanel(table) {
   const { question } = table;
   const { ask, items } = question;
-  const lines = items.reduce((sum, item) => sum + item.lines.length, 0);
   const several = items.length > 1;
   const about = {
     lines: () => t(question.places.length > 1 ? 'ask_block' : 'ask_line'),
+    labels: () => t('ask_labels'),
     value: () => t(`ask_${question.doubt}`),
     environments: () => t('ask_environments'),
     repeated: () => t('ask_repeated'),
     untitled: () => t('ask_untitled'),
     same: () => t('ask_same'),
   }[ask]();
-  const chosen = () => [...screen.querySelectorAll('[data-item]')].filter((one) => one.checked).map((one) => Number(one.dataset.item));
-  /** How many lines the answer is about, before it is given. */
-  const recount = () => {
-    const at = several ? chosen() : [0];
-    const count = at.reduce((sum, item) => sum + items[item].lines.length, 0);
-    byId('import-scope').textContent = t('import_scope', { places: at.length, lines: count });
-  };
   const apply = () => {
     if (unfinished()) return;
-    const at = several ? chosen() : [0];
-    if (!at.length) {
+    const values = given(table);
+    if (!values.items.length) {
       say(t('import_none_chosen'));
       return;
     }
-    const values = { step: table.step, items: at };
-    if (ask === 'lines') values.readings = readings(question);
-    else values.choice = byId('choice').value;
-    if (ask === 'untitled') values.titles = at.map((item) => screen.querySelector(`[data-title="${item}"]`).value);
+    if (ask === 'untitled') values.titles = values.items.map((item) => screen.querySelector(`[data-title="${item}"]`).value);
     next('import_reply', values);
   };
-  const places = ask === 'lines' ? placeForm(question) : [choiceForm(question)];
+  const places = READING.includes(ask) ? placeForm(question) : [choiceForm(question)];
   return h('section', { class: 'question', 'aria-labelledby': 'question-title' },
     h('p', { class: 'muted', id: 'import-left' }, t('import_left', { count: table.questions, open: table.counts.open })),
     h('h2', { id: 'question-title', tabindex: -1 }, about),
-    ask === 'lines' ? h('p', { class: 'muted' }, t('ask_offer')) : null,
+    FORESEEN.includes(ask) ? h('p', { class: 'muted' }, t('ask_offer')) : null,
     ask === 'environments' ? h('ul', {}, question.environments.map(({ environment, lines: own }) =>
       h('li', {}, `${environmentName(environment)}: ${numbered(own)}`))) : null,
     places,
-    ask === 'environments' ? null : h('dl', { class: 'places' }, items.map((item, at) => itemRow(question, item, at, several, recount))),
-    ask === 'environments' ? null : h('p', { id: 'import-scope', role: 'status' }, t('import_scope', { places: items.length, lines })),
+    ask === 'environments' ? null : h('dl', { class: 'places' }, items.map((item, at) => itemRow(question, item, at, several))),
+    ask === 'environments' ? null : h('p', { id: 'import-scope', role: 'status' }, scope(items, items.map((_, at) => at))),
     h('div', { class: 'actions' }, answerButton(t(several ? 'import_apply_all' : 'import_apply'), apply, { id: 'apply-yes' })));
 }
 
@@ -308,23 +307,37 @@ function choiceForm({ ask, doubt, choices }) {
   // These two mean something else in each question.
   const more = { read: `_${doubt}`, keep: `_${ask}` };
   const text = (one) => t(['note', 'skip'].includes(one) ? `part_${one}` : `choice_${one}${more[one] ?? ''}`);
-  return choice('choice', t('import_answer'), choices.map((one) => [one, text(one)]), choices[0]);
+  return choice('choice', t('import_answer'), choices.map((one) => [one, text(one)]), choices[0], { onchange: foresee });
+}
+
+/** For how many places and lines the answer is, before it is given. */
+function scope(items, at) {
+  const lines = at.reduce((sum, item) => sum + items[item].lines.length, 0);
+  return t(items.length > 1 ? 'import_scope' : 'import_scope_one', { places: at.length, lines });
+}
+
+/** The answer as it stands on the screen. */
+function given({ step, question }) {
+  const ticks = [...screen.querySelectorAll('[data-item]')];
+  const items = question.items.length > 1 ? ticks.filter((one) => one.checked).map((one) => Number(one.dataset.item)) : [0];
+  return READING.includes(question.ask)
+    ? { step, items, readings: readings(question) }
+    : { step, items, choice: byId('choice').value };
 }
 
 /** A select for each line of the place, and more for the parts of a line. */
-function placeForm({ places, items }) {
-  const parts = (at, count, proposed) => Array.from({ length: count }, (_, part) => choice(`part-${at}-${part}`,
-    t('import_part', { number: part + 1 }), ['title', 'login', 'password', 'url', 'skip'].map((one) => [one, t(`part_${one}`)]),
-    proposed?.[part] ?? ['title', 'login', 'password'].at(part - count), { onchange: redraw }));
+function placeForm({ places }) {
+  const parts = (at, count, proposed, named) => Array.from({ length: count }, (_, part) => choice(`part-${at}-${part}`,
+    t('import_part', { number: part + 1 }), ['title', ...(named ? ['own'] : []), ...HALF_PARTS].map((one) => [one, t(`part_${one}`)]),
+    proposed?.[part] ?? ['title', 'login', 'password'].at(part - count), { onchange: foresee }));
   const single = places.length === 1;
-  const wide = single && items.every((item) => item.units[0].lines.length > 1);
-  return places.map(({ options, proposed }, at) => {
+  return places.map(({ options, proposed, wide, named }, at) => {
     const cut = Array.isArray(proposed);
     const now = cut ? { 2: 'two', 3: 'three' }[proposed.length] : proposed;
     const box = h('div', { class: 'parts' });
     const fill = (value) => {
       const count = { two: 2, three: 3 }[value];
-      box.replaceChildren(...(count ? parts(at, count, cut && proposed.length === count ? proposed : null) : []));
+      box.replaceChildren(...(count ? parts(at, count, cut && proposed.length === count ? proposed : null, named) : []));
     };
     fill(now);
     const label = single ? t(wide ? 'import_these' : 'import_this') : t('import_place', { number: at + 1 });
@@ -332,7 +345,7 @@ function placeForm({ places, items }) {
       choice(`place-${at}`, label, options.map((one) => [one, t(`part_${one}`)]), now, {
         onchange: (event) => {
           fill(event.target.value);
-          redraw();
+          foresee();
         },
       }), box);
   });
@@ -346,43 +359,73 @@ function readings({ places }) {
   });
 }
 
-/** What a place would become by the present choice, with its text. */
-function described({ units }, question) {
-  const { texts } = view.importing;
-  return readings(question).flatMap((reading, at) => {
-    const { lines, cuts } = units[at];
-    if (!Array.isArray(reading)) return `${t(`part_${reading}`)}: ${lines.map((line) => texts.get(line)).join('\n')}`;
-    const letters = Array.from(texts.get(lines[0]) ?? '');
-    return reading.map((part, of) => `${t(`part_${part}`)}: ${letters.slice(...cuts[reading.length - 2][of]).join('')}`);
-  }).join('\n');
-}
+let looks = 0;
 
-/** Shown places follow the choice. */
-function redraw() {
-  const { question } = view.importing.look.table;
-  if (question?.ask !== 'lines') return;
-  for (const shown of screen.querySelectorAll('.places [data-open]')) {
-    shown.textContent = described(question.items[Number(shown.dataset.place)], question);
+/** What the answer on the screen would do. The program tries it out and tells
+ *  each place its title and its parts. Nothing is decided by that. */
+async function foresee() {
+  const own = ++looks;
+  const { look, open, form, done } = view.importing;
+  const question = look.table?.question;
+  if (form || done || !question || question.ask === 'environments') return;
+  const values = given(look.table);
+  byId('import-scope').textContent = scope(question.items, values.items);
+  if (!FORESEEN.includes(question.ask)) return;
+  let places = {};
+  let refused = false;
+  try {
+    if (values.items.length) places = await call('import_preview', { ...values, shown: [...open].filter((at) => values.items.includes(at)) });
+  } catch (error) {
+    if (!(error instanceof Refused)) return;
+    if (error.failure.code !== 'import_answer') return act(() => { throw error; });
+    refused = true;
   }
+  // Another choice was made meanwhile, or another table is on the screen.
+  if (own !== looks || view.importing?.look !== look) return;
+  question.items.forEach((item, at) => {
+    const place = places[at];
+    const title = screen.querySelector(`[data-name-of="${at}"]`);
+    if (!title) return;
+    title.textContent = (place ? place.title : item.title) || t('untitled');
+    const missing = t(refused && values.items.includes(at) ? 'import_impossible' : 'import_later');
+    screen.querySelector(`[data-place="${at}"]`).replaceChildren(...(place
+      ? place.parts.length ? place.parts.map((part) => partLine(part, open.has(at), title.textContent))
+        : [h('div', { 'data-becomes': 'Title' }, `${t('part_title')}: `, h('span', { class: 'value' }, title.textContent))]
+      : [h('div', { class: 'muted' }, missing)]));
+    const toggle = screen.querySelector(`[data-show="item-${at}"]`);
+    toggle.hidden = !place?.parts.some(({ name }) => !SHOWN[name]);
+    toggle.textContent = t(open.has(at) ? 'hide' : 'show');
+    toggle.setAttribute('aria-label', t('of_field', { action: toggle.textContent, field: title.textContent }));
+  });
 }
 
-function itemRow(question, item, at, several, recount) {
-  const name = item.name ? fieldName(item.name) : null;
-  const where = [item.title, name, numbered(item.lines)].filter(Boolean).join(', ');
-  const label = several
-    ? h('label', { class: 'check' }, h('input', { type: 'checkbox', 'data-item': at, checked: true, onchange: recount }), where)
-    : h('span', {}, where);
-  const [shown, toggle] = hidden(where, async () => {
-    const texts = await call('import_reveal', { lines: item.lines, name: null });
-    if (question.ask !== 'lines') return texts.join('\n');
-    // The window was left meanwhile, or another table is on the screen.
-    if (!shown.isConnected) return '';
-    item.lines.forEach((line, index) => view.importing.texts.set(line, texts[index]));
-    return described(item, question);
-  }, `item-${at}`);
-  shown.dataset.place = at;
+/** The fields that an entry shows without being asked. */
+const SHOWN = { UserName: 'part_login', URL: 'part_url' };
+
+function partLine({ name, text }, open, title) {
+  const label = name === null ? t('part_skip') : SHOWN[name] ? t(SHOWN[name]) : fieldName(name);
+  // The window can have been left since the program was asked.
+  const value = SHOWN[name] ? h('span', { class: 'value' }, text || t('empty'))
+    : open && text !== null ? h('span', { class: 'secret', 'data-value': title, 'data-open': 'yes' }, text || t('empty'))
+      : h('span', { class: 'secret', 'data-value': title, 'aria-label': t('hidden') }, '••••••••');
+  return h('div', { 'data-becomes': name ?? 'skip' }, `${label}: `, value);
+}
+
+/** A place has the name of its entry. The numbers of its lines come after it. */
+function itemRow(question, item, at, several) {
+  const title = item.title || t('untitled');
+  const where = [item.name ? fieldName(item.name) : null, numbered(item.lines)].filter(Boolean).join(', ');
+  const label = [h('span', { class: 'name', 'data-name-of': at }, title), h('span', { class: 'where' }, where)];
+  const foreseen = FORESEEN.includes(question.ask);
+  const [shown, toggle] = foreseen ? [h('div', { 'data-place': at }), button(t('show'), () => {
+    const { open } = view.importing;
+    if (!open.delete(at)) open.add(at);
+    foresee();
+  }, { 'data-show': `item-${at}`, hidden: true })]
+    : hidden(`${title}, ${where}`, async () => (await call('import_reveal', { lines: item.lines, name: null })).join('\n'), `item-${at}`);
   return h('div', { class: 'row', 'data-line': item.lines[0] },
-    h('dt', {}, label,
+    h('dt', {},
+      several ? h('label', { class: 'check' }, h('input', { type: 'checkbox', 'data-item': at, checked: true, onchange: foresee }), h('span', {}, label)) : label,
       question.ask === 'untitled' ? h('input', { 'data-title': at, ...PLAIN, 'aria-label': `${t('part_title')}, ${where}`, placeholder: t('part_title') }) : null),
     h('dd', {}, shown), h('div', { class: 'tools' }, toggle));
 }
@@ -397,6 +440,12 @@ function save() {
       answer = await change('import_save', {}, 'import_locked');
     } catch (error) {
       if (error.failure) error.failure.edit = true;
+      // It is in the database, so there is nothing to save any more.
+      const now = error.failure?.saved === 'yes' ? await call('state').catch(() => null) : null;
+      if (now?.session === 'open' && !now.importing) {
+        become(now);
+        await leave(null);
+      }
       throw error;
     }
     become(answer);
@@ -404,6 +453,15 @@ function save() {
     say(t('import_saved'));
     focus(byId('import-done'));
   });
+}
+
+/** To the entries of this group. What was open or sought before the import is
+ *  not in it. */
+function leave(group) {
+  Object.assign(view, { importing: null, group, query: '', selected: null, entry: null });
+  render();
+  drawGroups();
+  return loadList();
 }
 
 /** What became of every line, and what is left for the owner to do. */
@@ -416,11 +474,7 @@ function doneScreen({ imported, created }) {
     h('p', {}, t('import_checked')),
     h('p', { class: 'note' }, t('import_advice', { file: look.file })),
     h('div', { class: 'actions' }, button(t('import_close'), () => act(async () => {
-      view.importing = null;
-      view.group = created;
-      render();
-      drawGroups();
-      await loadList();
+      await leave(created);
       focus(byId('groups').querySelector('[aria-current]'));
     }), { class: 'primary', id: 'import-close' })),
   ].filter(Boolean);

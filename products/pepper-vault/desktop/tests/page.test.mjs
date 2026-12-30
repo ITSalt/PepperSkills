@@ -121,6 +121,7 @@ async function open(language = 'ru', codec = ['standin']) {
     await page.type('#again', PHRASE);
     await page.press('form [type=submit]');
     await page.at('open');
+    await page.until(`document.querySelector('#entries p') !== null`);
   };
   /** Open a database that another program wrote, with these fields: name, value, flag. */
   page.foreign = async (fields) => {
@@ -1445,6 +1446,18 @@ async function settle(page) {
   return assert.fail('the questions do not end');
 }
 
+/** What the window says that a place of the question becomes: its title, then
+    its parts. */
+async function foreseen(page, at, expected) {
+  const now = () => page.run(`[document.querySelector('[data-name-of="${at}"]')?.textContent,
+    ...[...document.querySelectorAll('[data-place="${at}"] > div')].map((one) => one.textContent)]`);
+  for (let count = 0; count < 100; count += 1) {
+    if (JSON.stringify(await now()) === JSON.stringify(expected)) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.deepEqual(await now(), expected);
+}
+
 /** Wait until the screen of the import was drawn anew. */
 function answering(page) {
   page.answered = async (action) => {
@@ -1530,12 +1543,15 @@ test('ten services without names and ten lines with two values take at most five
     const services = Array.from({ length: 10 }, (_, at) => `Service ${at}\nivan${at}\nQwerty;1/${at}\n\n`).join('');
     const mails = Array.from({ length: 10 }, (_, at) => `Gmail ${at}: demo${at} / pass-${at}\n`).join('');
     await page.import('list.txt', services + mails);
-    assert.match(await page.text('#import-scope'), /места: 10, строк: \d+\./);
-    // The owner sees what each part becomes before the answer.
+    assert.equal(await page.text('#import-scope'), 'Отмечено: 10. Всего в них строк: 30. Ответ применится ко всем отмеченным.');
+    assert.equal(await page.run(`document.querySelector('label[for=place-1]').textContent`), 'Строка 2 в записи');
+    // The owner sees what each part becomes before the answer, and no password.
+    await foreseen(page, 0, ['Service 0', 'Логин: ivan0', 'Пароль: ••••••••']);
+    await foreseen(page, 9, ['Service 9', 'Логин: ivan9', 'Пароль: ••••••••']);
+    assert.ok(!(await page.run('document.documentElement.outerHTML')).includes('Qwerty;1'));
     await page.press('[data-show=item-0]');
-    await page.until(`document.querySelector('.places [data-open]') !== null`);
-    const first = await page.text('.places [data-open]');
-    assert.match(first, /Логин: ivan0\nПароль: Qwerty;1\/0/);
+    await foreseen(page, 0, ['Service 0', 'Логин: ivan0', 'Пароль: Qwerty;1/0']);
+    await foreseen(page, 1, ['Service 1', 'Логин: ivan1', 'Пароль: ••••••••']);
     // Copied by the keys, it goes through the program like any shown secret.
     await page.run(`getSelection().selectAllChildren(document.querySelector('.places [data-open]'))`);
     await page.command('copy');
@@ -1567,20 +1583,28 @@ test('an answer is for the ticked places, follows the choice and can be taken ba
   try {
     await page.create();
     await page.import('list.txt', 'A: ivan / Q1\nB: petr / Q2\nC: olga / Q3\n');
-    assert.equal(await page.text('#import-scope'), 'The answer is for 3 places, 3 lines.');
+    assert.equal(await page.text('#import-scope'), 'Ticked: 3, with 3 lines in all. The answer applies to every ticked one.');
     await page.press('[data-item="2"]');
-    assert.equal(await page.text('#import-scope'), 'The answer is for 2 places, 2 lines.');
+    assert.equal(await page.text('#import-scope'), 'Ticked: 2, with 2 lines in all. The answer applies to every ticked one.');
+    await foreseen(page, 2, ['Untitled', 'Not ticked, stays a question']);
+    await foreseen(page, 1, ['B', 'Login: petr', 'Password: ••••••••']);
     await page.press('[data-show=item-0]');
-    await page.until(`document.querySelector('.places [data-open]')?.textContent === 'Title: A\\nLogin: ivan\\nPassword: Q1'`);
+    await foreseen(page, 0, ['A', 'Login: ivan', 'Password: Q1']);
+    // Swapped, the login is hidden and the password would be in the open.
     await choose('part-0-1', 'password');
+    await foreseen(page, 0, ['Untitled', 'This answer does not fit here. Choose something else.']);
     await choose('part-0-2', 'login');
-    assert.equal(await page.text('.places [data-open]'), 'Title: A\nPassword: ivan\nLogin: Q1');
+    await foreseen(page, 0, ['A', 'Password: ivan', 'Login: Q1']);
+    await foreseen(page, 1, ['B', 'Password: ••••••••', 'Login: Q2']);
     await choose('place-0', 'note');
-    assert.equal(await page.text('.places [data-open]'), 'Into the notes: A: ivan / Q1');
+    await foreseen(page, 0, ['Untitled', 'Notes: A: ivan / Q1']);
+    // Leaving the window hides it, also if an answer of the program comes later.
+    await page.run(`window.dispatchEvent(new Event('blur'))`);
     await choose('place-0', 'three');
+    await foreseen(page, 0, ['A', 'Login: ivan', 'Password: ••••••••']);
     await page.answered(() => page.press('#apply-yes'));
     assert.equal(await page.run(`document.querySelectorAll('.draft').length`), 2);
-    assert.equal(await page.text('#import-scope'), 'The answer is for 1 places, 1 lines.');
+    assert.equal(await page.text('#import-scope'), 'Lines in this answer: 1.');
 
     // Nothing ticked is no answer, and neither is a click right after a question.
     await page.answered(() => page.press('#import-undo'));
@@ -1607,6 +1631,15 @@ test('an answer is for the ticked places, follows the choice and can be taken ba
     assert.equal(await page.text('.draft h3'), 'Shop (stage)');
     assert.equal(await page.text('.draft .environment'), 'stage, staging');
 
+    // Both values of a line can be corrected.
+    await page.press('[data-correct]');
+    assert.equal(await page.run(`[...document.querySelectorAll('[data-part] option')].some((one) => ['title', 'note'].includes(one.value))`), false);
+    await choose('field-0', 'password');
+    await choose('field-1', 'login');
+    await page.answered(() => page.press('#correct-yes'));
+    await page.press('.draft [data-show=Password]');
+    await page.until(`document.querySelector('.draft [data-open]')?.textContent === 'ivan'`);
+
     // To read the file again takes the answers away, and says so before.
     await page.press('#import-again');
     assert.match(await page.text('#screen'), /all your answers are lost/);
@@ -1630,7 +1663,7 @@ test('an answer is for the ticked places, follows the choice and can be taken ba
 
 test('every kind of question has its words, in both languages', async () => {
   const dotenv = `# a\nAPI_KEY=one # two\nB='d\\' # e\nC="f\\tg"\nD="h" i\nE="j\nF=k"\nG=$(echo 'l # m')\nG=n\nwords\nZ="open\n`;
-  const blocks = 'Mail\nlogin: a\n\npassword: b\n\nMail\nlogin: c\n\nlogin: d\npassword: e\npassword: f\n\nShop\n# stage\nA_KEY=1\n# prod\nA_KEY=2\n';
+  const blocks = 'Mail\nlogin: a\n\npassword: b\n\nMail\nlogin: c\n\nlogin: d\npassword: e\npassword: f\n\nBank\nlogin: g password: h\n\nShop\n# stage\nA_KEY=1\n# prod\nA_KEY=2\n';
   for (const language of ['ru', 'en']) {
     const page = await open(language);
     answering(page);
@@ -1685,7 +1718,7 @@ test('an import that cannot be saved says so and is not lost', async () => {
     await page.at('blocked');
     await page.until(`document.querySelector('[data-version=version_disk]') !== null`);
     assert.match(await page.text('#failure'), /^The change was not saved\./);
-    assert.match(await page.text('#screen'), /The import is not saved yet/);
+    assert.match(await page.text('#screen'), /The import is not lost/);
     assert.deepEqual(readFileSync(join(page.folder, 'base/demo.kdbx')), theirs);
     await page.press('[data-version=version_disk]');
     await page.at('import');
@@ -1696,6 +1729,66 @@ test('an import that cannot be saved says so and is not lost', async () => {
     await page.at('open');
     await page.run(`document.querySelector('#groups li button').click()`);
     await page.until(`document.querySelectorAll('#entries [data-id]').length === 5`);
+  } finally {
+    await page.close();
+  }
+});
+
+test('after the import the list has nothing of what was open before', async () => {
+  const page = await open('en');
+  answering(page);
+  try {
+    await page.create();
+    await page.add('Mail');
+    await page.type('#search', 'Mail');
+    await page.until(`document.querySelectorAll('#entries [data-id]').length === 1`);
+    await page.import('list.txt', 'Shop: ivan / Q1\nBank: petr / Q2\n');
+    await settle(page);
+    await page.press('#import-yes');
+    await page.until(`document.querySelector('#import-done') !== null && !document.body.classList.contains('working')`);
+    await page.press('#import-close');
+    await page.until(`document.querySelectorAll('#entries [data-id]').length === 2`);
+    assert.equal(await page.value('#search'), '');
+    assert.equal(await page.text('#card h2'), '');
+    assert.equal(await page.run(`document.querySelector('#entries [aria-current]')`), null);
+
+    // It is in the database, but could not be checked: it is not offered again.
+    await page.import('more.txt', 'Shop: ivan / Q1\nBank: petr / Q2\n');
+    await settle(page);
+    await page.run(`{ const invoke = window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke = async (command, values) => {
+        const answer = await invoke(command, values);
+        if (values.request.op !== 'import_save') return answer;
+        window.__TAURI__.core.invoke = invoke;
+        return { failure: { code: 'import_unchecked', saved: 'yes', detail: '' } };
+      }; }`);
+    await page.press('#import-yes');
+    await page.until(`document.querySelector('#failure p') !== null && !document.body.classList.contains('working')`);
+    assert.match(await page.text('#failure'), /The import is in the database, but it could not be checked/);
+    assert.equal(await page.run(`document.querySelector('#import-yes')`), null);
+    await page.until(`document.querySelectorAll('#entries [data-id]').length === 5`);
+  } finally {
+    await page.close();
+  }
+});
+
+test('a line with two names is a question of its own, and an address with a password is hidden', async () => {
+  const page = await open('en');
+  answering(page);
+  try {
+    await page.create();
+    await page.import('list.txt', 'Shop\nlogin: ivan password: Q-1\nword: Q-2\n\nBank\nlogin: petr\nurl: "https://petr:Q-3@example.org"\n');
+    const seen = [];
+    while (await page.run(`document.querySelector('#apply-yes') !== null`)) {
+      await page.until(`document.querySelector('[data-place="0"] > div') !== null`);
+      seen.push([await page.text('#question-title'), await page.text('[data-place="0"]')]);
+      assert.doesNotMatch(await page.run('document.documentElement.outerHTML'), /Q-\d/);
+      await page.answered(() => page.press('#apply-yes'));
+    }
+    const answer = (start) => seen.find(([title]) => title.startsWith(start))?.[1];
+    assert.equal(answer('The line names several values'), 'Login: ivanPassword: ••••••••');
+    assert.equal(answer('Do the quotes'), 'Address (hidden): ••••••••');
+    assert.match(await page.text('#drafts'), /Address \(hidden\)/);
   } finally {
     await page.close();
   }
@@ -1724,7 +1817,8 @@ test('a lock during an import leaves nothing of the file on the page', async () 
       // Titles, values in a question, values in the table and typed text.
       await page.import('list.txt', `${MARKER}-shop\nlogin: a\npassword: ${MARKER}-one\n\n${MARKER}-bank\nlogin: b\n\n${MARKER}-x: ${MARKER}-y / ${MARKER}-z\n`);
       await page.run(showAll);
-      await page.until(`document.querySelectorAll('[data-open]').length === document.querySelectorAll('[data-show]').length`);
+      await page.until(`document.querySelectorAll('[data-open]').length > 0
+        && [...document.querySelectorAll('[data-show]:not([hidden])')].every((one) => one.closest('.row').querySelector('[data-open]'))`);
       await page.press('[data-correct]');
       await page.type('#draft-title', `${MARKER}-typed`);
       if (way === 'button') assert.ok(await held(), 'this check finds a value that is there');

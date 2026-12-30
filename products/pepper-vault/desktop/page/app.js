@@ -500,7 +500,10 @@ function drawCard() {
 }
 
 function fieldName(name) {
-  return FIELDS.includes(name) ? t(name) : name;
+  if (FIELDS.includes(name)) return t(name);
+  // The import hides a login or an address with a password in it.
+  const covered = name.endsWith(' (hidden)') ? name.slice(0, -9) : '';
+  return ['Title', 'UserName', 'URL'].includes(covered) ? t('name_hidden', { name: t(covered) }) : name;
 }
 
 function card() {
@@ -562,7 +565,7 @@ function concealAll() {
   for (const shown of screen.querySelectorAll('[data-open]')) {
     conceal(shown, shown.closest('.row').querySelector('[data-show]'));
   }
-  view.importing?.texts.clear();
+  view.importing?.open.clear();
   const draft = view.editor;
   if (!draft) return;
   if (draft.shown) {
@@ -1265,7 +1268,7 @@ function become(next) {
 
 export {
   act, answerButton, become, button, byId, call, change, conceal, drawGroups, fieldName, focus, h, loadList, lock, long,
-  render, say, screen, state, view, PLAIN,
+  render, say, screen, state, view, PLAIN, Refused,
 };
 
 async function start() {
