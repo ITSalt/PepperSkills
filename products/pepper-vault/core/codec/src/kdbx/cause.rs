@@ -275,13 +275,13 @@ pub const CAUSES: &[Cause] = &[
     cause(
         "edit-name",
         Reason::InvalidEdit,
-        "a field or an attachment has no name: give it one",
+        "a field, an attachment or a group has no name: give it one",
     ),
     cause(
         "identity-in-use",
         Reason::InvalidEdit,
-        "the new entry has no identity of its own, or one that the database knows already: \
-         nothing was changed, add the entry again",
+        "the new entry or group has no identity of its own, or one that the database knows \
+         already: nothing was changed, add it again",
     ),
     cause(
         "no-recycle-bin",

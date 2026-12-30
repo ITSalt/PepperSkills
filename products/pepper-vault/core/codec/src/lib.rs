@@ -13,7 +13,7 @@ mod refusal;
 mod secret;
 
 pub use difference::{Change, Difference, Parent, Place};
-pub use outline::{Browse, EntryInfo, FieldInfo, GroupInfo, Outline};
+pub use outline::{Browse, EntryInfo, FieldInfo, FormerGroup, GroupInfo, Outline};
 pub use refusal::{ReadOnly, Reason, Refusal};
 pub use secret::{Key, Secret};
 pub use zeroize::ZeroizeOnDrop;
@@ -27,8 +27,9 @@ pub struct Uuid(pub [u8; 16]);
 ///
 /// An entry, group, field or attachment that is not there is refused as
 /// `NotFound`. Setting or removing a field or an attachment also keeps the
-/// former state of the entry in its history and sets its times. Moving it into
-/// the recycle bin sets its times. A comparison lists these places as well.
+/// former state of the entry in its history and sets its times. Moving it,
+/// into the recycle bin too, sets the time of the move and the group that it
+/// came from. A comparison lists these places as well.
 #[derive(Debug)]
 pub enum Edit {
     /// Replace the value and the protection of a field in its place, or add
@@ -60,7 +61,9 @@ pub enum Edit {
     },
     /// Move an entry into the recycle bin. An entry that is there already, or
     /// in a database that keeps none, is removed for good and leaves a
-    /// deletion mark. `InvalidEdit` if the bin is enabled but missing.
+    /// deletion mark. It takes along the attachments that it named and that
+    /// no other entry and no earlier version names. `InvalidEdit` if the bin
+    /// is enabled but missing.
     RemoveEntry {
         entry: Uuid,
     },
@@ -73,6 +76,31 @@ pub enum Edit {
     RemoveAttachment {
         entry: Uuid,
         name: String,
+    },
+    /// Add an empty group in `parent`, behind the groups that are there. The
+    /// caller chooses its identity at random, as for a new entry, and the
+    /// codec refuses the same identities as `InvalidEdit`. The name is text
+    /// and not empty.
+    AddGroup {
+        group: Uuid,
+        parent: Uuid,
+        name: Secret,
+    },
+    /// Give a group another name and set the times of its last change and
+    /// access. Any group can be named: the root group, whose name is not
+    /// the name of the database, and the recycle bin too.
+    RenameGroup {
+        group: Uuid,
+        name: Secret,
+    },
+    /// Move an entry into another group, behind the entries that are there.
+    /// The entry keeps the group that it came from and the time of the move,
+    /// and nothing else of it changes: no earlier version is added. Moving
+    /// an entry out of the recycle bin is how it is returned. A move into
+    /// the group that holds the entry already changes nothing.
+    MoveEntry {
+        entry: Uuid,
+        group: Uuid,
     },
 }
 

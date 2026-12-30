@@ -51,8 +51,30 @@ pub struct FieldInfo {
     pub protected: bool,
 }
 
+/// Where an entry in the recycle bin lay before, for offering that group
+/// when the entry is returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FormerGroup {
+    pub entry: Uuid,
+    /// The group that the file names as the one the entry came from. It is
+    /// in the database and lies outside the recycle bin.
+    pub group: Uuid,
+}
+
 /// A codec that can list what a database holds.
 pub trait Browse: Codec {
     /// The tree of groups and entries of a snapshot, read-only ones too.
     fn outline(&self, snapshot: &Self::Snapshot) -> Result<Outline, Refusal>;
+
+    /// For the entries in the recycle bin, at any depth, the group that each
+    /// came from: only where the file names one that is still in the
+    /// database and lies outside the bin. An entry that is not listed has no
+    /// such group, and the owner has to choose one.
+    ///
+    /// The list that is given here, an empty one, does not say that no entry
+    /// has a former group. It says that this codec does not tell.
+    fn former_groups(&self, snapshot: &Self::Snapshot) -> Result<Vec<FormerGroup>, Refusal> {
+        let _ = snapshot;
+        Ok(Vec::new())
+    }
 }

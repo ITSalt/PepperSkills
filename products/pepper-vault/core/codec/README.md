@@ -73,9 +73,9 @@ and gives either a new snapshot or a refusal:
    writes ([edit.rs](./src/kdbx/edit.rs)). The first edit that cannot be made
    refuses the whole list.
 3. The first guard: the changed model is judged for what it became. The
-   model before and the edits say what each entry that an edit names, the
-   settings, the deletion marks and the attachments have to be, and anything
-   else refuses the edit as `edit-mismatch`.
+   model before and the edits say what each entry and each group that an
+   edit names, the settings, the deletion marks and the attachments have to
+   be, and anything else refuses the edit as `edit-mismatch`.
 4. The library writes the changed model into a file in memory, as it writes
    any file but under a key that is drawn for this one file and at the least
    cost of the key derivation. The own reader reads that file. The owner's
@@ -84,9 +84,9 @@ and gives either a new snapshot or a refusal:
    agreement of the two readings that `open` requires.
 6. The second guard: `compare` between the snapshot before and the own
    reading may list only places that the edits changed. Anything else, in
-   another entry, in a group, in the settings, or in the edited entry at a
-   field or an attachment that no edit named, refuses the edit as
-   `edit-mismatch`. Both guards are described below.
+   another entry, in a group that no edit named, in the settings, or in the
+   edited entry at a field or an attachment that no edit named, refuses the
+   edit as `edit-mismatch`. Both guards are described below.
 
 `Kdbx.encode(snapshot, key)` saves the model through the library in the
 profile, Argon2id with 64 MiB, 3 passes and 4 lanes, with a new salt, and
@@ -102,7 +102,8 @@ held to the snapshot before it.
 `Kdbx.create(key, name, now)` gives the file of a new, empty database in the
 same profile, by the same way: the root group, named as the database, and
 the recycle bin in it. `Kdbx.outline(snapshot)` lists the groups and the
-entries of any snapshot, a read-only one too.
+entries of any snapshot, a read-only one too. `Kdbx.former_groups(snapshot)`
+tells where the entries in the recycle bin came from, see below.
 
 What an edit changes besides the place that it names:
 
@@ -123,11 +124,55 @@ What an edit changes besides the place that it names:
   the `Database`. If the settings keep a bin and no group is one yet, the
   edit is refused as `no-recycle-bin`: the codec does not make a group that
   no edit names.
+- A removal for good takes out of the file the attachments that the entry
+  named before the call, itself or in an earlier version, and that nothing
+  names when the call ends: no entry and no earlier version of one. An
+  attachment that another entry or an earlier version of one names too
+  stays, and so does one that nothing named before the call. Those that stay
+  keep their order. Only the file that is written from the new snapshot is
+  without the content: files that were written before, and what a store
+  keeps of them, hold it as they did.
+- `MoveEntry` moves an entry behind the entries of another group, as
+  KeePassXC moves one. The entry gets `PreviousParentGroup`, the group that
+  it left, and `LocationChanged`, the time of the call. Nothing else of it
+  changes: its content is the same, so no earlier version is kept and the
+  time of its last change stays. After several moves in one call it names
+  the group that it left last. A move into the group that holds the entry
+  already changes nothing, those two included. A call that moves an entry
+  and changes it keeps the state before both as the earlier version, in
+  either order.
+- Moving an entry out of the recycle bin is how it is returned. Afterwards
+  its `PreviousParentGroup` names the recycle bin, as after a return in
+  KeePassXC. `former_groups` lists, for the entries in the bin at any depth,
+  the group that each names as the one it came from, if that group is in the
+  database and lies outside the bin. An entry that is not listed has no such
+  group: the file names none, or one that is gone or lies in the bin itself.
+  Then the owner has to choose a group.
+- `AddGroup` adds an empty group behind the groups of its parent, as
+  KeePassXC makes one: every time of it is the time of the call, its icon is
+  the folder, and it inherits searching and auto-type. The caller draws its
+  identity, and the codec refuses the same identities as for a new entry
+  (`identity-in-use`). A group can be added in any group. In the recycle bin
+  it lies in the bin, and an entry that is removed from it is removed for
+  good.
+- `RenameGroup` sets the name of a group and the times of its last change
+  and access, also when the name is the one that it has. Any group can be
+  named. The name of the root group is not the name of the database: a new
+  database has the two alike, and a new name for the root group changes the
+  group alone. The recycle bin stays the bin under any name, since the
+  settings name it by its identity.
+- The name of a group is text in UTF-8 and not empty (`value-text`,
+  `edit-name`). It stands in the XML as plain text, like a value that is
+  not protected, so a control character in it is refused as `edit-lost`.
+  Spaces at its ends and characters outside ASCII come back as they were
+  entered ([groups.rs](./tests/groups.rs)).
+- Not among the edits: removing or moving a group, and its notes, icon and
+  other settings.
 - A new attachment gets the flag for memory protection, as KeePassXC writes
-  it. Content that the database holds already is named again and not stored
-  twice. Content that a call brings in and that nothing names when the call
-  ends, an attachment that was set and then set again or removed, is not
-  stored.
+  it. Content that the database holds already is named again, where it
+  stands first, and not stored twice. Content that a call brings in and that
+  nothing names when the call ends, an attachment that was set and then set
+  again or removed, is not stored.
 - A value has to be text in UTF-8, and a name must not be empty. An edit
   whose result does not read back as it was entered is refused as
   `edit-lost`: a control character in a value that is not protected, which
@@ -142,9 +187,9 @@ result without it, and `encode` gives out no file whose attachments are not
 those of the snapshot one by one, in number, in content and in whether each is
 protected. Removing it would be a change that no edit asked for. Replacing or
 removing an attachment whose earlier versions fall to the history limit can
-leave such content behind. So can a removal for good: the attachment of an
-entry that is removed for good stays in the encrypted file for now. `check`
-goes by `compare` and does not see an attachment that no entry names.
+leave such content behind: only a removal for good takes content out of the
+file, and only what the removed entry named. `check` goes by `compare` and
+does not see an attachment that no entry names.
 
 ### What holds an edit to what was asked
 
@@ -162,16 +207,33 @@ code that made the change:
    takes all. Its earlier versions are those before and the state
    before the call as the latest, less the oldest that the limits of the
    settings take away and not one more. Of the rest of it only the times of
-   the last change and access change, and for a recycled entry the time and
-   the group that it came from. It lies in the group that the edits say. No
-   setting changes. The deletion marks are those before and one for each
-   entry that was removed for good, with its identity and the time of the
-   call. The attachments before the call stay, and each new one is named.
+   the last change and access change, and for a moved entry the time of the
+   move and the group that it left last. An entry that was only moved has
+   the earlier versions that it had. It lies in the group that the edits
+   say. A group that an edit added is a new, empty group with the name that
+   was said last, in the group that was said, and holds the entries and the
+   groups that the edits put there and nothing else. Of a group that was
+   there and got a name only the name and the times of its last change and
+   access differ, and it lies where it lay. No setting changes. The deletion
+   marks are those before and one for each entry that was removed for good,
+   with its identity and the time of the call. The attachments before the
+   call stay in their order, and each new one is named. Gone are only those
+   that an entry which was removed for good named before the call and that
+   nothing names after it. Which those are follows from the database before
+   and from the edits too: an entry that no edit names keeps what it names,
+   and an entry that an edit names has to name what the edits say, in its
+   earlier versions as far as the limits of the settings leave them. The
+   entries that an edit names have their attachments at the places that
+   follow from this.
 2. A comparison of the two readings by place: the changed model is read
    back through a file by the own reader, and it may differ from the
-   snapshot before only at the places of the edits. Where an entry was
-   removed for good, the rest of the file may differ by its deletion marks
-   and by nothing else.
+   snapshot before only at the places of the edits. A group may come only
+   whole and only if an edit added it, and of a group that was there only
+   one that an edit named may differ. Where an entry was removed for good,
+   the rest of the file may differ by its deletion marks and by nothing
+   else. This comparison goes by the content of an attachment and not by its
+   place, so it also holds every entry that no edit names to the attachments
+   that it had, wherever they stand after a removal.
 
 Both refuse as `edit-mismatch`. They are tested with saves that go wrong, in
 [mod.rs](./src/kdbx/mod.rs): the result of an edit is damaged in 18 ways
@@ -179,9 +241,17 @@ outside what the edit named and in 12 ways inside it, a lost or changed
 earlier version and another value, protection, place or time of the edited
 field among them, and the
 result of a removal for good in 7 ways in the settings and the deletion marks.
-Each is refused by `edit`. A file that differs from its snapshot in any of
-the first 30 is refused by `encode`, and so is a file with a salt, a seed, an
-IV or an inner key that was used before.
+A new group, a move into it and a new name of another group in one call are
+damaged in 48 ways: the entry in another group, a lost or added earlier
+version, another former group or time of the move, a new group that is not
+empty or not where it was said, another group changed along. The return of an
+entry from the recycle bin is damaged in 22 ways, and the attachments after a
+removal for good in 11: one of the removed entry stays, a shared one or one
+that nothing named goes, those that stay change places. Each is refused by
+`edit`, and where the damage lies at what an edit named, by the first guard
+alone. A file that differs from its snapshot in any of the first 30 is
+refused by `encode`, and so is a file with a salt, a seed, an IV or an inner
+key that was used before.
 
 ### The trial save
 
@@ -371,8 +441,8 @@ Nothing read from a file is ever put into a message.
 | `no-edit` | `InvalidEdit` | there is no change to make: change something first, then save |
 | `edit-time` | `InvalidEdit` | the time of the change lies outside what a database holds: set the clock of this computer and try again |
 | `value-text` | `InvalidEdit` | a value is not text in UTF-8, and a field holds text only: enter it as text, or keep it as an attachment |
-| `edit-name` | `InvalidEdit` | a field or an attachment has no name: give it one |
-| `identity-in-use` | `InvalidEdit` | the new entry has no identity of its own, or one that the database knows already: nothing was changed, add the entry again |
+| `edit-name` | `InvalidEdit` | a field, an attachment or a group has no name: give it one |
+| `identity-in-use` | `InvalidEdit` | the new entry or group has no identity of its own, or one that the database knows already: nothing was changed, add it again |
 | `no-recycle-bin` | `InvalidEdit` | the database keeps a recycle bin but has none yet, so the entry has nowhere to go: remove any entry once in the program that wrote the database, which makes the recycle bin, then remove this one again |
 | `edit-lost` | `InvalidEdit` | the database would not hold the change as it was entered, as with a control character in a value that is not protected: remove such characters or protect the field, and if there are none, report this to the developers |
 | `no-entry` | `NotFound` | the entry is not in the database any more: open the database again and repeat the change |

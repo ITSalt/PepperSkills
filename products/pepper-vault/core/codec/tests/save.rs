@@ -753,9 +753,9 @@ fn an_attachment_whose_name_stands_twice_is_removed_and_set_in_one_call() {
 #[test]
 fn every_writable_file_of_the_corpus_is_edited_and_saved() {
     // Files of two versions, with a key file, without a recycle bin, with
-    // empty values, sparse settings and whatever else opens for writing: an
-    // edit and a save go through for each, and `encode` has held the file to
-    // the snapshot before it gave it out.
+    // empty values, sparse settings and whatever else opens for writing:
+    // edits of every kind but a removal and a save go through for each, and
+    // `encode` has held the file to the snapshot before it gave it out.
     let mut count = 0;
     for case in support::CASES {
         if case.verdict != "writable" {
@@ -770,10 +770,29 @@ fn every_writable_file_of_the_corpus_is_edited_and_saved() {
             edits.push(set(entry.id, "Title", "synthetic renamed", false));
             edits.push(set(entry.id, "Extra", "synthetic extra", true));
         }
+        // A group, another name for the root group, and every entry that
+        // was there into the new group.
+        let group = Uuid([0x67; 16]);
+        edits.push(Edit::AddGroup {
+            group,
+            parent: outline.root,
+            name: secret("synthetic group"),
+        });
+        edits.push(Edit::RenameGroup {
+            group: outline.root,
+            name: secret("synthetic root"),
+        });
+        for entry in &outline.entries {
+            let entry = entry.id;
+            edits.push(Edit::MoveEntry { entry, group });
+        }
         let edited = Kdbx.edit(&base, &edits, NOW);
         let edited = edited.unwrap_or_else(|refusal| panic!("{}: {refusal}", case.name));
         let listed = Kdbx.compare(&base, &edited).unwrap();
         assert!(!listed.is_empty(), "{}", case.name);
+        let moved = Kdbx.outline(&edited).unwrap();
+        let there = moved.entries.iter().filter(|entry| entry.group == group);
+        assert_eq!(there.count(), outline.entries.len(), "{}", case.name);
         let file = Kdbx.encode(&edited, &key);
         let file = file.unwrap_or_else(|refusal| panic!("{}: {refusal}", case.name));
         assert_eq!(inspect(&file).unwrap().version, 0x40001, "{}", case.name);
