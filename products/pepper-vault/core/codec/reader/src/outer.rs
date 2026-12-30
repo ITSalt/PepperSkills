@@ -11,9 +11,6 @@ const AES: [u8; 16] = [
 const ARGON2ID: [u8; 16] = [
     0x9e, 0x29, 0x8b, 0x19, 0x56, 0xdb, 0x47, 0x73, 0xb2, 0x3d, 0xfc, 0x3e, 0xc6, 0xf0, 0xa1, 0xe6,
 ];
-/// Header, its SHA-256 and its HMAC come before the first block.
-const SEALS: usize = 64;
-
 /// The header of a file that is complete and within the limits.
 #[derive(Debug)]
 pub struct Outer<'a> {
@@ -65,19 +62,29 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// The fields of the header by identifier. A repeated one is refused.
+/// Go over the fields of the header up to and including its end field, by
+/// their lengths alone. Nothing is judged here but that the file goes on.
+fn end(cursor: &mut Cursor<'_>) -> Result<(), Stop> {
+    loop {
+        let tag = cursor.take(1)?[0];
+        cursor.sized()?;
+        if tag == 0 {
+            return Ok(());
+        }
+    }
+}
+
+/// The fields of a header that `end` has gone over, by identifier. A
+/// repeated one is refused.
 fn fields<'a>(cursor: &mut Cursor<'a>) -> Result<[Option<&'a [u8]>; 256], Stop> {
     let mut found = [None; 256];
     loop {
-        if cursor.left() < 5 {
-            return Err(Stop::Truncated);
-        }
         let tag = cursor.take(1)?[0];
-        let length = cursor.word()? as usize;
+        let value = cursor.sized()?;
         if found[usize::from(tag)].is_some() {
             return Err(Stop::Header);
         }
-        found[usize::from(tag)] = Some(cursor.take(length)?);
+        found[usize::from(tag)] = Some(value);
         if tag == 0 {
             return Ok(found);
         }
@@ -161,6 +168,13 @@ fn derivation(field: &[u8]) -> Result<Derivation<'_>, Stop> {
 /// Refuses a file above the size limit, a version, cipher or key derivation
 /// outside the profile, costs above the limits, and a file that ends early
 /// or goes on after its last block. Takes no memory beyond a short list.
+///
+/// The order is that of the advice. The size, the signature and the
+/// version come first: they say whether this is a file for this reader at
+/// all. Then the header is held to its checksum, and only a header that
+/// matches it is judged field by field. So a header that was altered is
+/// called altered, whatever the alteration made of a field, and a cause
+/// that names a field is said of what the writer wrote.
 pub fn inspect(file: &[u8]) -> Result<Outer<'_>, Stop> {
     if file.len() > FILE_LIMIT {
         return Err(Stop::FileLimit);
@@ -176,8 +190,16 @@ pub fn inspect(file: &[u8]) -> Result<Outer<'_>, Stop> {
     if version != 0x40000 && version != 0x40001 {
         return Err(Stop::Version);
     }
-    let fields = fields(&mut cursor)?;
+    let start = cursor.at;
+    end(&mut cursor)?;
     let header = &file[..cursor.at];
+    if Sha256::digest(header).as_slice() != cursor.take(32)? {
+        return Err(Stop::Digest);
+    }
+    let fields = fields(&mut Cursor {
+        bytes: header,
+        at: start,
+    })?;
     let (Some(end), Some(cipher), Some(compression), Some(seed), Some(iv), Some(kdf)) = (
         fields[0], fields[2], fields[3], fields[4], fields[7], fields[11],
     ) else {
@@ -210,11 +232,9 @@ pub fn inspect(file: &[u8]) -> Result<Outer<'_>, Stop> {
     if lanes == 0 || passes == 0 || memory < 8192 * u64::from(lanes) {
         return Err(Stop::KdfFloor);
     }
-    // The blocks: a MAC, a length and that many bytes, up to an empty one.
-    if cursor.left() < SEALS {
-        return Err(Stop::Truncated);
-    }
-    cursor.at += SEALS;
+    // The HMAC of the header, which needs the key. Then the blocks: a MAC,
+    // a length and that many bytes, up to an empty one.
+    cursor.take(32)?;
     let mut sealed = 0;
     loop {
         if cursor.left() < 36 {
@@ -230,9 +250,6 @@ pub fn inspect(file: &[u8]) -> Result<Outer<'_>, Stop> {
     }
     if cursor.left() != 0 {
         return Err(Stop::TrailingData);
-    }
-    if Sha256::digest(header).as_slice() != &file[header.len()..header.len() + 32] {
-        return Err(Stop::Digest);
     }
     let known = [0, 2, 3, 4, 7, 11, 12];
     let unknown = (0..=255u8).filter(|tag| fields[usize::from(*tag)].is_some());

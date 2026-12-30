@@ -90,6 +90,85 @@ fn a_wrong_key_and_a_damaged_file_are_told_apart() {
 }
 
 #[test]
+fn an_altered_header_is_called_altered_whatever_became_of_its_fields() {
+    let mut plan = Plan::of(&file());
+    plan.public = Some(vec![0, 1, 0]);
+    plan.outer.push((200, vec![0x5a; 9]));
+    let sound = seal(&plan);
+    let header = inspect(&sound).unwrap().header.len();
+    // The bytes that say where the header ends: the length of each field,
+    // and the identifier of the end field. One of them altered moves the
+    // end, which may then lie behind the end of the file.
+    let mut lengths = Vec::new();
+    let mut at = 12;
+    while at < header {
+        lengths.extend(at + 1..at + 5);
+        let length = <[u8; 4]>::try_from(&sound[at + 1..at + 5]).unwrap();
+        let next = at + 5 + u32::from_le_bytes(length) as usize;
+        if next == header {
+            assert_eq!(sound[at], 0);
+            lengths.push(at);
+        }
+        at = next;
+    }
+    assert_eq!(at, header);
+    assert!(lengths.len() > 4 * 8, "{}", lengths.len());
+
+    let mut answers = std::collections::BTreeMap::new();
+    for at in 0..header {
+        for bit in 0..8 {
+            let mut file = sound.clone();
+            file[at] ^= 1 << bit;
+            let answer = answer(&file, PASSPHRASE);
+            let fits = match (at, answer.as_str()) {
+                // Not a file for this reader at all, or of another version.
+                (0..8, "refused signature") => true,
+                // One bit makes 4.0 of 4.1: a version that is read, and
+                // not the one that was written.
+                (8..12, "refused version") => true,
+                (8, "refused digest") => bit == 0,
+                (12.., "refused digest") => true,
+                (12.., "refused truncated") => lengths.contains(&at),
+                _ => false,
+            };
+            assert!(fits, "byte {at}, bit {bit}: {answer}");
+            *answers.entry(answer).or_insert(0) += 1;
+        }
+    }
+    // Every cipher, compression, cost and length of this header was altered
+    // on the way, and no answer names a field.
+    let names: Vec<_> = answers.keys().map(String::as_str).collect();
+    let all = [
+        "refused digest",
+        "refused signature",
+        "refused truncated",
+        "refused version",
+    ];
+    assert_eq!(names, all);
+    assert_eq!(answers["refused signature"], 64);
+    assert_eq!(answers["refused version"], 31);
+    assert!(answers["refused truncated"] <= 8 * lengths.len());
+
+    // A header that was written so, and matches its checksum, is still
+    // judged by its fields.
+    let mut costly = Plan::of(&file());
+    costly.costs = (1 << 30, 1, 1);
+    assert_eq!(answer(&seal(&costly), PASSPHRASE), "refused kdf-limit");
+    assert_eq!(
+        verdict(&case("bad-unknown-cipher").open()),
+        "refused cipher"
+    );
+    // And a file that ends inside its header or its checksum ends too early.
+    for length in [12, 13, header - 1, header, header + 31] {
+        assert_eq!(
+            answer(&sound[..length], PASSPHRASE),
+            "refused truncated",
+            "{length}"
+        );
+    }
+}
+
+#[test]
 fn the_damaged_references_of_the_corpus_say_what_is_damaged() {
     for (name, expected) in [
         ("bad-wrong-key", "refused authentication"),

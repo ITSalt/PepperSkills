@@ -86,6 +86,13 @@ const PAIR: &str = "a field or an attachment with two keys or two values: the pr
     first and holds only the fields of live entries against the library, the codec refuses \
     every field that is not one key and one value, in earlier versions of an entry too";
 
+const CHECKSUM: &str = "a header that does not match its checksum: the prototype judges the fields \
+    of the header and the lengths of the blocks first and names what it finds there, the codec \
+    holds the header to its checksum before it judges a field, so that an altered header is \
+    called altered and not by what the alteration made of a field";
+const END: &str = "a header with an altered length, whose end then lies behind the end of the \
+    file: the codec has to find the end of the header before it can test the checksum";
+
 /// Where the codec answers otherwise than the prototype, and why. The case,
 /// the answer of the codec, the reason. A case that is listed here and gets
 /// the same answer from both fails the test as well.
@@ -107,6 +114,30 @@ const EXPLAINED: &[(&str, &str, &str)] = &[
     ("mutated-xml-00", "refused reader-disagreement", PAIR),
     ("mutated-xml-06", "refused reader-disagreement", PAIR),
     ("mutated-xml-09", "refused reader-disagreement", PAIR),
+    ("bad-repeated-field", "refused digest", CHECKSUM),
+    ("mutated-outer-01", "refused digest", CHECKSUM),
+    ("mutated-outer-03", "refused digest", CHECKSUM),
+    ("mutated-outer-04", "refused digest", CHECKSUM),
+    ("mutated-outer-05", "refused digest", CHECKSUM),
+    ("mutated-outer-06", "refused truncated", END),
+    ("mutated-outer-07", "refused digest", CHECKSUM),
+    ("mutated-outer-11", "refused digest", CHECKSUM),
+    ("mutated-outer-12", "refused digest", CHECKSUM),
+    ("mutated-outer-13", "refused digest", CHECKSUM),
+    ("mutated-outer-22", "refused digest", CHECKSUM),
+    ("mutated-outer-24", "refused digest", CHECKSUM),
+    ("mutated-outer-26", "refused digest", CHECKSUM),
+    ("mutated-outer-28", "refused digest", CHECKSUM),
+    ("mutated-outer-30", "refused digest", CHECKSUM),
+    ("mutated-outer-31", "refused digest", CHECKSUM),
+    ("mutated-outer-33", "refused digest", CHECKSUM),
+    ("mutated-outer-34", "refused digest", CHECKSUM),
+    ("mutated-outer-35", "refused digest", CHECKSUM),
+    ("mutated-outer-36", "refused digest", CHECKSUM),
+    ("mutated-outer-39", "refused digest", CHECKSUM),
+    ("seed-outer-aes-kdf", "refused digest", CHECKSUM),
+    ("seed-outer-argon2d", "refused digest", CHECKSUM),
+    ("seed-outer-chacha", "refused digest", CHECKSUM),
     (
         "finding-time-earliest",
         "refused time-range",
