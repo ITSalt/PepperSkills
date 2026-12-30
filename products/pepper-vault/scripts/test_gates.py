@@ -25,11 +25,11 @@ class Pipeline(unittest.TestCase):
         core = product + "core/store/src/lib.rs"
         docs = "docs/pepper-vault/examples/test.json"
         prototypes = set(ci.STREAMS)
-        everything = prototypes | {"core", "desktop"}
+        everything = prototypes | {"core", "desktop", "launcher"}
         window = product + "desktop/page/app.js"
         for paths, expected in [
                 ([storage], {"storage"}), ([storage, docs], {"storage"}),
-                ([window], {"desktop"}),
+                ([window], {"desktop"}), ([product + "launcher/src/peer.rs"], {"launcher"}),
                 ([core], {"core", "desktop"}), ([core, docs], {"core", "desktop"}),
                 ([core, storage], {"core", "desktop", "storage"}),
                 ([product + "prototypes/.gitignore"], prototypes),
@@ -46,7 +46,8 @@ class Pipeline(unittest.TestCase):
                     found = [(j["stream"], j["platform"], j["runner"]) for j in jobs]
                     platforms = ci.RUNNERS if ready else ["linux"]
                     self.assertEqual(sorted(found), sorted(
-                        (s, p, ci.RUNNERS[p]) for s in expected for p in platforms))
+                        (s, p, ci.RUNNERS[p]) for s in expected for p in platforms
+                        if (s, p) != ("launcher", "windows")))  # Not for Windows yet.
 
     def run_script(self, command, paths, draft=None, **environment):
         """Run ci.py as the workflow does and return its outputs."""
@@ -69,16 +70,19 @@ class Pipeline(unittest.TestCase):
         prototypes = [dict(stream=s, **linux) for s in sorted(ci.STREAMS)]
         core = [dict(stream="core", **linux)]
         desktop = [dict(stream="desktop", **linux)]
+        launcher = [dict(stream="launcher", **linux)]
         for path, expected in [
-                ("scripts/ci.py", dict(jobs=prototypes, core=core, desktop=desktop)),
-                ("core/Cargo.toml", dict(jobs=[], core=core, desktop=desktop)),
-                ("desktop/Cargo.toml", dict(jobs=[], core=[], desktop=desktop)),
-                ("prototypes/.gitignore", dict(jobs=prototypes, core=[], desktop=[]))]:
+                ("scripts/ci.py", dict(jobs=prototypes, core=core, desktop=desktop, launcher=launcher)),
+                ("core/Cargo.toml", dict(jobs=[], core=core, desktop=desktop, launcher=[])),
+                ("desktop/Cargo.toml", dict(jobs=[], core=[], desktop=desktop, launcher=[])),
+                ("launcher/Cargo.toml", dict(jobs=[], core=[], desktop=[], launcher=launcher)),
+                ("prototypes/.gitignore", dict(jobs=prototypes, core=[], desktop=[], launcher=[]))]:
             with self.subTest(path=path):
                 self.assertEqual(self.run_script("plan", ["products/pepper-vault/" + path]), expected)
 
     def test_core_result(self):
-        def check(paths, core, outputs, prototypes="skipped", others=(), desktop=None):
+        def check(paths, core, outputs, prototypes="skipped", others=(), desktop=None,
+                  launcher="skipped", launched=()):
             # The window is planned with every change of the core.
             planned = any(p.startswith("core/") for p in paths)
             window = desktop if desktop is not None else window_passed if planned else {}
@@ -86,7 +90,8 @@ class Pipeline(unittest.TestCase):
                             RESULT=prototypes, OUTPUTS=json.dumps(dict.fromkeys(others, "passed")),
                             CORE_RESULT=core, CORE_OUTPUTS=json.dumps(outputs),
                             DESKTOP_RESULT="success" if planned else "skipped",
-                            DESKTOP_OUTPUTS=json.dumps(window))
+                            DESKTOP_OUTPUTS=json.dumps(window), LAUNCHER_RESULT=launcher,
+                            LAUNCHER_OUTPUTS=json.dumps(dict.fromkeys(launched, "passed")))
 
         passed = {f"core_{platform}": "passed" for platform in ci.RUNNERS}
         window_passed = {f"desktop_{platform}": "passed" for platform in ci.RUNNERS}
@@ -105,6 +110,10 @@ class Pipeline(unittest.TestCase):
                     check(change, "success", passed | {f"core_{platform}": value})
         with self.assertRaisesRegex(ValueError, "desktop_windows"):
             check(change, "success", passed, desktop=window_passed | {"desktop_windows": ""})
+        own = ["launcher/Cargo.toml"]
+        check(own, "skipped", {}, launcher="success", launched=["launcher_linux", "launcher_macos"])
+        with self.assertRaisesRegex(ValueError, "launcher_macos"):
+            check(own, "skipped", {}, launcher="success", launched=["launcher_linux"])
         # A green core does not hide the prototypes, nor they a missing core.
         with self.assertRaisesRegex(ValueError, "storage_linux"):
             check(change + ["prototypes/storage/a"], "success", passed, "success", storage[1:])

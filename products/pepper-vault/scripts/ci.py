@@ -8,7 +8,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCT = "products/pepper-vault/"
 STREAMS = ("storage", "isolation", "receiver")
-WORKSPACES = {"core": "core/", "desktop": "desktop/"} | {stream: f"prototypes/{stream}/" for stream in STREAMS}
+WORKSPACES = {"core": "core/", "desktop": "desktop/", "launcher": "launcher/"} | {stream: f"prototypes/{stream}/" for stream in STREAMS}
 RUNNERS = {"linux": "ubuntu-latest", "macos": "macos-latest", "windows": "windows-latest"}
 
 
@@ -60,24 +60,27 @@ def changed_paths(event):
 
 
 def split(jobs):
-    """The prototypes, the core and the window are separate jobs of the workflow."""
+    """The prototypes, the core, the window and the launcher are separate jobs."""
     return ([job for job in jobs if job["stream"] in STREAMS],
             [job for job in jobs if job["stream"] == "core"],
-            [job for job in jobs if job["stream"] == "desktop"])
+            [job for job in jobs if job["stream"] == "desktop"],
+            [job for job in jobs if job["stream"] == "launcher"])
 
 
 if __name__ == "__main__":
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
-    prototypes, core, desktop = split(plan(
+    prototypes, core, desktop, launcher = split(plan(
         changed_paths(event), event.get("pull_request", {}).get("draft") is False))
     if sys.argv[1] == "plan":
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print("jobs=" + json.dumps(prototypes), file=output)
             print("core=" + json.dumps(core), file=output)
             print("desktop=" + json.dumps(desktop), file=output)
+            print("launcher=" + json.dumps(launcher), file=output)
     elif sys.argv[1] == "verify":
         verify(prototypes, os.environ["RESULT"], json.loads(os.environ["OUTPUTS"]))
         verify(core, os.environ["CORE_RESULT"], json.loads(os.environ["CORE_OUTPUTS"]))
         verify(desktop, os.environ["DESKTOP_RESULT"], json.loads(os.environ["DESKTOP_OUTPUTS"]))
+        verify(launcher, os.environ["LAUNCHER_RESULT"], json.loads(os.environ["LAUNCHER_OUTPUTS"]))
     else:
         raise SystemExit("Expected plan or verify")

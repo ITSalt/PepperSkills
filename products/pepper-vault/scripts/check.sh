@@ -6,6 +6,7 @@ case ${1:-} in
     storage|isolation|receiver) workspace=prototypes/$1 scripts=../../scripts ;;
     # Optional parts of the product must not escape the audit and the checks.
     core) workspace=core scripts=../scripts features=--all-features ;;
+    launcher) workspace=launcher scripts=../scripts ;;
     desktop)
         workspace=desktop scripts=../scripts
         # The window needs the WebKit of the system on Linux. The audit covers
@@ -13,7 +14,7 @@ case ${1:-} in
         # own on any system: the finished application is started instead.
         tested+=' --exclude pepper-vault-desktop'
         [[ $(uname) != Linux ]] || packages=$tested ;;
-    *) echo 'usage: check.sh storage|isolation|receiver|core|desktop' >&2; exit 2 ;;
+    *) echo 'usage: check.sh storage|isolation|receiver|core|desktop|launcher' >&2; exit 2 ;;
 esac
 if ! command -v cargo >/dev/null; then
     export PATH="$HOME/.cargo/bin:$PATH"
