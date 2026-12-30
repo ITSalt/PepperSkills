@@ -3,6 +3,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod probe;
+#[cfg_attr(target_os = "macos", path = "system/macos.rs")]
+#[cfg_attr(windows, path = "system/windows.rs")]
+mod system;
 
 use arboard::Clipboard as System;
 use pepper_vault_desktop_logic::{Clipboard, Desk, Host, Kdbx, Language, Moment};
@@ -97,6 +100,18 @@ fn call(app: AppHandle, shared: State<'_, Shared>, request: Value) -> Value {
     answer
 }
 
+/// The computer goes to sleep, its screen is locked or another user takes over.
+/// The page drops what it shows at once and does not ask first: it may not run
+/// again before the sleep. A save that is under way ends first, and its answer
+/// tells the page.
+fn lock_now(app: &AppHandle) {
+    if app.state::<Shared>().desk.lock_now()
+        && let Some(window) = app.get_webview_window("main")
+    {
+        let _ = window.eval("window.pepperVaultSecured?.()");
+    }
+}
+
 /// The menu of macOS. Without it the keys for copying and pasting do nothing.
 #[cfg(target_os = "macos")]
 fn menu(app: &AppHandle, language: Option<Language>) {
@@ -145,10 +160,15 @@ fn menu(app: &AppHandle, language: Option<Language>) {
 fn menu(_app: &AppHandle, _language: Option<Language>) {}
 
 fn main() {
+    system::no_dumps();
     let trial = probe::requested();
     let folder = trial.clone();
     let built = tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![call, probe::probe])
+        .invoke_handler(tauri::generate_handler![
+            call,
+            probe::probe,
+            probe::probe_event
+        ])
         .manage(probe::Trial(trial))
         .setup(move |app| {
             let data = match &folder {
@@ -163,6 +183,8 @@ fn main() {
             let desk = Desk::new(Kdbx, desktop, data.join("data"), Moment::now(start))?;
             menu(app.handle(), desk.language());
             app.manage(Shared { desk, start });
+            // Without this the database is still locked after idle minutes.
+            app.manage(probe::Watched(system::watch(app.handle())));
 
             let trial = folder.is_some();
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))

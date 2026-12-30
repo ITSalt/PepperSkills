@@ -1,6 +1,7 @@
 //! `--probe FOLDER` tries a finished build: the window opens, a script walks
 //! through the page with invented data in that folder, and the program ends
 //! with a report there. The data of the owner is not touched.
+use crate::system;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -8,6 +9,9 @@ use tauri::{AppHandle, State, WebviewWindow};
 
 /// The folder of the trial, if this is one.
 pub struct Trial(pub Option<PathBuf>);
+
+/// Whether the events of the system reach this program.
+pub struct Watched(pub Result<(), String>);
 
 pub fn requested() -> Option<PathBuf> {
     let mut arguments = std::env::args_os().skip(1);
@@ -30,21 +34,49 @@ pub fn file(folder: &Path) -> PathBuf {
 pub fn start(window: &WebviewWindow) {
     let walk = include_str!("../../tests/walk.js");
     let _ = window.eval(format!(
-        "{walk}\nwalk().then((report) => window.__TAURI__.core.invoke('probe', {{ report }}));"
+        "{walk}\n{{ const {{ invoke }} = window.__TAURI__.core;
+        walk((name) => invoke('probe_event', {{ name }})).then((report) => invoke('probe', {{ report }})); }}"
     ));
 }
 
+/// The walk asks for an event as the system would send it.
 #[tauri::command]
-pub fn probe(app: AppHandle, trial: State<'_, Trial>, mut report: Value) {
+pub fn probe_event(trial: State<'_, Trial>, name: &str) -> Result<(), String> {
+    match trial.0 {
+        Some(_) => system::imitate(name),
+        None => Err("no trial".into()),
+    }
+}
+
+#[tauri::command]
+pub fn probe(
+    app: AppHandle,
+    trial: State<'_, Trial>,
+    watched: State<'_, Watched>,
+    mut report: Value,
+) {
     if let Some(folder) = &trial.0 {
         report["system"] = json!(std::env::consts::OS);
         report["webview"] = json!(tauri::webview_version().unwrap_or_default());
         report["version"] = json!(app.package_info().version.to_string());
-        report["file"] = json!("encrypted KDBX 4");
-        if let Err(wrong) = encrypted(&file(folder)) {
-            report["file"] = json!(wrong);
+        let good = |text: &str| Ok(text.to_owned());
+        for (name, found) in [
+            (
+                "file",
+                encrypted(&file(folder))
+                    .map_or_else(|e| Err(e.into()), |()| good("encrypted KDBX 4")),
+            ),
+            (
+                "events",
+                watched.0.clone().and_then(|()| good("subscribed")),
+            ),
+            ("dumps", system::dumps()),
+        ] {
+            report[name] = json!(found.as_ref().unwrap_or_else(|wrong| wrong));
             // What stopped the walk comes first.
-            if report["failed"].is_null() {
+            if let Err(wrong) = found
+                && report["failed"].is_null()
+            {
                 report["failed"] = json!(wrong);
             }
         }

@@ -17,3 +17,29 @@ tauri = { version = "2", default-features = false, features = ["custom-protocol"
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 arboard = { version = "3", default-features = false }
 rfd = { version = "0.17", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_ErrorReporting",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSDictionary",
+    "NSDistributedNotificationCenter",
+    "NSNotification",
+    "NSObject",
+    "NSString",
+] }
