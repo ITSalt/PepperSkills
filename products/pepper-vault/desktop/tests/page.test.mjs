@@ -109,6 +109,28 @@ async function open(language = 'ru', codec = ['standin']) {
     await page.press('form [type=submit]');
     await page.at('open');
   };
+  /** Open a database that another program wrote, with these fields: name, value, flag. */
+  page.foreign = async (fields) => {
+    await ask('/test/foreign', { phrase: PHRASE, fields });
+    await page.at('start');
+    await page.press('.actions button:not(.primary)');
+    await page.at('locked');
+    await page.type('#phrase', PHRASE);
+    await page.press('form [type=submit]');
+    await page.at('open');
+    await page.until(`document.querySelector('#entries [data-id]') !== null`);
+    await page.press('#entries [data-id]');
+    await page.until(`document.querySelector('#edit') !== null`);
+  };
+  page.reveal = async (name) => {
+    await page.press(`[data-show=${name}]`);
+    await page.until(`document.querySelector('[data-value=${name}][data-open]') !== null`);
+    return page.text(`[data-value=${name}]`);
+  };
+  page.saved = async () => {
+    await page.press('#save');
+    await page.until(`document.getElementById('status').textContent === 'Saved'`);
+  };
   page.add = async (title) => {
     await page.press('#add');
     await page.type('#Title', title);
@@ -326,6 +348,72 @@ test('the lock button works while an entry is edited (F-6)', async () => {
   }
 });
 
+test('a hidden field is not an empty one: only a shown value is changed (F-8)', async () => {
+  const page = await open('en', []);
+  const fields = { Title: 'demo-title', UserName: 'demo-user', URL: 'https://demo.invalid/', Notes: 'demo-private-notes\nsecond' };
+  const holds = (text) => page.run(`document.documentElement.outerHTML.includes(${JSON.stringify(text)})`);
+  try {
+    await page.foreign([...Object.entries(fields).map((field) => [...field, true]), ['Password', 'demo-password', true]]);
+    assert.match(await page.text('#entries'), /Title is hidden/);
+    await page.press('#edit');
+    for (const [name, value] of Object.entries(fields)) {
+      assert.equal(await holds(value.split('\n')[0]), false, name);
+      assert.deepEqual(await page.run(`(({ value, readOnly, placeholder }) => [value, readOnly, placeholder])(document.getElementById('${name}'))`),
+        ['', true, 'Hidden. To change it, choose Show'], name);
+    }
+    await page.press('#save');
+    await page.until(`document.getElementById('status').textContent === 'Nothing has changed'`);
+
+    // An addition needs the value on the screen. Hiding it again loses nothing.
+    await page.press('#show-Notes');
+    await page.until(`document.getElementById('Notes').value !== ''`);
+    assert.equal(await page.value('#Notes'), fields.Notes);
+    await page.type('#Notes', `${fields.Notes} and more`);
+    await page.run(`window.dispatchEvent(new Event('blur'))`);
+    assert.deepEqual([await page.value('#Notes'), await holds('and more')], ['', false]);
+    // Emptied on purpose, once it was seen.
+    await page.press('#show-URL');
+    await page.until(`document.getElementById('URL').value !== ''`);
+    await page.type('#URL', '');
+    await page.saved();
+    assert.equal(await page.reveal('Notes'), `${fields.Notes} and more`);
+    assert.equal(await page.reveal('URL'), 'empty');
+    assert.equal(await page.reveal('Title'), fields.Title);
+    assert.equal(await page.reveal('UserName'), fields.UserName);
+    assert.equal(await page.reveal('Password'), 'demo-password');
+  } finally {
+    await page.close();
+  }
+});
+
+test('a hidden field that was emptied stays so after a choice of version (F-8)', async () => {
+  const page = await open('en');
+  const file = join(page.folder, 'base/demo.kdbx');
+  try {
+    await page.foreign([['Title', 'Mail', false], ['UserName', 'demo-user', true], ['Notes', 'demo-notes', true]]);
+    await page.press('#edit');
+    for (const name of ['UserName', 'Notes']) {
+      await page.press(`#show-${name}`);
+      await page.until(`document.getElementById('${name}').value !== ''`);
+    }
+    await page.type('#Notes', '');
+    writeFileSync(file, readFileSync(file, 'utf8').replace('demo-user', 'other-user'));
+    await page.press('#save');
+    await page.at('blocked');
+    await page.until(`document.querySelector('[data-version=version_disk]') !== null`);
+    await page.press('[data-version=version_disk]');
+    await page.at('open');
+    await page.until(`document.querySelector('#editor') !== null`);
+    assert.doesNotMatch(await page.text('#editor'), /Changed both/);
+    assert.equal(await page.value('#UserName'), '');
+    await page.saved();
+    assert.equal(await page.reveal('Notes'), 'empty');
+    assert.equal(await page.reveal('UserName'), 'other-user');
+  } finally {
+    await page.close();
+  }
+});
+
 // Chromium has one clipboard for all pages, so these come one after another.
 describe('with the clipboard of the browser', { concurrency: 1 }, () => {
   const system = (page) => page.run('navigator.clipboard.readText()');
@@ -392,6 +480,35 @@ describe('with the clipboard of the browser', { concurrency: 1 }, () => {
       await page.command('cut');
       await taken(generated);
       assert.equal(await page.value('#Password'), '');
+    } finally {
+      await page.close();
+    }
+  });
+
+  test('a password without the flag of the file is a secret all the same (F-7)', async () => {
+    const page = await open('en', []);
+    await browser.send('Browser.grantPermissions', { origin: page.address, permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] });
+    const taken = async (text) => {
+      await page.command('copy');
+      await page.until(`document.getElementById('status').textContent.startsWith('Copied')`);
+      assert.deepEqual([await managed(page), await system(page)], [text, 'before']);
+      await page.ask('/test/later', 31);
+      assert.equal(await managed(page), null);
+      await page.run(`document.getElementById('status').textContent = ''`);
+    };
+    try {
+      await page.foreign([['Title', 'Mail', false], ['Password', 'demo-open-password', false], ['Notes', 'demo-private-notes', true]]);
+      await put(page, 'before');
+      assert.equal(await page.run(`document.documentElement.outerHTML.includes('demo-open-password')`), false);
+      assert.equal(await page.reveal('Password'), 'demo-open-password');
+      await select(page, '[data-value=Password]');
+      await taken('demo-open-password');
+      // The same for any other secret that the form shows.
+      await page.press('#edit');
+      await page.press('#show-Notes');
+      await page.until(`document.getElementById('Notes').value !== ''`);
+      await page.run(`document.getElementById('Notes').focus(); document.getElementById('Notes').select()`);
+      await taken('demo-private-notes');
     } finally {
       await page.close();
     }

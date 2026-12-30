@@ -4,7 +4,9 @@
 //! `pepper-vault-desktop-dev FOLDER [standin]` prints its address. With
 //! `standin` the file is readable JSON and nothing is encrypted. The dialog picks
 //! `base/demo.kdbx` in that folder, the clipboard is a variable, and
-//! `/test/…` moves the clock and reads the clipboard.
+//! `/test/…` moves the clock, reads the clipboard and writes the database as
+//! another program would.
+use pepper_vault_codec::{Edit, Key, Uuid};
 use pepper_vault_desktop_logic::{Clipboard, Desk, Engine, Host, Kdbx, Language, Moment, Standin};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -45,6 +47,7 @@ impl Host for Browser {
 }
 
 struct Server<E: Engine> {
+    engine: E,
     desk: Desk<E, Browser>,
     start: Instant,
     /// Seconds that a test has added to the clock.
@@ -56,6 +59,39 @@ struct Server<E: Engine> {
 impl<E: Engine> Server<E> {
     fn now(&self) -> Moment {
         Moment::now(self.start).after(self.later.load(Ordering::Relaxed))
+    }
+
+    /// A new database with one entry, whose fields have the flags of another
+    /// program: `{"phrase": …, "fields": [[name, value, protected], …]}`.
+    fn foreign(&self, wanted: &Value) -> Option<()> {
+        let key = Key {
+            passphrase: wanted["phrase"].as_str()?.to_owned().into(),
+            key_file: None,
+        };
+        let (entry, now) = (Uuid([0x4e; 16]), 1_800_000_000);
+        let empty = || String::new().into();
+        let new = self.engine.create(&key, "demo", now).ok()?;
+        let new = self.engine.open(&new, &key).ok()?;
+        let mut edits = vec![Edit::AddEntry {
+            entry,
+            group: self.engine.outline(&new).ok()?.root,
+            title: empty(),
+            username: empty(),
+            password: empty(),
+            url: empty(),
+            notes: empty(),
+        }];
+        for field in wanted["fields"].as_array()? {
+            edits.push(Edit::SetField {
+                entry,
+                name: field[0].as_str()?.into(),
+                value: field[1].as_str()?.to_owned().into(),
+                protected: field[2].as_bool()?,
+            });
+        }
+        let new = self.engine.edit(&new, &edits, now).ok()?;
+        let new = self.engine.encode(&new, &key).ok()?;
+        std::fs::write(&self.desk.host().file, new).ok()
     }
 
     fn answer(&self, path: &str, body: &[u8]) -> Option<(&'static str, Vec<u8>)> {
@@ -80,6 +116,7 @@ impl<E: Engine> Server<E> {
                 self.desk.tick(self.now());
                 json(json!(null))
             }
+            "/test/foreign" => json(json!(self.foreign(&serde_json::from_slice(body).ok()?)?)),
             "/test/clipboard" => json(json!(self.desk.host().get().ok()?)),
             _ => {
                 let kind = match path {
@@ -151,6 +188,7 @@ fn run<E: Engine + Sync>(engine: E) -> Result<(), Box<dyn std::error::Error>> {
         clipboard: Mutex::default(),
     };
     let server = Arc::new(Server {
+        engine: engine.clone(),
         desk: Desk::new(engine, browser, folder.join("data"), Moment::now(start))?,
         start,
         later: AtomicU64::new(0),

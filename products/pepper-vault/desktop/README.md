@@ -19,11 +19,17 @@ only, not signed.** Instructions for trying a build are in
   list. No other command of Tauri is open to it.
 - The policy in [tauri.conf.json](./shell/tauri.conf.json) lets the page load its
   own files and nothing else. The window follows no link and opens no other.
-- A protected value reaches the page only after Show, while it is edited, or from
-  the generator. The Copy button passes the page by. Copying or cutting a shown
+- A secret reaches the page only after Show, while it is edited, or from the
+  generator. The password is a secret whatever flag its field has in the file, and
+  so is every field with the flag for protection. The list says that such a title
+  or user name is hidden, and the search still finds it. The program never changes
+  the flag of a field. The Copy button passes the page by. Copying or cutting a shown
   secret by the keys goes through the program too, so the clipboard is cleared
   after 30 seconds. Such a value cannot be dragged and has no context menu, which
   could look it up or search the web for it.
+- A field whose value the page does not hold is not an empty field. The form says
+  that it is hidden and takes no text for it before Show. Only the password can be
+  replaced unseen: while its input is empty, it stays as it is.
 - An answer to a question from before the database was locked is dropped.
 - The password can have several lines. They are kept, with `\n` as the line end.
   The other inputs of one line refuse such a text and change nothing.

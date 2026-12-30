@@ -5,7 +5,8 @@ use crate::failure::{Code, Failure, Result, Saved, decidable};
 use crate::generator::{Recipe, generate};
 use crate::settings::{Language, Settings};
 use pepper_vault_codec::{
-    Change, Edit, EntryInfo, GroupInfo, Key, Outline, Place as Changed, ReadOnly, Secret, Uuid,
+    Change, Edit, EntryInfo, FieldInfo, GroupInfo, Key, Outline, Place as Changed, ReadOnly,
+    Secret, Uuid,
 };
 use pepper_vault_store::{
     Accepted, Block, Choice, Decision, Digest, Disk, Error, Opened, Place, Side, Vault,
@@ -238,6 +239,12 @@ fn text(secret: &Secret) -> Result<&str> {
 
 fn shown(secret: &Secret) -> String {
     String::from_utf8_lossy(secret.expose()).into_owned()
+}
+
+/// The page gets such a value only after Show. A password is one whatever flag
+/// another program gave its field. The flag in the file stays as it is.
+fn secret(field: &FieldInfo) -> bool {
+    field.protected || field.name == "Password"
 }
 
 fn random() -> Result<Uuid> {
@@ -775,11 +782,12 @@ impl<E: Engine, H: Host> Desk<E, H> {
         let mut fields = Vec::new();
         for field in &entry.fields {
             let value = self.engine.read(&open.snapshot, entry.id, &field.name)?;
+            let secret = secret(field);
             fields.push(json!({
                 "name": field.name,
-                "protected": field.protected,
-                "value": (!field.protected).then(|| shown(&value)),
-                "mark": field.protected.then(|| self.mark(&value)),
+                "secret": secret,
+                "value": (!secret).then(|| shown(&value)),
+                "mark": secret.then(|| self.mark(&value)),
             }));
         }
         Ok(json!({
@@ -1000,7 +1008,7 @@ fn opened<E: Engine>(inner: &mut Inner<E>) -> Result<&mut Open<E>> {
 
 /// The entries of a group, or of the whole database without its recycle bin.
 /// Every word of the query has to be in the title, the user name or the
-/// address.
+/// address. A secret one is searched too, and the page gets `null` for it.
 fn list<E: Engine>(open: &Open<E>, group: Option<String>, query: &str) -> Result<Value> {
     let group = group.as_deref().map(uuid).transpose()?;
     let query = query.to_lowercase();
@@ -1020,15 +1028,24 @@ fn list<E: Engine>(open: &Open<E>, group: Option<String>, query: &str) -> Result
             .iter()
             .all(|word| lower.iter().any(|value| value.contains(word)))
         {
-            found.push((lower, row, entry.id));
+            found.push((lower, row, entry));
         }
     }
     found.sort_by(|one, two| one.0.cmp(&two.0));
     let rows: Vec<_> = found
         .iter()
         .take(ROWS)
-        .map(|(_, [title, username, url], id)| {
-            json!({ "id": hex(*id), "title": title, "username": username, "url": url })
+        .map(|(_, [title, username, url], entry)| {
+            let open = |name, value| {
+                let mut fields = entry.fields.iter();
+                (!fields.any(|field| field.name == name && secret(field))).then_some(value)
+            };
+            json!({
+                "id": hex(entry.id),
+                "title": open("Title", title),
+                "username": open("UserName", username),
+                "url": open("URL", url),
+            })
         })
         .collect();
     Ok(json!({ "total": found.len(), "rows": rows }))

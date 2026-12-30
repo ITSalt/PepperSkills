@@ -343,8 +343,8 @@ function drawList() {
   items.forEach((item, index) => {
     const { title, username, url } = rows[index];
     item.firstChild.append(
-      h('span', { class: 'title' }, title || t('untitled')),
-      h('span', { class: 'under' }, username || url));
+      h('span', { class: 'title' }, title === null ? t('title_hidden') : title || t('untitled')),
+      h('span', { class: 'under' }, (username ?? t('hidden')) || (url ?? t('hidden'))));
   });
   byId('entries')?.replaceChildren(
     rows.length
@@ -385,7 +385,10 @@ async function select(id, keepFocus = false) {
 function drawCard() {
   byId('card')?.replaceChildren(...card());
   const editing = Boolean(view.editor);
-  if (editing) drawPassword();
+  if (editing) {
+    drawPassword();
+    for (const name of FIELDS) if (name !== 'Password') drawSecret(name);
+  }
   // Locking stays possible at any time.
   for (const part of [byId('groups'), byId('entries'), byId('add'), byId('language'), screen.querySelector('.search')]) {
     if (part) part.inert = editing;
@@ -400,19 +403,19 @@ function card() {
   if (view.editor) return editor();
   const { entry } = view;
   if (!entry) return [h('p', { class: 'muted' }, t('pick_entry'))];
-  const value = (name) => entry.fields.find((one) => one.name === name)?.value;
+  const title = entry.fields.find(({ name }) => name === 'Title');
   const time = new Date(entry.modified * 1000).toLocaleString(document.documentElement.lang);
-  const rows = entry.fields.filter(({ name }) => name !== 'Title').map((one) => {
+  const rows = entry.fields.filter((one) => one !== title || one.secret).map((one) => {
     const label = fieldName(one.name);
     const named = (action) => ({ 'aria-label': t('of_field', { action: t(action), field: label }) });
-    const shown = h('span', { class: one.protected ? 'secret' : 'value', 'data-value': one.name },
-      one.protected ? '••••••••' : one.value || t('empty'));
-    if (one.protected) shown.setAttribute('aria-label', t('hidden'));
+    const shown = h('span', { class: one.secret ? 'secret' : 'value', 'data-value': one.name },
+      one.secret ? '••••••••' : one.value || t('empty'));
+    if (one.secret) shown.setAttribute('aria-label', t('hidden'));
     else if (!one.value) shown.classList.add('muted');
-    const show = one.protected
+    const show = one.secret
       ? button(t('show'), () => act(() => reveal(one.name, shown, show)), { 'data-show': one.name, ...named('show') })
       : null;
-    const copy = one.protected || one.value
+    const copy = one.secret || one.value
       ? button(t('copy'), () => act(async () => {
         copied(label, await call('copy', { id: entry.id, field: one.name }));
       }), { 'data-copy': one.name, ...named('copy') })
@@ -420,7 +423,7 @@ function card() {
     return h('div', { class: 'row' }, h('dt', {}, label), h('dd', {}, shown), h('div', { class: 'tools' }, show, copy));
   });
   return [
-    h('h2', { id: 'entry-title', tabindex: -1 }, value('Title') || t('untitled')),
+    h('h2', { id: 'entry-title', tabindex: -1 }, title?.secret ? t('title_hidden') : title?.value || t('untitled')),
     h('dl', {}, rows),
     entry.attachments.length ? h('p', { class: 'muted' }, t('attachments', { names: entry.attachments.join(', ') })) : null,
     entry.modified ? h('p', { class: 'muted' }, t('modified', { time })) : null,
@@ -454,9 +457,15 @@ function concealAll() {
   for (const shown of screen.querySelectorAll('[data-open]')) {
     conceal(shown, shown.closest('.row').querySelector('[data-show]'));
   }
-  if (view.editor?.shown) {
-    view.editor.shown = false;
+  const draft = view.editor;
+  if (!draft) return;
+  if (draft.shown) {
+    draft.shown = false;
     drawPassword();
+  }
+  for (const name of [...draft.open]) {
+    draft.open.delete(name);
+    drawSecret(name);
   }
 }
 
@@ -469,14 +478,14 @@ function copied(label, seconds) {
 
 /** The part of a secret that is selected: in the editor or on the card. */
 function selectedSecret(target) {
-  if (target.id === 'Password') {
+  if (target.dataset?.secret) {
     const { selectionStart: from, selectionEnd: to } = target;
-    return from === to ? null : { input: target, from, to, text: target.value.slice(from, to) };
+    return from === to ? null : { input: target, name: target.id, from, to, text: target.value.slice(from, to) };
   }
   const selection = getSelection();
   if (selection.isCollapsed || !selection.rangeCount) return null;
   const range = selection.getRangeAt(0);
-  const inside = [...screen.querySelectorAll('[data-open]')].some((shown) => {
+  const inside = [...screen.querySelectorAll('[data-open]')].find((shown) => {
     if (!range.intersectsNode(shown)) return false;
     const part = document.createRange();
     part.selectNodeContents(shown);
@@ -484,7 +493,7 @@ function selectedSecret(target) {
     if (range.compareBoundaryPoints(Range.END_TO_END, part) < 0) part.setEnd(range.endContainer, range.endOffset);
     return part.toString() !== '';
   });
-  return inside ? { text: selection.toString() } : null;
+  return inside ? { name: inside.dataset.value, text: selection.toString() } : null;
 }
 
 /** Copying and cutting by the keys or a menu: a secret takes the same way as
@@ -493,12 +502,12 @@ function copySelected(event) {
   const secret = selectedSecret(event.target);
   if (!secret) return;
   event.preventDefault();
-  const { input, from, to, text } = secret;
+  const { input, name, from, to, text } = secret;
   act(async () => {
     // A browser may empty the clipboard at the end of a refused copy. Wait for
     // that, or it could take the value of the program with it.
     await new Promise((resolve) => setTimeout(resolve, 0));
-    copied(t('Password'), await call('copy_shown', { text }));
+    copied(fieldName(name), await call('copy_shown', { text }));
     if (event.type !== 'cut' || !input?.isConnected || input.value.slice(from, to) !== text) return;
     input.setRangeText('', from, to, 'end');
     input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -513,7 +522,7 @@ document.addEventListener('dragstart', (event) => {
 // The menu of the system also looks a selection up or searches the web for it.
 document.addEventListener('contextmenu', (event) => {
   const onShown = event.target.closest?.('[data-open]')
-    || (event.target.id === 'Password' && view.editor?.shown && event.target.value);
+    || (event.target.dataset?.secret === 'shown' && event.target.value);
   if (!onShown && !selectedSecret(event.target)) return;
   event.preventDefault();
   say(t('menu_secret'));
@@ -529,7 +538,7 @@ function takeLines(event) {
   const text = lines((event.clipboardData ?? event.dataTransfer)?.getData('text/plain'));
   if (input.readOnly && text) {
     event.preventDefault();
-    warn(t('show_first'));
+    warn(t('show_first', { field: input.labels[0].textContent }));
   } else if (text.includes('\n')) {
     event.preventDefault();
     if (input.id !== 'Password' || event.type !== 'paste') {
@@ -572,25 +581,26 @@ function askRemoval() {
 function startAdding() {
   view.selected = null;
   view.entry = null;
-  view.editor = { id: null, values: {}, before: {}, shown: false };
+  view.editor = { id: null, values: {}, before: {}, marks: {}, shown: false, open: new Set() };
   drawCard();
   drawList();
   byId('Title').focus();
 }
 
-/** What the form shows of an entry. The password is hidden, and its mark tells
+/** What the form shows of an entry. For a secret the value is null: the page
+ *  does not hold it, which is not the same as an empty field. Its mark tells
  *  only whether it has changed. */
 function formValues(entry) {
   const find = (name) => entry.fields.find((one) => one.name === name);
   return {
-    values: Object.fromEntries(FIELDS.map((name) => [name, find(name)?.value ?? ''])),
+    values: Object.fromEntries(FIELDS.map((name) => [name, find(name) ? find(name).value : ''])),
     marks: Object.fromEntries(FIELDS.map((name) => [name, find(name)?.mark ?? null])),
   };
 }
 
 function startEditing() {
   const { values, marks } = formValues(view.entry);
-  view.editor = { id: view.entry.id, values, before: { ...values }, marks, clear: false, shown: false };
+  view.editor = { id: view.entry.id, values, before: { ...values }, marks, clear: false, shown: false, open: new Set() };
   drawCard();
   byId('Title').focus();
 }
@@ -598,7 +608,11 @@ function startEditing() {
 /** The names of the fields that the owner has changed. */
 function changed() {
   const { values, before, id, clear } = view.editor;
-  const names = FIELDS.filter((name) => lines(values[name]) !== lines(before[name]));
+  const names = FIELDS.filter((name) => {
+    // Only a value that was shown can be here, an empty one too.
+    if (name !== 'Password' && before[name] === null) return values[name] !== null;
+    return lines(values[name]) !== lines(before[name]);
+  });
   if (id && clear && !values.Password) names.push('Password');
   return names;
 }
@@ -619,10 +633,10 @@ async function rebase() {
   }
   const { values, marks } = formValues(entry);
   const both = own.filter((name) => marks[name] !== draft.marks[name]
-    || (lines(values[name]) !== lines(draft.before[name]) && lines(values[name]) !== lines(draft.values[name])));
+    || (marks[name] === null && lines(values[name]) !== lines(draft.before[name]) && lines(values[name]) !== lines(draft.values[name])));
   draft.before = { ...values };
   for (const name of own) values[name] = draft.values[name];
-  Object.assign(draft, { values, marks });
+  Object.assign(draft, { values, marks, open: new Set() });
   draft.notes = [t('rebased')];
   if (both.length) draft.notes.push(t('rebased_both', { fields: both.map(fieldName).join(', ') }));
 }
@@ -639,6 +653,7 @@ function drawPassword() {
   const count = value.split('\n').length;
   const rows = (text) => Math.min(text.split('\n').length, 10);
   const attributes = {
+    'data-secret': draft.shown ? 'shown' : 'hidden',
     'aria-describedby': draft.id ? 'unchanged' : null,
     oninput: (event) => {
       draft.values.Password = event.target.value;
@@ -674,17 +689,53 @@ function drawPassword() {
   if (focused) byId('Password').focus();
 }
 
+/** An input for a value that the page holds. */
+function plainInput(name, attributes = {}) {
+  const draft = view.editor;
+  const value = draft.values[name] ?? '';
+  // Another program may have put several lines here: do not join them.
+  const large = name === 'Notes' || /[\r\n]/.test(value);
+  return field(name, t(name), {
+    rows: name === 'Notes' ? 6 : null,
+    ...attributes,
+    value,
+    oninput: (event) => { draft.values[name] = event.target.value; },
+  }, large ? 'textarea' : 'input');
+}
+
+/** A secret other than the password. Hidden, it says so and takes no text:
+ *  whoever adds to it or replaces it has seen what is there. */
+function drawSecret(name) {
+  const draft = view.editor;
+  const box = byId(`${name}-box`);
+  if (!box) return;
+  const focused = document.activeElement?.id === name;
+  const open = draft.open.has(name);
+  const action = t(open ? 'hide' : 'show');
+  const toggle = () => act(async () => {
+    if (open) draft.open.delete(name);
+    else {
+      if (draft.values[name] === null) {
+        const value = await call('reveal', { id: draft.id, field: name });
+        if (view.editor !== draft || draft.values[name] !== null) return;
+        draft.values[name] = value;
+        draft.before[name] = value;
+      }
+      draft.open.add(name);
+    }
+    drawSecret(name);
+    byId(`show-${name}`)?.focus();
+  });
+  box.replaceChildren(
+    open ? plainInput(name, { 'data-secret': 'shown' })
+      : field(name, t(name), { 'data-secret': 'hidden', readonly: true, placeholder: t('hidden_value') }),
+    button(action, toggle, { id: `show-${name}`, 'aria-label': t('of_field', { action, field: t(name) }) }));
+  if (focused) byId(name).focus();
+}
+
 function editor() {
   const { editor: draft } = view;
-  const input = (name, attributes, tag) => {
-    const value = draft.values[name] ?? '';
-    // Another program may have put several lines here: do not join them.
-    return field(name, t(name), {
-      ...attributes,
-      value,
-      oninput: (event) => { draft.values[name] = event.target.value; },
-    }, tag ?? (/[\r\n]/.test(value) ? 'textarea' : 'input'));
-  };
+  const input = (name) => (draft.marks[name] ? h('div', { class: 'password', id: `${name}-box` }) : plainInput(name));
   const kind = (name) => h('label', { class: 'check' },
     h('input', { type: 'checkbox', id: `with-${name}`, checked: true }), t(name));
   const make = () => act(async () => {
@@ -697,8 +748,8 @@ function editor() {
   return [h('form', { id: 'editor', onsubmit: save },
     h('h2', {}, t(draft.id ? 'edit_title' : 'add')),
     (draft.notes ?? []).map((note) => h('p', { class: 'note' }, note)),
-    input('Title', {}),
-    input('UserName', {}),
+    input('Title'),
+    input('UserName'),
     h('div', { class: 'password', id: 'password-box' }),
     draft.id ? h('p', { class: 'muted', id: 'unchanged' }, t('unchanged')) : null,
     draft.id ? h('label', { class: 'check' },
@@ -710,8 +761,8 @@ function editor() {
         h('input', { type: 'number', id: 'length', min: 8, max: 128, value: 20 })),
       kind('lower'), kind('upper'), kind('digits'), kind('symbols'),
       button(t('generate'), make, { id: 'generate' })),
-    input('URL', {}),
-    input('Notes', { rows: 6 }, 'textarea'),
+    input('URL'),
+    input('Notes'),
     h('div', { class: 'actions' },
       h('button', { type: 'submit', class: 'primary', id: 'save', tabindex: 0 }, t('save')),
       button(t('cancel'), stopEditing, { id: 'cancel' })))];

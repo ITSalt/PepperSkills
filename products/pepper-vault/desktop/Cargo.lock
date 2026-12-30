@@ -2355,6 +2355,7 @@ dependencies = [
 name = "pepper-vault-desktop-dev"
 version = "0.0.0"
 dependencies = [
+ "pepper-vault-codec",
  "pepper-vault-desktop-logic",
  "serde_json",
 ]

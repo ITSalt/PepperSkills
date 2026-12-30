@@ -136,6 +136,10 @@ impl<E: Engine + Default> Trial<E> {
 
     /// Another program changes the only entry.
     fn foreign(&self, value: &str) {
+        self.foreign_field("Notes", value, false);
+    }
+
+    fn foreign_field(&self, name: &str, value: &str, protected: bool) {
         let key = Key {
             passphrase: PHRASE.to_owned().into(),
             key_file: None,
@@ -145,9 +149,9 @@ impl<E: Engine + Default> Trial<E> {
         let entry = codec.outline(&opened).unwrap().entries[0].id;
         let edit = Edit::SetField {
             entry,
-            name: "Notes".into(),
+            name: name.into(),
             value: value.to_owned().into(),
-            protected: false,
+            protected,
         };
         let new = codec.edit(&opened, &[edit], 1).unwrap();
         fs::write(self.file(), codec.encode(&new, &key).unwrap()).unwrap();
@@ -285,6 +289,61 @@ fn a_real_database_keeps_everything_and_shows_nothing_in_its_file() {
     let bin = groups.find(|group| group["bin"] == true).unwrap();
     let bin = bin["id"].as_str().unwrap();
     assert_eq!(trial.titles(Some(bin), ""), ["synthetic-title-7319"]);
+}
+
+/// F-7. In a real file that another program wrote.
+#[test]
+fn a_password_without_the_flag_is_a_secret_and_keeps_its_field_as_it_is() {
+    let mut trial = Trial::<Kdbx>::created();
+    let id = trial.add("Mail");
+    trial.foreign_field("Password", MARKER, false);
+    trial.foreign_field("UserName", "private-user", true);
+    // This program sees the file for the first time.
+    trial.ok(json!({ "op": "lock" }));
+    fs::remove_dir_all(trial.folder.join("data/state")).unwrap();
+    trial.ok(json!({ "op": "unlock", "phrase": PHRASE }));
+
+    let find = |entry: &Value, name: &str| {
+        let mut fields = entry["fields"].as_array().unwrap().iter();
+        fields.find(|field| field["name"] == name).unwrap().clone()
+    };
+    let entry = trial.ok(json!({ "op": "entry", "id": id }));
+    for name in ["Password", "UserName"] {
+        let field = find(&entry, name);
+        assert_eq!(
+            (&field["secret"], &field["value"]),
+            (&json!(true), &Value::Null)
+        );
+        assert!(field["mark"].is_string());
+    }
+    // The list withholds a secret as well, and the search still finds it.
+    let list = trial.ok(json!({ "op": "list", "group": null, "query": "private-user" }));
+    let row = &list["rows"][0];
+    assert_eq!(
+        (&row["title"], &row["username"]),
+        (&json!("Mail"), &Value::Null)
+    );
+    for answer in &trial.answers {
+        assert!(
+            !answer.contains(MARKER) && !answer.contains("private-user"),
+            "{answer}"
+        );
+    }
+
+    let reveal = json!({ "op": "reveal", "id": id, "field": "Password" });
+    assert_eq!(trial.ok(reveal), MARKER);
+    trial.ok(json!({ "op": "copy", "id": id, "field": "Password" }));
+    assert_eq!(trial.desk.host.get().unwrap().as_deref(), Some(MARKER));
+    trial.ok(json!({ "op": "lock" }));
+    trial.desk.tick(trial.now.after(CLIPBOARD_SECONDS));
+    assert_eq!(trial.desk.host.get().unwrap(), None);
+
+    trial.ok(json!({ "op": "unlock", "phrase": PHRASE }));
+    assert!(trial.change(&id, "second value").get("ok").is_some());
+    let mut inner = trial.desk.inner();
+    let entry = opened(&mut inner).ok().unwrap().entry(&id).ok().unwrap();
+    let password = entry.fields.iter().find(|field| field.name == "Password");
+    assert!(!password.unwrap().protected);
 }
 
 #[test]
