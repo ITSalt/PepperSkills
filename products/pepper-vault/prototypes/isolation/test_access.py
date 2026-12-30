@@ -519,6 +519,8 @@ class ResultSearchTests(unittest.TestCase):
             original(captures, {**known, "registry": common.new_marker()})
         with patch.object(probes, "scan_results", partial), self.assertRaises(SystemExit):
             probes.prove_scan(self.captures, self.known, self.held)
+        # The copy with the sample that was missed is gone as well, and nothing holds it open.
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["out", "results"])
 
 
 class PublicationTests(unittest.TestCase):

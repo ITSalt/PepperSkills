@@ -104,11 +104,14 @@ def prove_scan(captures, known, root):
                     root.create(planted, source.read_bytes() + b"\n" + sample)
                 try:
                     scan_results({**captures, area: root.path / planted}, known)
+                    missed = True
                 except SystemExit:
-                    pass
-                else:
-                    raise SystemExit(f"The result search missed {field} as {name} in {area}")
+                    missed = False
+                # The copy holds a sample. It goes before anything is said, also about a miss.
                 kept = copy.clear() if copy else root.remove(planted) and []
+                if missed:
+                    raise SystemExit(f"The result search missed {field} as {name} in {area}"
+                                     + "".join(f". Not deleted: {left}" for left in kept))
                 if kept:
                     raise SystemExit("Not deleted: " + "; ".join(kept))
 
