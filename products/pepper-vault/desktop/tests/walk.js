@@ -108,6 +108,8 @@ async function walk(event) {
     press('#edit');
     type('#Notes', 'third line');
     press('#save');
+    const session = async () => (await window.__TAURI__.core.invoke('call', { request: { op: 'state' } })).ok?.session;
+    while (await session() !== 'working') if (idle()) throw new Error('the save was over too soon');
     await event('sleep');
     await until('locked after the save', () => at('locked'));
     none('a save');

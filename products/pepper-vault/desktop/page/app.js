@@ -58,9 +58,10 @@ async function act(action, keepFailure = false) {
     if (error instanceof Late) return;
     if (!(error instanceof Refused)) throw error;
     await refresh();
-    // The system or the idle minutes have locked in the middle of this. That
-    // is no failure, and what was saved before stays saved.
-    if (error.failure.code === 'not_open' && state.session === 'locked') say(t(confirmed ?? 'locked_now'));
+    // The system or the idle minutes have locked in the middle of this. That is
+    // no failure, unless it came before a change that is lost now.
+    const locked = error.failure.code === 'not_open' && state.session === 'locked';
+    if (locked && !error.failure.edit) say(t(confirmed ?? 'locked_now'));
     else showFailure(error.failure);
   }
 }

@@ -245,6 +245,28 @@ test('after locking, by hand or by idleness, the page holds no value', async () 
   }
 });
 
+test('a change that comes right after an event is told as lost', async () => {
+  const page = await open('en');
+  try {
+    await page.create();
+    await page.add('Mail');
+    await page.press('#edit');
+    await page.type('#Notes', 'too late');
+    await page.run(`{ const invoke = window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke = async (command, values) => {
+        if (values.request.op === 'change') await fetch('/test/event', { method: 'POST' });
+        return invoke(command, values);
+      }; }`);
+    await page.press('#save');
+    await page.at('locked');
+    await page.until(`document.querySelector('#failure p') !== null`);
+    assert.match(await page.text('#failure'), /^The change was not saved\. The database is locked/);
+    assert.ok(!readFileSync(join(page.folder, 'base/demo.kdbx'), 'utf8').includes('too late'));
+  } finally {
+    await page.close();
+  }
+});
+
 test('a change by another program is shown and not written over', async () => {
   const page = await open('en');
   const file = join(page.folder, 'base/demo.kdbx');
