@@ -2445,8 +2445,14 @@ class InterruptionTests(MacCase):
             return f"step {step}: code {answer.returncode}, {left}, {changed}, {answer.stderr}"
         if changed and str(self.host.root) not in answer.stderr:
             return f"step {step}: the accounts are not explained: {answer.stderr}"
+        if "is not at its name any more" in answer.stderr:
+            # F-16. The run deleted it before the kill and noted that first. No leftover.
+            return f"step {step}: a deletion of the run itself is named: {answer.stderr}"
         data = [path for path in self.host.shared[0].iterdir() if path.name.startswith("pv-")]
-        for path in data:  # Of a measurement. The owner has looked at it.
+        for path in data:
+            # Of a measurement that was killed before it could report its directory, or
+            # right after it made a file and before that was on the list. The owner has sent
+            # the lines, and whoever got them has looked at it.
             shutil.rmtree(path)
         draft = self.host.root / "journal.new"
         if data and draft.exists() and draft.stat().st_size == 0:

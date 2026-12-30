@@ -465,6 +465,7 @@ class Directory:
         self.files, self.directories, self.writers = {}, {}, {}
         self.whole, self.list, self.gone = whole, None, False
         self.seen = False  # Whether the list is from a look, see `survey`.
+        self.going = set()  # The names whose deletion a clean-up has begun, see `begin`.
 
     @classmethod
     def new(cls, path, mode=None, above=False):
@@ -552,6 +553,10 @@ class Directory:
         except (OSError, ValueError, TypeError):
             raise refused from None
         try:
+            if place.mark == wanted[0] and not place.names():
+                # What a clean-up left that was interrupted after it had deleted the list:
+                # the reported directory with nothing in it. Only the directory itself goes.
+                return place
             data, found = place.contents(LIST)
             noted = json.loads(data)
             if [place.mark, found] != wanted or noted["mark"] != place.mark or (
@@ -572,9 +577,10 @@ class Directory:
             self.directories[name] = Directory(
                 self.path / name, None, self, [int(number) for number in below["mark"]])
             self.directories[name].load(below)
+        self.going = {self.name(name) for name in noted.get("going", ())}
 
     def lists(self):
-        return {"mark": self.mark, "files": self.files,
+        return {"mark": self.mark, "files": self.files, "going": sorted(self.going),
                 "directories": {name: below.lists() for name, below in self.directories.items()}}
 
     def listed(self):
@@ -596,6 +602,18 @@ class Directory:
             top = top.above
         if top.list is not None:
             rewrite(top.list, json.dumps(top.lists()).encode())
+
+    def begin(self, name):
+        """Note that the deletion of a name begins, before it does. Whether it had begun before.
+
+        A clean-up can be interrupted right after a deletion. The next one finds the name on
+        the list and nothing under it: with this note it knows that a clean-up deleted the
+        object, and goes on. Without the note the object is named as not at its name. What
+        was deleted before this name leaves the list in the same write.
+        """
+        begun, self.going = name in self.going, {name}
+        self.changed()
+        return begun
 
     @staticmethod
     def name(name):
@@ -895,11 +913,14 @@ class Directory:
     def remove(self, name, known=None):
         """Delete a file that was made here. False if nothing has its name any more."""
         target, at = self.at(name)
+        if name in self.files:
+            self.begin(name)  # Before, as in a clean-up: a kill right after leaves the note.
         try:
             return unlink(target, at, known or self.files[name])
         except NotOurs:
             raise stays(self.path / name, "the file that the stand made") from None
         finally:
+            self.going.discard(name)
             if self.files.pop(name, None) is not None:
                 self.changed()
 
@@ -939,16 +960,20 @@ class Directory:
     def discard(self):
         """Delete this directory itself. It has to be empty and still under its name."""
         name, at = self.own()
+        above = self.above
+        listed = above is not None and above.directories.get(self.path.name) is self
+        if listed:
+            above.begin(self.path.name)
         self.close()  # Windows deletes no directory that is held open.
         try:
             gone = rmdir(name, at, self.mark)
         except NotOurs:
             raise stays(self.path, "the directory that the stand made") from None
         self.gone = gone
-        above = self.above
-        if gone and above is not None and above.directories.get(self.path.name) is self:
+        if gone and listed:
             # Deleted by the stand, so it leaves the list. Nobody takes its absence for that.
             del above.directories[self.path.name]
+            above.going.discard(self.path.name)
             with contextlib.suppress(OSError):
                 above.changed()
         return gone
@@ -967,18 +992,18 @@ class Directory:
         other = [f"{self.path} is not the directory that the stand made. It stays with all "
                  f"that is in it. What the stand made there had volume {self.mark[0]} and "
                  f"number {self.mark[1]}"]
-        # Windows deletes no file that this process holds open.
+        # Windows deletes no file that this process holds open. The list stays open until it
+        # goes itself: every deletion is noted in it first.
         writers, self.writers = self.writers, {}
-        noted, self.list = self.list, None
-        for held in (noted, *writers.values()):
-            if held is not None:
-                os.close(held)
+        for held in writers.values():
+            os.close(held)
         try:
             if look(*self.own()) is None:
-                # Not there is not the same as deleted by the stand: what the stand deletes
-                # leaves its list at that moment. What a look found is not the stand's own.
+                # Not there is not the same as deleted by the stand: a clean-up notes in the
+                # list what it is about to delete. What a look found is not the stand's own.
+                begun = self.above is not None and self.path.name in self.above.going
                 self.release()
-                return [] if self.seen else [self.missing()]
+                return [] if self.seen or begun else [self.missing()]
             self.reopen()
         except (OSError, NotOurs):
             self.release()
@@ -991,8 +1016,6 @@ class Directory:
         else:
             kept = self.listed_only()
         if kept:
-            with contextlib.suppress(OSError):
-                self.relist()
             self.release()
             return kept
         try:
@@ -1000,19 +1023,19 @@ class Directory:
         except (OSError, NotOurs) as error:
             return [f"{self.path} could not be deleted: {why(error)}"]
 
-    def relist(self):
-        """After a clean-up that left something: the list names what is left, for a next try.
+    def noting(self):
+        """Hold the list of this directory open for writing, as the one that made it does.
 
-        What the stand deleted is not on it any more, so nobody takes it for moved away.
+        A later process has read it by its name. It writes only into the very file that it
+        read, and deletes nothing if that is not under the name any more.
         """
-        if LIST in self.files:
+        if self.list is None and LIST in self.files:
             target, at = self.at(LIST)
             descriptor = os.open(target, os.O_WRONLY | NOFOLLOW | BINARY, dir_fd=at)
-            try:
-                if mark(descriptor) == self.files[LIST]:
-                    rewrite(descriptor, json.dumps(self.lists()).encode())
-            finally:
+            if mark(descriptor) != self.files[LIST]:
                 os.close(descriptor)
+                raise stays(self.path / LIST, "the list that the stand made")
+            self.list = descriptor
 
     def missing(self):
         """What to say when the directory that the stand made is not under its name."""
@@ -1020,8 +1043,16 @@ class Directory:
                 "did not delete it: it may have been moved, with what the stand made in it")
 
     def listed_only(self):
-        """Delete the directories and files of the list. Return what stays in the directory."""
+        """Delete the directories and files of the list. Return what stays in the directory.
+
+        Each deletion is noted in the list before, see `begin`: a clean-up that is interrupted
+        anywhere is finished by the next one.
+        """
         kept = []
+        try:
+            self.noting()
+        except (OSError, NotOurs) as error:
+            return [f"{self.path} could not be emptied: {why(error)}"]
         for name, below in sorted(self.directories.items()):
             left = below.clear()
             kept += left
@@ -1032,7 +1063,8 @@ class Directory:
                 continue
             target, at = self.at(name)
             try:
-                if unlink(target, at, known) or self.seen:
+                begun = self.begin(name)
+                if unlink(target, at, known) or begun or self.seen:
                     del self.files[name]
                 else:
                     kept.append(f"{named(self.path / name, known)} is not at its name any "
@@ -1046,6 +1078,14 @@ class Directory:
                      "It stays"
                      for name in self.names()
                      if name not in self.files and name not in self.directories]
+            if kept:
+                self.going = set()  # What stays was not deleted, whatever becomes of it.
+            noted, self.list = self.list, None
+            if noted is not None:
+                if kept:
+                    # The list names what is left, for a next try.
+                    rewrite(noted, json.dumps(self.lists()).encode())
+                os.close(noted)
             if not kept and LIST in self.files:
                 unlink(*self.at(LIST), self.files[LIST])
                 del self.files[LIST]

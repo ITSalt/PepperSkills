@@ -6,6 +6,8 @@ deletes by a name outside `proof.py`, unless the call is in the list of exceptio
 its reason. The other classes try the module itself.
 """
 import ast
+import contextlib
+import itertools
 import os
 from pathlib import Path
 import re
@@ -1285,7 +1287,134 @@ class Shell(unittest.TestCase):
             self.assertEqual(answer.returncode, 1)
             self.assertIn("is not at its name. Nothing was deleted", answer.stderr)
 
+    def listed_results(self, root):
+        """Results as a probe leaves them, and the marks that it reports."""
+        with proof.Directory.new(root / "results") as place:
+            place.listed()
+            place.create("a.json", b"{}")
+            place.create("runs.json", b"[]")
+            with place.directory("errors") as errors:
+                errors.create("stand.err", b"")
+            place.directory("tmp").close()
+            return [":".join(map(str, part)) for part in (place.mark, place.files[proof.LIST])]
 
+    def test_a_clean_up_that_was_killed_is_finished_by_the_next_one(self):
+        """F-16. The process ends right before or right after any one of its deletions.
+
+        The next clean-up is the same command again, and nothing is deleted by hand in
+        between. Not a list of places written by hand: the deletions are counted until a
+        clean-up gets through without reaching the next one.
+        """
+        for when in ("after", "before"):
+            reached = 0
+            for wanted in itertools.count(1):
+                with self.subTest(when=when, deletion=wanted), \
+                        TemporaryDirectory(prefix="pv-") as temporary:
+                    root = Path(os.path.realpath(temporary))
+                    known = self.listed_results(root)
+                    killed = subprocess.run(
+                        [sys.executable, "-B", "-c", KILLED, str(STREAM), when, str(wanted),
+                         str(root / "results"), *known], capture_output=True, text=True)
+                    if killed.returncode == 0:
+                        self.assertEqual(os.listdir(root), [], killed.stdout)
+                        break
+                    self.assertEqual(killed.returncode, 9, killed.stderr)
+                    reached = wanted
+                    if os.listdir(root):
+                        answer = command("clear", "results", *known, cwd=root)
+                        self.assertEqual((answer.returncode, answer.stderr.strip()), (0, ""))
+                    else:
+                        # Only the last deletion leaves nothing: the directory itself.
+                        self.assertEqual((when, wanted), ("after", 7))
+                    self.assertEqual(os.listdir(root), [])
+            # The file in the directory below, that directory, the empty one, two files, the
+            # list and the directory.
+            self.assertEqual(reached, 7)
+
+    def test_what_is_missing_without_a_note_of_a_clean_up_is_named(self):
+        """F-16. A note is about one object. Another one that is not at its name is named."""
+        with TemporaryDirectory(prefix="pv-") as temporary:
+            root = Path(os.path.realpath(temporary))
+            known = self.listed_results(root)
+            # Killed after `errors/stand.err` and `errors` went. Then somebody moves a file.
+            killed = subprocess.run(
+                [sys.executable, "-B", "-c", KILLED, str(STREAM), "after", "2",
+                 str(root / "results"), *known], capture_output=True, text=True)
+            self.assertEqual(killed.returncode, 9, killed.stderr)
+            os.rename(root / "results" / "runs.json", root / "moved.json")
+            for _ in range(2):  # Every time, not only the first.
+                answer = command("clear", "results", *known, cwd=root)
+                self.assertEqual(answer.returncode, 1)
+                self.assertEqual(answer.stderr.count("is not at its name any more"), 1)
+                self.assertIn(f"{Path('results', 'runs.json')} (volume", answer.stderr)
+                self.assertEqual(os.listdir(root / "results"), [proof.LIST])
+            self.assertEqual((root / "moved.json").read_bytes(), b"[]")
+
+
+    def test_a_file_that_its_maker_deleted_right_before_a_kill_is_no_leftover(self):
+        """F-16. Not only a clean-up deletes: the process that made a file may delete it."""
+        with TemporaryDirectory(prefix="pv-") as temporary:
+            root = Path(os.path.realpath(temporary))
+            killed = subprocess.run([sys.executable, "-B", "-c", REMOVED, str(STREAM),
+                                     str(root / "results")], capture_output=True, text=True)
+            self.assertEqual(killed.returncode, 9, killed.stderr)
+            self.assertEqual(sorted(os.listdir(root / "results")), ["kept.json", proof.LIST])
+            answer = command("clear", "results", *killed.stdout.split(), cwd=root)
+            self.assertEqual((answer.returncode, answer.stderr.strip()), (0, ""))
+            self.assertEqual(os.listdir(root), [])
+
+
+# The maker of a listed directory deletes one of its files and ends right after, as by a kill.
+REMOVED = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import proof
+place = proof.Directory.new(sys.argv[2]).listed()
+place.create("kept.json", b"{}")
+place.create("gone.json", b"{}")
+print(*(":".join(map(str, part)) for part in (place.mark, place.files[proof.LIST])), flush=True)
+real = proof.unlink
+def unlink(*arguments):
+    real(*arguments)
+    os._exit(9)
+proof.unlink = unlink
+place.remove("gone.json")
+"""
+
+# A clean-up by a list in a process that ends at one of its deletions, as by a kill.
+KILLED = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import proof
+when, wanted, count = sys.argv[2], int(sys.argv[3]), 0
+def counted(real):
+    def call(*arguments):
+        global count
+        if when == "before" and count + 1 == wanted:
+            os._exit(9)
+        done = real(*arguments)
+        count += bool(done)
+        if when == "after" and count == wanted:
+            os._exit(9)
+        return done
+    return call
+proof.unlink, proof.rmdir = counted(proof.unlink), counted(proof.rmdir)
+known = [[int(number) for number in part.split(":")] for part in sys.argv[5:7]]
+print(proof.Directory.recorded(sys.argv[4], known).clear())
+"""
+
+
+# At the end of a program that stands in for a tool: count the call, and at the wanted one
+# kill the whole run at once, with every script of it. No `trap` of a script runs then.
+COUNTED = """
+if [ -n "${PV_TEST_KILL:-}" ]; then
+    count=$(($(cat "$PV_TEST_COUNT" 2>/dev/null || echo 0) + 1))
+    echo "$count" > "$PV_TEST_COUNT"
+    if [ "$count" = "$PV_TEST_KILL" ]; then
+        kill -9 0
+    fi
+fi
+"""
 FAKE_COMPILER = """#!/bin/sh
 # In the place of `xcrun clang`: write the file that -o names, then do what the test wants.
 while [ $# -gt 0 ]; do
