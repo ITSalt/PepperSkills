@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "pepper-vault-launcher"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+libc = "0.2"
+rustix = { version = "1", features = ["fs", "net", "process", "pty", "stdio", "termios"] }
+sha2 = "=0.10.9"
