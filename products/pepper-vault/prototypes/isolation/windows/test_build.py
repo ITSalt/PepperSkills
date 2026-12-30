@@ -122,12 +122,34 @@ class BuildTests(Case):
                 self.assertIn(f"{self.place} stays with what is in it", text)
                 self.assertEqual((self.place / name).read_bytes(), data)
                 self.assertEqual((self.base / name).read_bytes(), b"program service")
-                # The note stays, so the rest can go once a person has taken the file away.
+                # The note stays, and it names what is left: the other programs, which this
+                # removal deleted, are not taken for moved away by the next one.
                 self.assertEqual(sorted(os.listdir(self.place)), [build.NOTE, name])
                 (self.place / name).unlink()
-                self.assertEqual(self.main("--remove", self.place), (0, ""))
-                self.assertEqual(self.tree(), {name: b"program service"})
+                self.moved_away(name, self.base / name)
                 self.doCleanups()
+
+    def moved_away(self, name, now):
+        """The program is elsewhere and nothing has its name: the removal names it."""
+        volume, number = proof.mark(proof.look(str(now)))
+        code, text = self.main("--remove", self.place)
+        self.assertEqual(code, 1)
+        self.assertEqual(text.splitlines(), [
+            f"Not removed: {self.place / name} (volume {volume}, number {number}) is not at "
+            "its name any more. This removal did not delete it"])
+        # Nothing else was kept for it, and the program is where it was moved to.
+        self.assertEqual(self.tree(), {now.name: b"program service"})
+
+    def test_a_program_that_was_moved_away_is_named(self):
+        """F-13. Not there is not the same as removed: the program is where it was moved to.
+
+        The removal went past a name that nothing had, deleted the rest and said that the
+        build was removed.
+        """
+        name = "pvb-service.exe"
+        self.assertEqual(self.main(self.place)[0], 0)
+        (self.place / name).rename(self.base / name)
+        self.moved_away(name, self.base / name)
 
     def test_a_copy_of_the_note_is_no_note(self):
         """A note names the volume and number of its own file."""
@@ -396,10 +418,15 @@ class BuildTests(Case):
         self.assertEqual(sorted(path.name for path in self.place.iterdir()),
                          [build.NOTE, "papers.txt", "pvb-window.exe", "target"])
         self.assertEqual((self.place / "target/papers.txt").read_bytes(), b"of a person")
+        volume, number = proof.mark(proof.look(str(self.place / "pvb-window.exe")))
         for name in ("papers.txt", "pvb-window.exe", "target/papers.txt"):
             (self.place / name).unlink()
         (self.place / "target").rmdir()
-        self.assertEqual(self.main("--remove", self.place), (0, ""))
+        # The person deleted the changed program as well. The removal did not, and says so:
+        # of the programs that it deleted itself the first time it says nothing.
+        self.assertEqual(self.main("--remove", self.place), (1, (
+            f"Not removed: {self.place / 'pvb-window.exe'} (volume {volume}, number {number}) "
+            "is not at its name any more. This removal did not delete it\n")))
         self.assertEqual(self.tree(), {})
 
     def test_a_note_proves_only_its_own_directory(self):

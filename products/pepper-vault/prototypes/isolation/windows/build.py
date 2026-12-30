@@ -236,34 +236,48 @@ def emptied(place, made):
 
     A file goes only while its name leads to the object with the noted volume and number, an
     empty one as well. One whose bytes were changed since stays too. Whatever else is in the
-    directory stays and is named, and then the note and the directory stay with it.
+    directory stays and is named, and then the note and the directory stay with it. A file of
+    the list that is not at its name is named as well, with its number: not there is not the
+    same as deleted here, it may have been moved. That alone keeps nothing else.
     """
     destination = place.path
     gone = [f"{destination} is not the directory of the build any more. Nothing more is deleted"]
-    kept = []
+    kept, deleted, missing = [], [], []
     for name, known in sorted(place.files.items()):
         if name in (NOTE, DRAFT):
             continue
         if not place.here():
-            return kept + gone
+            return missing + kept + gone
         path = destination / name
         try:
             if place.look(name) is None:
+                missing.append(f"{proof.named(path, known)} is not at its name any more. "
+                               "This removal did not delete it")
                 continue
             data, found = place.contents(name)
             if found != known:
                 kept.append(f"{path} is not the file that the build made, it stays")
             elif data and digest(data) != made["programs"].get(name):
                 kept.append(f"{path} was changed, it stays")
-            else:
-                place.remove(name, known)
+            elif place.remove(name, known):
+                deleted.append(name)
         except (OSError, proof.NotOurs) as error:
             kept.append(f"{path}: {error}, it stays")
     if not place.here():
-        return kept + gone
+        return missing + kept + gone
     kept += [f"{destination / name} is not from the build, it stays" for name in place.names()
              if name not in place.files]
     if kept:
+        kept = missing + kept
+        if deleted:
+            # The note names what is left, for a next try: what was deleted here is not on it
+            # any more, so nobody takes it for moved away.
+            made["made"] = {name: known for name, known in made["made"].items()
+                            if name not in deleted}
+            try:
+                note(place, made)
+            except (OSError, Replaced) as error:
+                kept.append(f"{destination / NOTE}: {error}")
         return kept + [f"{destination} stays with what is in it"]
     for name in (DRAFT, NOTE):
         if name not in place.files or place.look(name) is None:
@@ -275,14 +289,15 @@ def emptied(place, made):
                 raise proof.NotOurs(name)
             place.remove(name, place.files[name])
         except proof.NotOurs:
-            return [f"{destination / name} is not the note of the build any more, it stays"]
+            return missing + [f"{destination / name} is not the note of the build any more, "
+                              "it stays"]
     if not place.here():
-        return gone
+        return missing + gone
     try:
         place.discard()
     except proof.NotOurs:
-        return gone
-    return []
+        return missing + gone
+    return missing
 
 
 def main(arguments=None):
