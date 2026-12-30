@@ -70,8 +70,8 @@ pub fn remove(with_work: bool) -> Result<u8> {
     let mut entries = fs::read_dir(&work).during("the work of the agent")?;
     if !with_work && entries.next().is_some() {
         return Err(format!(
-            "{} has copies of projects, and removal deletes them. Fetch what you need, then \
-             add --with-work",
+            "{} has copies of projects, and removal deletes them. Fetch what you need into a \
+             branch of your own and look at it there, then add --with-work",
             work.display()
         ));
     }

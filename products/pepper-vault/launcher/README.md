@@ -26,7 +26,11 @@ new terminal, passes it to the owner and starts the command with an environment 
 
 The first session with a project copies the commits of its current branch and the tags to
 `work/NAME`. Files that are not committed, Git settings and addresses of servers stay with the
-owner. The owner may read `work`, the agent may not write anywhere else.
+owner. PROJECT has to be the root of its repository: a directory inside one is refused, because
+the copy would have all of it.
+
+The owner may read `work`, the agent may not write anywhere else. Fetch the work of the agent into
+a branch, as `README.ru.md` shows. With `FETCH_HEAD` alone the next fetch loses it.
 
 One session is open at a time. It ends with the command, with the terminal of the owner or with
 the connection. Every process of the account is then killed, and a new process of the job confirms

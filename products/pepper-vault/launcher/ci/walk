@@ -87,9 +87,22 @@ answer=$(agent "$project" -- /bin/bash -c 'pwd; ls -A; env | sort; echo changed 
 echo "$answer"
 lines "$answer" "^$base/work/demo$" '^\.git$'
 ! grep -q 'OWNER_VARIABLE\|\.env' <<<"$answer" || fail 'something of the owner is in the session'
-git -C "$project" fetch -q --upload-pack 'git -c safe.directory=* upload-pack' \
-    "$base/work/demo" HEAD
-[[ $(git -C "$project" show FETCH_HEAD:file) == changed ]] || fail 'the work did not come back'
+# Exactly what the page tells the owner to type.
+fetch=$(sed -n '/^ *git fetch /,/[^\]$/p' README.ru.md | sed 's/ИМЯ/demo/g')
+echo "$fetch"
+(cd "$project" && eval "$fetch")
+# The next fetch and the cleaning of Git take what no branch holds.
+git init -q -b main "$place/other"
+git -C "$place/other" -c user.name=Owner -c user.email=owner@example.invalid \
+    commit -q --allow-empty -m other
+git -C "$project" fetch -q "$place/other" HEAD
+git -C "$project" gc -q --prune=now
+[[ $(git -C "$project" show agent-demo:file) == changed ]] || fail 'the work did not stay'
+
+echo 'A directory inside a repository:'
+mkdir "$project/app"
+! agent "$project/app" -- /usr/bin/true || fail 'the agent got the repository around the project'
+[[ ! -e $base/work/app ]] || fail 'a copy was made'
 unset OWNER_VARIABLE
 
 step 'AC-2: the file, the memory and the window of the owner'
