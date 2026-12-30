@@ -131,12 +131,15 @@ function enter() {
 
 // ---------------------------------------------------------------- elements
 
+/** Ends every action of the elements on the screen. */
+let actions = new AbortController();
+
 /** Text only ever becomes a text node: nothing from a database is markup. */
 function h(tag, attributes = {}, ...children) {
   const element = document.createElement(tag);
   for (const [name, value] of Object.entries(attributes)) {
     if (value === null || value === undefined || value === false) continue;
-    if (name.startsWith('on')) element.addEventListener(name.slice(2), value);
+    if (name.startsWith('on')) element.addEventListener(name.slice(2), value, { signal: actions.signal });
     else if (name === 'value') element.value = value;
     else element.setAttribute(name, value === true ? '' : value);
   }
@@ -1136,6 +1139,21 @@ function historyScreen() {
 
 // ---------------------------------------------------------------- locking
 
+/** The browser can hold an element until it paints again, which can take long in a
+ *  window that nobody sees. So what is left of the screen holds nothing: no text,
+ *  no other element and no action, which knows what it is about. */
+function dismantle() {
+  actions.abort();
+  actions = new AbortController();
+  for (const element of screen.querySelectorAll('*')) {
+    if (element.matches('input, textarea')) element.value = '';
+    element.replaceChildren();
+    // A label for a screen reader can name an entry.
+    for (const name of element.getAttributeNames()) element.removeAttribute(name);
+  }
+  screen.replaceChildren();
+}
+
 /** Forget everything from the database before anything else happens. */
 function forget() {
   shownSession += 1;
@@ -1143,7 +1161,7 @@ function forget() {
   drawn = null;
   for (const pause of pauses) clearTimeout(pause);
   pauses.clear();
-  screen.replaceChildren();
+  dismantle();
   clearFailure();
   // It can name a group or a field. That something works stays there: its end
   // says what became of it.

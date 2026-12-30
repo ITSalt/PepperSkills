@@ -1722,15 +1722,21 @@ test('a lock during an import leaves nothing of the file on the page', async () 
     await page.create();
     for (const [way, lock] of Object.entries(ways)) {
       // Titles, values in a question, values in the table and typed text.
-      await page.import('list.txt', `${MARKER}-shop\nlogin: a\npassword: ${MARKER}-one\n\n${MARKER}-x: ${MARKER}-y / ${MARKER}-z\n`);
+      await page.import('list.txt', `${MARKER}-shop\nlogin: a\npassword: ${MARKER}-one\n\n${MARKER}-bank\nlogin: b\n\n${MARKER}-x: ${MARKER}-y / ${MARKER}-z\n`);
       await page.run(showAll);
       await page.until(`document.querySelectorAll('[data-open]').length === document.querySelectorAll('[data-show]').length`);
       await page.press('[data-correct]');
       await page.type('#draft-title', `${MARKER}-typed`);
       if (way === 'button') assert.ok(await held(), 'this check finds a value that is there');
+      // The browser can hold elements of the former screen until it paints again.
+      // Hold them all, so that this does not depend on the moment.
+      await page.run(`window.kept = [...document.querySelectorAll('#screen *')]; window.kept.length`);
       await lock();
       await page.at('locked');
       assert.equal(await held(), false, way);
+      // The snapshot does not have the text of an element.
+      const kept = await page.run(`window.kept.map((one) => one.outerHTML + (one.value ?? '')).join('')`);
+      assert.ok(kept.length > 1000 && !kept.includes(MARKER), way);
       await page.type('#phrase', PHRASE);
       await page.press('form [type=submit]');
       await page.at('open');
