@@ -14,10 +14,15 @@ synthetic data only.
 `Kdbx.open(file, key)` does these steps in this order and stops at the first
 that fails. Nothing of the database is released before the last one.
 
-1. The own reader looks at the header without the key: size of the file,
-   signature, version, every field and its length, cipher, compression, the
-   parameters of the key derivation and their limits, the lengths of all
-   blocks, the checksum of the header. No memory is taken for the content yet.
+1. The own reader looks at the header without the key, in the order of the
+   advice. First the size of the file, the signature and the version: whether
+   this is a file for this reader at all. Then it finds the end of the header
+   by the lengths of its fields and holds the header to its checksum. Only a
+   header that matches is judged field by field: cipher, compression, the
+   parameters of the key derivation and their limits, then the lengths of all
+   blocks. So a header that was altered is called altered (`digest`), whatever
+   the alteration made of a field, and a cause that names a field is said of
+   what the writer wrote. No memory is taken for the content yet.
 2. It derives the key and checks the HMAC of the header and of every block.
    Only then it decrypts. A header that fails is `authentication`: the key
    does not fit. A block that fails under a header that held is `block`: the
@@ -83,7 +88,8 @@ of a KeePass program has five fields and those that its owner adds, a few
 dozen at the outside. Both limits stand far above that, and whatever reads an
 entry afterwards, the library included, has a bounded number of fields to
 search. Attachments and custom data have no limit of their own: `compare`
-sorts them and passes over both sides once.
+sorts them and passes over both sides once, and it goes through the content
+of an attachment once for each document, however many places name it.
 
 [tests/limits.rs](./tests/limits.rs) opens a file at each threshold and refuses
 one a step beyond, and measures that the refusal took no memory for what was
@@ -217,12 +223,13 @@ or `Database`. A difference never hides another one at the same place.
 A document is taken in parts: each group without the groups and entries in
 it, each entry with its earlier versions, and the rest of the file. One part
 of each side is viewed, compared and dropped, so a comparison holds no second
-copy of a database. In a part, fields, attachments and custom data go by their
-name, icons and deletion marks by their identity, everything else by its
-position among the elements of the same name. Both sides are taken as a save
-would write them, so that defaults which a save only spells out are no
-differences. If a save would damage either side, both are compared as they
-are.
+copy of a database. In a part, the fields and attachments of an entry and
+custom data go by their name, icons and deletion marks by their identity,
+everything else by its position among the elements of the same name. A name
+means this only under the parent that the format gives it: a `String` outside
+an entry is an element like any other. Both sides are taken as a save would
+write them, so that defaults which a save only spells out are no differences.
+If a save would damage either side, both are compared as they are.
 
 - A group or an entry that is there on both sides is listed as `Changed` if
   and only if its `from` differs from its `to`: another parent group, or a
@@ -238,12 +245,19 @@ are.
   value of that attribute stays in the view as it is written, and a change of
   it is `Metadata` of the entry.
 - An attachment lists its content (`Attachment`). Its flags are `Metadata` of
-  the entry, whether or not the content changed too.
+  the entry, whether or not the content changed too. Attachments that share a
+  name are matched as whole items, content, flags and the rest together.
+  Those that are the same in everything are taken out first. Of the others,
+  two with the same content are one attachment whose flags or other parts
+  changed. What is left then has a content that came, went or was replaced.
+  So a content that is replaced never hides what changed at an attachment
+  that stayed.
+- A `Ref` means an attachment only at the `Value` of a `Binary`. There the
+  content and the flags behind it are compared, by length and SHA-256, taken
+  once for each attachment however many places name it. On any other element
+  a `Ref` is an attribute like any other and stays as it is written.
 - `Metadata` of an entry is also the order of the fields that both sides
   have, and everything else of the entry. Earlier versions are `History`.
-- `Metadata` of a group is also the order of the entries that both sides have
-  in it, and the order of the groups. An entry or a group that came or went
-  is listed for itself and does not make the others a change of order.
 - A comment or a processing instruction belongs to the element in whose text
   or behind which it stands, with its content and with how far into that text
   it stands. Inside an entry it is `Metadata` of the entry, inside an earlier
@@ -268,21 +282,27 @@ Left out on purpose, so two files that differ only in these compare as equal:
 - Indentation: text between elements that is only spaces, tabs and line
   breaks. The place of a comment counts such text before it, so a file that
   is indented anew lists the places of its comments.
-- The order of elements of different names under one parent, entries and
-  groups among them, and the order of custom data, icons, deletion marks and
-  attachments, which go by a name or an identity. The order of fields in an
-  entry, of entries in a group and of groups in a group is compared.
+- The order of groups and of entries inside their group: the contract says
+  that it is no difference. Two files that differ only in it compare as
+  equal, and `check` takes one for the other.
+- The order of elements of different names under one parent, and the order of
+  custom data, icons, deletion marks and attachments, which go by a name or
+  an identity. The order of the fields of an entry is compared.
 - The number in the `Ref` of an attachment. The content and the flags behind
   it are compared.
 - An attachment that no entry names.
+- Spaces and line breaks inside an empty `History` or `DeletedObjects`.
 
 [tests/enumeration.rs](./tests/enumeration.rs) takes every element of the
 richest reference and, one at a time, changes it, removes it, marks it with an
-unknown attribute, puts a comment and a processing instruction into it, gives
-a value another spelling of `Protected`, and makes two changes at once. It
-requires the place of each: 1700 changes are found, 39 are refused by `open`
-and 11 fall on other parts of the checks. [tests/compare.rs](./tests/compare.rs)
-has the cases of each rule above.
+unknown attribute, puts a comment and a processing instruction into it, puts
+text behind it, gives a value another spelling of `Protected`, and makes two
+changes at once. It requires the place of each: 1950 changes are found, 39 are
+refused by `open` and 11 are changes of an identity or of the recycle bin,
+which [tests/compare.rs](./tests/compare.rs) covers with the cases of each
+rule above. It also gives the live entry three attachments of one name and
+changes their contents and flags, one change and two at once, 45 cases, each
+compared in both directions.
 
 ## The library and the own reader
 
