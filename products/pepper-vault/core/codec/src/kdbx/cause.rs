@@ -438,8 +438,8 @@ pub const CAUSES: &[Cause] = &[
     cause(
         "saved-file",
         Reason::ReadOnly,
-        "a trial save gave a file that does not open or is not in the profile: edit the database \
-         in the program that wrote it",
+        "a trial save gave a file that does not open or is not what this program writes: edit \
+         the database in the program that wrote it",
     ),
     cause(
         "reused-randomness",

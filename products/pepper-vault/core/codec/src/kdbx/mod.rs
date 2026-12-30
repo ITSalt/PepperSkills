@@ -112,7 +112,7 @@ fn open(file: &[u8], key: &Key, save: bool) -> Result<Snapshot, Refusal> {
     let mut cause = policy::reason(&document, false);
     let mut model = None;
     if save && cause.is_none() {
-        match library::trial(&document, database, &theirs, passphrase, key_file) {
+        match library::trial(&document, database) {
             Ok(database) => model = Some(Mutex::new(database)),
             Err(library::Trial::ReadOnly(code)) => cause = Some(code),
             Err(library::Trial::Failed(code)) => return Err(refusal(code)),
@@ -247,10 +247,10 @@ fn derive(
     mut model: library::Database,
     touched: &edit::Touched,
 ) -> Result<Snapshot, Refusal> {
-    let document = library::render(&mut model).map_err(refusal)?;
+    let rendered = library::render(&mut model);
+    let document = rendered.map_err(|stopped| refusal(stopped.edited()))?;
     let shape = shape::shape(&document.root).map_err(|_| refusal("edit-lost"))?;
-    let extended = policy::scratch(&document).is_some();
-    if extended || library::early(&document.root) || !library::agree(&document, &model) {
+    if library::early(&document.root) || !library::agree(&document, &model) {
         return Err(refusal("edit-lost"));
     }
     let differences = compare::compare(&before.document, &document)?;
