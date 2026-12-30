@@ -390,12 +390,25 @@ pub struct Compared {
     pub refusal: Option<Refusal>,
 }
 
-#[derive(Debug)]
-pub struct Comparison {
+pub struct Comparison<S> {
     pub first: Compared,
     pub second: Compared,
     /// A refusal if a side did not open or the comparison did not end.
     pub differences: std::result::Result<Vec<Difference>, Refusal>,
+    /// Both versions decrypted, in the order of the sides: for showing where
+    /// they differ. `None` where `refusal` says why.
+    pub snapshots: [Option<S>; 2],
+}
+
+/// Without the snapshots: nothing of a database is printed.
+impl<S> fmt::Debug for Comparison<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Comparison")
+            .field("first", &self.first)
+            .field("second", &self.second)
+            .field("differences", &self.differences)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What `assess` found.
@@ -849,7 +862,7 @@ impl<C: Codec> Vault<C> {
     /// before anything of it is shown, also when the codec cannot open it. A
     /// decision for it then stays possible after another writer has replaced
     /// the file.
-    pub fn compare(&mut self, first: Side, second: Side) -> Result<Comparison> {
+    pub fn compare(&mut self, first: Side, second: Side) -> Result<Comparison<C::Snapshot>> {
         let found = self.assess();
         let versions = [
             self.choose(&found, &first.choice)?,
@@ -884,7 +897,11 @@ impl<C: Codec> Vault<C> {
         Ok(Comparison {
             first: compared(&versions[0], &before),
             second: compared(&versions[1], &after),
-            differences: before.and_then(|before| self.codec.compare(&before, &after?)),
+            differences: match (&before, &after) {
+                (Ok(before), Ok(after)) => self.codec.compare(before, after),
+                (Err(refusal), _) | (_, Err(refusal)) => Err(*refusal),
+            },
+            snapshots: [before.ok(), after.ok()],
         })
     }
 

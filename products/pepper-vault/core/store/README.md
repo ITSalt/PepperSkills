@@ -27,7 +27,7 @@ then looks at the disk anew.
 | `status` | The blocks, the accepted revision, the file, the copies, the displaced files that are left. Needs no key |
 | `read` | The accepted database, decrypted |
 | `save` | Edits of the accepted revision, accepted as the next one |
-| `compare` | The differences between two versions. Works while blocked |
+| `compare` | The differences between two versions, and both decrypted. Works while blocked |
 | `decide` | The owner's decision. It also restores the accepted revision |
 | `forget` | Drops a foreign version that waits. A file that cannot be read as this version is only moved aside |
 | `discard` | Drops a displaced file that is left, by its whole fingerprint |
