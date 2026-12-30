@@ -915,6 +915,9 @@ mod system {
             pub(super) file: File,
             /// The state of the file when the last question began.
             asked: Cell<Option<[i64; 5]>>,
+            /// The volume keeps times in whole seconds. A change shows, but
+            /// that none shows proves nothing.
+            coarse: bool,
         }
 
         impl Hold {
@@ -922,6 +925,7 @@ mod system {
                 Ok(Self {
                     file: File::open(path)?,
                     asked: Cell::new(None),
+                    coarse: false,
                 })
             }
 
@@ -970,7 +974,10 @@ mod system {
                     })?;
                     new.retain(|pid| *pid != 0 && is_asked(*pid) && asked.insert(*pid));
                     if new.is_empty() {
-                        return Ok(answer);
+                        return Ok(match answer {
+                            Writers::Nobody if self.coarse => Writers::Unknown,
+                            answer => answer,
+                        });
                     }
                     for pid in new {
                         match patiently(pid as c_int, file, &mut patience) {
@@ -1087,26 +1094,20 @@ mod system {
             if !fs::symlink_metadata(path)?.is_file() || !local {
                 return Err(ErrorKind::Unsupported.into());
             }
-            match kind.as_str() {
-                "apfs" => (),
-                // `last_answer` relies on the times of a file.
-                "hfs" => {
-                    return Ok(Claim {
-                        writers: Writers::Unknown,
-                        hold: None,
-                        unknown: Some(
-                            "this volume keeps times in whole seconds, so nobody can tell \
-                             whether a program has changed it",
-                        ),
-                    });
-                }
+            let coarse = match kind.as_str() {
+                "apfs" => false,
+                "hfs" => true,
                 _ => return Err(ErrorKind::Unsupported.into()),
-            }
-            let hold = Hold::open(path)?;
+            };
+            let mut hold = Hold::open(path)?;
+            hold.coarse = coarse;
             Ok(Claim {
                 writers: hold.writers(path)?,
                 hold: Some(hold),
-                unknown: None,
+                unknown: coarse.then_some(
+                    "this volume keeps times in whole seconds, so nobody can tell \
+                     whether a program has changed it",
+                ),
             })
         }
 

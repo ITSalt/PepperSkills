@@ -534,7 +534,9 @@ impl<C: Codec> Vault<C> {
                 Ok(Some(_)) => (),
                 Ok(None) => blocks.push(Block::CopyMissing(accepted.id)),
                 Err(FileError::Damaged(id)) => blocks.push(Block::CopyDamaged(id)),
-                Err(error) => blocks.push(state(error)),
+                Err(error) => {
+                    blocks.push(Block::State(format!("{}.kdbx: {error}", accepted.id)));
+                }
             }
         }
         let live = match self.files.live() {

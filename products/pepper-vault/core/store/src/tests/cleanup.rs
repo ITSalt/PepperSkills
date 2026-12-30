@@ -882,3 +882,158 @@ fn a_copy_that_was_not_seen_keeps_its_name() {
         looks.len()
     ));
 }
+
+/// On HFS+ a program that has the file open counts, and so does a change that
+/// the file shows. The owner cannot drop it then.
+#[test]
+#[cfg(target_os = "macos")]
+fn coarse_times_hide_no_known_writer() {
+    let held = "another program has it open";
+    let longer = database("a title of another length");
+    assert_ne!(longer.len(), first().len());
+    for already in [true, false] {
+        let scratch = Scratch::adopted();
+        let mut old = already.then(|| Old::new(&scratch));
+        system::on_volume("hfs", || {
+            scratch.save("two").unwrap();
+            let mut vault = scratch.open();
+            let status = vault.status();
+            assert_eq!((status.blocks.len(), status.resting.len()), (0, 1));
+            assert_eq!(status.resting[0].open, already, "{status:?}");
+            let (file, late) = (scratch.file(), longer.clone());
+            let hook = move |request: &Request| {
+                if request.to_string() == "remove .pv-*-*.old" {
+                    assert!(!already, "it was open all the time");
+                    // Writes and closes it, right before the last question.
+                    fs::write(temporary(&file).remove(0), &late).unwrap();
+                }
+                Reply::Go
+            };
+            match hooked(hook, || vault.discard(&id(&first()))) {
+                Err(Error::File(FileError::Resting(files))) => {
+                    assert_eq!((files.len(), files[0].open), (1, true), "{files:?}");
+                    assert_eq!(files[0].reason, held);
+                }
+                other => panic!("open already {already}: {other:?}"),
+            }
+        });
+        let late = match &mut old {
+            Some(old) => {
+                old.write();
+                later()
+            }
+            None => longer.clone(),
+        };
+        drop(old);
+        let blocks = scratch.blocks();
+        assert!(
+            matches!(&blocks[..], [Block::Conflict(found)] if found.theirs == [id(&late)]),
+            "{blocks:?}"
+        );
+        assert!(scratch.has(&late));
+        scratch.settle("a known writer");
+    }
+}
+
+/// A program asks to open the file right before its removal and waits for the
+/// claim. The last answer keeps the file, in a save and also when the owner
+/// drops it, and the result says so.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_last_answer_at_the_removal_is_named() {
+    for discards in [false, true] {
+        let scratch = Scratch::adopted();
+        if discards {
+            hooked(silent, || scratch.save("two")).unwrap();
+        }
+        let mut vault = match discards {
+            true => hooked(silent, || scratch.open()),
+            false => scratch.open(),
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (file, mut looked) = (scratch.file(), false);
+        let hook = move |request: &Request| {
+            // Nobody can tell at the look before the drop. It would end there.
+            if discards && request.name == "claim" && !looked {
+                looked = true;
+                return Reply::Refuse(ErrorKind::Unsupported);
+            }
+            if request.to_string() == "remove .pv-*-*.old" {
+                let (place, sender) = (temporary(&file).remove(0), sender.clone());
+                std::thread::spawn(move || {
+                    let file = fs::File::options().write(true).open(place).unwrap();
+                    Old(file).write();
+                    sender.send(()).unwrap();
+                });
+                // Until it waits in the system.
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Reply::Go
+        };
+        let left = hooked(hook, || match discards {
+            true => vault.discard(&id(&first())).err(),
+            false => {
+                let edits = [set(ENTRY, "two".into())];
+                let saved = vault.save(&key(), &accepted(1, &first()), &edits, NOW);
+                saved.unwrap().unfinished.map(Error::File)
+            }
+        });
+        receiver.recv().unwrap();
+        let Some(Error::File(FileError::Resting(files))) = left else {
+            panic!("discards {discards}: {left:?}");
+        };
+        assert_eq!((files.len(), files[0].open), (1, true), "{files:?}");
+        assert_eq!(files[0].id, Some(id(&first())));
+        assert_eq!(files[0].reason, "another program has it open");
+        drop(vault);
+        let blocks = scratch.blocks();
+        assert!(matches!(&blocks[..], [Block::Conflict(_)]), "{blocks:?}");
+        assert!(scratch.has(&later()));
+        scratch.settle("a writer waits at the removal");
+    }
+}
+
+/// The copy of the accepted version is refused when it is read: by the save,
+/// also after its name was found taken, or for the status. The answer is that
+/// error, the status names the file, and the copy keeps its name.
+#[test]
+fn a_refused_copy_keeps_its_name() {
+    let copy = format!("{}.kdbx", id(&first()));
+    // The look that makes room for the new version is the second one.
+    for (missed, refused) in [(None, 1), (Some(1), 2)] {
+        let scratch = Scratch::adopted();
+        let (mut looks, name_of_it) = (0, copy.clone());
+        let hook = move |request: &Request| {
+            if request.name != "open" || name(&request.path) != name_of_it {
+                return Reply::Go;
+            }
+            looks += 1;
+            match looks - 1 {
+                look if Some(look) == missed => Reply::Refuse(ErrorKind::NotFound),
+                look if look == refused => Reply::Refuse(ErrorKind::PermissionDenied),
+                _ => Reply::Go,
+            }
+        };
+        let (_, result) = hooked(hook, || attempt("save", &scratch));
+        match result {
+            Err(Error::File(FileError::Io(error))) => {
+                assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{missed:?}")
+            }
+            other => panic!("{missed:?}: {other:?}"),
+        }
+        assert_eq!(scratch.live().unwrap(), first());
+        assert_eq!(fs::read(scratch.copy(&first())).unwrap(), first());
+        scratch.assert_ready("a refused copy");
+    }
+    let scratch = Scratch::adopted();
+    let name_of_it = copy.clone();
+    let hook = move |request: &Request| match request.name {
+        "open" if name(&request.path) == name_of_it => Reply::Refuse(ErrorKind::PermissionDenied),
+        _ => Reply::Go,
+    };
+    let status = hooked(hook, || scratch.open().status());
+    let reason = format!("{copy}: permission denied");
+    assert_eq!(status.blocks, [Block::State(reason)]);
+    assert_eq!(fs::read(scratch.copy(&first())).unwrap(), first());
+    scratch.assert_ready("a refused copy in the status");
+}

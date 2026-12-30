@@ -172,8 +172,9 @@ a conflict that it has found counts whatever fails later.
   user. Only the local file systems listed in `os` count;
 - on macOS on every volume other than a local APFS one, for a file that other accounts
   can write to, and if a process of the account cannot be asked. **HFS+ does not count:**
-  it keeps times in whole seconds, so a file does not show that a program has just
-  written to it and closed it. The reason says so;
+  it keeps times in whole seconds, so a file does not always show that a program has just
+  written to it and closed it. The reason says so. The processes are asked there too, and
+  a file that one of them has open is not dropped by `discard` either;
 - everywhere while a program has the file open, and if the file cannot be read, moved,
   copied or removed.
 
@@ -203,6 +204,9 @@ before it goes, without a conflict.
   file, but only under the random name that it got a moment ago;
 - on macOS the store does not see a file that the system account has open, nor one that
   is on its way from one process to another at that moment;
+- on HFS+, during a `discard`, the store does not see a program that opens the file after
+  the question in 4 and, after the reading in 5, writes the same length within the same
+  second and closes it before the last question;
 - `ReplaceFile` on Windows writes over a file that has the name `.pv-<number>.old`.
   Right before each call, repeated ones included, the store needs the answer that nothing
   has this name. The instant between that answer and the call remains.
