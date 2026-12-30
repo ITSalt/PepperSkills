@@ -161,3 +161,7 @@ Generated histories now have per-revision AutoType associations, except
 in empty-values to preserve its pinned baseline. Comments and processing
 instructions are outside snapshot v1 and force read-only access. See
 input-report.txt for the bounded Linux trial and its limitations.
+
+The run on real devices is in ../device: instruction.ru.md for the owner,
+run.py for the computers, intake.py for what comes back. ci/device builds the
+kit and dry-runs it on each system.

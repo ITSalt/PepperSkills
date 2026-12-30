@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Build the kit that the owner runs on a computer (device/instruction.ru.md):
+# the programs, the tests and a Python, so that nothing is installed there.
+# The tests carry the paths of their sources, so the kit is built and run in
+# one fixed folder that says nothing about anyone. Then dry-run the kit.
+# The workflow uploads target/bundle.
+set -euo pipefail
+platform=$1
+if ! command -v cargo >/dev/null; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+fi
+version=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+if [[ $(rustc +stable --version 2>/dev/null || true) == "rustc $version "* ]]; then
+    export RUSTUP_TOOLCHAIN=stable
+fi
+
+release=20261215
+suffix=
+case $platform in
+    linux)
+        kit=/tmp/pv-device-kit
+        triple=x86_64-unknown-linux-gnu
+        sum=482ab7e324d42b0701f9ae88a8a86e9591b84a9a89d69e91d760796474609aad ;;
+    macos)
+        kit=/Users/Shared/pv-device-kit
+        triple=aarch64-apple-darwin
+        sum=608715a9847420a9928bdf8d2fb8138b85fdd688880a5f957c25513160597255 ;;
+    windows)
+        kit=$(cygpath -u 'C:\Users\Public\pv-device-kit')
+        triple=x86_64-pc-windows-msvc
+        sum=51ce1061f62891598a63d3adefd55d4e6381ac82f2d2dbc7fe352511789831da
+        suffix=.exe ;;
+    *) echo 'usage: ci/device linux|macos|windows' >&2; exit 2 ;;
+esac
+native() {
+    if command -v cygpath >/dev/null; then cygpath -w "$1"; else printf '%s' "$1"; fi
+}
+source=$PWD
+# The head of the pull request: its merge commit is not one that anyone can name.
+commit=$(git rev-parse HEAD)
+if [[ -n ${GITHUB_EVENT_PATH:-} ]]; then
+    head=$("${PYTHON:-python3}" -I -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("pull_request", {}).get("head", {}).get("sha", ""))' "$GITHUB_EVENT_PATH")
+    commit=${head:-$commit}
+fi
+
+if [[ -e $kit && ! -f $kit/kit.json && ! -f $kit/.pv-kit ]]; then
+    echo "$kit exists and is not a kit: not touched" >&2
+    exit 1
+fi
+rm -rf "$kit"
+mkdir -p "$kit/prototypes/storage/ci" "$kit/prototypes/storage/durable" "$kit/scripts"
+touch "$kit/.pv-kit"
+cp -R Cargo.toml Cargo.lock rust-toolchain.toml src tests compat device "$kit/prototypes/storage/"
+cp -R durable/Cargo.toml durable/src "$kit/prototypes/storage/durable/"
+cp ci/keepassxc "$kit/prototypes/storage/ci/"
+# The scanner of synthetic markers, which a test of the chain loads.
+cp ../../scripts/markers.py "$kit/scripts/"
+find "$kit" -name __pycache__ -type d -prune -exec rm -rf {} +
+
+export RUSTFLAGS="--remap-path-prefix=$(native "$HOME")=home"
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
+unset CARGO_TARGET_DIR
+cd "$kit/prototypes/storage"
+cargo build --locked -p pepper-vault-durable
+cargo test --locked --workspace --no-run --message-format=json > "$kit/build.json"
+mkdir target/tests
+"${PYTHON:-python3}" -I - "$(native "$kit/build.json")" "$suffix" <<'PY'
+import json, shutil, sys
+wanted = {("lib", "pepper_vault_durable"): "durable", ("bin", "pepper-vault-chain"): "chain-unit",
+          ("test", "chain"): "chain"}
+for line in open(sys.argv[1], encoding="utf-8"):
+    item = json.loads(line)
+    if item.get("reason") == "compiler-artifact" and item.get("executable") and item["profile"]["test"]:
+        name = wanted.pop((item["target"]["kind"][0], item["target"]["name"]), None)
+        if name:
+            shutil.copy(item["executable"], f"target/tests/{name}{sys.argv[2]}")
+if wanted:
+    sys.exit(f"test programs missing: {wanted}")
+PY
+# Only the programs and the tests stay.
+rm -rf target/debug/deps target/debug/build target/debug/.fingerprint target/debug/incremental \
+    target/debug/examples target/.rustc_info.json "$kit/build.json"
+find target/debug -maxdepth 1 -type f ! -name "pepper-vault-chain$suffix" ! -name "pepper-vault-storage$suffix" \
+    ! -name "pepper-vault-durable$suffix" -delete
+
+cd "$kit"
+archive=cpython-3.12.16+$release-$triple-install_only_stripped.tar.gz
+curl -fsSL --retry 3 -o "$archive" \
+    "https://github.com/astral-sh/python-build-standalone/releases/download/$release/$archive"
+found=$(if command -v sha256sum >/dev/null; then sha256sum "$archive"; else shasum -a 256 "$archive"; fi | cut -d ' ' -f 1)
+[[ $found == "$sum" ]] || { echo "$archive does not have the pinned SHA-256" >&2; exit 1; }
+tar -xzf "$archive"
+rm "$archive"
+
+printf '{"commit": "%s", "platform": "%s"}\n' "$commit" "$platform" > kit.json
+if [[ $platform == windows ]]; then
+    # The Rust programs find the C runtime next to Python.
+    printf '@echo off\r\nchcp 65001 >nul\r\nset "PATH=%%~dp0python;%%PATH%%"\r\n"%%~dp0python\\python.exe" -B "%%~dp0prototypes\\storage\\device\\run.py" %%*\r\n' > pv.cmd
+else
+    printf '#!/bin/sh\ncd "$(dirname "$0")" || exit 1\nexec python/bin/python3 -B prototypes/storage/device/run.py "$@"\n' > pv.sh
+    chmod +x pv.sh
+fi
+
+# Nothing of this machine may travel with the files.
+for needle in "$HOME" "$source"; do
+    if grep -r -a -F -q --exclude-dir=python -- "$needle" "$kit"; then
+        echo 'A path of this machine is in the kit' >&2
+        exit 1
+    fi
+done
+
+bundle=$source/target/bundle/pepper-vault-device-$platform
+rm -rf "$bundle"
+mkdir -p "$bundle"
+# A tar keeps the permissions that the artifact of the workflow would drop.
+tar -C "$(dirname "$kit")" -czf "$bundle/pepper-vault-device-$platform.tar.gz" "$(basename "$kit")"
+echo "kit for $platform: $(du -sh "$bundle" | cut -f 1), commit $commit"
+
+# The dry run, from the kit and with its own Python, as the owner starts it.
+python=$kit/python/bin/python3
+[[ $platform != windows ]] || python=$kit/python/python.exe
+env -u KEEPASSXC_CLI -u KDBX_PROBE "$python" -B "$kit/prototypes/storage/device/run.py" --self-test --quick

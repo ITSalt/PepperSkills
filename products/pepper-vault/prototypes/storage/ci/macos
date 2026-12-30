@@ -14,3 +14,6 @@ bash ci/bundle macos
 KEEPASSXC_CLI=$(bash ci/keepassxc macos)
 export KEEPASSXC_CLI
 "${PYTHON:-python3}" -B compat/client_trial.py
+
+# The kit of the run on the computers of the owner, and its dry run.
+bash ci/device macos

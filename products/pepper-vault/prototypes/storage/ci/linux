@@ -16,3 +16,12 @@ bash ci/bundle linux
 KEEPASSXC_CLI=$(bash ci/keepassxc linux)
 export KEEPASSXC_CLI
 "${PYTHON:-python3}" -B compat/client_trial.py
+
+# The kit of the run on the computers of the owner, and its dry run.
+bash ci/device linux
+
+# The intake of what comes back, on a whole, a damaged and an incomplete set.
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+    "${PYTHON:-python3}" -m pip install -q jsonschema==4.25.1
+fi
+"${PYTHON:-python3}" -B -m unittest discover -v -s device
