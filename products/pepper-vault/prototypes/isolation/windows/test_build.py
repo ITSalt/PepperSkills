@@ -541,76 +541,107 @@ class BuildTests(Case):
 
 
 class DocumentTests(Case):
-    """RB-79. The lines that the owner is told to type, played as they are written."""
+    """The lines that the owner is told to type, played as they are written."""
     TEXT = (DOCUMENTS / "windows-owner-run.md").read_text(encoding="utf-8")
 
-    def play(self, fails=False):
-        """Interpret the block. An unknown line fails, so none is left out."""
-        section = self.TEXT.split("\n## Install and remove by hand\n")[1].split("\n## ")[0]
-        lines = re.search(r"```powershell\n(.*?)```", section, re.S)[1].splitlines()
-        self.assertEqual(lines[0], '$build = Join-Path $env:TEMP "pv-build-$(Get-Random)"')
-        code, skipping, ran = 0, False, []
-        for line in lines[1:]:
-            words = line.split()
-            if line == "if ($LASTEXITCODE -eq 0) {":
-                skipping = code != 0
-            elif line == "}":
-                skipping = False
-            elif skipping:
-                continue
-            elif words[:4] == ["python", "-B", "-m", "windows.build"]:
-                self.assertEqual(words[-1], "$build")
-                code = self.main(*words[4:-1], self.place, fails=fails)[0]
-                ran.append(" ".join(words[3:-1]))
-            elif words[:4] == ["python", "-B", "-m", "windows.stand"]:
-                code = 0
-                ran.append(" ".join(words[3:5]))
+    def block(self, title):
+        section = self.TEXT.split(f"\n### {title}\n")[1].split("\n## ")[0].split("\n### ")[0]
+        return re.search(r"```powershell\n(.*?)```", section, re.S)[1].splitlines()
+
+    def test_the_guide_has_no_steps_to_install_by_hand(self):
+        """F-14. One command for a run and one to remove. The single ones are in the help."""
+        self.assertNotIn("by hand\n", self.TEXT)
+        commands = sorted(set(re.findall(r"python -B -m [\w.]+(?: --?[a-z]+| [a-z]+)*", self.TEXT)))
+        self.assertEqual(commands, [
+            "python -B -m proof discard", "python -B -m proof new",
+            "python -B -m windows.boundary --output", "python -B -m windows.build",
+            "python -B -m windows.stand remove", "python -B -m windows.stand remove --build"])
+        for name in ("windows-owner-run.md", "macos-owner-run.md"):
+            text = (DOCUMENTS / name).read_text(encoding="utf-8")
+            self.assertNotRegex(text, r"\.stand install|\.stand exec|snapshot (take|compare)")
+
+    def test_the_working_directory_of_a_killed_run_goes_by_its_line(self):
+        """F-15. The run is killed in the compiler, in each program, and after the build.
+
+        `boundary.built` is what the run does. One line named the directory before anything
+        worked in it, the compiler worked inside it, and the one command of the guide deletes
+        it with the path of that line. Nothing is left where temporary files are.
+        """
+        from windows import boundary
+        self.assertEqual(self.block("The working directory"),
+                         ["python -B -m proof discard PATH"])
+        steps = 0
+        for step in range(1, 99):
+            said, count = [], [0]
+
+            def tick(*arguments, real=os.fsync, count=count, step=step):
+                real(*arguments)
+                count[0] += 1
+                if count[0] == step:
+                    raise KeyboardInterrupt
+
+            def killed(path):
+                """What a kill leaves: no `finally` of the run has deleted anything."""
+                raise KeyboardInterrupt
+            try:
+                with compiler(), patch.object(build.os, "fsync", tick), \
+                        patch.object(boundary, "say", said.append), \
+                        patch.object(proof, "discard", killed):
+                    with boundary.built(False) as programs:
+                        self.assertEqual(count[0], step - 1, "the build was complete")
+                        self.assertTrue((programs / "pvb-service.exe").is_file())
+                        raise KeyboardInterrupt
+            except KeyboardInterrupt:
+                steps += 1
+            (line,) = said
+            (work,) = re.fullmatch(r"Working in (.+), which is deleted at the end", line).groups()
+            self.assertEqual(os.listdir(self.works), [Path(work).name], step)
+            self.assertEqual(self.told, [])  # The compiler worked inside it: no line of its own.
+            self.assertEqual(proof.main(["discard", work]), 0)
+            self.assertEqual(os.listdir(self.works), [], step)
+            if count[0] < step:
+                break
+        self.assertGreater(steps, 6)
+
+    def search_program(self, fails=False, stuck=False):
+        """Play the lines of "The search program". An unknown line fails, so none is left out."""
+        lines, ran, work = self.block("The search program"), [], None
+        self.assertEqual((lines[0], lines[1], lines[-1]),
+                         ("$work = python -B -m proof new", "if ($work) {", "}"))
+        if not stuck:
+            work = proof.new("work", said=self.told.append)
+        for line in lines[2:-1] if work else ():
+            self.assertTrue(line.startswith("    "), line)
+            words = [word.strip('"').replace("$work", work.as_posix()) for word in line.split()]
+            self.assertEqual(words[:3], ["python", "-B", "-m"], line)
+            if words[3] == "windows.build":
+                self.assertEqual(words[4:], [f"{work.as_posix()}/build"])
+                ran.append(("build", self.main(*words[4:], fails=fails)[0]))
+            elif words[3:6] == ["windows.stand", "remove", "--build"]:
+                # The removal gets the programs of this very build, if there are any.
+                found = Path(words[6]) / "pvb-service.exe"
+                ran.append(("remove", found.is_file()))
+            elif words[3:5] == ["proof", "discard"]:
+                ran.append(("discard", proof.main(words[4:])))
             else:
                 self.fail(f"unknown command in the document: {line}")
         return ran
 
-    def test_the_usual_way(self):
-        self.assertEqual(self.play(), ["windows.build", "windows.stand install",
-                                       "windows.stand remove", "windows.build --remove"])
-        self.assertEqual(self.tree(), {})
+    def test_the_lines_for_the_search_program(self):
+        self.assertEqual(self.search_program(),
+                         [("build", 0), ("remove", True), ("discard", 0)])
+        self.assertEqual(len(self.told), 1)  # One line named the one directory.
+        self.assertEqual((self.tree(), os.listdir(self.works)), ({}, []))
 
-    def test_the_name_is_taken(self):
-        self.place.mkdir()
-        (self.place / "papers.txt").write_bytes(b"of a person")
-        before = self.tree()
-        self.assertEqual(self.play(), ["windows.build"])
-        self.assertEqual(self.tree(), before)
+    def test_the_lines_for_the_search_program_after_a_build_that_fails(self):
+        self.assertEqual(self.search_program(fails=True),
+                         [("build", 1), ("remove", False), ("discard", 0)])
+        self.assertEqual((self.tree(), os.listdir(self.works)), ({}, []))
 
-    def test_an_earlier_build_under_the_name_stays(self):
-        """F-1. Its note is valid, and it is not the build of these lines."""
-        self.assertEqual(self.main(self.place)[0], 0)
-        before = self.tree()
-        self.assertEqual(len(before), 2 + len(stand.PROGRAMS))  # With the directory and the note.
-        self.assertEqual(self.play(), ["windows.build"])
-        self.assertEqual(self.tree(), before)
-
-    def test_the_compiler_fails(self):
-        self.assertEqual(self.play(fails=True), ["windows.build"])
-        self.assertEqual(self.tree(), {})
-
-    def test_a_removal_follows_only_a_build_that_succeeded(self):
-        """In every block of both documents, not only in the one that is played here."""
-        gate, found = "if ($LASTEXITCODE -eq 0) {", 0
-        for name in ("windows-owner-run.md", "macos-owner-run.md", "component-rights.md"):
-            text = (DOCUMENTS / name).read_text(encoding="utf-8")
-            for block in re.findall(r"```\w*\n(.*?)```", text, re.S):
-                lines = block.splitlines()
-                for number, line in enumerate(lines):
-                    if "windows.build --remove" not in line:
-                        continue
-                    if line.split()[-1] != "$build":
-                        continue  # A directory that a person names after looking at it.
-                    found += 1
-                    self.assertTrue(line.startswith("    "), line)
-                    opened = max(index for index in range(number) if lines[index] == gate)
-                    self.assertNotIn("}", lines[opened:number])
-                    self.assertEqual(lines[opened - 1], "python -B -m windows.build $build")
-        self.assertEqual(found, 1)
+    def test_without_a_working_directory_none_of_the_lines_runs(self):
+        """The build would go to the root of the drive, where no line deletes it."""
+        self.assertEqual(self.search_program(stuck=True), [])
+        self.assertEqual((self.tree(), os.listdir(self.works)), ({}, []))
 
     def test_no_document_deletes_a_tree_by_name(self):
         """Not even one that the same block made: that goes by its proof, see `proof`."""

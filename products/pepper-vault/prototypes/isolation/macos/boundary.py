@@ -73,6 +73,12 @@ def manage(*arguments):
     return run(*SUDO, "macos.stand", *arguments)
 
 
+def absent():
+    """Ask as the owner whether nothing has a name of the stand. With what it says if not."""
+    answer = run(*SUDO[1:], "macos.stand", "absent", check=False)
+    return answer.returncode == 0, answer.stderr.strip()
+
+
 class Window:
     """The approval window, started in the session of the owner."""
 
@@ -208,6 +214,11 @@ class Measurement:
     def installed(self, scene, *options):
         manage("install", "--build", self.build, "--mode", scene, *options)
         try:
+            # The question that every run asks first has to find this stand. Otherwise a
+            # second run would build and install into the middle of this one.
+            if absent()[0]:
+                raise SystemExit("The stand is installed, and `macos.stand absent` does not "
+                                 "see it")
             if scene == "closed":
                 self.numbers |= {int(run("/usr/bin/id", "-u", name).stdout)
                                  for name in (stand.SERVICE_USER, stand.AGENT_USER)}
@@ -578,6 +589,10 @@ def main():
     options = parser.parse_args()
     if sys.platform != "darwin" or common.elevated():
         parser.error("run this on macOS as the owner, not as root")
+    # A stand that is there is not of this run. Nothing was changed yet, and nothing is.
+    free, found = absent()
+    if not free:
+        raise SystemExit(found)
     # Made here, under a name that nothing had. What this run later writes or deletes there
     # goes through this open directory.
     place = proof.Directory.new(options.output)

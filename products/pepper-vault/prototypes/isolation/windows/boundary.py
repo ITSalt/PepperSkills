@@ -25,7 +25,12 @@ import proof
 from access import common, probe
 from access.common import DENIED, GRANTED, INCONCLUSIVE
 from windows import stand as stands
-from windows.build import build, remove
+from windows.build import build
+
+# What a run says that finds a stand. The guide quotes the command.
+INSTALLED = ("A stand is installed already: {} exists. This run stops here and leaves it as it "
+             "is. If another run is going on, let it end. Otherwise remove that stand with "
+             "`python -B -m windows.stand remove`, then start the run again")
 
 VERSION = "windows-boundary-1"
 LOCKED = "1"  # The reason that the window reports for a locked screen.
@@ -899,19 +904,37 @@ def carry_out(measurement, programs, person):
         measurement.finish(before)
 
 
+def say(line):
+    print(line, flush=True)
+
+
 @contextlib.contextmanager
 def built(hosted):
-    # A new directory of this run. It goes at the end with the build in it, but only while
-    # its name still leads to it.
-    with proof.temporary("pv-") as place:
-        build(place.path / "build", hosted)
-        try:
-            yield place.path / "build"
-        finally:
-            # The build goes by its own note, which names every file that it made. What that
-            # leaves is named here, and the directory around it stays then.
-            for reason in remove(place.path / "build") or ():
-                print(f"Not removed: {reason}", flush=True)
+    """Build the programs in a working directory of this run, which goes at the end.
+
+    One line names the directory before anything works in it: `Working in PATH`. The compiler
+    works inside it as well, so that line is about all that a run that is killed leaves of
+    its build, and `proof discard PATH` deletes it. It goes with all that is in it, but only
+    while its name still leads to that very directory.
+    """
+    work = proof.new("work", said=say)
+    try:
+        build(work / "build", hosted)
+        yield work / "build"
+    finally:
+        kept = proof.discard(work)
+        if kept:
+            raise proof.NotOurs("; ".join(kept))
+
+
+def ready(stand):
+    """Stop a run that finds a stand, before it has built or changed anything.
+
+    That stand is not of this run: another run may be using it, or an earlier one was
+    killed. This run never removes it. The owner does, with the one command for that.
+    """
+    if stand.present():
+        raise SystemExit(INSTALLED.format(stand.root))
 
 
 def main():
@@ -924,13 +947,14 @@ def main():
     from windows import system
     if not system.elevated():
         parser.error("run this as an administrator")
+    hosted, started, host = common.disposable(), time.monotonic(), system.Host()
+    measurement = Measurement(stands.Stand(host), hosted)
+    ready(measurement.stand)
     # Made here and held open: the results go into that very directory.
     made = proof.Directory.new(options.output, above=True)
-    hosted, started, host = common.disposable(), time.monotonic(), system.Host()
     if hosted:  # Nobody watches it. Show where it hangs, the runner is thrown away then.
         faulthandler.dump_traceback_later(1200, exit=True)
     host.prepare()
-    measurement = Measurement(stands.Stand(host), hosted)
     try:
         carry_out(measurement,
                   contextlib.nullcontext(options.build) if options.build else built(hosted),

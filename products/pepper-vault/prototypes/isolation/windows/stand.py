@@ -319,13 +319,17 @@ class Stand:
 
     # Installation
 
-    def install(self, build, person=None):
-        """Create everything. Without the token of a person an account plays the owner."""
+    def present(self):
+        """Whether anything has the name of the directory of the stand, whoever made it."""
         try:
             self.host.look(self.root)
         except FileNotFoundError:
-            pass
-        else:
+            return False
+        return True
+
+    def install(self, build, person=None):
+        """Create everything. Without the token of a person an account plays the owner."""
+        if self.present():
             raise Failure(f"{self.root} exists already. Run remove first")
         mark, self.build = secrets.token_hex(4), Path(build)
         programs = {name: (self.build / f"pvb-{name}.exe").read_bytes() for name in PROGRAMS}

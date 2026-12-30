@@ -115,7 +115,17 @@ python -B -m windows.boundary --output $out
 Every run needs a new directory. This one is named after the time, so the same two lines work
 again. If the administrator is another account than yours, `$HOME` is theirs.
 
-It builds the programs, installs the stand, measures it, searches all local volumes and removes
+These two lines and `remove` [below](#after-an-interrupted-run) are the only commands of the
+stand that you type for a run. Nothing is installed or removed step by step.
+
+Before it builds or changes anything, the run looks whether a stand is there already. If so, it
+stops with `A stand is installed already` and makes no result directory. It never removes a
+stand that it did not install itself: one run at a time. If another run is still going on in
+another window, let it end. Otherwise an earlier run was killed: go on with
+[After an interrupted run](#after-an-interrupted-run), then start the run again.
+
+Then it says `Working in` and a path: the directory in which it builds, which it deletes at the
+end. It builds the programs, installs the stand, measures it, searches all local volumes and removes
 the stand. The search looks at every name on them and can take ten minutes or more. Windows open and close by themselves. Do not touch them until Terminal asks you to. It
 then tells you what to do in the window `Pepper Vault boundary stand`. A request expires after
 two minutes.
@@ -165,38 +175,6 @@ reason alone, see [the results](windows-boundary.md#a-separate-account-for-the-a
 `windows11-execution-containers` stays BLOCKED in every run. It only notes whether this
 computer has the interface at all, see [the comparison](windows-boundary.md#microsoft-execution-containers).
 
-## Install and remove by hand
-
-```powershell
-$build = Join-Path $env:TEMP "pv-build-$(Get-Random)"
-python -B -m windows.build $build
-if ($LASTEXITCODE -eq 0) {
-    python -B -m windows.stand install --build $build
-    python -B -m windows.stand remove
-    python -B -m windows.build --remove $build
-}
-```
-
-The build makes its directory itself and fails if that name is taken. Then it has changed nothing,
-and nothing is installed or removed: the lines in the braces run only after the build of this very
-block has succeeded. A build that fails later, for example in the compiler, removes what it made
-itself and says so.
-
-`--remove` never deletes by name: the build leaves a note in its directory, and `--remove` deletes
-only the programs and the directory that this note proves. The note names the volume and the file
-number of the directory, of itself and of every program that the build made. A file that took the
-name of a program has another number: it stays, also if it is empty or has the same bytes, the
-command names it and ends with 1. A program that is not at its name any more is named with its
-volume and number: the command did not delete it, and if it was moved it is where it was moved
-to. Delete and move nothing yourself then: send what the command printed to whoever asked you to
-run the stand. The note proves that a
-build made the directory, not which one. **Do not run `--remove` after `exists already`**: what is under that
-name is not from this build, and it may be an earlier build that you still need. For a directory
-without a note it says `has no note of a build` and touches nothing in it.
-
-If you stopped the build yourself, its directory stays with a note. Then, and only then, run the
-last line of the braces by hand.
-
 ## After an interrupted run
 
 ```powershell
@@ -229,7 +207,7 @@ told to.
 | `Still there under a name of the stand` | What this removal left, with the journal. Nothing to do for this line itself, the lines above say why |
 | `Could not be looked at` | Windows gave no answer about these, so they may be there or not. Run `remove` again |
 | `The volumes were not searched` | A problem in the lines above came first. Follow the row of that line, then run `remove` again |
-| `is missing or was changed, so nothing shows what is left` | The search program of the stand is not there, or the installation stopped before it was. Build it again as in [Install and remove by hand](#install-and-remove-by-hand), then run `python -B -m windows.stand remove --build $build` |
+| `is missing or was changed, so nothing shows what is left` | The search program of the stand is not there, or the installation stopped before it was. Build it once more and give it to `remove`, with the lines of [The search program](#the-search-program) |
 | `has no path any more` | The entry of the service account in the list of profiles lost its value `ProfileImagePath`, so somebody changed it. Change nothing there. Send the lines |
 | `is still there` after `The entry` | Windows did not drop the entry in the list of profiles. Run `remove` again. If it says the same, send the lines |
 | `The head of`, `is incomplete or was changed` | The registry file of the service account does not show which transaction logs are its own, so they stay. Send the lines |
@@ -281,28 +259,42 @@ the run is killed can they stay. `remove` names them, but does not touch them.
 Sign out of Windows, sign in with the same account and run `remove` again. `is not loaded` means that
 the account which took part in the run is not signed in.
 
-### Temporary files
+### The working directory
 
-A killed run can also leave a directory `pv-…` with the built programs in the temporary directory
-of the administrator, and beside it the working directory of the compiler, `pv-build-…`. Other
-programs may use such names too. The first is from the run if it holds nothing but a directory
-`build`. Do not delete either by name. Let the build remove what it made, with the full path of
-that directory:
+A run that is killed cannot delete the directory in which it built. The run named it in its line
+`Working in PATH, which is deleted at the end`. Every run names exactly one, before anything
+works in it: the programs, the note of the build and the working directory of the compiler are
+all inside it, and nothing of the build is anywhere else. Type this with the path of that line:
 
 ```powershell
-python -B -m windows.build --remove PATH\build
+python -B -m proof discard PATH
 ```
 
-It deletes the programs, the working directory of the compiler, which its note names with path,
-volume and number, and its own note, and says what else it found. The directory of the compiler
-goes with all that the compiler put below it, once it is proven to be the directory that the
-build made. Nothing below it is compared one by one. A build that was killed in the instant
-between the creation of an empty program file and the note about it leaves that empty file: the
-command names it with its full path and does not delete it. `(Get-Item PATH).Length` with that path
-has to print `0`. Only then delete this one file, `Remove-Item PATH` without `-Recurse`, and run
-the command again. If it prints another number, or the command names anything else, delete
-nothing and send what it printed. The directory `pv-…` around it is empty then, and `Remove-Item`
-without `-Recurse` deletes it. If it asks whether to delete what is in the directory, answer No.
+It deletes that directory with all that is in it, and only while the path still leads to the
+very directory that the run made: the last name of the path ends with its volume and number. It
+answers nothing then. If it answers `is not at its name. Nothing was deleted`, nothing has that
+name: the run deleted the directory itself before it ended. Whatever else it answers, it has
+deleted nothing: send that line.
+
+### The search program
+
+Only for the line `is missing or was changed, so nothing shows what is left`. `remove` needs the
+search program of the stand, and the installed one is not there. These lines build it once
+more in a working directory of its own, give it to `remove` and delete the directory again:
+
+```powershell
+$work = python -B -m proof new
+if ($work) {
+    python -B -m windows.build "$work/build"
+    python -B -m windows.stand remove --build "$work/build"
+    python -B -m proof discard $work
+}
+```
+
+The first line makes the directory and says `Working in` and its path. If it fails, nothing
+below it runs. Nothing is installed by these lines. If the build fails, `remove` says the same
+as before and changes nothing. If the last line answers anything, it has deleted nothing: send
+that line together with what `remove` printed.
 
 ## What stays
 

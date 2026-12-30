@@ -146,8 +146,7 @@ EXCEPTIONS = (
       ("docs/macos-owner-run.md", "sudo rm"),
       ("docs/macos-owner-run.md", "sudo rmdir"),
       ("docs/macos-owner-run.md", "sudo rmdir /Library/PvBoundaryStand"),
-      ("docs/windows-owner-run.md", "Remove-Item PATH"),
-      # The guide names the commands where it lists the exceptions.
+       # The guide names the commands where it lists the exceptions.
       ("README.md", "sudo rm"), ("README.md", "sudo rmdir")]),
     ("It makes the directory of the owner for results if it is missing, and changes nothing "
      "that is there.",
@@ -1488,7 +1487,7 @@ if [ -n "${PV_TEST_DURING:-}" ] && [ ! -e "$PV_TEST_DURING.done" ]; then
     : > "$PV_TEST_DURING.done"
     sh "$PV_TEST_DURING"
 fi
-"""
+""" + COUNTED
 
 
 @unittest.skipIf(WINDOWS, "The scripts of the macOS stand")
@@ -1503,20 +1502,30 @@ class Scripts(unittest.TestCase):
         self.tools.mkdir()
         self.temporary.mkdir()  # Where the scripts make their working directories.
         self.tool("xcrun", FAKE_COMPILER)
-        self.tool("codesign", "#!/bin/sh\n")
+        self.tool("codesign", "#!/bin/sh\n" + COUNTED)
+        # In the place of cargo: the two programs that `ci/macos-tools` signs.
+        self.tool("cargo", "#!/bin/sh\nmkdir -p target/debug\nfor name in target taskport; do\n"
+                           "    printf built > target/debug/access-$name\ndone\n" + COUNTED)
 
     def tool(self, name, text):
         (self.tools / name).write_text(text)
         (self.tools / name).chmod(0o755)
 
-    def run_script(self, script, *arguments, during=None, **variables):
+    def run_script(self, script, *arguments, during=None, kill=None, **variables):
         environment = {**os.environ, "PATH": f"{self.tools}{os.pathsep}{os.environ['PATH']}",
-                       "PYTHON": sys.executable, "TMPDIR": str(self.temporary), **variables}
+                       "PYTHON": sys.executable, "TMPDIR": str(self.temporary),
+                       **{name: str(value) for name, value in variables.items()}}
         if during:
             (self.root / "during").write_text(during)
             environment["PV_TEST_DURING"] = str(self.root / "during")
+        if kill:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self.root / "count")
+            environment.update(PV_TEST_KILL=str(kill), PV_TEST_COUNT=str(self.root / "count"))
+        # A group of its own, so that a kill of the whole run does not reach the test.
         return subprocess.run(["bash", str(script), *map(str, arguments)], cwd=self.root,
-                              env=environment, capture_output=True, text=True)
+                              env=environment, capture_output=True, text=True,
+                              start_new_session=True)
 
     def test_the_build_fills_a_new_directory(self):
         answer = self.run_script(STREAM / "macos" / "build", "made")
@@ -1606,16 +1615,29 @@ class Scripts(unittest.TestCase):
         self.assertTrue((outer / "build" / "closed" / "service").is_file())
         self.assertEqual(proof.discard(outer), [])
 
-    def stream(self, boundary, tools=""):
-        """A copy of `macos/run` beside programs of the test in the place of what it starts."""
+    def stream(self, boundary, tools="", real=False):
+        """A copy of `macos/run` beside programs of the test in the place of what it starts.
+
+        With `real`, the two build scripts are the real ones, and only the compilers and
+        `codesign` are programs of the test. The stand and the measurement always are.
+        """
         copy = self.root / "stream"
         for name in ("macos", "ci"):
             (copy / name).mkdir(parents=True)
         shutil.copy(STREAM / "macos" / "run", copy / "macos" / "run")
         shutil.copy(STREAM / "proof.py", copy / "proof.py")
         (copy / "macos" / "__init__.py").write_bytes(b"")
-        (copy / "macos" / "build").write_text('mkdir "$1" && printf built > "$1/program"\n')
-        (copy / "ci" / "macos-tools").write_text('mkdir "$1"\n' + tools)
+        # What `macos.stand absent` answers: nothing, or what it found.
+        (copy / "macos" / "stand.py").write_text(
+            "import os, sys\nfound = os.environ.get('PV_TEST_STAND')\n"
+            "assert sys.argv[1:] == ['absent'], sys.argv\n"
+            "if found:\n    print(found, file=sys.stderr)\nsys.exit(70 if found else 0)\n")
+        if real:
+            shutil.copy(STREAM / "macos" / "build", copy / "macos" / "build")
+            shutil.copy(STREAM / "ci" / "macos-tools", copy / "ci" / "macos-tools")
+        else:
+            (copy / "macos" / "build").write_text('mkdir "$1" && printf built > "$1/program"\n')
+            (copy / "ci" / "macos-tools").write_text('mkdir "$1"\n' + tools)
         (copy / "macos" / "boundary.py").write_text(
             "import os, pathlib, sys\n"
             "work = pathlib.Path(sys.argv[sys.argv.index('--build') + 1]).parent\n"
@@ -1628,6 +1650,59 @@ class Scripts(unittest.TestCase):
         work = Path((self.root / "seen").read_text())
         self.assertTrue(proof.carried(work, "work"))
         self.assertFalse(work.exists())
+
+    def test_a_run_that_finds_a_stand_builds_nothing(self):
+        """F-14. The first thing that `macos/run` does: before `new`, the build and `sudo`."""
+        said = "A stand is installed already: /Library/PvBoundaryStand"
+        answer = self.run_script(self.stream("", real=True), "results",
+                                 PV_TEST_SEEN=self.root / "seen", PV_TEST_STAND=said)
+        self.assertEqual((answer.returncode, answer.stdout, answer.stderr.strip()),
+                         (70, "", said))
+        self.assertEqual(os.listdir(self.temporary), [])  # Not even a working directory.
+        self.assertFalse((self.root / "count").exists())  # No compiler was started.
+        self.assertFalse((self.root / "seen").exists())  # And no measurement.
+        self.assertFalse((self.root / "results").exists())
+
+    def guide(self, name, path):
+        """The command of a guide for the line `Working in PATH`, with this path."""
+        text = (STREAM / "docs" / name).read_text("utf-8")
+        part = text.partition("## After an interrupted run")[2]
+        self.assertIn("`Working in PATH, which is deleted at the end`", " ".join(part.split()))
+        (line,) = re.findall(r"^ *(python3? -B -m proof discard PATH)$", part, re.M)
+        return [str(path) if word == "PATH" else word for word in line.split()[4:]]
+
+    def test_a_killed_build_leaves_one_named_directory_and_the_guide_deletes_it(self):
+        """F-15. The whole run is killed at each call of a compiler or of `codesign` in turn.
+
+        The scripts are the real ones. Every working directory was named before the first
+        program worked in it, and by one line: the builds work inside the directory of the
+        run. The owner types the one command of the guide with the path of that line, and
+        nothing is left. Not a list of places written by hand: the calls are counted until
+        a run gets through.
+        """
+        run, killed = self.stream("", real=True), 0
+        for call in itertools.count(1):
+            with self.subTest(call=call):
+                answer = self.run_script(run, "results", kill=call,
+                                         PV_TEST_SEEN=self.root / "seen")
+                if answer.returncode == 0:
+                    break
+                self.assertEqual(answer.returncode, -9, answer.stderr)
+                killed = call
+                # One line, and it names the one directory that is left.
+                (work,) = re.findall(r"^Working in (\S+), which is deleted at the end$",
+                                     answer.stderr, re.M)
+                self.assertEqual(os.listdir(self.temporary), [Path(work).name])
+                self.assertTrue(os.listdir(work))  # The kill came while it was in use.
+                self.assertFalse((self.root / "seen").exists())
+                done = command(*self.guide("macos-owner-run.md", work), cwd=self.root)
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
+                self.assertEqual(os.listdir(self.temporary), [])
+        # Seven programs and twelve signatures in `macos/build`, cargo and three signatures in
+        # `ci/macos-tools`. The run that got through deleted its directory itself.
+        self.assertEqual(killed, 23)
+        self.assertEqual(os.listdir(self.temporary), [])
+        self.assertTrue((self.root / "seen").exists())
 
     def test_every_script_looks_again_before_it_uses_what_was_published(self):
         """F-11. The builds take long. The first line after them compares the outer directory."""

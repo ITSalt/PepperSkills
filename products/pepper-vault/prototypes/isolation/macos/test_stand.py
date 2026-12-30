@@ -1678,71 +1678,55 @@ class MacCase(StandCase):
         return subprocess.CompletedProcess(arguments, code or 0, *(
             stream.buffer.getvalue().decode() for stream in (output, errors)))
 
-    def by_hand(self, title, fails=False, stuck=False, during=lambda line: None):
+    def by_hand(self, title, path=None):
         """Interpret the lines of a section. An unknown one fails, so none is left out.
 
-        A build that fails leaves its directory without a program, as a compiler error does.
-        With `stuck` the system makes no temporary directory, and `work` is empty then.
-        `during` is called with the name of each command right before it runs.
+        `path` stands for the `PATH` of a line, which the owner copies from a line of the run.
         """
-        values, answers, skipped = {}, {}, []  # One entry for each `if` that is open.
-        for line in self.blocks(title):
-            depth, line = (len(line) - len(line.lstrip())) // 4, line.strip()
-            if line == "fi":
-                skipped.pop()
-                continue
-            self.assertEqual(depth, len(skipped), line)
-            if any(skipped):
-                if line.startswith("if "):
-                    skipped.append(True)
-                continue
+        answers = {}
+        for line in filter(str.strip, self.blocks(title)):
             words = shlex.split(line)
-            words = [re.sub(r"\$(\w+)", lambda match: values[match[1]], word) for word in words]
-            if line == "if work=$(python3 -B -m proof new); then":
-                # What `new` does, with the directory of this imaginary Mac: its name gets
-                # its volume and its number.
-                if not stuck:
-                    self.carried = self.work.with_name("-".join(
-                        ["pv-work-AbCdEf", *map(str, proof.mark(os.lstat(self.work)))]))
-                    self.work.rename(self.carried)
-                values["work"] = "" if stuck else str(self.carried)
-                skipped.append(stuck)
-            elif line == ('if bash macos/build "$work/build" && '
-                          'shots=$(python3 -B -m proof place); then'):
-                self.assertTrue(values["work"], "the build would go to the root directory")
-                place = Path(values["work"]) / "build"
-                place.mkdir() if fails else shutil.copytree(self.build, place)
-                if not fails:
-                    # What `place` does: a second directory, for the snapshot alone.
-                    made = self.work.with_name("pv-place-GhIjKl")
-                    made.mkdir()
-                    self.shots = made.with_name("-".join(
-                        [made.name, *map(str, proof.mark(os.lstat(made)))]))
-                    made.rename(self.shots)
-                    values["shots"] = str(self.shots)
-                skipped.append(fails)
-            elif match := re.fullmatch(r"(\w+)=\$\(id -u (\w+)\)", line):
-                values[match[1]] = str(self.host.accounts("Users")[match[2]])
-            elif match := re.fullmatch(r"(\w+)=\$\((sudo python3 -B -m .+)\)", line):
-                words = [re.sub(r"\$(\w+)", lambda found: values[found[1]], word)
-                         for word in shlex.split(match[2])]
+            if words[:4] == ["sudo", "python3", "-B", "-m"]:
                 answers[" ".join(words[4:6])] = self.python(*words[4:])
-                values[match[1]] = answers[" ".join(words[4:6])].stdout.strip()
-            elif words[:4] == ["sudo", "python3", "-B", "-m"]:
-                during(" ".join(words[4:6]))
-                answers[" ".join(words[4:6])] = self.python(*words[4:])
-            elif words[:5] == ["python3", "-B", "-m", "proof", "discard"]:
-                # Only the directory that the first of these lines made, and by its proof.
-                self.assertEqual(words[5:], [str(self.carried)], "a tree is deleted by name")
-                during("proof discard")
-                self.kept = proof.discard(words[5])
-            elif words[:5] == ["python3", "-B", "-m", "proof", "leave"]:
-                self.assertEqual(words[5:], [str(self.shots)])
-                during("proof leave")
-                self.unleft = proof.leave(words[5])
+            elif words == ["python3", "-B", "-m", "proof", "discard", "PATH"]:
+                said = io.StringIO()
+                with contextlib.redirect_stderr(said):
+                    code = proof.main(["discard", str(path)])
+                answers["proof discard"] = subprocess.CompletedProcess(
+                    words, code, "", said.getvalue())
             else:
                 self.fail(f"unknown command in the document: {line}")
-        self.assertEqual(skipped, [])
+        return answers
+
+    def single(self, during=lambda line: None):
+        """The single commands of the stand in the order of a run, as its developer types them.
+
+        No guide has them: the owner types one command for a run and `remove`. The snapshot
+        goes into a directory as `proof place` makes it, and `during` is called with the name
+        of each command right before it runs.
+        """
+        made = self.work.with_name("pv-place-GhIjKl")
+        made.mkdir()
+        self.shots = made.with_name("-".join(
+            [made.name, *map(str, proof.mark(os.lstat(made)))]))
+        made.rename(self.shots)
+        answers = {}
+
+        def command(*words):
+            name = " ".join(words[:2])
+            during(name)
+            answers[name] = self.python(*words)
+            return answers[name]
+        known = command("macos.snapshot", "take", self.shots / "before.json").stdout.strip()
+        command("macos.stand", "install", "--build", self.build)
+        numbers = [self.host.accounts("Users")[name]
+                   for name in (stand.SERVICE_USER, stand.AGENT_USER)]
+        command("macos.stand", "exec", "--directory", "/", "--", "/usr/bin/id")
+        command("macos.stand", "remove")
+        command("macos.snapshot", "compare", "--made", known, "--delete",
+                self.shots / "before.json", *numbers)
+        during("proof leave")
+        self.unleft = proof.leave(self.shots)
         return answers
 
     def execute(self, root, shared, expected, user, prefix, private, tools, made):
@@ -1794,9 +1778,11 @@ class MacCase(StandCase):
 
         def run(*command, check=True, cwd=None, **options):
             command = [str(part) for part in command]
-            if command[0] == "sudo":
+            if command[0] in ("sudo", "env"):  # As root, or as the owner for `absent`.
+                self.assertEqual(command[0] == "env", command[-1] == "absent")
                 with patch.object(Path, "cwd", return_value=Path(cwd or os.getcwd())):
-                    answer = self.python(*command[len(boundary.SUDO):])
+                    answer = self.python(
+                        *command[len(boundary.SUDO) - (command[0] == "env"):])
             else:
                 self.assertEqual(command[:2], ["/usr/bin/id", "-u"])
                 answer = subprocess.CompletedProcess(
@@ -1853,7 +1839,9 @@ class MacCase(StandCase):
             except SystemExit as stop:
                 error = stop
         if not self.output.joinpath("runs.json").exists():
-            self.left = {path.name: path.read_bytes() for path in self.output.iterdir()}
+            # None: the run did not even make its directory.
+            self.left = {path.name: path.read_bytes() for path in self.output.iterdir()
+                         } if self.output.exists() else None
             shutil.rmtree(self.results())
             return error, text.getvalue(), None
         self.assertEqual(sorted(path.name for path in self.output.iterdir()),
@@ -1871,52 +1859,16 @@ class MacCase(StandCase):
 class ProcedureTests(MacCase):
     """F-3, F-4, F-5: the commands and names are those of the document."""
 
-    def test_by_hand(self):
-        answers = self.by_hand("Install and remove by hand")
+    def test_the_single_commands(self):
+        answers = self.single()
         self.assertEqual({name: answer.returncode for name, answer in answers.items()},
                          dict.fromkeys(("macos.snapshot take", "macos.stand install",
                                         "macos.stand exec", "macos.stand remove",
                                         "macos.snapshot compare"), 0))
         self.assertIn("uid=", answers["macos.stand exec"].stdout)
         self.assertIn("are the same", answers["macos.snapshot compare"].stdout)
-        self.assertEqual((self.kept, self.unleft), ([], []))
-        self.assertFalse(self.carried.exists())
+        self.assertEqual(self.unleft, [])
         self.assertFalse(self.shots.exists())
-        self.work.mkdir()
-        self.assert_clean()
-
-    def test_a_failed_build_installs_nothing(self):
-        """RB-79 on this system: the lines stop, and only their own directory goes."""
-        self.assertEqual(self.by_hand("Install and remove by hand", fails=True), {})
-        self.assertEqual(self.kept, [])
-        self.assertFalse(self.carried.exists())
-        self.work.mkdir()
-        self.assert_clean()
-
-    def test_a_temporary_directory_that_was_replaced_is_not_deleted(self):
-        """RB-106. Another directory under the name of the build directory stays whole."""
-        aside = self.work.with_name("of-these-lines")
-
-        def replace(line):
-            if line == "proof discard":
-                self.carried.rename(aside)
-                self.carried.mkdir()
-                (self.carried / "papers.txt").write_bytes(b"of a person")
-        answers = self.by_hand("Install and remove by hand", during=replace)
-        self.assertEqual({answer.returncode for answer in answers.values()}, {0})
-        self.assertEqual(len(self.kept), 1)
-        self.assertIn(f"{self.carried} is not the directory that the stand made", self.kept[0])
-        self.assertEqual(os.listdir(self.carried), ["papers.txt"])
-        self.assertEqual((self.carried / "papers.txt").read_bytes(), b"of a person")
-        # The directory of these lines is elsewhere, with all that the lines put into it.
-        self.assertEqual(os.listdir(aside), ["build"])
-        # The command of the document ends with an error then.
-        with contextlib.redirect_stderr(io.StringIO()) as said:
-            self.assertEqual(proof.main(["discard", str(self.carried)]), 1)
-        self.assertIn("It stays", said.getvalue())
-        shutil.rmtree(self.carried)
-        shutil.rmtree(aside)
-        self.work.mkdir()
         self.assert_clean()
 
     def test_a_snapshot_that_was_replaced_is_not_compared(self):
@@ -1929,11 +1881,10 @@ class ProcedureTests(MacCase):
             if line == "macos.snapshot compare":
                 (self.shots / "before.json").rename(self.shots / "moved.json")
                 (self.shots / "before.json").write_bytes(b"of a person")
-        answers = self.by_hand("Install and remove by hand", during=replace)
+        answers = self.single(during=replace)
         self.assertEqual(answers["macos.snapshot compare"].returncode, snapshot.INCOMPLETE)
         self.assertIn("before.json is not the file that take wrote. It stays as it is",
                       answers["macos.snapshot compare"].stderr)
-        self.assertEqual(self.kept, [])
         self.assertEqual(self.unleft, [
             f"{self.shots / name} is not on the list of what the stand made here. It stays"
             for name in ("before.json", "moved.json")])
@@ -1944,7 +1895,6 @@ class ProcedureTests(MacCase):
             self.assertEqual(proof.main(["leave", str(self.shots)]), 1)
         self.assertIn("before.json", said.getvalue())
         shutil.rmtree(self.shots)
-        self.work.mkdir()
         self.assert_clean()
 
     def test_a_snapshot_that_is_replaced_during_the_comparison_is_not_deleted(self):
@@ -1957,14 +1907,13 @@ class ProcedureTests(MacCase):
             (self.shots / "before.json").write_bytes(b"of a person")
             return code
         with patch.object(snapshot, "compare", compare):
-            answers = self.by_hand("Install and remove by hand")
+            answers = self.single()
         self.assertEqual(answers["macos.snapshot compare"].returncode, snapshot.INCOMPLETE)
         self.assertIn("is not the file that take wrote any more. It stays as it is",
                       answers["macos.snapshot compare"].stderr)
         self.assertEqual(len(self.unleft), 2)
         self.assertEqual((self.shots / "before.json").read_bytes(), b"of a person")
         shutil.rmtree(self.shots)
-        self.work.mkdir()
         self.assert_clean()
 
     def test_a_snapshot_that_is_moved_away_during_the_comparison_is_named(self):
@@ -1976,7 +1925,7 @@ class ProcedureTests(MacCase):
             (self.shots / "before.json").rename(self.shots / "moved.json")
             return code
         with patch.object(snapshot, "compare", compare):
-            answers = self.by_hand("Install and remove by hand")
+            answers = self.single()
         answer = answers["macos.snapshot compare"]
         self.assertEqual(answer.returncode, snapshot.INCOMPLETE)
         volume, number = proof.mark(proof.look(str(self.shots / "moved.json")))
@@ -1984,7 +1933,6 @@ class ProcedureTests(MacCase):
                       f"{number}) is not at its name any more", answer.stderr)
         self.assertEqual(os.listdir(self.shots), ["moved.json"])
         shutil.rmtree(self.shots)
-        self.work.mkdir()
         self.assert_clean()
 
     def test_a_directory_that_takes_the_name_during_the_search_gets_no_snapshot(self):
@@ -2034,20 +1982,117 @@ class ProcedureTests(MacCase):
         for path in (self.shots, self.work.with_name("moved-aside")):
             path.rmdir()
 
-    def test_without_a_temporary_directory_nothing_runs(self):
-        """F-1 on this system: the deletion depends on `mktemp` of the same lines."""
-        (self.work / "papers.txt").write_bytes(b"of a person")
-        self.kept = None
-        self.assertEqual(self.by_hand("Install and remove by hand", stuck=True), {})
-        self.assertIsNone(self.kept)  # Nothing was asked to delete anything.
-        self.assertEqual((self.work / "papers.txt").read_bytes(), b"of a person")
-        (self.work / "papers.txt").unlink()
+    def test_after_an_interruption(self):
+        """A run was killed while its stand was installed. The two commands of the guide."""
+        with patch.object(tempfile, "tempdir", str(self.work)):
+            work = proof.new()
+        (work / "build" / "closed").mkdir(parents=True)
+        (work / "build" / "closed" / "service").write_bytes(b"built")
+        self.install()
+        answers = self.by_hand("After an interrupted run", work)
+        self.assertEqual({name: (answer.returncode, answer.stderr)
+                          for name, answer in answers.items()},
+                         {"macos.stand remove": (0, ""), "proof discard": (0, "")})
         self.assert_clean()
 
-    def test_after_an_interruption(self):
+    def test_what_a_kill_left_unproven_is_sent_and_not_deleted(self):
+        """Two leftovers of a kill that `remove` reports again and again, and the guide.
+
+        The first version of the journal, written whole and killed before it got its name.
+        And a program of the stand that was written in part. Neither has a step of the
+        owner: the guide has them send the lines.
+        """
+        text = self.TEXT.partition("## After an interrupted run")[2].partition("\n## ")[0]
+        first, steps = text.split("\n| Line | What you have to see first | Step |\n")
+        steps = steps.partition("\n\n")[0]
+        self.assertIn("If it is not there: **delete, move and rename nothing yourself.** Copy "
+                      "all that `remove` printed and send it", first)
         self.install()
-        self.assertEqual(self.by_hand("After an interrupted run")
+        whole = self.stand.journal_path.read_bytes()
+        self.assertEqual(self.remove(), [])
+        self.host.root.mkdir()
+        (self.host.root / "journal.new").write_bytes(whole)
+        for _ in range(2):
+            answer = self.python("macos.stand", "remove")
+            self.assertEqual(answer.returncode, 1)
+            self.assertEqual(answer.stderr.count("no journal proves that it is from the stand"), 2)
+            self.assertEqual((self.host.root / "journal.new").read_bytes(), whole)
+        # The row for this file has a step only for the size 0, and this one is not empty.
+        (row,) = [line for line in steps.splitlines() if "journal.new**" in line]
+        self.assertIn("`no journal proves that it is from the stand`", row)
+        self.assertIn("shows the size `0`", row)
+        self.assertIn("With any other size send the lines", row)
+        (self.host.root / "journal.new").unlink()
+        self.host.root.rmdir()
+        self.install()
+        program = self.host.root / "bin" / "service"
+        os.truncate(program, program.stat().st_size // 2)
+        for _ in range(2):
+            answer = self.python("macos.stand", "remove")
+            self.assertEqual(answer.returncode, 1)
+            self.assertIn(f"{program} was changed, it stays", answer.stderr)
+            self.assertTrue(program.exists())
+        self.assertNotIn("was changed", steps)  # No step of the owner: the lines are sent.
+        self.assertIn("| `was changed` |", text)
+
+    def test_a_run_that_finds_a_stand_stops_before_it_changes_anything(self):
+        """F-14. A stand that is there is not of this run: it stays, and the run says so.
+
+        The run of the guide went on to its own installation, was refused there, and the
+        lines after it removed the stand of somebody else. Now the first thing a run does is
+        to ask, and it makes not even its directory for the results.
+        """
+        self.install()
+        before = self.host.state()
+        asked = self.python("macos.stand", "absent")
+        self.assertEqual(asked.returncode, stand.FAILED)
+        for part in ("A stand is installed already: ", str(self.host.root),
+                     f"Users/{stand.AGENT_USER}", "This run stops here and leaves it as it is",
+                     "`sudo python3 -B -m macos.stand remove`"):
+            self.assertIn(part, asked.stderr)
+        error, text, records = self.owner_run()
+        self.assertEqual(str(error), asked.stderr.strip())
+        self.assertIsNone(records)
+        self.assertIsNone(self.left)  # No directory for results, and no snapshot in it.
+        self.assertEqual(self.host.state(), before)
+        # The stand works as before, and the one command of the guide removes it.
+        self.assertEqual(self.python("macos.stand", "exec", "--directory", "/", "--",
+                                     "/usr/bin/id").returncode, 0)
+        self.assertEqual(self.by_hand("After an interrupted run", self.work / "none")
                          ["macos.stand remove"].returncode, 0)
+        self.assertEqual(self.python("macos.stand", "absent").returncode, 0)
+        self.assert_clean()
+        error, text, records = self.owner_run()
+        self.assertIsNone(error, text)
+
+    def test_a_second_run_at_the_same_time_stops_and_removes_nothing(self):
+        """F-14. While one run has its stand installed, another one is started."""
+        seen = {}
+
+        def second():
+            before = self.host.state()
+            other = self.output.with_name("second")
+            with patch.object(sys, "argv", ["boundary", "--build", str(self.build), "--tools",
+                                            str(self.build), "--output", str(other)]):
+                with self.assertRaises(SystemExit) as stopped:
+                    boundary.main()
+            seen["stopped"] = str(stopped.exception)
+            # One that had asked before the first run installed gets as far as its own
+            # installation. That is refused, and it removes nothing: not its own stand.
+            with self.assertRaises(SystemExit) as refused:
+                with boundary.Measurement.installed(
+                        SimpleNamespace(build=self.build, numbers=set()), "open"):
+                    self.fail("installed over the stand of another run")
+            seen["refused"] = str(refused.exception)
+            seen["made"] = other.exists()
+            seen["same"] = self.host.state() == before
+        error, text, records = self.owner_run(during=second)
+        self.assertIn("A stand is installed already", seen["stopped"])
+        self.assertIn("Already there, remove it first", seen["refused"])
+        self.assertEqual((seen["made"], seen["same"]), (False, True))
+        # The first run went on with its own stand and removed it itself.
+        self.assertIsNone(error, text)
+        self.assertEqual(records["isolation/removal"]["decision"], "PASS")
         self.assert_clean()
 
     def test_a_clean_run_succeeds(self):

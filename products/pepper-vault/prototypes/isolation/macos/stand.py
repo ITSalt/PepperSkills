@@ -1291,6 +1291,13 @@ class Stand:
                               "It stays") from None
 
 
+# What a run says that finds a stand. That stand is not of this run: another run may be
+# using it, or an earlier one was killed. The guide quotes the command.
+INSTALLED = ("A stand is installed already: {}. This run stops here and leaves it as it is. "
+             "If another run is going on, let it end. Otherwise remove that stand with "
+             "`sudo python3 -B -m macos.stand remove`, then start the run again")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     actions = parser.add_subparsers(dest="action", required=True)
@@ -1300,6 +1307,8 @@ def main():
     install.add_argument("--forged-service", action="store_true",
                          help="start a service with other code than the settings name")
     actions.add_parser("remove")
+    actions.add_parser("absent", help="tell whether anything has a name of the stand, as "
+                                      "any account")
     actions.add_parser("confirm")
     expect = actions.add_parser("expect", help="note where a measurement will keep its data")
     expect.add_argument("paths", type=Path, nargs="+")
@@ -1311,6 +1320,19 @@ def main():
                          help="working directory, which the agent must be able to enter")
     execute.add_argument("command", nargs="+")
     options = parser.parse_args()
+    if options.action == "absent":
+        # What a run asks before it builds or changes anything. It changes nothing itself.
+        if sys.platform != "darwin":
+            parser.error("this needs macOS")
+        try:
+            found = Stand(Host()).leftovers()
+        except Failure as error:  # No answer is no proof that nothing is there.
+            print(f"{error}. Nothing shows whether a stand is installed, so this run stops "
+                  "here", file=sys.stderr)
+            return FAILED
+        if found:
+            print(INSTALLED.format(", ".join(found)), file=sys.stderr)
+        return FAILED if found else 0
     if sys.platform != "darwin" or os.geteuid():
         parser.error("this needs macOS and root")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # Unwind, so an installation is undone.

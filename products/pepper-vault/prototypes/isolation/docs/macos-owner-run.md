@@ -84,7 +84,17 @@ bash macos/run ~/vault-mac-results/$(date +%Y-%m-%d-%H%M%S)
 Every run needs a new directory. This one is named after the time. So the same two lines work
 again after a failed or BLOCKED run, and the results of the earlier runs stay next to it.
 
-This builds the programs, installs the unprotected and the protected stand in turn,
+These two lines and `remove` [below](#after-an-interrupted-run) are the only commands of the
+stand that you type. Nothing is installed or removed step by step.
+
+Before it builds or changes anything, the run looks whether a stand is there already. If so, it
+stops with `A stand is installed already` and names what it found. It never removes a stand
+that it did not install itself: one run at a time. If another run is still going on in another
+window, let it end. Otherwise an earlier run was killed: go on with
+[After an interrupted run](#after-an-interrupted-run), then start the run again.
+
+Then it says `Working in` and a path: the directory in which it builds, which it deletes at the
+end. It builds the programs, installs the unprotected and the protected stand in turn,
 measures both and removes each. `sudo` asks for your password. macOS may also ask whether
 Terminal may administer the computer. The access probe opens a small test window. Before and
 after, the whole data volume is searched, which can take many minutes.
@@ -123,48 +133,6 @@ remove their container again. The other 50 have to be complete.
 - What had such a name or number before the installation is noted as older than the stand. It is
   not counted, and it stays. If you replace or move such a file during the run, it counts as left.
 - Another program that installs itself during the run shows up as a difference too.
-
-## Install and remove by hand
-
-The build contains a program with the debugger entitlement, and the snapshot lists the accounts
-of the computer. Each goes into a new private directory of its own.
-
-```bash
-if work=$(python3 -B -m proof new); then
-    if bash macos/build "$work/build" && shots=$(python3 -B -m proof place); then
-        made=$(sudo python3 -B -m macos.snapshot take "$shots/before.json")
-        sudo python3 -B -m macos.stand install --build "$work/build"
-        service=$(id -u pvboundary_service)
-        agent=$(id -u pvboundary_agent)
-        sudo python3 -B -m macos.stand exec --directory / -- /usr/bin/id
-        sudo python3 -B -m macos.stand remove
-        sudo python3 -B -m macos.snapshot compare --made "$made" --delete "$shots/before.json" "$service" "$agent"
-        python3 -B -m proof leave "$shots"
-    fi
-    python3 -B -m proof discard "$work"
-fi
-```
-
-If the build fails, nothing is installed and nothing is asked of `sudo`. If the first line fails,
-nothing below it runs, whatever `work` was before.
-
-`new` makes the working directory of the build and prints its path. The last name of that path
-ends with the volume and the number of the directory. `discard` deletes it with all that is in
-it, but only while the path still leads to that very directory. Only the build is ever put
-there. If another directory has its name by then, or nothing has, the line deletes nothing,
-says so and ends with an error. Delete nothing by hand then: send what the line printed to
-whoever asked you to run the stand.
-
-`place` makes the directory of the snapshot, with its volume and number in its name as well.
-Nothing in it is deleted because it lies there. `take` opens that very directory before its
-search, makes the snapshot in it and prints the volume and the number of the file. `compare
---made` reads only that very file, and `--delete` deletes it afterwards. `leave` deletes the
-directory if it is empty then. If another file has the name of the snapshot by then, or
-anything else lies in the directory, all of it stays, the line names it and ends with an
-error. Delete nothing by hand then either: send what the line printed.
-
-`exec` runs a command as the agent while the protected stand is installed. `compare` ends with
-0 if nothing is left, with 1 if something is, and with 3 if the search was incomplete.
 
 ## After an interrupted run
 
@@ -215,9 +183,20 @@ What the other lines mean, for whoever gets them:
 
 Two things are left that a killed run cannot delete itself.
 
-- The working directory that it named after `Building in`. `python3 -B -m proof discard` with
-  that path deletes it, if the path still leads to that very directory. Otherwise it deletes
-  nothing and says why: send that line.
+- The working directory, which the run named in its line `Working in PATH, which is deleted at
+  the end`. The build is in it, and a program with the debugger entitlement. Every run names
+  exactly one, before anything works in it, and nothing of the build is anywhere else. Type
+  this with the path of that line:
+
+  ```bash
+  python3 -B -m proof discard PATH
+  ```
+
+  It deletes that directory with all that is in it, and only while the path still leads to the
+  very directory that the run made: the last name of the path ends with its volume and number.
+  It answers nothing then. If it answers `is not at its name. Nothing was deleted`, nothing has
+  that name: the run deleted the directory itself before it ended. Whatever else it answers,
+  it has deleted nothing: send that line.
 - `before.json` in the result directory that you named for this run. It lists the accounts of
   this computer. `sudo ls -l` with its path has to show `-rw-------` and the owner `root`:
   the search wrote it so, and nothing else in your result directory looks like that. Then
@@ -238,8 +217,8 @@ system. The stand notices most of it and stops, but it does not promise to.
    consent: `tccutil reset SystemPolicySysAdminFiles com.apple.Terminal`. macOS then asks again
    the next time.
 4. If developer mode was off before: `sudo DevToolsSecurity -disable`.
-5. Check that the private directories are gone: `$work` and `$shots` of the manual steps, and
-   the one after `Building in`.
+5. Check that the working directory is gone: `ls -d` with the path after `Working in` answers
+   `No such file or directory`. Otherwise see [above](#after-an-interrupted-run).
 6. Quit Terminal, so that it loses these rights and the remembered `sudo` password.
 
 What stays is the result directory, the build directory `target` in the checkout, whose programs

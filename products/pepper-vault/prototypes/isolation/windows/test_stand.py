@@ -11,11 +11,13 @@ from pathlib import Path
 import struct
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 import uuid
 
 import proof
+import windows
 from access import common
 from access.common import DENIED, GRANTED, INCONCLUSIVE
 from windows import boundary, stand
@@ -2015,6 +2017,72 @@ class Summaries(Case):
         self.assertIn("exists already", str(measurement.error))
         self.assertEqual((found["removal"], found["windows11-removal"]), ("BLOCKED", "BLOCKED"))
         self.assertEqual(self.host.facts().found, before)
+
+    def test_a_run_that_finds_a_stand_stops_before_it_changes_anything(self):
+        """F-14. A stand that is there is not of this run: it stays, and the run says so.
+
+        The run built for minutes, made its directory for the results and was refused only
+        at its own installation. Now the first thing after the look at its own rights is the
+        look for a stand, and nothing else has happened by then.
+        """
+        self.installed()
+        before, started = self.host.facts().found, []
+        system = SimpleNamespace(elevated=lambda: True, Host=lambda: self.host)
+        with TemporaryDirectory() as temporary, contextlib.ExitStack() as patches:
+            for patched in (
+                    patch.object(sys, "platform", "win32"),
+                    patch.dict(sys.modules, {"windows.system": system}),
+                    patch.object(windows, "system", system, create=True),
+                    patch.object(sys, "argv", ["boundary", "--output",
+                                               str(Path(temporary) / "results")]),
+                    patch.object(boundary, "built", lambda hosted: started.append("build")),
+                    patch.object(self.host, "prepare", lambda: started.append("rights"),
+                                 create=True),
+                    patch.object(proof, "new", lambda *_, **__: started.append("directory"))):
+                patches.enter_context(patched)
+            with self.assertRaises(SystemExit) as stopped:
+                boundary.main()
+            self.assertEqual(os.listdir(temporary), [])  # No directory for results.
+        for part in (f"A stand is installed already: {self.host.root} exists",
+                     "This run stops here and leaves it as it is",
+                     "`python -B -m windows.stand remove`"):
+            self.assertIn(part, str(stopped.exception))
+        self.assertEqual(started, [])
+        self.assertEqual(self.host.facts().found, before)
+        # The one command of the guide removes it, and then a run may start.
+        self.assertEqual(self.remove(), [])
+        self.assertEqual(self.host.facts().found, self.before.found)
+        boundary.ready(stand.Stand(self.host))
+
+    def test_a_second_run_at_the_same_time_stops_and_removes_nothing(self):
+        """F-14. While one run measures its stand, another one is started."""
+        seen = {}
+
+        def second():
+            before = self.host.facts().found
+            with self.assertRaises(SystemExit) as stopped:
+                boundary.ready(stand.Stand(self.host))
+            seen["stopped"] = str(stopped.exception)
+            # One that had looked before the first run installed gets as far as its own
+            # installation. That is refused, and it removes nothing: not its own stand.
+            other = boundary.Measurement(stand.Stand(self.host), True)
+            other.measure = lambda: self.fail("measured the stand of another run")
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    boundary.carry_out(other, contextlib.nullcontext(self.build), None)
+            except Failure as error:
+                seen["refused"] = str(error)
+            seen["removal"] = [item["decision"] for item in other.records
+                               if boundary.names_of([item])[0] == "removal"]
+            seen["same"] = self.host.facts().found == before
+        measurement, found = self.carried_out(second)
+        self.assertIn("A stand is installed already", seen["stopped"])
+        self.assertIn("exists already", seen["refused"])
+        self.assertEqual((seen["removal"], seen["same"]), (["BLOCKED"], True))
+        # The first run went on with its own stand and removed it itself.
+        self.assertFalse(hasattr(measurement, "error"))
+        self.assertEqual(found["removal"], "PASS")
+        self.assertEqual(self.host.facts().found, self.before.found)
 
     def test_a_failed_installation(self):
         with patch.object(self.host, "logon", side_effect=OSError(1385, "not here")):
