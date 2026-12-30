@@ -1,7 +1,12 @@
 //! `--probe FOLDER` tries a finished build: the window opens, a script walks
 //! through the page with invented data in that folder, and the program ends
 //! with a report there. The data of the owner is not touched.
+#[path = "../../tests/another.rs"]
+mod another;
+
 use crate::system;
+use another::Another;
+use pepper_vault_desktop_logic::Kdbx;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -51,13 +56,24 @@ pub fn start(window: &WebviewWindow) {
     ));
 }
 
-/// The walk asks for an event as the system would send it.
+/// The other program of the walk.
+#[derive(Default)]
+pub struct Other(Another);
+
+/// The walk asks for an event as the system would send it, or for a change by
+/// another program.
 #[tauri::command]
-pub fn probe_event(trial: State<'_, Trial>, name: &str) -> Result<(), String> {
-    match trial.0 {
-        Some(_) => system::imitate(name),
-        None => Err("no trial".into()),
-    }
+pub fn probe_event(
+    trial: State<'_, Trial>,
+    other: State<'_, Other>,
+    name: &str,
+) -> Result<(), String> {
+    let Some(folder) = &trial.0 else {
+        return Err("no trial".into());
+    };
+    let aside = folder.join("old");
+    let acted = other.0.act(&Kdbx, name, &file(folder), &aside);
+    acted.unwrap_or_else(|| system::imitate(name))
 }
 
 #[tauri::command]

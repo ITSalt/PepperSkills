@@ -141,6 +141,12 @@ async function open(language = 'ru', codec = ['standin']) {
     await page.until(`document.querySelector('[data-value=${name}][data-open]') !== null`);
     return page.text(`[data-value=${name}]`);
   };
+  /** Take the version in the file as a whole: with the one answer if only that has
+      changed, with the button below otherwise. */
+  page.takeFile = async () => {
+    const one = await page.run(`document.querySelector('#accept-yes')?.dataset.whole === '0'`);
+    await page.press(one ? '#accept-yes' : '[data-whole="0"]');
+  };
   page.saved = async () => {
     await page.press('#save');
     await page.until(`document.getElementById('status').textContent === 'Saved'`);
@@ -198,10 +204,11 @@ test('the whole path of the owner, without a request to anywhere else', async ()
   mkdirSync(join(page.folder, 'old'));
   writeFileSync(join(page.folder, 'old/passwords.txt'), MIXED);
   try {
-    const report = await page.run(`${read('walk.js')}\nwalk(() => fetch('/test/event', { method: 'POST' }))`);
+    const report = await page.run(`${read('walk.js')}\nwalk((name) => fetch('/test/event', { method: 'POST', body: JSON.stringify(name) }))`);
     assert.equal(report.failed, null, JSON.stringify(report));
     assert.equal(report.interrupted, 'Правка сохранена. База закрыта');
     assert.equal(report.purged, 'Запись удалена из текущей базы. В прежних версиях она осталась');
+    assert.equal(report.chosen, 'Новая версия записана, база открыта');
     assert.match(report.imported, /^Строк в файле: 27\. Стали полями: 19, заметками: 2\./);
     assert.equal(readFileSync(join(page.folder, 'old/passwords.txt'), 'utf8'), MIXED);
     const file = readFileSync(join(page.folder, 'base/demo.kdbx'));
@@ -469,10 +476,10 @@ test('a change by another program is shown and not written over', async () => {
     await page.type('#Password', 'own value');
     await page.press('#save');
     await page.at('blocked');
-    await page.until(`document.querySelector('[data-version=version_disk]') !== null`);
+    await page.until(`document.querySelector('[data-whole="0"]') !== null`);
     assert.equal(read(file), theirs);
     assert.match(await page.run(`document.getElementById('failure').textContent`), /^The change was not saved\./);
-    await page.press('[data-version=version_disk]');
+    await page.takeFile();
     await page.at('open');
     // The change is still in the form, and only the changed field is sent.
     await page.until(`document.querySelector('#Password')?.value === 'own value'`);
@@ -581,8 +588,8 @@ test('after a choice of version the form has its entry with only the own changes
     writeFileSync(file, change(readFileSync(file, 'utf8')));
     await page.press('#save');
     await page.at('blocked');
-    await page.until(`document.querySelector('[data-version=version_disk]') !== null`);
-    await page.press('[data-version=version_disk]');
+    await page.until(`document.querySelector('[data-whole="0"]') !== null`);
+    await page.takeFile();
     await page.at('open');
     await page.until(`document.querySelector('#editor') !== null`);
   };
@@ -718,8 +725,8 @@ test('a hidden field that was emptied stays so after a choice of version (F-8)',
     writeFileSync(file, readFileSync(file, 'utf8').replace('demo-user', 'other-user'));
     await page.press('#save');
     await page.at('blocked');
-    await page.until(`document.querySelector('[data-version=version_disk]') !== null`);
-    await page.press('[data-version=version_disk]');
+    await page.until(`document.querySelector('[data-whole="0"]') !== null`);
+    await page.takeFile();
     await page.at('open');
     await page.until(`document.querySelector('#editor') !== null`);
     assert.doesNotMatch(await page.text('#editor'), /Changed both/);
@@ -1101,11 +1108,11 @@ test('a refused save and an event lose no new action silently', async () => {
   const page = await open('en');
   const file = join(page.folder, 'base/demo.kdbx');
   const foreign = (from, to) => writeFileSync(file, readFileSync(file, 'utf8').replace(from, to));
-  const take = async (version) => {
+  const take = async () => {
     await page.at('blocked');
-    await page.until(`document.querySelector('[data-version=${version}]') !== null`);
+    await page.until(`document.querySelector('[data-whole="0"]') !== null`);
     assert.match(await page.text('#failure'), /^The change was not saved\. Another program/);
-    await page.press(`[data-version=${version}]`);
+    await page.takeFile();
     await page.at('open');
     await page.until(`document.querySelector('#entries').childElementCount > 0`);
   };
@@ -1119,7 +1126,7 @@ test('a refused save and an event lose no new action silently', async () => {
     await page.type('#group-name', 'Cards');
     foreign(`${MARKER}-notes`, 'other notes');
     await page.press('#save');
-    await take('version_disk');
+    await take();
     assert.equal(await page.value('#group-name'), 'Cards');
     assert.match(await page.text('#editor'), /Where: Banks/);
     await page.press('#save');
@@ -1131,7 +1138,7 @@ test('a refused save and an event lose no new action silently', async () => {
     groups.database.groups.pop();
     writeFileSync(file, JSON.stringify(groups));
     await page.press('#save');
-    await take('version_disk');
+    await take();
     assert.match(await page.text('#editor'), /does not have the group/);
     await page.press('#save');
     await status('The group is created');
@@ -1143,7 +1150,7 @@ test('a refused save and an event lose no new action silently', async () => {
     await page.type('#Title', 'Shop');
     foreign('other notes', 'more notes');
     await page.press('#save');
-    await take('version_disk');
+    await take();
     await page.saved();
     assert.match(await page.text('#entry-group'), /Group: Banks/);
 
@@ -1154,14 +1161,14 @@ test('a refused save and an event lose no new action silently', async () => {
     await page.run(`document.querySelector('#target').selectedIndex = 1`);
     foreign('more notes', 'last notes');
     await page.press('#move-yes');
-    await take('version_disk');
+    await take();
     await enter('Mail');
     assert.match(await page.text('#entry-group'), /Group: Banks/);
     await recycle('Mail');
     await page.press('#purge');
     foreign('last notes', 'final notes');
     await page.press('#purge-yes');
-    await take('version_disk');
+    await take();
     await go('Recycle bin');
     assert.deepEqual(await rows(), ['Mail']);
     await go('All entries');
@@ -1716,11 +1723,11 @@ test('an import that cannot be saved says so and is not lost', async () => {
     const theirs = readFileSync(join(page.folder, 'base/demo.kdbx'));
     await page.press('#import-yes');
     await page.at('blocked');
-    await page.until(`document.querySelector('[data-version=version_disk]') !== null`);
+    await page.until(`document.querySelector('[data-whole="0"]') !== null`);
     assert.match(await page.text('#failure'), /^The change was not saved\./);
     assert.match(await page.text('#screen'), /The import is not lost/);
     assert.deepEqual(readFileSync(join(page.folder, 'base/demo.kdbx')), theirs);
-    await page.press('[data-version=version_disk]');
+    await page.takeFile();
     await page.at('import');
     assert.equal(await page.run(`document.querySelectorAll('.draft').length`), 4);
     await page.press('#import-yes');
@@ -2011,7 +2018,455 @@ test('the keyboard is enough', async () => {
   }
 });
 
+/** A database with two entries, and what another device makes of its file. */
+async function twoPlaces(page) {
+  const file = join(page.folder, 'base/demo.kdbx');
+  const copy = join(page.folder, 'base/demo (1).kdbx');
+  const load = (path = file) => JSON.parse(readFileSync(path, 'utf8'));
+  const entry = (database, title) => database.database.entries.find((one) => one.fields[0].value === title);
+  // As with a real codec, one save makes one earlier version of an entry.
+  const touched = new Set();
+  const set = (database, title, name, value) => {
+    const one = entry(database, title);
+    if (!touched.has(one)) {
+      touched.add(one);
+      one.history = [...(one.history ?? []), one.modified];
+      one.modified += 1;
+    }
+    one.fields.find((field) => field.name === name).value = value;
+  };
+  const store = (database, path = file) => {
+    touched.clear();
+    writeFileSync(path, JSON.stringify(database));
+  };
+  const value = (title, name) => entry(load(), title).fields.find((one) => one.name === name).value;
+  const enter = async (title) => {
+    const there = `document.querySelector('#card h2')?.textContent === '${title}' && document.querySelector('#edit') !== null`;
+    // A second click on an open entry would draw its card anew under the form.
+    if (await page.run(there)) return;
+    await page.run(`[...document.querySelectorAll('#entries li button')].find((one) => one.textContent.includes('${title}')).click()`);
+    await page.until(there);
+  };
+  const change = async (title, fields) => {
+    await enter(title);
+    await page.press('#edit');
+    for (const [selector, text] of Object.entries(fields)) await page.type(selector, text);
+    await page.saved();
+  };
+  const lock = async () => {
+    await page.press('#lock');
+    await page.at('locked');
+  };
+  const unlock = async () => {
+    await page.type('#phrase', PHRASE);
+    await page.press('form [type=submit]');
+  };
+  const compared = async (selector) => {
+    await page.at('blocked');
+    await page.until(`document.querySelector('${selector}') !== null`);
+  };
+  const opened = async () => {
+    await page.at('open');
+    await page.until(`document.querySelector('#entries li button') !== null`);
+  };
+  const status = (text) => page.until(`document.getElementById('status').textContent === ${JSON.stringify(text)}`);
+  /** The place of a difference by its entry and its name on the screen. */
+  const at = (about, name) => page.run(`[...document.querySelectorAll('.about')].filter((one) => one.querySelector('h2').textContent === ${JSON.stringify(about)})
+    .flatMap((one) => [...one.querySelectorAll('[data-item]')]).find((one) => one.querySelector('legend').textContent === ${JSON.stringify(name)})?.dataset.item ?? null`);
+  const taken = (item) => page.run(`document.querySelector('[name="take-${item}"]:checked')?.value ?? null`);
+  return { file, copy, load, entry, set, store, value, enter, change, lock, unlock, compared, opened, status, at, taken };
+}
+
+test('a change of another device is named, shown on request and taken with one answer', async () => {
+  for (const language of ['en', 'ru']) {
+    const page = await open(language);
+    try {
+      const { load, set, store, change, lock, unlock, compared, opened, file } = await twoPlaces(page);
+      page.saved = async () => {
+        await page.press('#save');
+        await page.until(`document.querySelector('#editor') === null && !document.body.classList.contains('working')`);
+      };
+      await page.create();
+      await page.add('Shop');
+      await page.add('Mail');
+      await change('Shop', { '#URL': 'https://shop.example.com' });
+      await lock();
+      const theirs = load();
+      set(theirs, 'Mail', 'Password', `${MARKER}-phone`);
+      store(theirs);
+      const bytes = readFileSync(file, 'utf8');
+      await unlock();
+      await compared('#accept-yes');
+      const text = await page.text('#screen');
+      const words = language === 'en'
+        ? [/Another program or another device has changed the database\. Nothing has changed on this computer/, /Mail.*Password.*Changed here: In the file now/, /Accept as a whole: In the file now/]
+        : [/Базу изменила другая программа или другое устройство\. На этом компьютере с тех пор ничего не менялось/, /Mail.*Пароль.*Изменено здесь: В файле сейчас/, /Принять целиком: В файле сейчас/];
+      for (const word of words) assert.match(text, word);
+      assert.doesNotMatch(text, /Shop/);
+      assert.equal(await page.run(`document.querySelectorAll('[data-item]').length`), 1);
+      assert.ok(!(await page.run('document.documentElement.outerHTML')).includes(MARKER), 'a value is shown unasked');
+      await page.press('[data-show="0-0"]');
+      await page.until(`document.querySelector('.about [data-open]')?.textContent === '${MARKER}-phone'`);
+      // Leaving the window hides it.
+      await page.run(`window.dispatchEvent(new Event('blur'))`);
+      assert.ok(!(await page.text('#screen')).includes(MARKER));
+      await page.press('#accept-yes');
+      await opened();
+      assert.equal(readFileSync(file, 'utf8'), bytes, 'the file is not written');
+      assert.deepEqual(page.messages, []);
+    } finally {
+      await page.close();
+    }
+  }
+});
+
+test('changes in two places come together by the answers of the owner', async () => {
+  const page = await open('en');
+  try {
+    const { file, copy, load, entry, set, store, value, change, lock, unlock, compared, opened, status, at, taken } = await twoPlaces(page);
+    await page.create();
+    await page.add('Shop');
+    await page.add('Mail');
+    const theirs = load();
+    await change('Mail', { '#Password': 'own password', '#URL': 'own.example.com' });
+    await change('Shop', { '#Notes': 'own notes' });
+    await lock();
+    set(theirs, 'Mail', 'Password', 'phone password');
+    set(theirs, 'Mail', 'UserName', 'phone-user');
+    theirs.database.entries = theirs.database.entries.filter((one) => one !== entry(theirs, 'Shop'));
+    theirs.database.deleted = [entry(load(), 'Shop').id];
+    theirs.database.entries.push({ ...structuredClone(entry(theirs, 'Mail')), id: Array(16).fill(5) });
+    theirs.database.entries.at(-1).fields[0].value = 'Taxi';
+    store(theirs, copy);
+    const copied = readFileSync(copy, 'utf8');
+    const before = readFileSync(file, 'utf8');
+    await unlock();
+    await compared('#choice-sum');
+    assert.match(await page.text('#copies'), /«demo \(1\)\.kdbx».*does not change the file itself.*move it to another folder/);
+    assert.match(await page.text('#common'), /compared with the earlier one/);
+    const [password, user, url, shop, taxi] = [await at('Mail', 'Password'), await at('Mail', 'User name'), await at('Mail', 'Address'),
+      await at('Shop', 'Entry'), await at('Taxi', 'Entry')];
+    assert.deepEqual([await taken(password), await taken(user), await taken(url), await taken(shop), await taken(taxi)], [null, '1', '0', null, '1']);
+    assert.match(await page.text(`[data-item="${password}"]`), /Changed in both versions/);
+    assert.match(await page.text(`[data-item="${shop}"]`), /Deleted in one version and changed in the other/);
+
+    // Nothing is written while something is open, and the first open one is there.
+    await page.press('#choice-sum');
+    await page.until(`document.querySelector('#failure p') !== null`);
+    assert.match(await page.text('#failure'), /Still to choose: 2\. Nothing was written/);
+    assert.equal(await page.run(`document.activeElement.name`), `take-${Math.min(password, shop)}`);
+    await page.press(`#take-${password}-1`);
+    await page.press(`#take-${shop}-0`);
+    await page.press('#choice-sum');
+    await page.until(`document.querySelector('#choice-write-yes') !== null && !document.body.classList.contains('working')`);
+    const sum = await page.text('#screen');
+    assert.match(sum, /Mail, Password: The copy “demo \(1\)\.kdbx”/);
+    assert.match(sum, /Mail, Address: In the file now/);
+    assert.match(sum, /Shop, Entry: In the file now\. Is there/);
+    assert.match(sum, /Taxi, Entry: The copy “demo \(1\)\.kdbx”\. Is there\. Place: Top level of the database/);
+    assert.match(sum, /Both versions stay in the copies/);
+    assert.doesNotMatch(sum, /phone password|own password/);
+    // Back and there again: the answers are kept.
+    await page.press('#choice-back');
+    assert.equal(await taken(password), '1');
+    await page.press('#choice-sum');
+    await page.until(`document.querySelector('#choice-write-yes') !== null && !document.body.classList.contains('working')`);
+
+    // The copy is still there: nothing is written, and it is not touched.
+    await page.press('#choice-write-yes');
+    await page.until(`document.querySelector('#failure p') !== null && !document.body.classList.contains('working')`);
+    assert.match(await page.text('#failure'), /similar name/);
+    assert.deepEqual([readFileSync(file, 'utf8'), readFileSync(copy, 'utf8')], [before, copied]);
+    rmSync(copy);
+    await page.press('#choice-write-yes');
+    await opened();
+    await status('The new version is written and the database is open');
+    assert.deepEqual([value('Mail', 'Password'), value('Mail', 'UserName'), value('Mail', 'URL'), value('Shop', 'Notes'), value('Taxi', 'Password')],
+      ['phone password', 'phone-user', 'own.example.com', 'own notes', 'phone password']);
+    assert.equal(load().database.entries.length, 3);
+    assert.deepEqual(page.messages, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('a write that fails says what the file holds, and the choice can be repeated', async () => {
+  const page = await open('en');
+  try {
+    const { load, set, store, value, change, lock, unlock, compared, opened } = await twoPlaces(page);
+    await page.create();
+    await page.add('Mail');
+    const theirs = load();
+    await change('Mail', { '#Notes': 'own notes' });
+    await lock();
+    set(theirs, 'Mail', 'Password', 'phone password');
+    store(theirs);
+    await unlock();
+    await compared('#choice-sum');
+    await page.run(`{ const invoke = window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke = async (command, values) => {
+        if (values.request.op !== 'choice_write') return invoke(command, values);
+        window.__TAURI__.core.invoke = invoke;
+        return { failure: { code: 'disk', saved: 'no', detail: '', holds: 0 } };
+      }; }`);
+    await page.press('#choice-sum');
+    await page.until(`document.querySelector('#choice-write-yes') !== null`);
+    await page.press('#choice-write-yes');
+    await page.until(`document.querySelector('#failure p') !== null && !document.body.classList.contains('working')`);
+    assert.match(await page.text('#failure'), /^The new version was not written\. The file now holds: “In the file now”\. Both versions are intact/);
+    await page.press('#choice-write-yes');
+    await opened();
+    assert.deepEqual([value('Mail', 'Password'), value('Mail', 'Notes')], ['phone password', 'own notes']);
+
+    // Another program is faster than the answer: everything is compared anew.
+    const later = load();
+    await change('Mail', { '#Notes': 'more own notes' });
+    await lock();
+    set(later, 'Mail', 'UserName', 'phone-user');
+    store(later);
+    await unlock();
+    await compared('#choice-sum');
+    await page.press('#choice-sum');
+    await page.until(`document.querySelector('#choice-write-yes') !== null`);
+    set(later, 'Mail', 'URL', 'phone.example.com');
+    store(later);
+    await page.press('#choice-write-yes');
+    await page.until(`document.querySelector('#failure p') !== null && !document.body.classList.contains('working')`);
+    assert.match(await page.text('#failure'), /Another program changed the database file\. It was not overwritten/);
+    assert.equal(value('Mail', 'URL'), 'phone.example.com');
+    await compared('#choice-sum');
+    assert.match(await page.text('#screen'), /Address/);
+  } finally {
+    await page.close();
+  }
+});
+
+test('an attachment of one version goes only after a yes to it', async () => {
+  const page = await open('en');
+  try {
+    const { load, entry, set, store, value, change, lock, unlock, compared, opened } = await twoPlaces(page);
+    await page.create();
+    await page.add('Mail');
+    const theirs = load();
+    await change('Mail', { '#Notes': 'own notes' });
+    await lock();
+    set(theirs, 'Mail', 'URL', 'phone.example.com');
+    entry(theirs, 'Mail').attachments = [['scan.pdf', 'content']];
+    store(theirs);
+    await unlock();
+    await compared('#choice-sum');
+    // The version that has it is proposed as the base. The owner takes the other.
+    assert.equal(await page.run(`document.querySelector('#foundation-0').checked`), true);
+    assert.match(await page.text('#foundation'), /Mail: scan\.pdf \(an attachment that is only here: In the file now\)/);
+    assert.equal(await page.text('#loses'), '');
+    await page.press('#foundation-1');
+    assert.match(await page.text('#loses'), /do not get into the new version: Mail: scan\.pdf/);
+    await page.press('[data-whole="1"]');
+    await page.until(`document.querySelector('#whole-yes') !== null`);
+    assert.match(await page.text('.question'), /Mail: scan\.pdf/);
+    await page.press('#whole-cancel');
+    await page.press('#choice-sum');
+    await page.until(`document.querySelector('#choice-write-yes') !== null`);
+    const before = readFileSync(join(page.folder, 'base/demo.kdbx'), 'utf8');
+    await page.press('#choice-write-yes');
+    assert.match(await page.text('#failure'), /not answered about all attachments\. Nothing was written/);
+    assert.equal(readFileSync(join(page.folder, 'base/demo.kdbx'), 'utf8'), before);
+    await page.press('#drop-0');
+    await page.press('#choice-write-yes');
+    await opened();
+    assert.deepEqual([value('Mail', 'URL'), value('Mail', 'Notes'), entry(load(), 'Mail').attachments],
+      ['phone.example.com', 'own notes', undefined]);
+  } finally {
+    await page.close();
+  }
+});
+
+test('a lock during the choice leaves nothing of either version on the page', async () => {
+  const page = await open('en');
+  try {
+    const { load, set, store, change, lock, unlock, compared } = await twoPlaces(page);
+    await page.create();
+    await page.add('Mail');
+    const theirs = load();
+    await change('Mail', { '#Notes': 'own notes' });
+    await lock();
+    set(theirs, 'Mail', 'Password', `${MARKER}-phone`);
+    set(theirs, 'Mail', 'Title', `${MARKER}-title`);
+    store(theirs);
+    const values = async () => {
+      page.heap = '';
+      await page.send('HeapProfiler.collectGarbage');
+      await page.send('HeapProfiler.takeHeapSnapshot', { reportProgress: false });
+      return page.heap.includes(MARKER) || (await page.run('document.documentElement.outerHTML')).includes(MARKER);
+    };
+    const ways = {
+      button: () => page.press('#lock'),
+      key: () => page.key('l', 'KeyL', 2),
+      idle: () => page.ask('/test/later', 700),
+      event: async () => {
+        await page.ask('/test/event');
+        assert.equal(await page.run(`window.pepperVaultSecured(); document.getElementById('screen').textContent`), '');
+      },
+    };
+    for (const [name, way] of Object.entries(ways)) {
+      await unlock();
+      await compared('#choice-sum');
+      const item = await page.run(`[...document.querySelectorAll('[data-item]')].find((one) => one.querySelector('legend').textContent === 'Password').dataset.item`);
+      await page.press(`[data-show="${item}-0"]`);
+      await page.until(`document.querySelector('[data-open]') !== null`);
+      assert.ok(await values(), 'this check finds a value that is there');
+      if (name === 'event') {
+        await page.press('#choice-sum');
+        await page.until(`document.querySelector('#choice-write-yes') !== null`);
+      }
+      await way();
+      await page.at('locked');
+      assert.equal(await values(), false, name);
+    }
+  } finally {
+    await page.close();
+  }
+});
+
+test('a secret in the form stays hidden after a choice of version (RB-172)', async () => {
+  const page = await open('en');
+  const file = join(page.folder, 'base/demo.kdbx');
+  try {
+    await page.foreign([['Title', 'Mail', false], ['UserName', 'demo-user', true], ['Notes', 'demo-notes', true]]);
+    await page.press('#edit');
+    await page.press('#show-UserName');
+    await page.until(`document.getElementById('UserName').value !== ''`);
+    await page.type('#UserName', `${MARKER}-draft`);
+    // The version of the other program has the field without its protection.
+    const theirs = JSON.parse(readFileSync(file, 'utf8'));
+    const field = theirs.database.entries[0].fields.find((one) => one.name === 'UserName');
+    Object.assign(field, { protected: false, value: 'other-user' });
+    writeFileSync(file, JSON.stringify(theirs));
+    await page.press('#save');
+    await page.at('blocked');
+    await page.until(`document.querySelector('[data-whole="0"]') !== null`);
+    await page.takeFile();
+    await page.at('open');
+    await page.until(`document.querySelector('#editor') !== null`);
+    const shown = () => page.run(`document.body.innerText + [...document.querySelectorAll('input:not([type=password]), textarea')].map((one) => one.value).join()`);
+    assert.ok(!(await shown()).includes(MARKER), 'the hidden draft is shown');
+    assert.match(await page.text('#editor'), /Changed both by you and in the chosen version: User name/);
+    await page.press('#show-UserName');
+    assert.equal(await page.value('#UserName'), `${MARKER}-draft`);
+    await page.press('#show-UserName');
+    await page.saved();
+    // It is saved with its protection, and neither the card nor the list shows it.
+    const saved = JSON.parse(readFileSync(file, 'utf8')).database.entries[0].fields.find((one) => one.name === 'UserName');
+    assert.deepEqual([saved.value, saved.protected], [`${MARKER}-draft`, true]);
+    await page.until(`document.querySelector('#card h2') !== null && document.querySelector('#editor') === null`);
+    assert.ok(!(await page.run('document.documentElement.outerHTML')).includes(MARKER), 'the saved draft is shown');
+  } finally {
+    await page.close();
+  }
+});
+
+test('a value that the phone has put back is not taken for a change of this computer alone', async () => {
+  const page = await open('en');
+  try {
+    const { load, set, store, value, change, lock, unlock, compared, opened, at, taken } = await twoPlaces(page);
+    await page.create();
+    await page.add('Mail');
+    const earlier = value('Mail', 'Password');
+    await change('Mail', { '#Password': 'new password' });
+    await lock();
+    const theirs = load();
+    set(theirs, 'Mail', 'Password', earlier);
+    store(theirs);
+    await unlock();
+    await compared('#choice-sum');
+    const item = await at('Mail', 'Password');
+    assert.equal(await taken(item), null, 'a version is chosen unasked');
+    const text = await page.text(`[data-item="${item}"]`);
+    assert.doesNotMatch(text, /Changed here/);
+    assert.match(await page.text('#common'), /Where it is unclear which side has changed something, the program proposes nothing/);
+    await page.press('#choice-sum');
+    await page.until(`document.querySelector('#failure p') !== null`);
+    assert.match(await page.text('#failure'), /Still to choose: 1\. Nothing was written/);
+    await page.press(`#take-${item}-0`);
+    await page.press('#choice-sum');
+    await page.until(`document.querySelector('#choice-write-yes') !== null && !document.body.classList.contains('working')`);
+    await page.press('#choice-write-yes');
+    await opened();
+    assert.equal(value('Mail', 'Password'), earlier);
+  } finally {
+    await page.close();
+  }
+});
+
+test('copies that cannot be compared are named, and a copy without news only has to go', async () => {
+  const page = await open('en');
+  try {
+    const { file, copy, change, lock, unlock, compared, opened } = await twoPlaces(page);
+    await page.create();
+    await page.add('Mail');
+    const earlier = readFileSync(file);
+    await change('Mail', { '#Notes': 'own notes' });
+    await lock();
+    writeFileSync(copy, 'no database');
+    await unlock();
+    await compared('#copies-again');
+    assert.match(await page.text('#copies'), /“demo \(1\)\.kdbx” is damaged or no database/);
+    writeFileSync(copy, earlier);
+    await page.press('#copies-again');
+    await page.until(`document.querySelector('#versions-about')?.textContent.startsWith('The copy has nothing new')`);
+    assert.equal(await page.run(`document.querySelectorAll('[data-whole], #choice-sum').length`), 0);
+    await page.at('blocked');
+    rmSync(copy);
+    await page.press('#copies-again');
+    await opened();
+  } finally {
+    await page.close();
+  }
+});
+
+test('a choice by field needs no mouse', async () => {
+  const page = await open('en');
+  try {
+    const { load, set, store, value, change, lock, unlock, compared, opened } = await twoPlaces(page);
+    await page.create();
+    await page.add('Mail');
+    const theirs = load();
+    await change('Mail', { '#Password': 'own password' });
+    await lock();
+    set(theirs, 'Mail', 'Password', 'phone password');
+    store(theirs);
+    await unlock();
+    await compared('#choice-sum');
+    const to = async (selector) => {
+      for (let count = 0; count < 40; count += 1) {
+        if (await page.run(`document.activeElement.matches('${selector}')`)) return;
+        await page.key('Tab', 'Tab');
+      }
+      assert.fail(`the tab key does not reach ${selector}`);
+    };
+    await to('[name="take-0"]');
+    await page.run(`document.activeElement.focus()`);
+    await page.key(' ', 'Space');
+    await to('[data-show="0-1"]');
+    await page.key('Enter', 'Enter');
+    await page.until(`document.querySelector('[data-open]')?.textContent === 'own password'`);
+    await to('#choice-sum');
+    await page.key('Enter', 'Enter');
+    await page.until(`document.activeElement.id === 'sum'`);
+    await to('#choice-write-yes');
+    await page.until(`!document.activeElement.matches('[data-waiting]')`);
+    await page.key('Enter', 'Enter');
+    await opened();
+    assert.equal(value('Mail', 'Password'), 'phone password');
+  } finally {
+    await page.close();
+  }
+});
+
 test('every text is there in both languages, and every failure has one', () => {
+  // A second text of the same name would take the place of the first in silence.
+  const names = [...read('../page/texts.js').matchAll(/^( {2,4}\w+): \[/gm)].map((match) => match[1]);
+  assert.deepEqual(names.filter((name, at) => names.indexOf(name) !== at), []);
   const { failure, ...texts } = all;
   const holes = (text) => [...new Set(text.match(/\{\w+\}/g))].sort();
   for (const [key, pair] of [...Object.entries(texts), ...Object.entries(failure)]) {
@@ -2022,7 +2477,7 @@ test('every text is there in both languages, and every failure has one', () => {
   const codes = [...read('../logic/src/failure.rs').matchAll(/^ {4}\w+ = "(\w+)",$/gm)].map((match) => match[1]);
   assert.ok(codes.length > 25);
   assert.deepEqual(Object.keys(failure).filter((code) => code !== 'lost').sort(), codes.sort());
-  for (const name of ['app.js', 'import.js']) {
+  for (const name of ['app.js', 'choose.js', 'import.js']) {
     const keys = [...read(`../page/${name}`).matchAll(/\bt\('(\w+)'/g)];
     assert.ok(keys.length > 20, name);
     for (const [, key] of keys) assert.ok(key in texts, key);
@@ -2034,8 +2489,8 @@ test('every text is there in both languages, and every failure has one', () => {
 });
 
 test('the page has no way to the network, to files or to markup', () => {
-  assert.deepEqual(readdirSync(join(here, '../page')).sort(), ['app.js', 'import.js', 'index.html', 'style.css', 'texts.js']);
-  for (const name of ['app.js', 'import.js', 'texts.js', 'index.html', 'style.css']) {
+  assert.deepEqual(readdirSync(join(here, '../page')).sort(), ['app.js', 'choose.js', 'import.js', 'index.html', 'style.css', 'texts.js']);
+  for (const name of ['app.js', 'choose.js', 'import.js', 'texts.js', 'index.html', 'style.css']) {
     const text = read(`../page/${name}`);
     assert.doesNotMatch(text, /https?:|fetch\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|url\(|import\(/, name);
     assert.doesNotMatch(text, /innerHTML|insertAdjacentHTML|document\.write|\beval\b|localStorage|sessionStorage|indexedDB|console\./, name);

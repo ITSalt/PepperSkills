@@ -580,8 +580,8 @@ fn an_import_is_not_written_over_a_change_by_another_program() {
     assert_eq!(fs::read(trial.file()).unwrap(), theirs);
     assert_eq!(trial.session(), "blocked");
     assert_eq!(trial.ok(json!({ "op": "state" }))["importing"], true);
-    let versions = trial.ok(json!({ "op": "versions" }));
-    let mut versions = versions.as_array().unwrap().iter();
+    let versions = trial.versions();
+    let mut versions = versions.iter();
     let theirs = versions.find(|row| row["on_disk"] == true).unwrap();
     let state = trial.ok(json!({ "op": "decide", "version": theirs["id"] }));
     assert_eq!(state["importing"], true);
@@ -1346,8 +1346,8 @@ fn a_change_by_another_program_after_the_save_is_left_alone() {
         let failure = trial.refused(json!({ "op": "import_save" }), "changed_elsewhere");
         assert_eq!(failure["saved"], "yes");
         assert_eq!(fs::read(trial.file()).unwrap(), theirs);
-        let versions = trial.ok(json!({ "op": "versions" }));
-        let mut versions = versions.as_array().unwrap().iter();
+        let versions = trial.versions();
+        let mut versions = versions.iter();
         let chosen = versions.find(|row| row["accepted"] == ours).unwrap();
         let state = trial.ok(json!({ "op": "decide", "version": chosen["id"] }));
         assert_eq!(state["importing"], !ours);

@@ -1,6 +1,7 @@
 // The page. It asks the program for everything and keeps only what it shows.
 // When the database locks, the screen and the values in here are dropped.
 import { speak, t, failureText } from './texts.js';
+import { choiceScreen, copiesNote, startChoice } from './choose.js';
 import { importScreen, openImport, startImport } from './import.js';
 
 const FIELDS = ['Title', 'UserName', 'Password', 'URL', 'Notes'];
@@ -21,7 +22,7 @@ let aim = null;
 
 /** What the owner looks at. Everything from a database is in here. */
 function fresh() {
-  return { group: null, query: '', selected: null, entry: null, editor: null, list: null, versions: null, history: null, importing: null };
+  return { group: null, query: '', selected: null, entry: null, editor: null, list: null, versions: null, choosing: null, history: null, importing: null };
 }
 
 // ---------------------------------------------------------------- program
@@ -43,7 +44,7 @@ class Late extends Error {
 
 /** These open a database. The program refuses them if the system has locked
  *  since the page last heard from it. */
-const OPENING = ['create', 'unlock', 'decide'];
+const OPENING = ['create', 'unlock', 'decide', 'choice_write'];
 
 /** Every question to the program. An answer that comes after the database was
  *  locked or replaced is dropped here, before anybody can keep it. */
@@ -103,7 +104,8 @@ async function long(text, action, keepFailure = false) {
 
 /** What failed before stays on the screen: it is why the owner is here. */
 function compare() {
-  view.versions = [];
+  // Not empty, so that a comparison that has failed does not start again by itself.
+  Object.assign(view, { versions: { rows: [], problems: [], copies: [] }, choosing: null });
   return long('comparing', loadVersions, true);
 }
 
@@ -200,8 +202,8 @@ function clearFailure() {
   byId('failure').replaceChildren();
 }
 
-function showFailure({ code, saved, detail, edit }) {
-  const known = edit || saved !== 'no' ? t(`saved_${saved}`) + ' ' : '';
+function showFailure({ code, saved, detail, edit, file }) {
+  const known = file ? `${file} ` : edit || saved !== 'no' ? t(`saved_${saved}`) + ' ' : '';
   byId('failure').replaceChildren(
     h('p', {}, known + failureText(code, { detail })),
     detail ? h('details', {}, h('summary', { tabindex: 0 }, t('details')), h('code', {}, detail)) : '',
@@ -749,12 +751,13 @@ function formValues(entry) {
   return {
     values: Object.fromEntries(FIELDS.map((name) => [name, find(name) ? find(name).value : ''])),
     marks: Object.fromEntries(FIELDS.map((name) => [name, find(name)?.mark ?? null])),
+    guarded: new Set(FIELDS.filter((name) => find(name)?.protected)),
   };
 }
 
 function startEditing() {
-  const { values, marks } = formValues(view.entry);
-  view.editor = { id: view.entry.id, values, before: { ...values }, marks, clear: false, shown: false, open: new Set() };
+  const { values, marks, guarded } = formValues(view.entry);
+  view.editor = { id: view.entry.id, values, before: { ...values }, marks, guarded, covered: new Set(), clear: false, shown: false, open: new Set() };
   drawCard();
   byId('Title').focus();
 }
@@ -787,12 +790,18 @@ async function rebase() {
     draft.notes = [t('rebased_gone')];
     return;
   }
-  const { values, marks } = formValues(entry);
+  const { values, marks, guarded } = formValues(entry);
   const both = own.filter((name) => marks[name] !== draft.marks[name]
     || (marks[name] === null && lines(values[name]) !== lines(draft.before[name]) && lines(values[name]) !== lines(draft.values[name])));
+  // What was a secret in the form stays one, also if the chosen version does not
+  // protect the field: the text of the owner is still the hidden one.
+  const covered = new Set([...draft.covered].filter((name) => own.includes(name)));
+  for (const name of own) if (draft.marks[name]) covered.add(name);
+  // The program saves it with the protection that it had in the form.
+  for (const name of own) if (draft.guarded.has(name)) guarded.add(name);
   draft.before = { ...values };
   for (const name of own) values[name] = draft.values[name];
-  Object.assign(draft, { values, marks, open: new Set() });
+  Object.assign(draft, { values, marks, guarded, covered, open: new Set(), shown: false });
   draft.notes = [t('rebased')];
   if (both.length) draft.notes.push(t('rebased_both', { fields: both.map(fieldName).join(', ') }));
 }
@@ -892,7 +901,7 @@ function drawSecret(name) {
 function editor() {
   const { editor: draft } = view;
   if (draft.grouping) return groupEditor(draft);
-  const input = (name) => (draft.marks[name] ? h('div', { class: 'password', id: `${name}-box` }) : plainInput(name));
+  const input = (name) => (draft.marks[name] || draft.covered?.has(name) ? h('div', { class: 'password', id: `${name}-box` }) : plainInput(name));
   const kind = (name) => h('label', { class: 'check' },
     h('input', { type: 'checkbox', id: `with-${name}`, checked: true }), t(name));
   const make = () => act(async () => {
@@ -945,7 +954,7 @@ function save(event) {
     const { values } = draft;
     const value = (name) => values[name] ?? '';
     const id = draft.id
-      ? await edit('change', { id: draft.id, fields: names.map((name) => ({ name, value: value(name) })) })
+      ? await edit('change', { id: draft.id, fields: names.map((name) => ({ name, value: value(name), protected: draft.guarded.has(name) })) })
       : await edit('add', {
         group: takingGroup(draft.group),
         title: value('Title'), username: value('UserName'), password: value('Password'),
@@ -1019,9 +1028,29 @@ function rebaseGroup(draft) {
 
 // ---------------------------------------------------------------- versions
 
+/** Ask what there is to choose from. If nothing is left, the database is open. */
 async function loadVersions() {
-  view.versions = await call('versions');
+  const answer = await call('versions');
+  if (answer.session) return settled(answer, 'choice_none_left');
+  view.versions = answer;
+  startChoice(answer.choice);
   render();
+}
+
+/** A choice is carried out: the database is open, or the next version waits.
+ *  Without an answer of the program the versions are compared anew. */
+async function settled(next, message) {
+  if (!next) {
+    Object.assign(view, { versions: { rows: [], problems: [], copies: [] }, choosing: null });
+    return loadVersions();
+  }
+  state = next;
+  if (state.session === 'open') await rebase();
+  await enter();
+  if (!drawn) throw new Late();
+  if (state.session === 'blocked') view.next = true;
+  if (state.session === 'locked') say(t('locked_now'));
+  else if (message) say(t(message));
 }
 
 /** The date of a version, if this program knows it. */
@@ -1032,13 +1061,32 @@ function saved(version) {
 }
 
 function versionsScreen() {
-  const versions = view.versions ?? [];
-  const onDisk = versions.find((version) => version.on_disk);
+  const { rows, choice } = view.versions ?? { rows: [] };
+  const onDisk = rows.find((version) => version.on_disk);
   // Without a usable file this is no choice between two: bring one back.
-  const broken = versions.length > 0 && !onDisk?.opens;
+  const broken = rows.length > 0 && !onDisk?.opens;
   const what = !broken ? 'versions' : !onDisk ? 'missing' : onDisk.damaged ? 'damaged' : 'closed';
+  return [
+    h('header', {},
+      h('h1', {}, t(`${what}_title`, { name: state.file.name })), button(t('lock'), lock, { id: 'lock' })),
+    broken ? h('p', { class: 'muted path' }, t('folder', { folder: state.file.folder })) : null,
+    view.next ? h('p', { class: 'note', id: 'next-version' }, t('choice_next')) : null,
+    view.editor ? h('p', { class: 'note' }, t('versions_draft')) : null,
+    state.importing ? h('p', { class: 'note' }, t('versions_import')) : null,
+    ...(!view.versions ? [] : choice ? choiceScreen() : [
+      rows.length ? h('p', { id: 'versions-about' }, t(`${what}_about`)) : null,
+      h('ul', {}, versionRows(rows, broken))]),
+    view.versions?.copies.length ? copiesNote() : null,
+    // A comparison that has failed can be repeated.
+    view.versions && !choice && !rows.length && !view.versions.copies.length
+      ? h('div', { class: 'actions' }, button(t('compare_again'), () => compare(), { id: 'compare-again' })) : null,
+  ].filter(Boolean);
+}
+
+/** Versions that cannot be compared with each other: only one of them opens. */
+function versionRows(versions, broken) {
   const choose = t(broken ? 'version_restore' : 'version_choose');
-  const rows = versions.filter((version) => !broken || version.opens).map((version) => {
+  return versions.filter((version) => !broken || version.opens).map((version) => {
     const name = version.on_disk && version.accepted ? 'version_both'
       : version.accepted ? 'version_accepted'
         : version.on_disk ? 'version_disk' : broken ? 'version_kept' : 'version_other';
@@ -1048,28 +1096,17 @@ function versionsScreen() {
       version.accepted || version.added === undefined ? null : h('p', {}, t('version_differs', version)),
       version.opens
         ? button(choose, () => long('saving', async () => {
+          let next;
           try {
-            state = await call('decide', { version: version.id });
+            next = await call('decide', { version: version.id });
           } catch (error) {
             if (error instanceof Refused) await loadVersions().catch(() => {});
             throw error;
           }
-          await rebase();
-          await enter();
-          if (!drawn) throw new Late();
-          say(t(state.session === 'locked' ? 'locked_now' : broken ? 'version_restored' : 'version_done'));
+          await settled(next, broken ? 'version_restored' : 'version_done');
         }), { class: broken ? 'primary' : null, 'data-version': name, 'aria-label': `${choose}: ${t(name)}` })
         : h('p', { class: 'muted' }, t('version_closed')));
   });
-  return [
-    h('header', {},
-      h('h1', {}, t(`${what}_title`, { name: state.file.name })), button(t('lock'), lock, { id: 'lock' })),
-    broken ? h('p', { class: 'muted path' }, t('folder', { folder: state.file.folder })) : null,
-    h('p', { id: 'versions-about' }, t(`${what}_about`)),
-    view.editor ? h('p', { class: 'note' }, t('versions_draft')) : null,
-    state.importing ? h('p', { class: 'note' }, t('versions_import')) : null,
-    h('ul', {}, rows),
-  ].filter(Boolean);
 }
 
 // ---------------------------------------------------------------- history
@@ -1221,7 +1258,7 @@ let touched = 0;
 
 /** The owner is here. The program counts the idle minutes. */
 function touch() {
-  if (working || state.session !== 'open' || Date.now() - touched < 5000) return;
+  if (working || !['open', 'blocked'].includes(state.session) || Date.now() - touched < 5000) return;
   touched = Date.now();
   call('touch').catch(() => {});
 }
@@ -1238,12 +1275,14 @@ window.addEventListener('blur', concealAll);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
 
 window.addEventListener('keydown', (event) => {
-  if (working || state.session !== 'open') return;
+  if (working || !['open', 'blocked'].includes(state.session)) return;
   const command = (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey;
   // By the place of the key, so that it works in the Russian layout too.
   if (command && event.code === 'KeyL') {
     event.preventDefault();
     lock();
+  } else if (state.session === 'blocked') {
+    // Escape would drop the answers.
   } else if (view.importing) {
     // Escape would drop every answer: only the button cancels an import.
   } else if (view.history) {
@@ -1267,8 +1306,8 @@ function become(next) {
 }
 
 export {
-  act, answerButton, become, button, byId, call, change, conceal, drawGroups, fieldName, focus, h, loadList, lock, long,
-  render, say, screen, state, view, PLAIN, Refused,
+  act, answerButton, become, button, byId, call, change, compare, conceal, drawGroups, fieldName, focus, h, loadList, lock, long,
+  render, saved, say, screen, settled, state, view, warn, PLAIN, Refused,
 };
 
 async function start() {

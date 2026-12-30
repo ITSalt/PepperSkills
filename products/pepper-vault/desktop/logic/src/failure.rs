@@ -66,6 +66,10 @@ codes! {
     ImportAnswer = "import_answer",
     ImportMismatch = "import_mismatch",
     ImportUnchecked = "import_unchecked",
+    // The choice between two versions.
+    ChoiceOpen = "choice_open",
+    ChoiceAttachment = "choice_attachment",
+    ChoiceChanged = "choice_changed",
     // The rest.
     VersionGone = "version_gone",
     TooManyVersions = "too_many_versions",
@@ -81,6 +85,10 @@ pub struct Failure {
     pub code: Code,
     pub saved: Saved,
     pub detail: String,
+    /// After a choice that was not written: which of the two versions the file
+    /// holds. Both are kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holds: Option<usize>,
 }
 
 pub type Result<T> = std::result::Result<T, Failure>;
@@ -91,6 +99,7 @@ impl Failure {
             code,
             saved: Saved::No,
             detail: detail.to_string(),
+            holds: None,
         }
     }
 }
@@ -140,6 +149,12 @@ pub fn decidable(block: &Block) -> bool {
             | Block::OldVersion(_)
             | Block::Conflict(_)
     )
+}
+
+/// The owner can settle this block in the window. A conflict copy is compared
+/// there first, and then the owner moves it away.
+pub fn choosable(block: &Block) -> bool {
+    decidable(block) || matches!(block, Block::ConflictCopy(_))
 }
 
 fn block(block: &Block) -> Code {
@@ -210,6 +225,7 @@ impl From<Error> for Failure {
             code,
             saved,
             detail: error.to_string(),
+            holds: None,
         }
     }
 }

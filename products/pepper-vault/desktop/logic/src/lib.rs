@@ -3,6 +3,7 @@
 //!
 //! The page never names a path and never gets a protected value unless the
 //! owner asked to see that one. Nothing here writes a log.
+mod choosing;
 mod clip;
 mod dates;
 mod desk;
@@ -10,6 +11,7 @@ mod engine;
 mod failure;
 mod generator;
 mod importing;
+mod pending;
 mod settings;
 mod shape;
 #[cfg(any(test, feature = "standin"))]

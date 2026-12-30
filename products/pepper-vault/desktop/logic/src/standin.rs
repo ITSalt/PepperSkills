@@ -36,7 +36,13 @@ struct Entry {
     /// The group that it was moved from last.
     former: Option<[u8; 16]>,
     modified: i64,
+    /// When each earlier version of it was changed. A real codec keeps them whole.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    history: Vec<i64>,
     fields: Vec<Field>,
+    /// The name and the content, as text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<(String, String)>,
 }
 
 /// A group besides the root and the recycle bin, which are always there.
@@ -53,6 +59,9 @@ pub struct Database {
     /// A parent before the groups in it.
     groups: Vec<Group>,
     entries: Vec<Entry>,
+    /// The entries that were deleted for good.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deleted: Vec<[u8; 16]>,
 }
 
 impl ZeroizeOnDrop for Database {}
@@ -161,6 +170,16 @@ impl Codec for Standin {
             return Err(Refusal::new(Reason::InvalidEdit, "nothing to change"));
         }
         let mut new = snapshot.clone();
+        // One call makes one earlier version of an entry.
+        for entry in &mut new.entries {
+            let changes = |edit: &Edit| {
+                matches!(edit, Edit::SetField { entry: id, .. } | Edit::RemoveField { entry: id, .. }
+                    if id.0 == entry.id)
+            };
+            if edits.iter().any(changes) {
+                entry.history.push(entry.modified);
+            }
+        }
         for edit in edits {
             match edit {
                 // A codec that loses something and does not notice.
@@ -187,7 +206,10 @@ impl Codec for Standin {
                     let group = new.find(entry)?.group;
                     // For good from the bin, or if the database keeps none.
                     match new.recycled(group) || new.name == "no-bin" {
-                        true => new.entries.retain(|known| known.id != entry.0),
+                        true => {
+                            new.entries.retain(|known| known.id != entry.0);
+                            new.deleted.push(entry.0);
+                        }
                         false => new.carry(entry, BIN)?,
                     }
                 }
@@ -221,6 +243,9 @@ impl Codec for Standin {
                     url,
                     notes,
                 } => {
+                    if new.deleted.contains(&entry.0) || new.entry(*entry).is_some() {
+                        return Err(Refusal::new(Reason::InvalidEdit, "identity in use"));
+                    }
                     let group = new.holds(group)?;
                     let mut fields = Vec::new();
                     for (name, value) in [
@@ -241,8 +266,14 @@ impl Codec for Standin {
                         group,
                         former: None,
                         modified: now,
+                        history: Vec::new(),
                         fields,
+                        attachments: Vec::new(),
                     });
+                }
+                Edit::RemoveField { entry, name } => {
+                    let fields = &mut new.find(entry)?.fields;
+                    fields.retain(|field| field.name != *name);
                 }
                 _ => return Err(Refusal::new(Reason::InvalidEdit, "not in the stand-in")),
             }
@@ -338,6 +369,39 @@ impl Codec for Standin {
                     });
                 }
             }
+            for field in &old.fields {
+                if new.field(&field.name).is_none() {
+                    let name = field.name.clone();
+                    found.push(Difference {
+                        change: Change::Removed,
+                        place: Place::Field { entry, name },
+                    });
+                }
+            }
+            for (one, other, change) in [(new, old, Change::Added), (old, new, Change::Removed)] {
+                for (name, content) in &one.attachments {
+                    let known = other.attachments.iter().find(|(known, _)| known == name);
+                    let change = match known {
+                        None => change,
+                        // Once, not from both sides.
+                        Some((_, known)) if known != content && change == Change::Added => {
+                            Change::Changed
+                        }
+                        Some(_) => continue,
+                    };
+                    let name = name.clone();
+                    found.push(Difference {
+                        change,
+                        place: Place::Attachment { entry, name },
+                    });
+                }
+            }
+            if old.history != new.history {
+                found.push(Difference {
+                    change: Change::Changed,
+                    place: Place::History { entry },
+                });
+            }
             if (old.modified, old.former) != (new.modified, new.former) {
                 found.push(Difference {
                     change: Change::Changed,
@@ -385,7 +449,11 @@ impl Browse for Standin {
                     protected: field.protected,
                 })
                 .collect(),
-            attachments: Vec::new(),
+            attachments: entry
+                .attachments
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect(),
         };
         let group = |id, parent, name: &str, bin| GroupInfo {
             id: Uuid(id),
@@ -424,6 +492,7 @@ impl Engine for Standin {
             name: name.into(),
             groups: Vec::new(),
             entries: Vec::new(),
+            deleted: Vec::new(),
         };
         self.encode(&database, key)
     }

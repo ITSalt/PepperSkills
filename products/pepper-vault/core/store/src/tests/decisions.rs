@@ -11,7 +11,9 @@ fn assert_changed(result: Outcome, expected: Disk, found: Disk) {
     }
 }
 
-fn compare(vault: &mut Vault<Toy>, first: Choice, second: Choice) -> Result<Comparison, Error> {
+type Found = Result<Comparison<<Toy as Codec>::Snapshot>, Error>;
+
+fn compare(vault: &mut Vault<Toy>, first: Choice, second: Choice) -> Found {
     let key = key();
     let side = |choice| Side { choice, key: &key };
     vault.compare(side(first), side(second))
@@ -572,6 +574,12 @@ fn a_foreign_version_is_kept_before_it_is_shown() {
         (id(&first()), id(&foreign()))
     );
     assert_eq!((found.first.refusal, found.second.refusal), (None, None));
+    // Both are there to be shown, each on its side.
+    let titles = found.snapshots.map(|snapshot| {
+        let title = Toy::default().read(&snapshot.unwrap(), ENTRY, "Title");
+        title.unwrap().expose().to_vec()
+    });
+    assert_eq!(titles, [b"first".to_vec(), b"foreign".to_vec()]);
     // The file is replaced, and the compared version can still be taken.
     scratch.deliver(&later());
     let theirs = Choice::Known(id(&foreign()));
@@ -588,6 +596,7 @@ fn a_foreign_version_is_kept_before_it_is_shown() {
     let found = compare(&mut vault, Choice::Accepted, Choice::File).unwrap();
     let refusal = found.second.refusal.unwrap();
     assert_eq!(found.differences.unwrap_err(), refusal);
+    assert!(matches!(found.snapshots, [Some(_), None]));
     assert!(scratch.has(b"not a database"));
     // Each side has its own key.
     let other = standin::key("synthetic other");
