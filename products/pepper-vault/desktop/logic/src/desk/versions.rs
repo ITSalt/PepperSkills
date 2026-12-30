@@ -1,7 +1,7 @@
 //! The choice between versions: the file is not what this computer accepted
 //! last, or a synchronization has put a copy next to it.
 use super::*;
-use crate::choosing::{Apart, Version, plausible};
+use crate::choosing::{Apart, Kept, Version, doubt, plausible};
 use pepper_vault_store::{Comparison, Conflict, Status};
 
 /// So many earlier versions are looked through for the one that both come
@@ -111,7 +111,9 @@ impl<E: Engine, H: Host> Desk<E, H> {
             other => return other,
         };
         let dates = self.dates(file).map_or(Vec::new(), |dates| dates.read());
-        let oldest = dates.iter().find(|(id, _)| full.contains(id));
+        let open = self.undecided(file);
+        let mut dates = dates.iter();
+        let oldest = dates.find(|(id, _)| full.contains(id) && !open.contains(id));
         let Some((oldest, _)) = oldest else {
             return Err(Error::WaitingFull(full));
         };
@@ -321,6 +323,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
     /// are equally close, what one side has changed last was changed by the other
     /// one too, or that one began later: nobody can tell, so all of them count.
     /// The entries that were deleted for good tell more than the distance does.
+    /// In the end `doubt` takes back what only seems to be the change of one side.
     /// Without a common version the owner decides each difference.
     fn common(
         &self,
@@ -340,47 +343,66 @@ impl<E: Engine, H: Host> Desk<E, H> {
             let id = Some(sides[side].id);
             Some(Common { id, since })
         };
+        let accepted = status.accepted.map(|accepted| accepted.id);
+        let ours = conflicts(status);
+        // What this program has written, or the owner has accepted here.
+        let own = |side: usize| {
+            let id = sides[side].id;
+            accepted == Some(id) || ours.iter().any(|conflict| conflict.ours == id)
+        };
+        let strangers = [!own(0), !own(1)];
+        // The version that comes from elsewhere.
+        let foreign = usize::from(strangers[1] || !strangers[0]);
+        // The versions that count as the common one, apart from the sides.
+        let mut bases = Vec::new();
+        let (mut best, mut closest);
         if let Some(id) = pair.common {
-            let found = self.opened_versions(file, blocked, &[id])?;
-            return match found.first() {
-                Some(base) => Ok(Some(Common {
-                    id: Some(id),
-                    since: since(base)?,
-                })),
-                None => Ok(None),
+            let Some(base) = self.opened_versions(file, blocked, &[id])?.pop() else {
+                return Ok(None);
+            };
+            let since = since(&base)?;
+            closest = since[foreign].distance;
+            best = Some(Common {
+                id: Some(id),
+                since,
+            });
+            bases.push(base);
+        } else {
+            if accepted.is_none() {
+                return Ok(None);
+            }
+            // The store has had it before, and not only since it waits.
+            let id = sides[foreign].id;
+            if status.copies.contains(&id) && !self.undecided(file).contains(&id) {
+                return Ok(side(foreign));
+            }
+            closest = pair.apart.distance;
+            best = match foreign {
+                0 => side(1),
+                _ => None,
             };
         }
-        let Some(accepted) = status.accepted else {
-            return Ok(None);
-        };
-        // The version that comes from elsewhere.
-        let foreign = usize::from(sides[1].id != accepted.id);
-        // The store has had it before, and not only since it waits.
-        let id = sides[foreign].id;
-        if status.copies.contains(&id) && !self.undecided(file).contains(&id) {
-            return Ok(side(foreign));
-        }
-        let mut closest = pair.apart.distance;
-        let mut best = match foreign {
-            0 => side(1),
-            _ => None,
-        };
         let earlier = self.dated(file, status.copies.clone()).into_iter();
         let earlier = earlier.map(|(id, _)| id);
         let earlier: Vec<_> = earlier
-            .filter(|id| sides.iter().all(|side| side.id != *id))
+            .filter(|id| sides.iter().all(|side| side.id != *id) && pair.common != Some(*id))
             .collect();
-        let mut farther = 0;
+        let (mut farther, mut kept) = (0, Vec::new());
         for ids in earlier[..earlier.len().min(EARLIER)].chunks(2) {
             if farther >= BEYOND {
                 break;
             }
             for version in self.opened_versions(file, blocked, ids)? {
                 farther += 1;
+                let since = since(&version)?;
+                kept.push(Kept {
+                    since: since.clone(),
+                    newer: false,
+                });
                 if !plausible(&self.engine, &version, sides) {
                     continue;
                 }
-                let distance = Apart::of(&self.engine, &version, &sides[foreign])?.distance;
+                let distance = since[foreign].distance;
                 if distance <= closest {
                     farther = 0;
                 }
@@ -388,21 +410,35 @@ impl<E: Engine, H: Host> Desk<E, H> {
                     closest = distance;
                     best = Some(Common {
                         id: Some(version.id),
-                        since: since(&version)?,
+                        since,
                     });
+                    bases.clear();
                 } else if distance == closest
                     && let Some(best) = &mut best
                 {
-                    let mut more = since(&version)?.into_iter();
+                    let mut more = since.into_iter();
                     best.since.iter_mut().for_each(|one| {
                         one.join(more.next().unwrap_or_default());
                     });
                     best.id = None;
+                } else {
+                    continue;
                 }
+                // The latest come first.
+                bases.push(version);
+                let before = kept.len() - 1;
+                kept[..before].iter_mut().for_each(|one| one.newer = true);
             }
         }
         // Without the end of the search nobody knows what is before it.
-        Ok(best.filter(|_| farther >= BEYOND || earlier.len() <= EARLIER))
+        let mut best = best.filter(|_| farther >= BEYOND || earlier.len() <= EARLIER);
+        if let Some(best) = &mut best {
+            let (engine, since) = (&self.engine, &mut best.since);
+            if doubt(engine, sides, &pair.apart, since, &bases, &kept, strangers)? {
+                best.id = None;
+            }
+        }
+        Ok(best)
     }
 
     /// One or two kept versions, without those that do not open.
@@ -522,7 +558,8 @@ impl<E: Engine, H: Host> Desk<E, H> {
         Ok(rows)
     }
 
-    /// Take one version whole.
+    /// Take one version whole. Until the store has confirmed it, both stay on the
+    /// list of those that wait: another program can replace the file meanwhile.
     pub(super) fn decide(
         &self,
         inner: &mut Inner<E>,
@@ -530,7 +567,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
         drops: bool,
         now: Moment,
     ) -> Result<()> {
-        let Session::Blocked { blocked, .. } = &mut inner.session else {
+        let Session::Blocked { file, blocked } = &mut inner.session else {
             return Err(Code::NotOpen.into());
         };
         let accept = Digest::parse(version).ok_or(Code::Internal)?;
@@ -541,6 +578,13 @@ impl<E: Engine, H: Host> Desk<E, H> {
         let choosing = blocked.choosing.as_ref();
         if !drops && choosing.is_some_and(|choosing| choosing.loses(&accept)) {
             return Err(Code::ChoiceAttachment.into());
+        }
+        // Only those that open: another one could not be compared later.
+        let both = choosing.map(Choosing::ids);
+        if let Some(both) = &both {
+            let list = self.pending(file).ok_or(Code::FolderMissing)?;
+            let added = list.add(both);
+            added.map_err(|error| Failure::new(Code::Disk, error))?;
         }
         let decision = Decision {
             accept,
@@ -555,6 +599,9 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 // there, the owner looks again before the next choice.
                 if !matches!(error, Error::Blocked(_)) {
                     (blocked.seen, blocked.choosing) = (None, None);
+                }
+                if let (true, Some(both)) = (confirmed(&error), &both) {
+                    self.unlisted(file, both);
                 }
                 return Err(error.into());
             }
@@ -620,9 +667,13 @@ impl<E: Engine, H: Host> Desk<E, H> {
                     | Error::AfterAcceptance { .. }
             );
         let finished = matches!(error, Error::AfterAcceptance { .. });
+        let accepted = confirmed(&error);
         let mut failure = Failure::from(error);
         if made {
-            let _ = list.settle(&ids);
+            // Otherwise the owner may have to choose again, from the new one too.
+            if accepted {
+                let _ = list.settle(&ids);
+            }
             if finished && let Ok(opened) = vault.read(key) {
                 self.done(inner, &ids, opened, now)?;
                 return Err(failure);
@@ -719,6 +770,14 @@ impl<E: Engine, H: Host> Desk<E, H> {
         self.opened(inner, file, open, now);
         Ok(())
     }
+}
+
+/// The store has accepted the version all the same.
+fn confirmed(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::AfterAcceptance { .. } | Error::ChangedAfter { .. }
+    )
 }
 
 /// Every version that the owner has to compare with the one in the file, the

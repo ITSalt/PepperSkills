@@ -470,6 +470,137 @@ fn a_field_that_was_changed_last_here_too_is_open() {
     }
 }
 
+/// AC-3. This program has changed a value, the phone had received that and has put
+/// the earlier one back: the owner is asked, whatever else the phone has changed.
+/// `clears` is the same with a note that was empty in the first version.
+fn put_back<E: Engine + Default>(clears: bool, more: bool, next: bool) {
+    let mut trial = Trial::<E>::created();
+    let id = trial.add("Mail");
+    let name = if clears { "Notes" } else { "Password" };
+    let value = |trial: &Trial<E>| {
+        let entries = read::<E>(&trial.file());
+        named(&entries, "Mail").value(name).to_owned()
+    };
+    let earlier = value(&trial);
+    trial.edit(&id, name, "shared or new");
+    let known = fs::read(trial.file()).unwrap();
+    if clears {
+        trial.edit(&id, name, "computer");
+    }
+    let own = value(&trial);
+    let to = if next { trial.copy() } else { trial.file() };
+    trial.elsewhere(&known, &to, |outline| {
+        let mail = find(outline, "Mail");
+        let mut edits = vec![set(mail, name, &earlier)];
+        edits.extend(more.then(|| set(mail, "URL", "phone")));
+        edits
+    });
+    let choice = trial.reopened();
+    let phone = usize::from(next);
+    let mut expected = vec![item("field", "Mail", name, Value::Null)];
+    expected.extend(more.then(|| item("field", "Mail", "URL", json!(phone))));
+    assert_eq!(items(&choice), expected.tap_sort(), "{choice}");
+    let rows = choice["items"].as_array().unwrap();
+    let row = rows.iter().find(|row| row["name"] == name).unwrap();
+    assert_eq!(row["changed"], json!([true, true]));
+    assert_eq!(choice["only"], Value::Null);
+    // The proposals alone are no answer.
+    let plan = json!({ "op": "choice_plan", "foundation": 0, "answers": offers(&choice) });
+    trial.refused(plan, "choice_open");
+    if next {
+        fs::remove_file(trial.copy()).unwrap();
+    }
+    for side in [phone, 1 - phone] {
+        let answers: Vec<_> = offers(&choice)
+            .into_iter()
+            .map(|offer| if offer.is_null() { json!(side) } else { offer })
+            .collect();
+        trial.plan(phone, &answers);
+    }
+    let answers: Vec<_> = offers(&choice)
+        .into_iter()
+        .map(|offer| if offer.is_null() { json!(phone) } else { offer })
+        .collect();
+    let plan = trial.plan(1 - phone, &answers);
+    assert_eq!(trial.write(&plan, &[])["ok"]["session"], "open");
+    assert_eq!(value(&trial), earlier);
+    assert_ne!(own, earlier);
+}
+
+#[test]
+fn a_password_that_the_phone_has_put_back_is_open() {
+    put_back::<Kdbx>(false, false, false);
+}
+
+#[test]
+fn a_password_that_the_phone_has_put_back_with_another_change_is_open() {
+    put_back::<Kdbx>(false, true, false);
+}
+
+#[test]
+fn a_note_that_the_phone_has_cleared_is_open() {
+    put_back::<Kdbx>(true, false, false);
+}
+
+#[test]
+fn a_value_that_was_put_back_is_open_in_every_form() {
+    for form in 0..8 {
+        put_back::<Standin>(form & 1 > 0, form & 2 > 0, form & 4 > 0);
+    }
+}
+
+/// AC-3. The version of this program is the closest one, as it has changed more
+/// since. An earlier version tells that the value was there before. A value that
+/// is new is the change of the phone alone, as ever (AC-1).
+#[test]
+fn a_value_that_was_put_back_is_open_when_the_own_version_is_the_closest() {
+    for (value, open) in [(MARKER, true), ("brand new", false)] {
+        let mut trial = Trial::<Standin>::created();
+        let id = trial.add("Mail");
+        let fields = json!([
+            { "name": "Password", "value": "new password" },
+            { "name": "Notes", "value": "own notes" },
+            { "name": "URL", "value": "own" },
+        ]);
+        trial.ok(json!({ "op": "change", "id": id, "fields": fields }));
+        let known = fs::read(trial.file()).unwrap();
+        trial.elsewhere(&known, &trial.file(), |outline| {
+            vec![set(find(outline, "Mail"), "Password", value)]
+        });
+        let choice = trial.reopened();
+        let (offer, only) = match open {
+            true => (Value::Null, Value::Null),
+            false => (json!(0), json!(0)),
+        };
+        assert_eq!(items(&choice), [item("field", "Mail", "Password", offer)]);
+        assert_eq!(choice["only"], only, "{choice}");
+    }
+}
+
+/// AC-3. The same after a conflict, where the store knows the common version.
+#[test]
+fn a_value_that_was_put_back_is_open_after_a_conflict() {
+    let mut trial = Trial::<Stubborn>::created();
+    let id = trial.add("Mail");
+    trial.edit(&id, "Password", "new password");
+    let known = fs::read(trial.file()).unwrap();
+    let again = trial.folder.join("again");
+    trial.elsewhere(&known, &again, |outline| {
+        vec![set(find(outline, "Mail"), "Password", MARKER)]
+    });
+    let faster = Some((trial.file(), fs::read(&again).unwrap()));
+    *trial.desk.engine.faster.lock().unwrap() = faster;
+    trial.edit(&id, "Notes", "own notes");
+    assert_eq!(trial.session(), "blocked");
+    let choice = trial.choice();
+    let password = items(&choice).into_iter().find(|item| item.2 == "Password");
+    assert_eq!(
+        password,
+        Some(item("field", "Mail", "Password", Value::Null)),
+        "{choice}"
+    );
+}
+
 /// The phone comes back with a version from long ago. As far as the program looks
 /// it finds the common one, and beyond that it does not guess.
 #[test]
@@ -820,24 +951,158 @@ fn a_change_by_another_program_during_the_choice_is_compared_again() {
         );
         assert!(copies(&trial).contains(&versions[1]));
 
-        // The next choice has all three.
+        // The next choice has all three. The phone has saved the entry twice since
+        // the common version, so it can have had the notes in between: they are for
+        // the owner. After a conflict its first save is the common version.
         let choice = trial.choice();
-        assert!(!offers(&choice).contains(&Value::Null), "{choice}");
-        let plan = trial.plan(0, &offers(&choice));
+        let open = items(&choice).into_iter().filter(|item| item.3.is_null());
+        let open: Vec<_> = open.map(|item| item.2).collect();
+        let expected: &[&str] = if during { &[] } else { &["Notes"] };
+        assert_eq!(open, expected, "{choice}");
+        let answers = offers(&choice).into_iter();
+        let answers: Vec<_> = answers
+            .map(|offer| if offer.is_null() { json!(1) } else { offer })
+            .collect();
+        let plan = trial.plan(0, &answers);
         assert!(trial.write(&plan, &[])["ok"].is_object());
-        // The first version of the phone is on the list too. It is compared as
-        // well, and nothing of it is taken without an answer.
-        if trial.session() == "blocked" {
+        // The two versions of the first choice are on the list too: it was not
+        // carried out. They are compared as well, and nothing of them is taken
+        // without an answer.
+        let mut seen = Vec::new();
+        while trial.session() == "blocked" {
             let choice = trial.choice();
             assert_eq!(choice["sides"][1]["kind"], "other");
-            assert!(items(&choice).iter().all(|item| item.2 != "Password"));
+            assert!(!seen.contains(&choice["sides"][1]["id"]), "asked twice");
+            seen.push(choice["sides"][1]["id"].clone());
             let keep = json!({ "op": "decide", "version": choice["sides"][0]["id"] });
-            assert_eq!(trial.ok(keep)["session"], "open");
+            trial.ok(keep);
         }
         both_there(&trial);
         let entry = trial.ok(json!({ "op": "entry", "id": id }));
         assert_eq!(entry["fields"][3]["value"], "https://later.example.com");
     }
+}
+
+/// AC-4. Another program writes the file while the owner takes the version of the
+/// phone as a whole. That version still comes up, also after a lock.
+#[test]
+fn a_version_is_not_forgotten_when_the_file_changes_before_it_is_taken() {
+    for locked in [false, true] {
+        let mut trial = Trial::<Stubborn>::created();
+        trial.add("Mail");
+        let common = fs::read(trial.file()).unwrap();
+        let file = trial.file();
+        trial.elsewhere(&common, &file, |outline| {
+            vec![set(find(outline, "Mail"), "Password", "phone password")]
+        });
+        let choice = trial.reopened();
+        assert_eq!(choice["only"], 0);
+        trial.elsewhere(&common, &file, |outline| {
+            vec![set(find(outline, "Mail"), "Notes", "later notes")]
+        });
+        let first = choice["sides"][0]["id"].clone();
+        let whole = json!({ "op": "decide", "version": first });
+        trial.refused(whole, "changed_elsewhere");
+
+        let choice = if locked {
+            trial.reopened()
+        } else {
+            trial.choice()
+        };
+        assert_eq!(
+            items(&choice),
+            [item("field", "Mail", "Notes", json!(0))],
+            "{choice}"
+        );
+        let whole = json!({ "op": "decide", "version": choice["sides"][0]["id"] });
+        assert_eq!(trial.ok(whole)["session"], "blocked", "the phone waits");
+        let choice = trial.choice();
+        assert_eq!(choice["sides"][1]["id"], first);
+        let password = |item: &(String, String, String, Value)| item.2 == "Password";
+        assert!(items(&choice).iter().any(password), "{choice}");
+        let rows = choice["items"].as_array().unwrap().iter();
+        let answers: Vec<_> = rows
+            .map(|row| json!(usize::from(row["name"] == "Password")))
+            .collect();
+        let plan = trial.plan(0, &answers);
+        assert_eq!(trial.write(&plan, &[])["ok"]["session"], "open");
+        let entries = read::<Standin>(&trial.file());
+        let mail = named(&entries, "Mail");
+        assert_eq!(
+            (mail.value("Password"), mail.value("Notes")),
+            ("phone password", "later notes")
+        );
+        let rows = trial.ok(json!({ "op": "history" }));
+        assert!(
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == first)
+        );
+        // Both are decided about now.
+        trial.ok(json!({ "op": "lock" }));
+        assert_eq!(unlock(&mut trial)["session"], "open");
+    }
+}
+
+/// AC-5. A copy with a changed entry and an attachment, and the entry is deleted
+/// for good here: it needs an answer, also after the copy was moved away.
+#[test]
+fn a_copy_with_an_open_question_waits_after_it_was_moved_away() {
+    let mut trial = Trial::<Kdbx>::created();
+    let id = trial.add("Mail");
+    trial.add("Shop");
+    let common = fs::read(trial.file()).unwrap();
+    trial.ok(json!({ "op": "remove", "id": id }));
+    trial.ok(json!({ "op": "purge", "id": id }));
+    trial.elsewhere(&common, &trial.copy(), |outline| {
+        let mail = find(outline, "Mail");
+        vec![
+            set(mail, "Password", "phone password"),
+            attach(mail, "scan.pdf"),
+        ]
+    });
+    let copy = trial.reopened()["sides"][1]["id"].take();
+    fs::remove_file(trial.copy()).unwrap();
+    for locked in [false, true] {
+        let choice = if locked {
+            trial.reopened()
+        } else {
+            trial.choice()
+        };
+        assert_eq!(choice["sides"][1]["id"], copy);
+        assert_eq!(choice["old"], false);
+        assert_eq!(items(&choice), [item("entry", "Mail", "", Value::Null)]);
+        assert_eq!(choice["items"][0]["clash"], true);
+        assert_eq!(choice["loses"][0][0]["name"], "scan.pdf");
+    }
+    // Taken as an answer, the version is among the earlier ones.
+    let choice = trial.choice();
+    let plan = trial.plan(0, &[json!(0)]);
+    assert_eq!(plan["lost"][0]["name"], "scan.pdf", "{choice}");
+    assert_eq!(trial.write(&plan, &[0])["ok"]["session"], "open");
+    let rows = trial.ok(json!({ "op": "history" }));
+    assert!(rows.as_array().unwrap().iter().any(|row| row["id"] == copy));
+}
+
+/// AC-5. The owner has removed an attachment here that an old copy still has: the
+/// copy has no other news, and the owner is asked all the same.
+#[test]
+fn an_old_copy_with_an_attachment_of_its_own_is_not_settled_unasked() {
+    let mut trial = Trial::<Kdbx>::created();
+    let id = trial.add("Mail");
+    trial.foreign_edits(|outline| vec![attach(find(outline, "Mail"), "scan.pdf")]);
+    let choice = trial.reopened();
+    trial.ok(json!({ "op": "decide", "version": choice["sides"][0]["id"] }));
+    let earlier = fs::read(trial.file()).unwrap();
+    trial.ok(json!({ "op": "remove", "id": id }));
+    trial.ok(json!({ "op": "purge", "id": id }));
+    fs::write(trial.copy(), earlier).unwrap();
+    let choice = trial.reopened();
+    assert_eq!(choice["old"], false, "{choice}");
+    fs::remove_file(trial.copy()).unwrap();
+    let choice = trial.choice();
+    assert_eq!(choice["loses"][0][0]["name"], "scan.pdf");
 }
 
 /// AC-5. An attachment that only one version has stays in the new version, or

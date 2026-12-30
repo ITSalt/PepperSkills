@@ -36,6 +36,9 @@ struct Entry {
     /// The group that it was moved from last.
     former: Option<[u8; 16]>,
     modified: i64,
+    /// When each earlier version of it was changed. A real codec keeps them whole.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    history: Vec<i64>,
     fields: Vec<Field>,
     /// The name and the content, as text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -167,6 +170,16 @@ impl Codec for Standin {
             return Err(Refusal::new(Reason::InvalidEdit, "nothing to change"));
         }
         let mut new = snapshot.clone();
+        // One call makes one earlier version of an entry.
+        for entry in &mut new.entries {
+            let changes = |edit: &Edit| {
+                matches!(edit, Edit::SetField { entry: id, .. } | Edit::RemoveField { entry: id, .. }
+                    if id.0 == entry.id)
+            };
+            if edits.iter().any(changes) {
+                entry.history.push(entry.modified);
+            }
+        }
         for edit in edits {
             match edit {
                 // A codec that loses something and does not notice.
@@ -253,6 +266,7 @@ impl Codec for Standin {
                         group,
                         former: None,
                         modified: now,
+                        history: Vec::new(),
                         fields,
                         attachments: Vec::new(),
                     });
@@ -381,6 +395,12 @@ impl Codec for Standin {
                         place: Place::Attachment { entry, name },
                     });
                 }
+            }
+            if old.history != new.history {
+                found.push(Difference {
+                    change: Change::Changed,
+                    place: Place::History { entry },
+                });
             }
             if (old.modified, old.former) != (new.modified, new.former) {
                 found.push(Difference {

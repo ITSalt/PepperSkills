@@ -2024,8 +2024,21 @@ async function twoPlaces(page) {
   const copy = join(page.folder, 'base/demo (1).kdbx');
   const load = (path = file) => JSON.parse(readFileSync(path, 'utf8'));
   const entry = (database, title) => database.database.entries.find((one) => one.fields[0].value === title);
-  const set = (database, title, name, value) => { entry(database, title).fields.find((one) => one.name === name).value = value; };
-  const store = (database, path = file) => writeFileSync(path, JSON.stringify(database));
+  // As with a real codec, one save makes one earlier version of an entry.
+  const touched = new Set();
+  const set = (database, title, name, value) => {
+    const one = entry(database, title);
+    if (!touched.has(one)) {
+      touched.add(one);
+      one.history = [...(one.history ?? []), one.modified];
+      one.modified += 1;
+    }
+    one.fields.find((field) => field.name === name).value = value;
+  };
+  const store = (database, path = file) => {
+    touched.clear();
+    writeFileSync(path, JSON.stringify(database));
+  };
   const value = (title, name) => entry(load(), title).fields.find((one) => one.name === name).value;
   const enter = async (title) => {
     const there = `document.querySelector('#card h2')?.textContent === '${title}' && document.querySelector('#edit') !== null`;
@@ -2342,6 +2355,38 @@ test('a secret in the form stays hidden after a choice of version (RB-172)', asy
     assert.equal(await page.value('#UserName'), `${MARKER}-draft`);
     await page.saved();
     assert.ok(readFileSync(file, 'utf8').includes(`${MARKER}-draft`));
+  } finally {
+    await page.close();
+  }
+});
+
+test('a value that the phone has put back is not taken for a change of this computer alone', async () => {
+  const page = await open('en');
+  try {
+    const { load, set, store, value, change, lock, unlock, compared, opened, at, taken } = await twoPlaces(page);
+    await page.create();
+    await page.add('Mail');
+    const earlier = value('Mail', 'Password');
+    await change('Mail', { '#Password': 'new password' });
+    await lock();
+    const theirs = load();
+    set(theirs, 'Mail', 'Password', earlier);
+    store(theirs);
+    await unlock();
+    await compared('#choice-sum');
+    const item = await at('Mail', 'Password');
+    assert.equal(await taken(item), null, 'a version is chosen unasked');
+    const text = await page.text(`[data-item="${item}"]`);
+    assert.match(text, /Changed in both versions/);
+    await page.press('#choice-sum');
+    await page.until(`document.querySelector('#failure p') !== null`);
+    assert.match(await page.text('#failure'), /Still to choose: 1\. Nothing was written/);
+    await page.press(`#take-${item}-0`);
+    await page.press('#choice-sum');
+    await page.until(`document.querySelector('#choice-write-yes') !== null && !document.body.classList.contains('working')`);
+    await page.press('#choice-write-yes');
+    await opened();
+    assert.equal(value('Mail', 'Password'), earlier);
   } finally {
     await page.close();
   }

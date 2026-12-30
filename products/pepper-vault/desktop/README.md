@@ -110,8 +110,15 @@ in [versions.rs](./logic/src/desk/versions.rs) and the screen in
   program accepted last, unless an earlier one is closer to the file. For a copy next to
   the database it is an earlier version that is closer to the copy than the present one.
   An entry that both sides have or have deleted for good rules out versions from before
-  it. If several are equally close, the changes since any of them count. No time is
-  looked at. Up to 24 versions are tried, the latest first.
+  it. If several are equally close, the changes since any of them count. No time tells
+  which change is the later one. Up to 24 versions are tried, the latest first.
+- **Doubt about it.** A closer version can also mean that a device has put an earlier value
+  back. So what seems to be changed on one side alone is open if an earlier version has the
+  same value as the other program, or if the earlier values in its file do not show
+  that it has changed the entry at most once since the common version. A device that saved
+  an entry twice therefore leads to a question about what was changed here in that entry.
+  A program that writes no earlier values can hide that it has put one back only if it
+  leaves the time of the entry as it was too.
 - A difference that one side has changed is proposed. One that both have, a deletion
   against a change and everything without a common version is open, and nothing is
   written before the owner has answered.
@@ -122,7 +129,9 @@ in [versions.rs](./logic/src/desk/versions.rs) and the screen in
 - An entry that the foundation has deleted for good comes back with a new identity.
 - Both versions stay in the store. Until the choice is carried out they are on a list
   next to the state directory, so that a lock, a failure or a copy that was moved away
-  does not hide one of them. More than two versions come one pair after another.
+  does not hide one of them. A version leaves the list without an answer only if each
+  difference is a change of the other one and it has no attachment of its own. More than
+  two versions come one pair after another.
 - The program never changes a copy next to the database. The store refuses to write as
   long as it is there. **Not covered:** a database that is opened here for the first time
   with a copy next to it. The copy has to be moved first and is not compared.

@@ -290,7 +290,7 @@ function explanation() {
   if (choice.foreign) return t('choice_foreign', { one: names[0], two: names[1] });
   if (choice.same) return t('choice_same');
   if (choice.only !== null) {
-    if (choice.only === 0 && choice.sides[1].kind === 'copy') return t('choice_old_copy');
+    if (copyIsOld(choice)) return t('choice_old_copy');
     return t(choice.only === 0 && choice.sides[1].kind === 'accepted' ? 'choice_one' : 'choice_one_other', { version: names[choice.only] });
   }
   return t('choice_both');
@@ -316,7 +316,7 @@ export function copiesNote() {
 }
 
 /** The copy has nothing new, so there is nothing to answer: it only has to go. */
-const copyIsOld = ({ sides, same, only }) => sides[1].kind === 'copy' && (same || only === 0);
+const copyIsOld = ({ sides, same, old }) => sides[1].kind === 'copy' && (same || old);
 
 export function choiceScreen() {
   const { choice, plan, fields, asking } = view.choosing;

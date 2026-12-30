@@ -68,8 +68,9 @@ fn place(outline: &Outline, id: Uuid) -> Value {
     json!({ "path": path, "bin": bin })
 }
 
-/// The version had this entry and has deleted it for good. The file keeps a mark
-/// of that, and the codec tells of it by not giving the identity to a new entry.
+/// The version had this entry or group and has deleted it for good. The file keeps
+/// a mark of that, and the codec tells of it by not giving the identity to a new
+/// entry.
 fn deleted<E: Engine>(engine: &E, version: &Version<E::Snapshot>, id: Uuid) -> bool {
     let empty = || Secret::from(String::new());
     let edit = Edit::AddEntry {
@@ -84,7 +85,8 @@ fn deleted<E: Engine>(engine: &E, version: &Version<E::Snapshot>, id: Uuid) -> b
     // Only tried, never kept: the time does not matter.
     let refusal = engine.edit(&version.snapshot, &[edit], 1_000_000_000).err();
     let refused = refusal.is_some_and(|refusal| Failure::from(refusal).code == Code::InvalidEdit);
-    refused && entry(&version.outline, id).is_none()
+    let outline = &version.outline;
+    refused && entry(outline, id).is_none() && group(outline, id).is_none()
 }
 
 /// An entry that both sides have or had was there before they parted, so a
@@ -174,9 +176,7 @@ impl Apart {
             parts,
         }
     }
-}
 
-impl Apart {
     /// Of two versions that can both be the common one, the owner is told what
     /// has changed since either: a difference is then rather open than taken
     /// for the change of one side.
@@ -187,6 +187,147 @@ impl Apart {
             }
         }
     }
+
+    /// Whether the two differ in this part. A part of an entry or a group that
+    /// only one of them has differs as well.
+    fn has(&self, part: &What) -> bool {
+        let whole = match part {
+            What::Field(id, _) | What::Place(id) | What::Attachment(id, _) => What::Entry(*id),
+            What::GroupPlace(id) | What::GroupName(id) => What::Group(*id),
+            _ => return self.parts.contains(part),
+        };
+        self.parts.contains(part) || self.parts.contains(&whole)
+    }
+}
+
+/// Another version that was looked at on the way to the common one.
+pub struct Kept {
+    /// What each side has different from it.
+    pub since: [Apart; 2],
+    /// It is later than the common one.
+    pub newer: bool,
+}
+
+/// The entry or group is in the version of another program as in `base`, or as
+/// one change of an entry in `base` leaves it. Its earlier versions tell: whoever
+/// had a later version and has put a value back has that later one among them.
+fn traced<E: Engine>(
+    engine: &E,
+    base: &Version<E::Snapshot>,
+    found: &[Difference],
+    version: &Version<E::Snapshot>,
+    part: &What,
+) -> bool {
+    let differs = |found: &[Difference], id: Uuid, whole: bool| {
+        found.iter().any(|one| match &one.place {
+            Place::History { entry } => *entry == id,
+            Place::Metadata(item) => whole && *item == id,
+            _ => false,
+        })
+    };
+    let (id, whole) = match part {
+        What::Field(id, _) | What::Attachment(id, _) | What::Entry(id) => (*id, false),
+        What::Place(id) => (*id, true),
+        What::Group(id) => {
+            return !differs(found, *id, true) && !deleted(engine, version, *id);
+        }
+        What::GroupPlace(id) | What::GroupName(id) => return !differs(found, *id, true),
+        // `doubt` does not ask for these.
+        What::Rest(_) | What::Database => return true,
+    };
+    let (old, new) = match (entry(&base.outline, id), entry(&version.outline, id)) {
+        (Some(old), Some(new)) => (old, new),
+        // `plausible` has looked for the mark of an entry that is gone.
+        (None, None) => return true,
+        _ => return false,
+    };
+    if old.modified == new.modified && !differs(found, id, whole) {
+        return true;
+    }
+    let mut edits = Vec::new();
+    for field in &new.fields {
+        let Ok(value) = engine.read(&version.snapshot, id, &field.name) else {
+            return false;
+        };
+        edits.push(Edit::SetField {
+            entry: id,
+            name: field.name.clone(),
+            value,
+            protected: field.protected,
+        });
+    }
+    for field in &old.fields {
+        if !new.fields.iter().any(|one| one.name == field.name) {
+            edits.push(Edit::RemoveField {
+                entry: id,
+                name: field.name.clone(),
+            });
+        }
+    }
+    let once = engine.edit(&base.snapshot, &edits, new.modified);
+    let found = once.and_then(|once| engine.compare(&once, &version.snapshot));
+    found.is_ok_and(|found| !differs(&found, id, whole))
+}
+
+/// Where only one side seems to have changed something, look for a sign that the
+/// other one has changed it too, and count it for both then. `strangers` are the
+/// sides that another program can have written. Tells whether there was a sign.
+pub fn doubt<E: Engine>(
+    engine: &E,
+    sides: &[Version<E::Snapshot>; 2],
+    apart: &Apart,
+    since: &mut [Apart; 2],
+    bases: &[Version<E::Snapshot>],
+    kept: &[Kept],
+    strangers: [bool; 2],
+) -> Result<bool> {
+    let mut signs: [Vec<What>; 2] = Default::default();
+    // By the side, and by the base.
+    let mut found = [Vec::new(), Vec::new()];
+    for side in [0, 1].into_iter().filter(|side| strangers[*side]) {
+        for base in bases {
+            found[side].push(engine.compare(&base.snapshot, &sides[side].snapshot)?);
+        }
+    }
+    // The owner is not asked about the rest.
+    let asked = |part: &&What| !matches!(part, What::Rest(_) | What::Database);
+    for part in apart.parts.iter().filter(asked) {
+        let Some(side) = (0..2).find(|side| since[*side].has(part) && !since[1 - side].has(part))
+        else {
+            continue;
+        };
+        let other = 1 - side;
+        // An earlier version has the same: the side can come from there, and
+        // then the other one has changed it since. What was deleted for good has
+        // its mark, and is no version from before it was there.
+        let gone = match part {
+            What::Entry(id) => entry(&sides[side].outline, *id).is_none(),
+            What::Group(id) => group(&sides[side].outline, *id).is_none(),
+            _ => false,
+        };
+        let marked = |id: &Uuid| gone && deleted(engine, &sides[side], *id);
+        let before = strangers[side]
+            && kept.iter().any(|one| !one.since[side].has(part))
+            && !matches!(part, What::Entry(id) | What::Group(id) if marked(id));
+        // The other side can have had the change and have put it back.
+        let back = match strangers[other] {
+            true => {
+                let mut bases = bases.iter().zip(&found[other]);
+                !bases.any(|(base, found)| traced(engine, base, found, &sides[other], part))
+            }
+            false => kept
+                .iter()
+                .any(|one| one.newer && one.since[other].has(part)),
+        };
+        if before || back {
+            signs[other].push(part.clone());
+        }
+    }
+    let any = signs.iter().any(|signs| !signs.is_empty());
+    for (since, signs) in since.iter_mut().zip(signs) {
+        since.parts.extend(signs);
+    }
+    Ok(any)
 }
 
 /// One difference that the owner is asked about.
@@ -223,7 +364,7 @@ pub struct Choosing<E: Engine> {
     items: Vec<Item>,
     apart: Vec<What>,
     changed: Option<[bool; 2]>,
-    /// The other side has changed nothing that differs.
+    /// The other side has nothing that the owner has to be asked about.
     old: bool,
     plan: Option<Plan>,
     plans: u64,
@@ -262,6 +403,10 @@ impl<E: Engine> Choosing<E> {
         choosing.items = items
             .filter_map(|what| choosing.item(what, since.as_ref()))
             .collect();
+        // Each difference is a change of side 0 alone, and no attachment is only
+        // in side 1, whoever has removed it.
+        choosing.old &= choosing.items.iter().all(|item| item.offer == Some(0))
+            && choosing.lost(0, None).is_empty();
         choosing
     }
 
@@ -579,6 +724,7 @@ impl<E: Engine> Choosing<E> {
         Ok(json!({
             "foreign": false,
             "same": self.same(),
+            "old": self.old(),
             "changed": self.changed,
             "only": self.only(),
             "foundation": self.foundation(),
