@@ -4,8 +4,8 @@
 //! `pepper-vault-desktop-dev FOLDER [standin]` prints its address. With
 //! `standin` the file is readable JSON and nothing is encrypted. The dialog picks
 //! `base/demo.kdbx` in that folder, the clipboard is a variable, and
-//! `/test/…` moves the clock, reads the clipboard and writes the database as
-//! another program would.
+//! `/test/…` moves the clock, reads the clipboard, locks as the system does and
+//! writes the database as another program would.
 use pepper_vault_codec::{Edit, Key, Uuid};
 use pepper_vault_desktop_logic::{Clipboard, Desk, Engine, Host, Kdbx, Language, Moment, Standin};
 use serde_json::{Value, json};
@@ -116,6 +116,7 @@ impl<E: Engine> Server<E> {
                 self.desk.tick(self.now());
                 json(json!(null))
             }
+            "/test/event" => json(json!(self.desk.lock_now())),
             "/test/foreign" => json(json!(self.foreign(&serde_json::from_slice(body).ok()?)?)),
             "/test/clipboard" => json(json!(self.desk.host().get().ok()?)),
             _ => {

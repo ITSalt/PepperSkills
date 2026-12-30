@@ -1,12 +1,13 @@
 //! The state of the window and the requests of the page.
 use crate::Engine;
 use crate::clip::{Clip, Clipboard};
+use crate::dates::Dates;
 use crate::failure::{Code, Failure, Result, Saved, decidable};
 use crate::generator::{Recipe, generate};
 use crate::settings::{Language, Settings};
 use pepper_vault_codec::{
-    Change, Edit, EntryInfo, FieldInfo, GroupInfo, Key, Outline, Place as Changed, ReadOnly,
-    Secret, Uuid,
+    Change, Difference, Edit, EntryInfo, FieldInfo, GroupInfo, Key, Outline, Place as Changed,
+    ReadOnly, Reason, Secret, Uuid,
 };
 use pepper_vault_store::{
     Accepted, Block, Choice, Decision, Digest, Disk, Error, Opened, Place, Side, Vault,
@@ -147,6 +148,16 @@ enum Request {
     Decide {
         version: String,
     },
+    /// The versions that are kept of an open database.
+    History,
+    /// How one of them differs from the current one.
+    Compare {
+        version: String,
+    },
+    /// Make it the current one.
+    Restore {
+        version: String,
+    },
 }
 
 struct Open<E: Engine> {
@@ -206,6 +217,9 @@ pub struct Desk<E: Engine, H> {
     /// Opening, saving or comparing takes seconds: every other request is
     /// refused meanwhile, and the window does not close.
     working: AtomicBool,
+    /// The system wants the database locked. If a request works, that comes
+    /// right after it.
+    due: AtomicBool,
 }
 
 /// A request that takes long. Other requests are refused while it lives.
@@ -213,7 +227,7 @@ struct Work<'a>(&'a AtomicBool);
 
 impl Drop for Work<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -349,6 +363,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
             salt,
             clip: Mutex::default(),
             working: AtomicBool::new(false),
+            due: AtomicBool::new(false),
         })
     }
 
@@ -358,7 +373,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
 
     /// A database is being opened or saved: the window must not close.
     pub fn working(&self) -> bool {
-        self.working.load(Ordering::Acquire)
+        self.working.load(Ordering::SeqCst)
     }
 
     pub fn language(&self) -> Option<Language> {
@@ -368,7 +383,35 @@ impl<E: Engine, H: Host> Desk<E, H> {
     /// Call this about once a second. True if this call has locked.
     pub fn tick(&self, now: Moment) -> bool {
         self.clip().tick(&self.host, now);
-        !self.working() && self.expire(&mut self.inner(), now)
+        self.settle() || !self.working() && self.expire(&mut self.inner(), now)
+    }
+
+    /// The computer goes to sleep, its screen is locked or another user takes
+    /// over. This never waits: a save that is under way ends first, and then
+    /// the database is locked. True if that is done already.
+    pub fn lock_now(&self) -> bool {
+        self.clip().clear(&self.host);
+        self.due.store(true, Ordering::SeqCst);
+        self.settle()
+    }
+
+    /// Lock if that is due and nothing works. Whoever has worked asks again
+    /// afterwards, so an event at any moment is carried out by one of the two.
+    fn settle(&self) -> bool {
+        let mut done = false;
+        while self.due.load(Ordering::SeqCst) {
+            let Ok(_work) = self.work() else { break };
+            self.lock(&mut self.inner());
+            self.due.store(false, Ordering::SeqCst);
+            done = true;
+        }
+        done
+    }
+
+    /// What the button does, and every event of the system.
+    fn lock(&self, inner: &mut Inner<E>) {
+        lock(&mut inner.session);
+        self.clip().clear(&self.host);
     }
 
     /// The application ends: forget everything.
@@ -384,6 +427,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
             Ok(request) => self.answer(request, now),
             Err(_) => Err(Failure::new(Code::Internal, "unknown request")),
         };
+        self.settle();
         match answer {
             Ok(answer) => json!({ "ok": answer }),
             Err(failure) => json!({ "failure": failure }),
@@ -409,7 +453,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
     }
 
     fn work(&self) -> Result<Work<'_>> {
-        match self.working.swap(true, Ordering::AcqRel) {
+        match self.working.swap(true, Ordering::SeqCst) {
             true => Err(Code::Busy.into()),
             false => Ok(Work(&self.working)),
         }
@@ -452,6 +496,9 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 | Request::Remove { .. }
                 | Request::Versions
                 | Request::Decide { .. }
+                | Request::History
+                | Request::Compare { .. }
+                | Request::Restore { .. }
         );
         let _work = match long {
             true => Some(self.work()?),
@@ -465,7 +512,16 @@ impl<E: Engine, H: Host> Desk<E, H> {
             inner.idle_from = now;
         }
         let started = Instant::now();
-        let answer = self.carry_out(&mut inner, request, now);
+        let mut answer = self.carry_out(&mut inner, request, now);
+        if long && self.due.load(Ordering::SeqCst) {
+            self.lock(&mut inner);
+            // The page must not show what is locked by now.
+            if let Ok(state) = &mut answer
+                && state.get("session").is_some()
+            {
+                *state = self.state(&inner);
+            }
+        }
         if long {
             // The time that the owner has waited is not idleness.
             let worked = started.elapsed();
@@ -494,9 +550,9 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 }
             }
             Request::Back => inner.session = Session::Start,
-            Request::Lock => lock(&mut inner.session),
+            Request::Lock => self.lock(inner),
             Request::Create { phrase } => self.create(inner, phrase.0, now)?,
-            Request::Unlock { phrase } => self.unlock(inner, phrase.0)?,
+            Request::Unlock { phrase } => self.unlock(inner, phrase.0, now)?,
             Request::List { group, query } => return list(opened(inner)?, group, &query),
             Request::Entry { id } => return self.entry(opened(inner)?, &id),
             Request::Reveal { id, field } => {
@@ -571,7 +627,10 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 self.save(inner, &edit, now)?;
             }
             Request::Versions => return self.versions(inner),
-            Request::Decide { version } => self.decide(inner, &version)?,
+            Request::Decide { version } => self.decide(inner, &version, now)?,
+            Request::History => return self.history(inner),
+            Request::Compare { version } => return compare(opened(inner)?, &version),
+            Request::Restore { version } => self.restore(inner, &version, now)?,
         }
         Ok(self.state(inner))
     }
@@ -709,17 +768,31 @@ impl<E: Engine, H: Host> Desk<E, H> {
             }
         };
         let open = Box::new(Open::new(&self.engine, vault, key, opened)?);
-        self.opened(inner, file, open);
+        self.opened(inner, file, open, now);
         Ok(())
     }
 
-    fn opened(&self, inner: &mut Inner<E>, file: PathBuf, open: Box<Open<E>>) {
+    fn opened(&self, inner: &mut Inner<E>, file: PathBuf, open: Box<Open<E>>, now: Moment) {
+        self.note(&file, &open.accepted.id, now);
         inner.settings.remember(&file);
         self.keep_settings(inner);
         inner.session = Session::Open { file, open };
     }
 
-    fn unlock(&self, inner: &mut Inner<E>, phrase: Secret) -> Result<()> {
+    /// Next to the state directory, which belongs to the store alone.
+    fn dates(&self, file: &Path) -> Option<Dates> {
+        let state = self.place(file).ok()?.state;
+        Some(Dates(state.with_extension("dates")))
+    }
+
+    fn note(&self, file: &Path, id: &Digest, now: Moment) {
+        // A date is a convenience: no failure of a save.
+        if let Some(dates) = self.dates(file) {
+            let _ = dates.note(id, now.unix());
+        }
+    }
+
+    fn unlock(&self, inner: &mut Inner<E>, phrase: Secret, now: Moment) -> Result<()> {
         let Session::Chosen { file, new: false } = &inner.session else {
             return Err(Code::NotOpen.into());
         };
@@ -752,7 +825,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
             Err(error) => return Err(error.into()),
         };
         let open = Box::new(Open::new(&self.engine, vault, key, opened)?);
-        self.opened(inner, file, open);
+        self.opened(inner, file, open, now);
         Ok(())
     }
 
@@ -816,6 +889,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
                         open.accepted = saved.accepted;
                         open.snapshot = saved.snapshot;
                         open.outline = outline;
+                        self.note_current(inner, now);
                         return Ok(());
                     }
                     Err(refusal) => {
@@ -828,11 +902,27 @@ impl<E: Engine, H: Host> Desk<E, H> {
             }
             Err(error) => error,
         };
+        Err(self.after(inner, error, now))
+    }
+
+    fn note_current(&self, inner: &Inner<E>, now: Moment) {
+        if let Session::Open { file, open } = &inner.session {
+            self.note(file, &open.accepted.id, now);
+        }
+    }
+
+    /// A save or a return to an earlier version did not simply succeed. Look
+    /// at the disk again, so that the session holds what is there.
+    fn after(&self, inner: &mut Inner<E>, error: Error, now: Moment) -> Failure {
         // The codec refused in memory: nothing on the disk was touched.
         if matches!(error, Error::Refused(_)) {
-            return Err(error.into());
+            return error.into();
         }
         let mut failure = Failure::from(error);
+        let open = match opened(inner) {
+            Ok(open) => open,
+            Err(_) => return failure,
+        };
         match open.vault.read(&open.key) {
             Ok(again) => {
                 if let Ok(outline) = self.engine.outline(&again.snapshot) {
@@ -846,23 +936,79 @@ impl<E: Engine, H: Host> Desk<E, H> {
                     open.accepted = again.accepted;
                     open.snapshot = again.snapshot;
                     open.outline = outline;
+                    self.note_current(inner, now);
                 }
             }
-            Err(Error::Blocked(blocks)) if blocks.iter().all(decidable) => {
-                let before = std::mem::replace(&mut inner.session, Session::Start);
-                if let Session::Open { file, open } = before {
-                    let blocked = Box::new(Blocked {
-                        vault: open.vault,
-                        key: open.key,
-                        seen: None,
-                    });
-                    inner.session = Session::Blocked { file, blocked };
-                }
-            }
+            Err(Error::Blocked(blocks)) if blocks.iter().all(decidable) => block(inner),
             // Still the last known version. The next save meets it again.
             Err(_) => (),
         }
-        Err(failure)
+        failure
+    }
+
+    /// The kept versions of the open database, the current one first and then
+    /// the latest first. Those without a date come last.
+    fn history(&self, inner: &mut Inner<E>) -> Result<Value> {
+        let status = opened(inner)?.vault.status();
+        if !status.blocks.is_empty() {
+            if status.blocks.iter().all(decidable) {
+                block(inner);
+            }
+            return Err(Error::Blocked(status.blocks).into());
+        }
+        let Session::Open { file, open } = &inner.session else {
+            return Err(Code::NotOpen.into());
+        };
+        let current = open.accepted.id;
+        let rows = self.dated(file, status.copies);
+        let (first, rest): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(id, _)| *id == current);
+        let rows = first.into_iter().chain(rest).map(
+            |(id, saved)| json!({ "id": id.to_string(), "saved": saved, "current": id == current }),
+        );
+        Ok(rows.collect())
+    }
+
+    /// The latest first, and those without a date at the end.
+    fn dated(&self, file: &Path, copies: Vec<Digest>) -> Vec<(Digest, Option<i64>)> {
+        let dates = self.dates(file).map(|dates| dates.read());
+        let dates = dates.unwrap_or_default();
+        let place = |id: &Digest| dates.iter().position(|(known, _)| known == id);
+        let mut rows: Vec<_> = copies.into_iter().map(|id| (place(&id), id)).collect();
+        // By the order in which they came: the clock can have been set back.
+        rows.sort_by_key(|(place, _)| std::cmp::Reverse(*place));
+        rows.into_iter()
+            .map(|(place, id)| (id, place.map(|place| dates[place].1)))
+            .collect()
+    }
+
+    /// Go back to a kept version. The current one stays among the copies.
+    fn restore(&self, inner: &mut Inner<E>, version: &str, now: Moment) -> Result<()> {
+        let open = opened(inner)?;
+        let decision = Decision {
+            accept: Digest::parse(version).ok_or(Code::Internal)?,
+            replacing: Some(Disk::Version(open.accepted.id)),
+            conflicts: Vec::new(),
+            new_registry: false,
+        };
+        let restored = match open.vault.decide(&open.key, &decision) {
+            Ok(restored) => restored,
+            Err(error) => return Err(self.after(inner, error, now)),
+        };
+        match self.engine.outline(&restored.snapshot) {
+            Ok(outline) => {
+                open.accepted = restored.accepted;
+                open.snapshot = restored.snapshot;
+                open.outline = outline;
+                self.note_current(inner, now);
+                Ok(())
+            }
+            Err(refusal) => {
+                lock(&mut inner.session);
+                let mut failure = Failure::from(refusal);
+                failure.saved = Saved::Yes;
+                Err(failure)
+            }
+        }
     }
 
     /// The versions that the owner can choose from, each against the accepted
@@ -891,58 +1037,73 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 conflicts.push(conflict.clone());
             }
         }
+        let dated = self.dated(file, status.copies);
         let mut choices: Vec<Digest> = Vec::new();
         let mut rows = Vec::new();
-        for id in ids {
-            if choices.contains(&id) {
-                continue;
+        let look = |blocked: &mut Blocked<E>, id: Digest| -> Result<Option<Value>> {
+            let key = &blocked.key;
+            let mut compared = None;
+            // Without the accepted version there is nothing to compare with.
+            for base in [accepted.unwrap_or(id), id] {
+                let side = |id| Side {
+                    choice: Choice::Known(id),
+                    key,
+                };
+                match blocked.vault.compare(side(base), side(id)) {
+                    Ok(found) => {
+                        compared = Some((base, found));
+                        break;
+                    }
+                    // Another version may still be good.
+                    Err(Error::UnknownVersion(_) | Error::DamagedCopy { .. }) => (),
+                    Err(error) => return Err(error.into()),
+                }
             }
-            let side = |choice| Side {
-                choice,
-                key: &blocked.key,
+            let Some((base, compared)) = compared else {
+                return Ok(None);
             };
-            let base = accepted.unwrap_or(id);
-            let sides = (side(Choice::Known(base)), side(Choice::Known(id)));
-            let compared = match blocked.vault.compare(sides.0, sides.1) {
-                Ok(compared) => compared,
-                // Another version may still be good.
-                Err(Error::UnknownVersion(_) | Error::DamagedCopy { .. }) => continue,
-                Err(error) => return Err(error.into()),
-            };
-            let opens = compared.second.refusal.is_none();
+            let refusal = compared.second.refusal;
             let mut row = json!({
                 "id": id.to_string(),
                 "on_disk": on_disk == Disk::Version(id),
                 "accepted": accepted == Some(id),
-                "opens": opens,
+                "opens": refusal.is_none(),
+                "damaged": refusal.is_some_and(|refusal| refusal.reason == Reason::Damaged),
+                "saved": dated.iter().find(|(known, _)| *known == id).and_then(|(_, saved)| *saved),
             });
-            if let Ok(differences) = &compared.differences {
-                // Each entry once, whatever changed in it.
-                let mut entries = [Vec::new(), Vec::new(), Vec::new()];
-                for difference in differences {
-                    let (kind, entry) = match (&difference.place, difference.change) {
-                        (Changed::Entry { entry, .. }, Change::Added) => (0, entry),
-                        (Changed::Entry { entry, .. }, Change::Removed) => (1, entry),
-                        (
-                            Changed::Entry { entry, .. }
-                            | Changed::Field { entry, .. }
-                            | Changed::Protection { entry, .. }
-                            | Changed::Attachment { entry, .. },
-                            _,
-                        ) => (2, entry),
-                        _ => continue,
-                    };
-                    if !entries[kind].contains(entry) {
-                        entries[kind].push(*entry);
-                    }
-                }
-                let [added, removed, changed] = entries.map(|entries| entries.len());
-                row["added"] = json!(added);
-                row["removed"] = json!(removed);
-                row["changed"] = json!(changed);
+            if accepted == Some(base)
+                && let Ok(differences) = &compared.differences
+            {
+                count(differences, &mut row);
             }
-            choices.push(id);
-            rows.push(row);
+            Ok(Some(row))
+        };
+        for id in ids {
+            if choices.contains(&id) {
+                continue;
+            }
+            if let Some(row) = look(blocked, id)? {
+                choices.push(id);
+                rows.push(row);
+            }
+        }
+        // The file is of no use, and neither is the copy of the accepted
+        // version: offer the latest one that can be read.
+        let known = |rows: &[Value]| {
+            let good = |row: &Value| row["opens"] == true || row["accepted"] == true;
+            rows.iter().any(good)
+        };
+        if !known(&rows) {
+            for (id, _) in &dated {
+                if choices.contains(id) {
+                    continue;
+                }
+                if let Some(row) = look(blocked, *id)? {
+                    choices.push(*id);
+                    rows.push(row);
+                    break;
+                }
+            }
         }
         // With a wrong phrase no version opens: ask for it again.
         if !rows.is_empty() && rows.iter().all(|row| row["opens"] == false) {
@@ -959,7 +1120,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
         Ok(json!(rows))
     }
 
-    fn decide(&self, inner: &mut Inner<E>, version: &str) -> Result<()> {
+    fn decide(&self, inner: &mut Inner<E>, version: &str, now: Moment) -> Result<()> {
         let Session::Blocked { file, blocked } = &mut inner.session else {
             return Err(Code::NotOpen.into());
         };
@@ -977,6 +1138,10 @@ impl<E: Engine, H: Host> Desk<E, H> {
         };
         let opened = blocked.vault.decide(&blocked.key, &decision)?;
         let file = file.clone();
+        // What this program saved has its date. The others are new to it.
+        for id in seen.choices.iter().filter(|id| **id != accept) {
+            self.note(&file, id, now);
+        }
         let Session::Blocked { blocked, .. } =
             std::mem::replace(&mut inner.session, Session::Start)
         else {
@@ -984,7 +1149,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
         };
         let Blocked { vault, key, .. } = *blocked;
         let open = Box::new(Open::new(&self.engine, vault, key, opened)?);
-        self.opened(inner, file, open);
+        self.opened(inner, file, open, now);
         Ok(())
     }
 }
@@ -996,6 +1161,64 @@ fn lock<E: Engine>(session: &mut Session<E>) {
         let file = std::mem::take(file);
         *session = Session::Chosen { file, new: false };
     }
+}
+
+/// The file is not the version that is open: the owner decides.
+fn block<E: Engine>(inner: &mut Inner<E>) {
+    inner.session = match std::mem::replace(&mut inner.session, Session::Start) {
+        Session::Open { file, open } => {
+            let blocked = Box::new(Blocked {
+                vault: open.vault,
+                key: open.key,
+                seen: None,
+            });
+            Session::Blocked { file, blocked }
+        }
+        other => other,
+    };
+}
+
+/// How many entries differ, each counted once, whatever changed in it.
+fn count(differences: &[Difference], row: &mut Value) {
+    let mut entries = [Vec::new(), Vec::new(), Vec::new()];
+    for difference in differences {
+        let (kind, entry) = match (&difference.place, difference.change) {
+            (Changed::Entry { entry, .. }, Change::Added) => (0, entry),
+            (Changed::Entry { entry, .. }, Change::Removed) => (1, entry),
+            (
+                Changed::Entry { entry, .. }
+                | Changed::Field { entry, .. }
+                | Changed::Protection { entry, .. }
+                | Changed::Attachment { entry, .. },
+                _,
+            ) => (2, entry),
+            _ => continue,
+        };
+        if !entries[kind].contains(entry) {
+            entries[kind].push(*entry);
+        }
+    }
+    let [added, removed, changed] = entries.map(|entries| entries.len());
+    row["added"] = json!(added);
+    row["removed"] = json!(removed);
+    row["changed"] = json!(changed);
+}
+
+/// What going back to this version would do to the current one.
+fn compare<E: Engine>(open: &mut Open<E>, version: &str) -> Result<Value> {
+    let side = |id| Side {
+        choice: Choice::Known(id),
+        key: &open.key,
+    };
+    let version = Digest::parse(version).ok_or(Code::Internal)?;
+    let compared = open.vault.compare(side(open.accepted.id), side(version))?;
+    let mut row = json!({ "opens": compared.second.refusal.is_none() });
+    if let Some(refusal) = compared.second.refusal {
+        row["damaged"] = json!(refusal.reason == Reason::Damaged);
+        return Ok(row);
+    }
+    count(&compared.differences?, &mut row);
+    Ok(row)
 }
 
 fn opened<E: Engine>(inner: &mut Inner<E>) -> Result<&mut Open<E>> {

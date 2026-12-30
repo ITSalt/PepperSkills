@@ -4,6 +4,7 @@
 //! The page never names a path and never gets a protected value unless the
 //! owner asked to see that one. Nothing here writes a log.
 mod clip;
+mod dates;
 mod desk;
 mod engine;
 mod failure;

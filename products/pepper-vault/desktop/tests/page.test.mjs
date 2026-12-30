@@ -172,8 +172,9 @@ test('the whole path of the owner, without a request to anywhere else', async ()
   // With the codec of the application, on a real file.
   const page = await open('ru', []);
   try {
-    const report = await page.run(`${read('walk.js')}\nwalk()`);
+    const report = await page.run(`${read('walk.js')}\nwalk(() => fetch('/test/event', { method: 'POST' }))`);
     assert.equal(report.failed, null, JSON.stringify(report));
+    assert.equal(report.interrupted, 'Правка сохранена. База закрыта');
     const file = readFileSync(join(page.folder, 'base/demo.kdbx'));
     assert.equal(file.subarray(0, 8).toString('hex'), '03d9a29a67fb4bb5');
     for (const text of ['demo-user', 'synthetic-first', 'second line']) assert.ok(!file.includes(text), text);
@@ -221,6 +222,24 @@ test('after locking, by hand or by idleness, the page holds no value', async () 
     await page.ask('/test/later', 301);
     await page.at('locked');
     assert.equal(await values(), false, 'after five minutes');
+
+    // The system says so: the page is empty before it has asked anything.
+    await page.type('#phrase', PHRASE);
+    await page.press('form [type=submit]');
+    await page.at('open');
+    await page.until(`document.querySelector('#entries li button') !== null`);
+    await page.press('#entries li button');
+    await page.until(`document.querySelector('[data-copy=Password]') !== null`);
+    await page.press('[data-copy=Password]');
+    await page.until(`document.getElementById('status').textContent.includes('30')`);
+    assert.equal(await page.ask('/test/event'), true);
+    assert.equal(await page.ask('/test/clipboard'), null);
+    assert.equal(await page.run(`window.pepperVaultSecured(); document.getElementById('screen').textContent`), '');
+    await page.at('locked');
+    assert.equal(await values(), false, 'after an event of the system');
+    // A phrase that is not sent yet goes as well.
+    await page.type('#phrase', `${MARKER}-phrase`);
+    assert.equal(await page.run(`window.pepperVaultSecured(); document.getElementById('phrase').value`), '');
   } finally {
     await page.close();
   }
@@ -249,6 +268,94 @@ test('a change by another program is shown and not written over', async () => {
     await page.press('#save');
     await page.until(`document.querySelector('#card')?.textContent.includes('from another program')`);
     assert.ok(read(file).includes('own value'));
+  } finally {
+    await page.close();
+  }
+});
+
+test('an earlier version comes back, and there is a way back from it', async () => {
+  const page = await open('en');
+  const kept = () => page.run(`document.querySelectorAll('[data-kept]').length`);
+  const history = async (number, expected) => {
+    await page.press('#history');
+    await page.at('history');
+    await page.run(`document.querySelectorAll('[data-kept]')[${number}].click()`);
+    await page.until(`document.querySelector('#found') !== null && !document.body.classList.contains('working')`);
+    assert.match(await page.text('#found'), expected);
+  };
+  const restore = async () => {
+    await page.press('#restore');
+    // It asks first, and a refusal changes nothing.
+    await page.until(`document.activeElement.id === 'restore-yes'`);
+    await page.press('#found .actions button:not(.primary)');
+    await page.press('#restore');
+    await page.press('#restore-yes');
+    await page.at('open');
+    await page.until(`document.getElementById('status').textContent === 'The earlier version is back'`);
+  };
+  try {
+    await page.create();
+    await page.press('#history');
+    await page.at('history');
+    assert.match(await page.text('#screen'), /There are no earlier versions yet/);
+    await page.key('Escape', 'Escape');
+    await page.at('open');
+    await page.add('Mail');
+    await page.add('Shop');
+    await history(0, /^Entries that differ: 1\. Going back to this version adds 0, takes away 1 and changes 0\./);
+    assert.equal(await kept(), 2);
+    assert.match(await page.text('#screen .version'), /20\d\d.*Current version$/);
+    await restore();
+    await page.until(`document.querySelectorAll('#entries [data-id]').length === 1`);
+    await history(0, /adds 1, takes away 0 and changes 0/);
+    assert.equal(await kept(), 2, 'the replaced version is in the list');
+    await restore();
+    await page.until(`document.querySelectorAll('#entries [data-id]').length === 2`);
+    // The list is part of an open database.
+    await page.press('#history');
+    await page.at('history');
+    await page.key('l', 'KeyL', 2);
+    await page.at('locked');
+  } finally {
+    await page.close();
+  }
+});
+
+test('a damaged or missing file is restored from the copy by what the screen says', async () => {
+  const page = await open('en');
+  const file = join(page.folder, 'base/demo.kdbx');
+  try {
+    await page.create();
+    await page.add('Mail');
+    const good = readFileSync(file, 'utf8');
+    const other = good.replace(/"phrase": "\w+"/, '"phrase": "other"');
+    for (const [title, broken] of [
+      ['The file of “demo” is damaged', good.slice(0, 200)],
+      ['The file of “demo” does not open', other],
+      ['The file of “demo” is gone', null],
+    ]) {
+      await page.press('#lock');
+      await page.at('locked');
+      if (broken === null) rmSync(file);
+      else writeFileSync(file, broken);
+      await page.type('#phrase', PHRASE);
+      await page.press('form [type=submit]');
+      await page.at('blocked');
+      await page.until(`document.querySelector('[data-version]') !== null`);
+      assert.equal(await page.text('h1'), title);
+      assert.match(await page.text('#versions-about'), /Restore/i);
+      assert.match(await page.text('.version'), /Saved: .*20\d\d/);
+      assert.equal(await page.run(`document.querySelectorAll('[data-version]').length`), 1);
+      assert.equal(await page.text('[data-version]'), 'Restore this version');
+      await page.press('[data-version]');
+      await page.at('open');
+      await page.until(`document.querySelectorAll('#entries [data-id]').length === 1`);
+      assert.equal(readFileSync(file, 'utf8'), good);
+      if (broken === null) continue;
+      const states = join(page.folder, 'data/state');
+      const copies = readdirSync(states, { recursive: true }).filter((name) => /copies.*\.kdbx$/.test(name));
+      assert.ok(copies.some((name) => readFileSync(join(states, name), 'utf8') === broken), 'the broken file is kept');
+    }
   } finally {
     await page.close();
   }

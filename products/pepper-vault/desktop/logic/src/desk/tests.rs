@@ -541,3 +541,279 @@ fn values_and_the_phrase_stay_out_of_answers_failures_and_settings() {
         assert!(!answer.contains(PHRASE), "{answer}");
     }
 }
+
+fn unlock<E: Engine + Default>(trial: &mut Trial<E>) -> Value {
+    trial.ok(json!({ "op": "unlock", "phrase": PHRASE }))
+}
+
+fn copies(trial: &Trial<impl Engine>) -> Vec<Vec<u8>> {
+    let mut found = Vec::new();
+    for state in fs::read_dir(trial.folder.join("data/state")).unwrap() {
+        let Ok(names) = fs::read_dir(state.unwrap().path().join("copies")) else {
+            continue;
+        };
+        found.extend(names.map(|name| fs::read(name.unwrap().path()).unwrap()));
+    }
+    found
+}
+
+/// Sleep, the locked screen and another user come in here.
+#[test]
+fn an_event_of_the_system_locks_and_clears_like_the_button() {
+    for button in [true, false] {
+        let mut trial = Trial::<Standin>::created();
+        let id = trial.add("Mail");
+        trial.ok(json!({ "op": "copy", "id": id, "field": "Password" }));
+        match button {
+            true => assert_eq!(trial.ok(json!({ "op": "lock" }))["clipboard"], false),
+            false => assert!(trial.desk.lock_now()),
+        }
+        assert_eq!(trial.desk.host.get().unwrap(), None);
+        assert_eq!(trial.session(), "locked");
+        trial.refused(json!({ "op": "entry", "id": id }), "not_open");
+        // It does not lock what is opened later.
+        unlock(&mut trial);
+        assert!(trial.change(&id, "second value").get("ok").is_some());
+        assert_eq!(trial.session(), "open");
+
+        // Something of the owner stays, and so does a choice of version.
+        trial.desk.host.set("something of the owner").unwrap();
+        trial.foreign("from another program");
+        trial.change(&id, "own value");
+        assert_eq!(trial.session(), "blocked");
+        assert!(trial.desk.lock_now());
+        assert_eq!(trial.session(), "locked");
+        assert!(trial.desk.host.get().unwrap().is_some());
+    }
+    let trial = Trial::<Standin>::new();
+    assert!(trial.desk.lock_now(), "nothing is open, and nothing breaks");
+}
+
+/// On a real file, where each of these requests takes long enough.
+#[test]
+fn an_event_during_a_request_waits_for_its_end_and_locks_then() {
+    let mut trial = Trial::<Kdbx>::created();
+    let id = trial.add("Mail");
+    let during = |trial: &mut Trial<Kdbx>, request: Value| {
+        let (desk, now) = (&trial.desk, trial.now);
+        let answer = std::thread::scope(|scope| {
+            let work = scope.spawn(|| desk.call(request, now));
+            while !desk.working() {
+                std::thread::yield_now();
+            }
+            assert!(!desk.lock_now(), "it must not wait for the request");
+            work.join().unwrap()
+        });
+        assert_eq!(trial.session(), "locked");
+        answer
+    };
+    let change = |value: &str| {
+        let fields = json!([{ "name": "Password", "value": value }]);
+        json!({ "op": "change", "id": id, "fields": fields })
+    };
+    let reveal = json!({ "op": "reveal", "id": id, "field": "Password" });
+    assert_eq!(during(&mut trial, change("second value"))["ok"], id);
+    unlock(&mut trial);
+    assert_eq!(trial.ok(reveal.clone()), "second value");
+
+    // A refusal is told as one, and the other version is not written over.
+    trial.foreign("from another program");
+    let theirs = fs::read(trial.file()).unwrap();
+    let answer = during(&mut trial, change("third value"));
+    let failure = &answer["failure"];
+    assert_eq!(
+        (&failure["code"], &failure["saved"]),
+        (&json!("changed_elsewhere"), &json!("no"))
+    );
+    assert_eq!(fs::read(trial.file()).unwrap(), theirs);
+
+    // Opening does not leave it open, and the page hears that at once.
+    let open = json!({ "op": "unlock", "phrase": PHRASE });
+    assert_eq!(during(&mut trial, open)["ok"]["session"], "locked");
+}
+
+fn earlier_versions<E: Engine + Default>() {
+    let mut trial = Trial::<E>::created();
+    let start = trial.now;
+    let id = trial.add("Mail");
+    trial.now = start.after(60);
+    assert!(trial.change(&id, "second value").get("ok").is_some());
+    trial.now = start.after(120);
+    trial.add("Shop");
+
+    let history = json!({ "op": "history" });
+    let rows = trial.ok(history.clone());
+    let dates: Vec<_> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["saved"])
+        .collect();
+    let at = |seconds| json!(start.after(seconds).unix());
+    assert_eq!(dates, [&at(120), &at(60), &at(0), &at(0)]);
+    assert_eq!(rows[0]["current"], true);
+    assert_eq!(rows[2]["current"], false);
+
+    // The first save, and what going back to it would do.
+    let version = rows[2]["id"].clone();
+    let found = trial.ok(json!({ "op": "compare", "version": version }));
+    assert_eq!(
+        found,
+        json!({ "opens": true, "added": 0, "removed": 1, "changed": 1 })
+    );
+    let state = trial.ok(json!({ "op": "restore", "version": version }));
+    assert_eq!(state["session"], "open");
+    trial.ok(json!({ "op": "lock" }));
+    unlock(&mut trial);
+    let reveal = json!({ "op": "reveal", "id": id, "field": "Password" });
+    assert_eq!(trial.ok(reveal.clone()), MARKER);
+    assert_eq!(trial.titles(None, ""), ["Mail"]);
+
+    // The replaced version is in the list, and there is a way back to it.
+    let after = trial.ok(history);
+    assert_eq!(after.as_array().unwrap().len(), 4);
+    assert_eq!(
+        (&after[0]["id"], &after[0]["current"]),
+        (&version, &json!(true))
+    );
+    assert_eq!(after[1]["id"], rows[0]["id"]);
+    trial.ok(json!({ "op": "restore", "version": after[1]["id"] }));
+    assert_eq!(trial.ok(reveal), "second value");
+    assert_eq!(trial.titles(None, ""), ["Mail", "Shop"]);
+    // And the next save goes on from there.
+    assert!(trial.change(&id, "third value").get("ok").is_some());
+}
+
+#[test]
+fn the_owner_goes_back_to_an_earlier_version() {
+    earlier_versions::<Standin>();
+}
+
+#[test]
+fn the_owner_goes_back_to_an_earlier_version_of_a_real_file() {
+    earlier_versions::<Kdbx>();
+}
+
+#[test]
+fn a_version_is_not_restored_over_a_change_by_another_program() {
+    let mut trial = Trial::<Standin>::created();
+    trial.add("Mail");
+    let rows = trial.ok(json!({ "op": "history" }));
+    let restore = json!({ "op": "restore", "version": rows[1]["id"] });
+    trial.refused(
+        json!({ "op": "restore", "version": "0".repeat(64) }),
+        "version_gone",
+    );
+    assert_eq!(trial.session(), "open");
+    trial.foreign("from another program");
+    let theirs = fs::read(trial.file()).unwrap();
+    trial.refused(restore, "changed_elsewhere");
+    assert_eq!(trial.session(), "blocked");
+    assert_eq!(fs::read(trial.file()).unwrap(), theirs);
+    // The list finds such a change as well.
+    let versions = trial.ok(json!({ "op": "versions" }));
+    trial.ok(json!({ "op": "decide", "version": versions[1]["id"] }));
+    trial.foreign("once more");
+    trial.refused(json!({ "op": "history" }), "changed_elsewhere");
+    assert_eq!(trial.session(), "blocked");
+}
+
+#[test]
+fn versions_without_a_date_are_listed_all_the_same() {
+    let mut trial = Trial::<Standin>::created();
+    trial.add("Mail");
+    for state in fs::read_dir(trial.folder.join("data/state")).unwrap() {
+        let path = state.unwrap().path();
+        if path.extension().is_some_and(|ending| ending == "dates") {
+            // An interrupted line and nothing else.
+            fs::write(path, "0123").unwrap();
+        }
+    }
+    trial.add("Shop");
+    let rows = trial.ok(json!({ "op": "history" }));
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert_eq!(rows[0]["saved"], trial.now.unix());
+    assert_eq!(rows[2]["saved"], Value::Null);
+}
+
+fn broken_file<E: Engine + Default>() {
+    let damages: [fn(Vec<u8>) -> Vec<u8>; 3] = [
+        |file| file[..file.len() / 2].to_vec(),
+        |_| b"something else".to_vec(),
+        |_| Vec::new(),
+    ];
+    let mut trial = Trial::<E>::created();
+    trial.add("Mail");
+    let good = fs::read(trial.file()).unwrap();
+    for damage in damages.map(Some).into_iter().chain([None]) {
+        trial.ok(json!({ "op": "lock" }));
+        let broken = damage.map(|damage| damage(good.clone()));
+        match &broken {
+            Some(bytes) => fs::write(trial.file(), bytes).unwrap(),
+            None => fs::remove_file(trial.file()).unwrap(),
+        }
+        assert_eq!(unlock(&mut trial)["session"], "blocked");
+        let versions = trial.ok(json!({ "op": "versions" }));
+        let versions = versions.as_array().unwrap();
+        let on_disk = versions.iter().find(|row| row["on_disk"] == true);
+        assert_eq!(on_disk.is_some(), broken.is_some());
+        assert!(on_disk.is_none_or(|row| row["opens"] == false));
+        let ours = versions.iter().find(|row| row["accepted"] == true).unwrap();
+        assert_eq!(
+            (&ours["opens"], &ours["saved"]),
+            (&json!(true), &json!(trial.now.unix()))
+        );
+        // Until the owner has chosen, the file stays as it is.
+        assert_eq!(fs::read(trial.file()).ok(), broken);
+        trial.ok(json!({ "op": "decide", "version": ours["id"] }));
+        assert_eq!(trial.titles(None, ""), ["Mail"]);
+        assert_eq!(fs::read(trial.file()).unwrap(), good);
+        if let Some(broken) = broken {
+            assert!(copies(&trial).contains(&broken), "the damaged file is gone");
+        }
+    }
+}
+
+#[test]
+fn a_damaged_or_missing_file_comes_back_and_the_damaged_one_is_kept() {
+    broken_file::<Standin>();
+}
+
+#[test]
+fn a_damaged_or_missing_real_file_comes_back_and_the_damaged_one_is_kept() {
+    broken_file::<Kdbx>();
+}
+
+/// The latest copy is gone as well: the one before it is offered.
+#[test]
+fn without_the_copy_of_the_last_version_the_one_before_it_is_offered() {
+    for (missing, registry) in [(true, true), (false, true), (true, false)] {
+        let mut trial = Trial::<Standin>::created();
+        trial.add("Mail");
+        trial.now = trial.now.after(60);
+        trial.add("Shop");
+        let rows = trial.ok(json!({ "op": "history" }));
+        trial.ok(json!({ "op": "lock" }));
+        let states = fs::read_dir(trial.folder.join("data/state")).unwrap();
+        let mut states = states.map(|state| state.unwrap().path());
+        let state = states.find(|path| path.is_dir()).unwrap();
+        let last = format!("{}.kdbx", rows[0]["id"].as_str().unwrap());
+        fs::remove_file(state.join("copies").join(last)).unwrap();
+        if !registry {
+            fs::remove_file(state.join("registry.sqlite")).unwrap();
+        }
+        match missing {
+            true => fs::remove_file(trial.file()).unwrap(),
+            false => fs::write(trial.file(), "damaged").unwrap(),
+        }
+        trial.ok(json!({ "op": "unlock", "phrase": "another phrase" }));
+        trial.refused(json!({ "op": "versions" }), "wrong_phrase");
+        unlock(&mut trial);
+        let versions = trial.ok(json!({ "op": "versions" }));
+        let mut good = versions.as_array().unwrap().iter();
+        let good = good.find(|row| row["opens"] == true).unwrap();
+        assert_eq!(good["id"], rows[1]["id"]);
+        trial.ok(json!({ "op": "decide", "version": good["id"] }));
+        assert_eq!(trial.titles(None, ""), ["Mail"]);
+    }
+}
