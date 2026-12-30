@@ -1549,6 +1549,9 @@ class Counted:
         def call(*arguments, **more):
             self.calls.append(name)
             if len(self.calls) == self.failing:
+                if name == "close":
+                    # The system gives the descriptor up also when it reports an error.
+                    real(*arguments, **more)
                 raise OSError(errno.EIO, f"synthetic error of the system in os.{name}")
             return real(*arguments, **more)
         return call
@@ -1792,10 +1795,21 @@ class Substituted(unittest.TestCase):
             self.assertIn(name, calls)
         for number, name in enumerate(calls, 1):
             with self.subTest(call=number, function=name):
+                held = self.descriptors()
                 root, measured, made = installation(number)
                 self.assertEqual(made[number - 1], name)
                 self.assertEqual(measured.clear(), [])
                 self.assertFalse(root.exists())
+                # Nothing is left open either: Windows deletes nothing that is held.
+                self.assertEqual(self.descriptors(), held)
+
+    @staticmethod
+    def descriptors():
+        """How many descriptors this process holds, where the system tells."""
+        try:
+            return len(os.listdir("/proc/self/fd"))
+        except OSError:
+            return None
 
     @unittest.skipUnless(POSIX, "the launcher without a profile, on POSIX systems")
     def test_a_new_directory_that_cannot_be_taken_back_is_on_the_list(self):

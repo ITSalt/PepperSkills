@@ -181,9 +181,14 @@ def opened(path, at=None):
     if not WINDOWS:
         return os.open(path, os.O_RDONLY | DIRECTORY | NOFOLLOW, dir_fd=at)
     descriptor = handle(path, 0x81, 3)  # List it and read its attributes.
-    if not plain(os.fstat(descriptor)):
+    try:
+        if not plain(os.fstat(descriptor)):
+            raise NotADirectoryError(errno.ENOTDIR, "not a directory", str(path))
+    except BaseException:
+        # Also after an error of that look: a directory that stays open keeps its name, and
+        # whoever made it an instant ago could not take it back.
         os.close(descriptor)
-        raise NotADirectoryError(errno.ENOTDIR, "not a directory", str(path))
+        raise
     return descriptor
 
 
