@@ -63,6 +63,30 @@ class DependencyPolicy(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "non-registry"):
             dependencies.check(self.metadata)
 
+    @patch("dependencies.advisories", return_value=[])
+    def test_desktop(self, lookup):
+        """Two more licenses and the crates of the core, for the window alone."""
+        for license_id in ("MPL-2.0", "BSL-1.0"):
+            self.package["license"] = license_id
+            for name, passes in (("desktop", True), ("core", False), ("prototypes/storage", False)):
+                self.metadata["workspace_root"] = str(dependencies.PRODUCT / name)
+                with self.subTest(license=license_id, workspace=name):
+                    if passes:
+                        dependencies.check(self.metadata)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "unapproved license"):
+                            dependencies.check(self.metadata)
+        self.metadata["workspace_root"] = str(dependencies.PRODUCT / "desktop")
+        self.package.update(source=None, license="GPL-3.0-only")
+        for folder, passes in (("core/codec", True), ("prototypes/storage", False), ("../x", False)):
+            self.package["manifest_path"] = str(dependencies.PRODUCT / folder / "Cargo.toml")
+            with self.subTest(folder=folder):
+                if passes:
+                    dependencies.check(self.metadata)
+                else:
+                    with self.assertRaisesRegex(ValueError, "non-registry"):
+                        dependencies.check(self.metadata)
+
     @patch("dependencies.advisories")
     def test_informational(self, lookup):
         affected = {"package": {"name": "demo", "ecosystem": "crates.io"}}

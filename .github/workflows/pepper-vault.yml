@@ -26,6 +26,7 @@ jobs:
     outputs:
       jobs: ${{ steps.plan.outputs.jobs }}
       core: ${{ steps.plan.outputs.core }}
+      desktop: ${{ steps.plan.outputs.desktop }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -38,7 +39,7 @@ jobs:
       - run: python docs/pepper-vault/examples/check_contracts.py
       - id: plan
         run: python products/pepper-vault/scripts/ci.py plan
-      - if: steps.plan.outputs.jobs != '[]' || steps.plan.outputs.core != '[]'
+      - if: steps.plan.outputs.jobs != '[]' || steps.plan.outputs.core != '[]' || steps.plan.outputs.desktop != '[]'
         run: python -m unittest discover -s products/pepper-vault/scripts -p 'test_*.py'
 
   prototype:
@@ -108,9 +109,44 @@ jobs:
           PYTHON=python bash ci/${{ matrix.platform }}
           echo "core_${{ matrix.platform }}=passed" >> "$GITHUB_OUTPUT"
 
+  desktop:
+    needs: contracts
+    if: needs.contracts.outputs.desktop != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.contracts.outputs.desktop) }}
+    runs-on: ${{ matrix.runner }}
+    outputs:
+      desktop_linux: ${{ steps.done.outputs.desktop_linux }}
+      desktop_macos: ${{ steps.done.outputs.desktop_macos }}
+      desktop_windows: ${{ steps.done.outputs.desktop_windows }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.12'
+      - id: done
+        shell: bash
+        working-directory: products/pepper-vault/desktop
+        run: |
+          PYTHON=python bash ci/${{ matrix.platform }}
+          echo "desktop_${{ matrix.platform }}=passed" >> "$GITHUB_OUTPUT"
+      # The application that the job has just built, started and tried. It is
+      # not signed and is for invented data only: see README.ru.md in it.
+      - if: matrix.platform != 'linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pepper-vault-desktop-${{ matrix.platform }}-unsigned
+          path: products/pepper-vault/desktop/target/bundle
+          if-no-files-found: error
+          retention-days: 14
+
   vault:
     if: always()
-    needs: [contracts, prototype, core]
+    needs: [contracts, prototype, core, desktop]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -123,6 +159,8 @@ jobs:
           OUTPUTS: ${{ toJSON(needs.prototype.outputs) }}
           CORE_RESULT: ${{ needs.core.result }}
           CORE_OUTPUTS: ${{ toJSON(needs.core.outputs) }}
+          DESKTOP_RESULT: ${{ needs.desktop.result }}
+          DESKTOP_OUTPUTS: ${{ toJSON(needs.desktop.outputs) }}
         run: |
           test "$CONTRACTS" = success
           python3 products/pepper-vault/scripts/ci.py verify

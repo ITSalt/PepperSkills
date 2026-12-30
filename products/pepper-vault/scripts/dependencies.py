@@ -15,9 +15,13 @@ LICENSES = {
     "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0", "0BSD", "CC0-1.0",
     "Apache-2.0 WITH LLVM-exception",
 }
+PRODUCT = Path(__file__).resolve().parents[1]
+# For the window alone: Tauri and the clipboard bring unmodified crates under
+# these licenses, and both may be combined with GPL-3.0. See desktop/README.md.
+DESKTOP_LICENSES = LICENSES | {"MPL-2.0", "BSL-1.0"}
 
 
-def approved(expression):
+def approved(expression, licenses=LICENSES):
     """Parse the whole expression, including unchosen alternatives."""
     if not isinstance(expression, str):
         return False
@@ -46,7 +50,7 @@ def approved(expression):
         if token == "WITH":
             take()
             license_id += " WITH " + identifier()
-        return license_id in LICENSES
+        return license_id in licenses
 
     def conjunction():
         result = term()
@@ -112,6 +116,8 @@ def advisories(name, version):
 
 def check(metadata):
     allowed = exceptions(metadata["workspace_root"])
+    desktop = Path(metadata["workspace_root"]).resolve() == PRODUCT / "desktop"
+    licenses = DESKTOP_LICENSES if desktop else LICENSES
     errors = []
     for package in metadata["packages"]:
         name, version = package["name"], package["version"]
@@ -120,7 +126,10 @@ def check(metadata):
             if license_id != "GPL-3.0-only":
                 raise ValueError(f"{name} must use GPL-3.0-only")
             continue
-        if not approved(license_id):
+        if (desktop and package["source"] is None and license_id == "GPL-3.0-only"
+                and Path(package["manifest_path"]).resolve().is_relative_to(PRODUCT / "core")):
+            continue  # The window runs on the core of this product.
+        if not approved(license_id, licenses):
             raise ValueError(f"{name}: unapproved license {license_id}")
         if package["source"] != "registry+https://github.com/rust-lang/crates.io-index":
             raise ValueError(f"{name}: cannot audit non-registry dependency")

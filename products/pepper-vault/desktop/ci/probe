@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Starts a finished application, lets it walk through its own page and keeps
+# the report next to the archive.
+set -euo pipefail
+folder=$PWD/target/probe
+rm -rf "$folder"
+mkdir -p "$folder/base"
+code=0
+"$1" --probe "$folder" || code=$?
+cat "$folder/report.json"
+cp "$folder/report.json" target/bundle/probe-report.json
+exit "$code"

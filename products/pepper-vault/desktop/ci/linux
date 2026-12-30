@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+bash ../scripts/check.sh desktop
+export PATH="$PATH:$HOME/.cargo/bin"
+cargo build --locked --package pepper-vault-desktop-dev
+node --test tests/page.test.mjs
