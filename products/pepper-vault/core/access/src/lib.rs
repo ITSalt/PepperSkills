@@ -6,6 +6,7 @@ pub mod client;
 mod controller;
 pub mod mcp;
 mod profile;
+mod quiet;
 mod registry;
 #[cfg(unix)]
 mod server;
@@ -14,6 +15,7 @@ pub mod wire;
 
 pub use controller::{Asked, Controller, Grant, Moment, Parts, Waiting};
 pub use profile::{Address, Delivery, Environment, Field, Fingerprint, Profile, Program, Rule};
+pub use quiet::quietly;
 pub use registry::{Error, Event, Filter, Given, State};
 #[cfg(unix)]
 pub use server::Server;

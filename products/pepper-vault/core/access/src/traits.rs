@@ -65,6 +65,7 @@ pub enum Outcome {
 /// Runs a program once.
 pub trait Executor: Send + Sync {
     /// Compare the fingerprint, run, wait within a limit of time. Never repeat.
-    /// A panic counts as `Unknown`.
+    /// A panic counts as `Unknown`, and nothing of its text is printed. A thread
+    /// of the executor that holds values needs [`crate::quietly`] for this.
     fn run(&self, program: &Program, inputs: Vec<Input>) -> Outcome;
 }

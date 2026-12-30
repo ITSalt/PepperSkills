@@ -1,12 +1,12 @@
 //! Decides about requests and spends approvals. The window of the owner calls
 //! it directly, an agent only through the socket.
 use crate::profile::{Address, Profile, Rule};
+use crate::quiet::{self, quietly};
 use crate::registry::{self, Error, Event, Filter, Given, Record, State};
 use crate::traits::{Caller, Executor, Input, Outcome, Subject, Values};
 use crate::wire::{Answer, Call, Code, Request};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::collections::HashSet;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -148,6 +148,7 @@ impl Controller {
         if !cfg!(unix) {
             return Err(Error::Unsupported);
         }
+        quiet::install();
         let mut connection = registry::open(directory)?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Exclusive)?;
         let now = clock();
@@ -397,9 +398,8 @@ impl Controller {
             Err(state) => return Ok(state),
         };
         // From here on there is no way back and no second run.
-        let work = AssertUnwindSafe(|| self.execute(&profile, &record.revision));
-        let (state, reason) =
-            catch_unwind(work).unwrap_or((State::Unknown, "the executor has failed"));
+        let (state, reason) = quietly(|| self.execute(&profile, &record.revision))
+            .unwrap_or((State::Unknown, "the executor has failed"));
         self.within(|tx, now| {
             let record = find(tx)?;
             registry::change(tx, &record, state, reason, None, now)?;

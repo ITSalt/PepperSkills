@@ -101,6 +101,10 @@ the input of both ways with the same code.
   not exist give the same `NOT_FOUND`.** There is no list of profiles for an agent.
 - **No value is stored or logged.** The registry names the database, the entry and the
   fields. An executor returns one of three results and no text.
+- **Nothing of a panic in the executor is printed.** Its text could hold a value, so stderr
+  says only that the action ended without a known result. Other panics are reported as
+  ever. An executor that gives values to a thread of its own calls `quietly` there, and
+  an application with a panic hook sets it before `Controller::open`.
 - **One process has the registry open.** The file has mode 0600. If somebody else owns it or
   has rights to it, or can write to its directory, it is refused.
 

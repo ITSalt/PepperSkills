@@ -148,8 +148,41 @@ fn everything(session: &Session) -> String {
     all
 }
 
+const INSIDE: &str = "PEPPER_VAULT_TEST_INSIDE";
+
+/// The controller has a process of its own here, so that everything it prints
+/// can be searched.
 #[test]
 fn an_action_goes_through_every_state_and_the_value_stays_inside() {
+    if std::env::var_os(INSIDE).is_some() {
+        return every_state();
+    }
+    let name = "an_action_goes_through_every_state_and_the_value_stays_inside";
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(INSIDE, "1")
+        .output()
+        .unwrap();
+    let printed = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        // Not in the message: it would print what must not be printed.
+        assert!(!text.contains(MARKER), "a value was printed");
+        text
+    };
+    let (out, err) = (printed(&output.stdout), printed(&output.stderr));
+    assert!(output.status.success(), "{out}{err}");
+    let known = "the action ended without a known result";
+    assert_eq!(err.matches(known).count(), 2, "{err}");
+    // Other panics of the application are still reported, before and after.
+    assert_eq!(err.matches("an ordinary panic").count(), 2, "{err}");
+}
+
+/// On the thread that also runs the action.
+fn ordinary_panic() {
+    assert!(std::panic::catch_unwind(|| panic!("an ordinary panic")).is_err());
+}
+
+fn every_state() {
     let mut session = Session::new();
     let (can, code) = session.both("capabilities", &json!({}));
     let expected = json!({"version": "1", "operations": ["run.profile"], "mode": "bound"});
@@ -185,11 +218,18 @@ fn an_action_goes_through_every_state_and_the_value_stays_inside() {
     assert_eq!(session.state("status", &look(2)), "failed");
     assert_eq!(session.state("request", &ask(3)), "pending");
     assert_eq!(session.state("cancel", &look(3)), "revoked");
-    *session.world.around.on_run.lock().unwrap() = Some(|| panic!("{MARKER}"));
+    ordinary_panic();
+    *session.world.around.on_run.lock().unwrap() = Some(|| {
+        // A thread of the executor, then the executor itself.
+        let thread = std::thread::spawn(|| quietly(|| panic!("{MARKER}")));
+        assert!(thread.join().unwrap().is_none());
+        panic!("{MARKER}")
+    });
     assert_eq!(session.state("request", &ask(4)), "pending");
     let grant = session.world.controller.approve(&id(4)).unwrap();
     session.world.controller.run(grant).unwrap();
     assert_eq!(session.state("status", &look(4)), "unknown");
+    ordinary_panic();
     assert_eq!(session.error("request", &ask(5)), ("BUSY".into(), 4));
 
     // The program did get the value, and nobody else did.
