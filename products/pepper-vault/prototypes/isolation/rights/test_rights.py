@@ -1260,11 +1260,42 @@ class Directory(unittest.TestCase):
             self.assertIn("run is not the directory that the stand made", kept[0])
             self.assertEqual((foreign / "papers.txt").read_bytes(), b"of a person")
             shutil.rmtree(self.root)
-            # Nothing has the name: nothing stays, and the directory of the run is elsewhere.
-            self.assertEqual(self.stand.clear(), [])
+            # F-13. Nothing has the name, and the directory of the run is elsewhere: not there
+            # is not the same as deleted by the stand, so it is named with its number.
+            volume, number = proof.mark(proof.look(str(self.aside / "run")))
+            self.assertEqual(self.stand.clear(), [
+                f"{self.root} (volume {volume}, number {number}) is not at its name any more. "
+                "This clean-up did not delete it: it may have been moved, with what the stand "
+                "made in it"])
             self.assertEqual(sorted(os.listdir(self.aside / "run")),
                              ["file.bin", "logs", "programs", "registry"])
             (self.aside / "run").rename(self.root)
+            self.assertEqual(self.stand.clear(), [])
+            self.assertFalse(self.root.exists())
+
+    def test_a_component_that_was_moved_away_is_named(self):
+        """F-13. Its directory is outside the run, and nothing took its name.
+
+        The clean-up found nothing under the name and said nothing, while the installed
+        program was still there, wherever it had been moved to.
+        """
+        for _ in self.each():
+            self.stand.add("executor-check", self.stand.executor_files())
+            path = self.root / "programs" / "executor-check"
+            volume, number = self.stand.made[str(path)]
+            installed = sorted(os.listdir(path))
+            self.stand.close()  # Windows moves no directory that is held open.
+            path.rename(self.aside / "executor-check")
+            self.assertEqual(self.stand.clear(), [
+                f"{path} (volume {volume}, number {number}) is not at its name any more. This "
+                "clean-up did not delete it: it may have been moved, with what the stand made "
+                "in it"])
+            self.assertEqual(sorted(os.listdir(self.aside / "executor-check")), installed)
+            # Everything around it that could go is gone, the directories above it stay.
+            self.assertEqual(os.listdir(self.root), ["programs"])
+            self.assertEqual(os.listdir(self.root / "programs"), [])
+            # Put back, it goes like the rest.
+            (self.aside / "executor-check").rename(path)
             self.assertEqual(self.stand.clear(), [])
             self.assertFalse(self.root.exists())
 
@@ -1501,6 +1532,28 @@ class Directory(unittest.TestCase):
         self.assertEqual(os.listdir(self.aside / "moved"), ["runs.json"])
 
 
+class Counted:
+    """The module `os` for the code under test, with every call of its functions counted.
+
+    The call with the wanted number fails once, as an error of the system that passes.
+    """
+
+    def __init__(self, failing=None):
+        self.calls, self.failing = [], failing
+
+    def __getattr__(self, name):
+        real = getattr(os, name)
+        if not callable(real) or isinstance(real, type):
+            return real
+
+        def call(*arguments, **more):
+            self.calls.append(name)
+            if len(self.calls) == self.failing:
+                raise OSError(errno.EIO, f"synthetic error of the system in os.{name}")
+            return real(*arguments, **more)
+        return call
+
+
 class Substituted(unittest.TestCase):
     """Something else takes a name while the stand lets others work, and nothing of it changes.
 
@@ -1704,6 +1757,43 @@ class Substituted(unittest.TestCase):
                 with self.during(function, count, fail, where), self.assertRaises(
                         (OSError, proof.NotOurs)):
                     measured.add("executor-check", self.files)
+                self.assertEqual(measured.clear(), [])
+                self.assertFalse(root.exists())
+
+    def test_an_error_of_the_system_at_any_call_of_the_installation_leaves_nothing(self):
+        """F-7. Every call of the system in the creation of a component fails once.
+
+        Not a list of steps written by hand: the calls are counted in an installation that
+        works, and then each of them gets an error in an installation of its own. After the
+        clean-up nothing of the run is left, whichever call it was: the directory and each
+        file are noted by the number that was read once, right after the call that made them.
+        """
+        def installation(failing=None):
+            root = self.work / f"run-{failing}"
+            root.mkdir()
+            measured = stand.Stand(PROGRAMS, root, dispatcher.Bare(PROGRAMS / "start"))
+            measured.make(root / "programs")
+            counted = Counted(failing)
+            with contextlib.ExitStack() as patched:
+                for module in (proof, dispatcher, stand):
+                    if hasattr(module, "os"):
+                        patched.enter_context(mock.patch.object(module, "os", counted))
+                try:
+                    measured.add("executor-check", self.files)
+                except (OSError, proof.NotOurs, dispatcher.Refused):
+                    pass  # The installation may stop; what counts is what is left of it.
+            return root, measured, counted.calls
+        root, measured, calls = installation()
+        self.assertEqual(sorted(os.listdir(root / "programs" / "executor-check")),
+                         ["library", "program"])
+        self.assertEqual(measured.clear(), [])
+        # The creation of the directory and of both files, with the reading of their numbers.
+        for name in ("mkdir", "open", "fstat", "write", "close"):
+            self.assertIn(name, calls)
+        for number, name in enumerate(calls, 1):
+            with self.subTest(call=number, function=name):
+                root, measured, made = installation(number)
+                self.assertEqual(made[number - 1], name)
                 self.assertEqual(measured.clear(), [])
                 self.assertFalse(root.exists())
 
