@@ -220,7 +220,7 @@ pub(super) fn kept(element: &Element) -> Option<&str> {
 /// this only at the place that the format gives it. In an extension it is
 /// an element like any other and stands where it is written. Groups and
 /// entries are parts of their own and never children in a view.
-fn key<'a>(parent: Place, child: &'a Element) -> Option<Option<&'a str>> {
+fn key(parent: Place, child: &Element) -> Option<Option<&str>> {
     let name = match (parent, child.name.as_str()) {
         (Place::Entry, "String" | "Binary") | (Place::CustomData, "Item") => "Key",
         (Place::CustomIcons, "Icon") | (Place::DeletedObjects, "DeletedObject") => "UUID",
