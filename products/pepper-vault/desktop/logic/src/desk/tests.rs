@@ -3,6 +3,8 @@ use crate::{Kdbx, Standin};
 use pepper_vault_codec::Codec;
 use std::sync::atomic::AtomicUsize;
 
+mod importing;
+
 const PHRASE: &str = "invented phrase 7319";
 const MARKER: &str = "synthetic-marker-7319-Ж";
 
@@ -30,7 +32,7 @@ impl Clipboard for Fake {
 }
 
 impl Host for Fake {
-    fn pick(&self, _new: bool, _language: Language) -> Option<PathBuf> {
+    fn pick(&self, _what: Pick, _language: Language) -> Option<PathBuf> {
         self.picked.lock().unwrap().clone()
     }
 }

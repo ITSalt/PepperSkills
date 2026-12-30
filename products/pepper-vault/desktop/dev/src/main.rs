@@ -3,11 +3,14 @@
 //!
 //! `pepper-vault-desktop-dev FOLDER [standin]` prints its address. With
 //! `standin` the file is readable JSON and nothing is encrypted. The dialog picks
-//! `base/demo.kdbx` in that folder, the clipboard is a variable, and
+//! `base/demo.kdbx` in that folder, and `old/passwords.txt` or the file that
+//! `/test/import` names for an import. The clipboard is a variable, and
 //! `/test/…` moves the clock, reads the clipboard, locks as the system does and
 //! writes the database as another program would.
 use pepper_vault_codec::{Edit, Key, Uuid};
-use pepper_vault_desktop_logic::{Clipboard, Desk, Engine, Host, Kdbx, Language, Moment, Standin};
+use pepper_vault_desktop_logic::{
+    Clipboard, Desk, Engine, Host, Kdbx, Language, Moment, Pick, Standin,
+};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -21,6 +24,8 @@ const BRIDGE: &str = "window.__TAURI__ = { core: { invoke: async (command, { req
 
 struct Browser {
     file: PathBuf,
+    /// The file to import. `None` as if the owner cancelled.
+    old: Mutex<Option<PathBuf>>,
     clipboard: Mutex<Option<String>>,
 }
 
@@ -41,8 +46,11 @@ impl Clipboard for Browser {
 }
 
 impl Host for Browser {
-    fn pick(&self, _new: bool, _language: Language) -> Option<PathBuf> {
-        Some(self.file.clone())
+    fn pick(&self, what: Pick, _language: Language) -> Option<PathBuf> {
+        match what {
+            Pick::Import => self.old.lock().unwrap().clone(),
+            Pick::New | Pick::Database => Some(self.file.clone()),
+        }
     }
 }
 
@@ -52,6 +60,7 @@ struct Server<E: Engine> {
     start: Instant,
     /// Seconds that a test has added to the clock.
     later: AtomicU64,
+    folder: PathBuf,
     page: PathBuf,
     policy: String,
 }
@@ -116,13 +125,19 @@ impl<E: Engine> Server<E> {
                 self.desk.tick(self.now());
                 json(json!(null))
             }
+            "/test/import" => {
+                let name: Option<String> = serde_json::from_slice(body).ok()?;
+                let mut old = self.desk.host().old.lock().unwrap();
+                *old = name.map(|name| self.folder.join("old").join(name));
+                json(json!(null))
+            }
             "/test/event" => json(json!(self.desk.lock_now())),
             "/test/foreign" => json(json!(self.foreign(&serde_json::from_slice(body).ok()?)?)),
             "/test/clipboard" => json(json!(self.desk.host().get().ok()?)),
             _ => {
                 let kind = match path {
                     "/style.css" => "text/css",
-                    "/app.js" | "/texts.js" => "text/javascript",
+                    "/app.js" | "/import.js" | "/texts.js" => "text/javascript",
                     _ => return None,
                 };
                 Some((kind, std::fs::read(self.page.join(&path[1..])).ok()?))
@@ -186,6 +201,7 @@ fn run<E: Engine + Sync>(engine: E) -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let browser = Browser {
         file: folder.join("base/demo.kdbx"),
+        old: Mutex::new(Some(folder.join("old/passwords.txt"))),
         clipboard: Mutex::default(),
     };
     let server = Arc::new(Server {
@@ -194,6 +210,7 @@ fn run<E: Engine + Sync>(engine: E) -> Result<(), Box<dyn std::error::Error>> {
         start,
         later: AtomicU64::new(0),
         page: desktop.join("page"),
+        folder,
         policy: policy.replace("connect-src", "connect-src 'self'"),
     });
     let listener = TcpListener::bind("127.0.0.1:0")?;

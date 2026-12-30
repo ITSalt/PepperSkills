@@ -163,6 +163,8 @@ impl Codec for Standin {
         let mut new = snapshot.clone();
         for edit in edits {
             match edit {
+                // A codec that loses something and does not notice.
+                Edit::SetField { name, .. } if new.name == "careless" && name == "Notes" => (),
                 Edit::SetField {
                     entry,
                     name,

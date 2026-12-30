@@ -8,7 +8,7 @@ mod probe;
 mod system;
 
 use arboard::Clipboard as System;
-use pepper_vault_desktop_logic::{Clipboard, Desk, Host, Kdbx, Language, Moment};
+use pepper_vault_desktop_logic::{Clipboard, Desk, Host, Kdbx, Language, Moment, Pick};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -18,8 +18,8 @@ use tauri::{AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilde
 
 struct Desktop {
     app: AppHandle,
-    /// Instead of the dialog, for the trial of a build.
-    picked: Option<PathBuf>,
+    /// The folder of a trial, which takes the place of the dialog.
+    trial: Option<PathBuf>,
 }
 
 struct Shared {
@@ -61,25 +61,41 @@ impl Clipboard for Desktop {
 }
 
 impl Host for Desktop {
-    fn pick(&self, new: bool, language: Language) -> Option<PathBuf> {
-        if self.picked.is_some() {
-            return self.picked.clone();
+    fn pick(&self, what: Pick, language: Language) -> Option<PathBuf> {
+        if let Some(folder) = &self.trial {
+            return Some(match what {
+                Pick::Import => probe::old(folder),
+                Pick::New | Pick::Database => probe::file(folder),
+            });
         }
         let window = self.app.get_webview_window("main")?;
         let (send, receive) = mpsc::channel();
         // macOS shows dialogs on the main thread only.
         let shown = self.app.run_on_main_thread(move || {
-            let (title, kind, name) = match language {
-                Language::Ru => ("База Pepper Vault", "База KDBX", "Моя база.kdbx"),
-                Language::En => ("Pepper Vault database", "KDBX database", "My vault.kdbx"),
+            let (title, kind, name, import) = match language {
+                Language::Ru => (
+                    "База Pepper Vault",
+                    "База KDBX",
+                    "Моя база.kdbx",
+                    "Файл с паролями: TXT или dotenv",
+                ),
+                Language::En => (
+                    "Pepper Vault database",
+                    "KDBX database",
+                    "My vault.kdbx",
+                    "File with passwords: TXT or dotenv",
+                ),
             };
-            let dialog = rfd::FileDialog::new()
-                .set_parent(&window)
-                .set_title(title)
-                .add_filter(kind, &["kdbx"]);
-            let picked = match new {
-                true => dialog.set_file_name(name).save_file(),
-                false => dialog.pick_file(),
+            let dialog = rfd::FileDialog::new().set_parent(&window);
+            let database = |dialog: rfd::FileDialog| {
+                let dialog = dialog.set_title(title);
+                dialog.add_filter(kind, &["kdbx"])
+            };
+            let picked = match what {
+                Pick::New => database(dialog).set_file_name(name).save_file(),
+                Pick::Database => database(dialog).pick_file(),
+                // Such a file can have any name, also one like `.env`.
+                Pick::Import => dialog.set_title(import).pick_file(),
             };
             let _ = send.send(picked);
         });
@@ -181,7 +197,7 @@ fn main() {
             };
             let desktop = Desktop {
                 app: app.handle().clone(),
-                picked: folder.as_ref().map(|folder| probe::file(folder)),
+                trial: folder.clone(),
             };
             let start = Instant::now();
             let desk = Desk::new(Kdbx, desktop, data.join("data"), Moment::now(start))?;

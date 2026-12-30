@@ -4,6 +4,7 @@ use crate::clip::{Clip, Clipboard};
 use crate::dates::Dates;
 use crate::failure::{Code, Failure, Result, Saved, decidable};
 use crate::generator::{Recipe, generate};
+use crate::importing::{self, Correction, Importing, Kinds, Letters, Reply};
 use crate::settings::{Language, Settings};
 use pepper_vault_codec::{
     Change, Difference, Edit, EntryInfo, FieldInfo, GroupInfo, Key, Outline, Place as Changed,
@@ -61,11 +62,20 @@ impl Moment {
     }
 }
 
+/// What a dialog asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    /// A place for a new database.
+    New,
+    Database,
+    /// A file with old passwords, of any name. It is only read.
+    Import,
+}
+
 /// What the application needs from the system.
 pub trait Host: Clipboard {
-    /// The dialog of the system: a place for a new file or an existing one.
-    /// `None` if the owner cancelled.
-    fn pick(&self, new: bool, language: Language) -> Option<PathBuf>;
+    /// The dialog of the system. `None` if the owner cancelled.
+    fn pick(&self, what: Pick, language: Language) -> Option<PathBuf>;
 }
 
 /// A value from the page. It takes over the buffer that the JSON parser made.
@@ -179,6 +189,23 @@ enum Request {
     Restore {
         version: String,
     },
+    /// Choose a file with old passwords. `null` if the owner cancelled.
+    ImportPick,
+    ImportRead {
+        kind: Kinds,
+        letters: Letters,
+    },
+    ImportLook,
+    ImportReply(Reply),
+    ImportCorrect(Correction),
+    ImportUndo,
+    /// Lines as they are written, or the value of the field of this name.
+    ImportReveal {
+        lines: Vec<usize>,
+        name: Option<String>,
+    },
+    ImportSave,
+    ImportCancel,
 }
 
 struct Open<E: Engine> {
@@ -187,6 +214,8 @@ struct Open<E: Engine> {
     accepted: Accepted,
     snapshot: E::Snapshot,
     outline: Outline,
+    /// The file that is being imported. It goes with the session.
+    importing: Option<Importing>,
 }
 
 /// The file is not the version that this computer accepted last. Nothing is
@@ -196,6 +225,8 @@ struct Blocked<E: Engine> {
     key: Key,
     /// What the owner was shown. The decision counts for exactly this.
     seen: Option<Seen>,
+    /// It waits for the choice.
+    importing: Option<Importing>,
 }
 
 struct Seen {
@@ -238,6 +269,9 @@ pub struct Desk<E: Engine, H> {
     /// Opening, saving or comparing takes seconds: every other request is
     /// refused meanwhile, and the window does not close.
     working: AtomicBool,
+    /// The dialog for an import is open. That is no work: the database locks
+    /// meanwhile as at any other time.
+    choosing: AtomicBool,
     /// The system wants the database locked. If a request works, that comes
     /// right after it.
     due: AtomicBool,
@@ -285,7 +319,7 @@ fn secret(field: &FieldInfo) -> bool {
     field.protected || field.name == "Password"
 }
 
-fn random() -> Result<Uuid> {
+pub(crate) fn random() -> Result<Uuid> {
     let mut id = [0; 16];
     getrandom::fill(&mut id).map_err(|error| Failure::new(Code::Internal, error))?;
     Ok(Uuid(id))
@@ -354,6 +388,7 @@ impl<E: Engine> Open<E> {
             key,
             accepted: opened.accepted,
             snapshot: opened.snapshot,
+            importing: None,
         })
     }
 
@@ -407,6 +442,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
             salt,
             clip: Mutex::default(),
             working: AtomicBool::new(false),
+            choosing: AtomicBool::new(false),
             due: AtomicBool::new(false),
             locks: AtomicU64::new(0),
         })
@@ -525,13 +561,17 @@ impl<E: Engine, H: Host> Desk<E, H> {
         if let Request::Pick { new } = request {
             let _work = self.work()?;
             let language = self.language().unwrap_or(Language::En);
-            let picked = self.host.pick(new, language);
+            let what = if new { Pick::New } else { Pick::Database };
+            let picked = self.host.pick(what, language);
             let mut inner = self.inner();
             inner.idle_from = now;
             if let Some(file) = picked {
                 self.choose(&mut inner, file, new)?;
             }
             return Ok(self.state(&inner));
+        }
+        if matches!(request, Request::ImportPick) {
+            return self.pick_import(now);
         }
         let long = matches!(
             request,
@@ -549,6 +589,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 | Request::History
                 | Request::Compare { .. }
                 | Request::Restore { .. }
+                | Request::ImportSave
         );
         let _work = match long {
             true => Some(self.work()?),
@@ -593,7 +634,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
         match request {
             Request::State | Request::Touch => (),
             // Answered before.
-            Request::Pick { .. } => return Err(Code::Internal.into()),
+            Request::Pick { .. } | Request::ImportPick => return Err(Code::Internal.into()),
             Request::Language { language } => {
                 inner.settings.language = Some(language);
                 self.keep_settings(inner);
@@ -726,6 +767,28 @@ impl<E: Engine, H: Host> Desk<E, H> {
             Request::History => return self.history(inner),
             Request::Compare { version } => return compare(opened(inner)?, &version),
             Request::Restore { version } => self.restore(inner, &version, now)?,
+            Request::ImportRead { kind, letters } => {
+                imported(opened(inner)?)?.read(kind, letters)?;
+                return look(opened(inner)?);
+            }
+            Request::ImportLook => return look(opened(inner)?),
+            Request::ImportReply(reply) => {
+                imported(opened(inner)?)?.reply(&reply)?;
+                return look(opened(inner)?);
+            }
+            Request::ImportCorrect(correction) => {
+                imported(opened(inner)?)?.correct(&correction)?;
+                return look(opened(inner)?);
+            }
+            Request::ImportUndo => {
+                imported(opened(inner)?)?.undo()?;
+                return look(opened(inner)?);
+            }
+            Request::ImportReveal { lines, name } => {
+                return imported(opened(inner)?)?.reveal(&lines, name.as_deref());
+            }
+            Request::ImportSave => return self.save_import(inner, now),
+            Request::ImportCancel => opened(inner)?.importing = None,
         }
         Ok(self.state(inner))
     }
@@ -770,6 +833,10 @@ impl<E: Engine, H: Host> Desk<E, H> {
             };
             let groups: Vec<_> = open.outline.groups.iter().map(group).collect();
             state["groups"] = json!(groups);
+            state["importing"] = json!(open.importing.is_some());
+        }
+        if let Session::Blocked { blocked, .. } = &inner.session {
+            state["importing"] = json!(blocked.importing.is_some());
         }
         state
     }
@@ -909,6 +976,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
                         vault,
                         key,
                         seen: None,
+                        importing: None,
                     });
                     inner.session = Session::Blocked { file, blocked };
                     return Ok(());
@@ -1006,6 +1074,88 @@ impl<E: Engine, H: Host> Desk<E, H> {
             Err(error) => error,
         };
         Err(self.after(inner, error, now))
+    }
+
+    /// The dialog is open for as long as the owner likes, with an open database
+    /// behind it. So this does not count as work, and nothing waits for it.
+    fn pick_import(&self, now: Moment) -> Result<Value> {
+        if self.choosing.swap(true, Ordering::SeqCst) {
+            return Err(Code::Busy.into());
+        }
+        let _dialog = Work(&self.choosing);
+        let locks = self.locks.load(Ordering::SeqCst);
+        {
+            let _work = self.work()?;
+            let mut inner = self.inner();
+            self.expire(&mut inner, now);
+            inner.idle_from = now;
+            let open = opened(&mut inner)?;
+            if self.engine.read_only(&open.snapshot).is_some() {
+                return Err(Code::ReadOnly.into());
+            }
+        }
+        // An event that came right before could not lock yet.
+        self.settle();
+        let started = Instant::now();
+        let picked = self
+            .host
+            .pick(Pick::Import, self.language().unwrap_or(Language::En));
+        let _work = self.work()?;
+        let mut inner = self.inner();
+        let open = opened(&mut inner)?;
+        if locks != self.locks.load(Ordering::SeqCst) {
+            return Err(Code::NotOpen.into());
+        }
+        let answer = match picked {
+            None => Ok(Value::Null),
+            Some(file) => Importing::open(&file).and_then(|importing| {
+                open.importing = Some(importing);
+                look(open)
+            }),
+        };
+        let chosen = started.elapsed();
+        inner.idle_from = Moment::new(now.running + chosen, now.wall + chosen);
+        answer
+    }
+
+    /// One save for the whole file. Then the database is opened anew and
+    /// compared with the table. If a value differs, the former version comes
+    /// back.
+    fn save_import(&self, inner: &mut Inner<E>, now: Moment) -> Result<Value> {
+        let open = opened(inner)?;
+        let (outline, root) = (&open.outline.groups, open.outline.root);
+        let importing = open.importing.as_ref().ok_or(Code::Internal)?;
+        let (group, edits) = importing.edits(outline, root)?;
+        let counts = importing.counts();
+        let former = open.accepted.id;
+        self.save(inner, &edits, now)?;
+        let open = opened(inner)?;
+        let again = match open.vault.read(&open.key) {
+            Ok(again) => again,
+            // Another program was faster, or the disk fails. The import is in
+            // the file, or among the versions.
+            Err(error) => {
+                let mut failure = self.after(inner, error, now);
+                failure.code = Code::ImportUnchecked;
+                failure.saved = Saved::Yes;
+                return Err(failure);
+            }
+        };
+        if !importing::holds(&self.engine, &again.snapshot, &edits).unwrap_or(false) {
+            return Err(match self.restore(inner, &former.to_string(), now) {
+                Ok(()) => Code::ImportMismatch.into(),
+                Err(failure) => Failure {
+                    code: Code::ImportUnchecked,
+                    saved: Saved::Yes,
+                    ..failure
+                },
+            });
+        }
+        open.importing = None;
+        let mut state = self.state(inner);
+        state["imported"] = counts;
+        state["created"] = json!(hex(group));
+        Ok(state)
     }
 
     fn note_current(&self, inner: &Inner<E>, now: Moment) {
@@ -1250,8 +1400,14 @@ impl<E: Engine, H: Host> Desk<E, H> {
         else {
             return Err(Code::Internal.into());
         };
-        let Blocked { vault, key, .. } = *blocked;
-        let open = Box::new(Open::new(&self.engine, vault, key, opened)?);
+        let Blocked {
+            vault,
+            key,
+            importing,
+            ..
+        } = *blocked;
+        let mut open = Box::new(Open::new(&self.engine, vault, key, opened)?);
+        open.importing = importing;
         self.opened(inner, file, open, now);
         Ok(())
     }
@@ -1274,6 +1430,7 @@ fn block<E: Engine>(inner: &mut Inner<E>) {
                 vault: open.vault,
                 key: open.key,
                 seen: None,
+                importing: open.importing,
             });
             Session::Blocked { file, blocked }
         }
@@ -1337,6 +1494,16 @@ fn opened<E: Engine>(inner: &mut Inner<E>) -> Result<&mut Open<E>> {
         Session::Blocked { .. } => Err(Code::ChangedElsewhere.into()),
         _ => Err(Code::NotOpen.into()),
     }
+}
+
+fn imported<E: Engine>(open: &mut Open<E>) -> Result<&mut Importing> {
+    open.importing.as_mut().ok_or(Code::Internal.into())
+}
+
+/// The import as the page shows it.
+fn look<E: Engine>(open: &mut Open<E>) -> Result<Value> {
+    let importing = open.importing.as_ref().ok_or(Code::Internal)?;
+    Ok(importing.look(&open.outline.groups, open.outline.root))
 }
 
 /// The entries of a group, or of the whole database without its recycle bin.

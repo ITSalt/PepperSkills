@@ -13,12 +13,19 @@ pub struct Trial(pub Option<PathBuf>);
 /// Whether the events of the system reach this program.
 pub struct Watched(pub Result<(), String>);
 
+/// Invented passwords for the import of the walk.
+const OLD: &[u8] = include_bytes!("../../tests/import.txt");
+
 pub fn requested() -> Option<PathBuf> {
     let mut arguments = std::env::args_os().skip(1);
     let folder = match arguments.next() {
         Some(first) if first == "--probe" => PathBuf::from(arguments.next()?),
         _ => return None,
     };
+    // Without it the walk says that it cannot read the file.
+    let old = old(&folder);
+    let _ = old.parent().map(std::fs::create_dir_all);
+    let _ = std::fs::write(old, OLD);
     let late = folder.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(300));
@@ -29,6 +36,11 @@ pub fn requested() -> Option<PathBuf> {
 
 pub fn file(folder: &Path) -> PathBuf {
     folder.join("base").join("probe.kdbx")
+}
+
+/// The file for the import.
+pub fn old(folder: &Path) -> PathBuf {
+    folder.join("old").join("passwords.txt")
 }
 
 pub fn start(window: &WebviewWindow) {
@@ -67,6 +79,13 @@ pub fn probe(
                     .map_or_else(|e| Err(e.into()), |()| good("encrypted KDBX 4")),
             ),
             (
+                "import",
+                untouched(folder).map_or_else(
+                    |e| Err(e.into()),
+                    |()| good("the file is as it was, and no other has its values"),
+                ),
+            ),
+            (
                 "events",
                 watched.0.clone().and_then(|()| good("subscribed")),
             ),
@@ -101,11 +120,39 @@ fn encrypted(file: &Path) -> Result<(), &'static str> {
         "synthetic-first",
         "second line",
         "Synthetic bank",
+        "invented-import",
     ];
     match texts.into_iter().any(open) {
         true => Err("a value is in the open in the file"),
         false => Ok(()),
     }
+}
+
+/// The import only reads its file and leaves no copy of a value anywhere in
+/// the folder of the trial.
+fn untouched(folder: &Path) -> Result<(), &'static str> {
+    let old = old(folder);
+    if std::fs::read(&old).ok().as_deref() != Some(OLD) {
+        return Err("the import has changed its file");
+    }
+    let mut waiting = vec![folder.to_owned()];
+    while let Some(path) = waiting.pop() {
+        if path == old {
+            continue;
+        }
+        if path.is_dir() {
+            let entries = std::fs::read_dir(&path).map_err(|_| "a folder cannot be read")?;
+            waiting.extend(entries.flatten().map(|entry| entry.path()));
+            continue;
+        }
+        // Windows lets nobody read the file of the lock.
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        let value = b"invented-import";
+        if bytes.windows(value.len()).any(|part| part == value) {
+            return Err("a value of the import is in the open in a file");
+        }
+    }
+    Ok(())
 }
 
 fn finish(folder: &Path, report: &Value) {

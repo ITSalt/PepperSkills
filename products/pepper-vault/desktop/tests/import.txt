@@ -1,0 +1,27 @@
+Example shop
+логин: shop-admin
+пароль: invented-import-one
+https://shop.example.com
+заметка: ask the invented owner first
+
+Example database
+# stage
+DB_USER=stage_user
+DB_PASSWORD='invented import stage'
+# prod
+DB_USER=prod_user
+DB_PASSWORD=invented-import#prod
+
+-----
+
+Example server
+login: root
+password: invented-import-two
+password: invented-import-three
+ключ:
+-----BEGIN INVENTED KEY-----
+aW52ZW50ZWQga2V5IG9mIG5vdGhpbmc=
+
+c2Vjb25kIHBhcnQ=
+-----END INVENTED KEY-----
+invented words without a name
