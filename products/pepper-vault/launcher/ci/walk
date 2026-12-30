@@ -158,9 +158,10 @@ until_true pgrep -f '^sleep 9873'
 kill -HUP "$client"
 until_true none
 echo 'The agent ends its own part of the session:'
+code=0
 agent -- /bin/bash -c 'nohup sleep 9874 >/dev/null 2>&1 & sleep 0.5
-    pkill -KILL -f "launcher inside"; sleep 9875' && fail 'the lost session was not noticed'
-echo "ended with $?"
+    kill -KILL $PPID; sleep 9875' || code=$?
+((code == 125)) || fail "the lost session ended with $code"
 until_true none
 
 step 'Remove'

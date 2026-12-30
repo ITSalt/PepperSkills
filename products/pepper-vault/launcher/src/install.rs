@@ -134,21 +134,11 @@ fn job() -> PathBuf {
     Path::new("/Library/LaunchDaemons").join(format!("{LABEL}.plist"))
 }
 
-/// Where macOS lets every account put files. The home of the agent is not among them.
-fn common() -> [PathBuf; 5] {
+/// Where an account can leave files outside its home, and where macOS keeps some for it: the
+/// temporary directories, the tasks of cron, the state of the certificate services.
+fn common() -> [PathBuf; 3] {
     let shared = Path::new("/Users").join("Shared");
-    [
-        "/private/tmp",
-        "/private/var/tmp",
-        "/private/var/folders",
-        "/private/var/at",
-    ]
-    .map(PathBuf::from)
-    .into_iter()
-    .chain([shared])
-    .collect::<Vec<_>>()
-    .try_into()
-    .expect("five places")
+    ["/private".into(), "/Library/Caches".into(), shared]
 }
 
 /// The files of an account in the common places. Some places are closed even to root.
@@ -374,19 +364,22 @@ pub fn remove_as_root() -> Result<u8> {
         }
         fs::remove_file(job()).during("the system job")?;
     }
+    let mut left = String::new();
     if user.is_some() {
         end_processes(agent)?;
         files(agent, "-delete")?;
-        let left = files(agent, "-print")?;
-        if !left.is_empty() {
-            return Err(format!("these files of the agent do not go away:\n{left}"));
-        }
+        left = files(agent, "-print")?;
         directory(&["-delete", &format!("{USERS}/{ACCOUNT}")])?;
     }
     if group.is_some() {
         directory(&["-delete", &format!("{GROUPS}/{ACCOUNT}")])?;
     }
     fs::remove_dir_all(BASE).during(BASE)?;
+    if !left.is_empty() {
+        return Err(format!(
+            "Removed, but macOS does not let go of these files:\n{left}"
+        ));
+    }
     Ok(0)
 }
 
