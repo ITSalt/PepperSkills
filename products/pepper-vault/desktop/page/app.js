@@ -3,6 +3,7 @@
 import { speak, t, failureText } from './texts.js';
 import { choiceScreen, copiesNote, startChoice } from './choose.js';
 import { importScreen, openImport, startImport } from './import.js';
+import { drawUpdate, startUpdates } from './update.js';
 
 const FIELDS = ['Title', 'UserName', 'Password', 'URL', 'Notes'];
 const byId = (id) => document.getElementById(id);
@@ -87,6 +88,7 @@ async function long(text, action, keepFailure = false) {
   if (working) return;
   working = true;
   screen.inert = true;
+  byId('update').inert = true;
   document.body.classList.add('working');
   say(t(text), true);
   try {
@@ -94,6 +96,7 @@ async function long(text, action, keepFailure = false) {
   } finally {
     working = false;
     screen.inert = false;
+    byId('update').inert = false;
     if (aim?.isConnected) aim.focus();
     aim = null;
     document.body.classList.remove('working');
@@ -243,6 +246,7 @@ async function edit(op, values) {
 
 function render() {
   byId('preview').replaceChildren(h('strong', {}, t('preview')));
+  drawUpdate();
   const screens = {
     start: startScreen,
     new: phraseScreen,
@@ -1306,8 +1310,8 @@ function become(next) {
 }
 
 export {
-  act, answerButton, become, button, byId, call, change, compare, conceal, drawGroups, fieldName, focus, h, loadList, lock, long,
-  render, saved, say, screen, settled, state, view, warn, PLAIN, Refused,
+  act, answerButton, become, button, byId, call, change, changed, clearFailure, compare, conceal, drawGroups, fieldName, focus, forget,
+  h, loadList, lock, long, poll, render, saved, say, screen, settled, showFailure, state, view, warn, PLAIN, Refused,
 };
 
 async function start() {
@@ -1318,6 +1322,7 @@ async function start() {
   if (!state.language) await call('language', { language }).catch(() => {});
   enter();
   pollAlways();
+  startUpdates();
 }
 
 start();

@@ -16,6 +16,7 @@ mod settings;
 mod shape;
 #[cfg(any(test, feature = "standin"))]
 mod standin;
+pub mod update;
 
 pub use clip::Clipboard;
 pub use desk::{CLIPBOARD_SECONDS, Desk, Host, IDLE_SECONDS, Moment, Pick};

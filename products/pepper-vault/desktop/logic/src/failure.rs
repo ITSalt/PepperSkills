@@ -70,6 +70,17 @@ codes! {
     ChoiceOpen = "choice_open",
     ChoiceAttachment = "choice_attachment",
     ChoiceChanged = "choice_changed",
+    // The update of the program.
+    UpdateNone = "update_none",
+    UpdateBusy = "update_busy",
+    UpdateUnreachable = "update_unreachable",
+    UpdateRejected = "update_rejected",
+    UpdateOld = "update_old",
+    UpdateDamaged = "update_damaged",
+    UpdatePlace = "update_place",
+    UpdateUnsaved = "update_unsaved",
+    UpdateFailed = "update_failed",
+    UpdateRestart = "update_restart",
     // The rest.
     VersionGone = "version_gone",
     TooManyVersions = "too_many_versions",
@@ -80,7 +91,7 @@ codes! {
 /// What the page gets instead of an answer. `detail` is for a report about a
 /// defect. It is made of texts of the program and the system, names of files
 /// and fingerprints, never of a value.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Failure {
     pub code: Code,
     pub saved: Saved,

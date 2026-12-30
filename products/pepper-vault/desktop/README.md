@@ -10,6 +10,7 @@ only, not signed.** Instructions for trying a build are in
 | [page](./page/app.js) | The page: HTML, CSS and JavaScript without a build step. Every text is in [texts.js](./page/texts.js), in Russian and English |
 | [shell](./shell/src/main.rs) | The window in Tauri 2: the dialog, the clipboard and the menu of the system, and [its events](./shell/src/system). macOS and Windows only |
 | [dev](./dev/src/main.rs) | A server that shows the page in a browser over the same logic. Not part of a build |
+| [release](./release/src/main.rs) | Signs a release. Not part of a build. How the owner makes one is in [RELEASE.ru.md](./RELEASE.ru.md) (in Russian) |
 | [tests](./tests/page.test.mjs) | The page in Chromium, and [the path of the owner](./tests/walk.js) that a finished build walks too |
 
 ## Boundaries
@@ -139,6 +140,34 @@ in [versions.rs](./logic/src/desk/versions.rs) and the screen in
   long as it is there. **Not covered:** a database that is opened here for the first time
   with a copy next to it. The copy has to be moved first and is not compared.
 
+## The update
+
+The logic is in [update.rs](./logic/src/update.rs), the panel in [update.js](./page/update.js).
+
+- The page still has no way to the network. The program asks through the `curl` of the
+  system, in a process of its own: only over HTTPS, without the settings of the user, and
+  with `pepper-vault` as the only word about itself. It reads the tags of the releases, then
+  `update.json` of the newest one if that is newer than itself.
+- `update.json` holds the number of the version, what is new, and the size and SHA-256 of
+  each file, under one Ed25519 signature. The open key is part of the build. The number is
+  read from under the signature, so an old release under a new name is refused.
+- The new version is loaded next to the program and checked before anything is closed. On
+  macOS the two folders change places in one step. On Windows the running file gets another
+  name, and gets its own back if the new one cannot take its place. The next start removes
+  the former version.
+- The database is locked right before the replacement, and nothing opens one until the
+  program ends. A save that is under way refuses the update. The page asks about a change in
+  the form, an import and a choice between versions, and the program itself about an import.
+- A check at the start comes at most once a day, also if it fails, and can be turned off. It
+  fails in silence only if the network does.
+- A build gets the key from `PEPPER_VAULT_UPDATE_PUBLIC` when it is compiled. Without it, as
+  in the builds of CI, it asks nobody. Nothing at the start of the program changes the key
+  or the address.
+- **Not covered:** somebody who holds back new releases, since a version does not expire. A
+  stolen key: there is one, without a second one to revoke it. A crash of the system on
+  Windows between the two renames, which leaves the program under the name with `.old`. A
+  new version that starts and does not work: the former one is removed by then.
+
 ## After a crash
 
 | System | Turned off | Not covered |
@@ -173,7 +202,10 @@ field.
 The walk also makes each event happen. On macOS it posts the notification, which
 comes back only through the subscription. On Windows it puts the message into the
 queue of the window that listens, and the report says whether the system accepted
-the two subscriptions. **Not tested:** real sleep, a really locked screen and a real
+the two subscriptions. Then CI tries [the update](./ci/update): version 0.0.1 finds 0.0.2 on a server of the same
+computer, with a key made for this run, and by one press of the button it is replaced and
+opens with the new number ([update-walk.js](./tests/update-walk.js)). `update-report.json`
+says what the new version saw. **Not tested:** real sleep, a really locked screen and a real
 switch of the user. The owner tries them by [README.ru.md](./README.ru.md).
 
 ## Licenses

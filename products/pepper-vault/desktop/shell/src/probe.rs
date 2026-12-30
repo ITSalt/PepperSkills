@@ -1,6 +1,9 @@
 //! `--probe FOLDER` tries a finished build: the window opens, a script walks
 //! through the page with invented data in that folder, and the program ends
 //! with a report there. The data of the owner is not touched.
+//!
+//! `--probe-update FOLDER` tries the update in the same way: this version replaces
+//! itself with a newer one, which starts with the same words and writes the report.
 #[path = "../../tests/another.rs"]
 mod another;
 
@@ -8,12 +11,35 @@ use crate::system;
 use another::Another;
 use pepper_vault_desktop_logic::Kdbx;
 use serde_json::{Value, json};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tauri::{AppHandle, State, WebviewWindow};
 
 /// The folder of the trial, if this is one.
-pub struct Trial(pub Option<PathBuf>);
+pub struct Trial(pub Option<Asked>);
+
+#[derive(Clone)]
+pub struct Asked {
+    pub folder: PathBuf,
+    /// The update is tried, and not the path of the owner.
+    pub update: bool,
+}
+
+impl Asked {
+    /// The words that ask for the same.
+    pub fn arguments(&self) -> Vec<OsString> {
+        let name = if self.update { UPDATE } else { "--probe" };
+        vec![name.into(), self.folder.clone().into()]
+    }
+
+    /// The database as it was before the update.
+    fn before(&self) -> PathBuf {
+        self.folder.join("before.kdbx")
+    }
+}
+
+const UPDATE: &str = "--probe-update";
 
 /// Whether the events of the system reach this program.
 pub struct Watched(pub Result<(), String>);
@@ -21,12 +47,14 @@ pub struct Watched(pub Result<(), String>);
 /// Invented passwords for the import of the walk.
 const OLD: &[u8] = include_bytes!("../../tests/import.txt");
 
-pub fn requested() -> Option<PathBuf> {
+pub fn requested() -> Option<Asked> {
     let mut arguments = std::env::args_os().skip(1);
-    let folder = match arguments.next() {
-        Some(first) if first == "--probe" => PathBuf::from(arguments.next()?),
+    let update = match arguments.next()? {
+        first if first == "--probe" => false,
+        first if first == UPDATE => true,
         _ => return None,
     };
+    let folder = PathBuf::from(arguments.next()?);
     // Without it the walk says that it cannot read the file.
     let old = old(&folder);
     let _ = old.parent().map(std::fs::create_dir_all);
@@ -36,7 +64,7 @@ pub fn requested() -> Option<PathBuf> {
         std::thread::sleep(Duration::from_secs(300));
         finish(&late, &json!({ "failed": "no report after 300 seconds" }));
     });
-    Some(folder)
+    Some(Asked { folder, update })
 }
 
 pub fn file(folder: &Path) -> PathBuf {
@@ -48,7 +76,17 @@ pub fn old(folder: &Path) -> PathBuf {
     folder.join("old").join("passwords.txt")
 }
 
-pub fn start(window: &WebviewWindow) {
+pub fn start(window: &WebviewWindow, trial: &Asked) {
+    if trial.update {
+        let walk = include_str!("../../tests/update-walk.js");
+        let _ = window.eval(format!(
+            "{walk}\n{{ const {{ invoke }} = window.__TAURI__.core;
+            walkUpdate({}, () => invoke('probe_event', {{ name: 'update' }}))
+                .then((report) => invoke('probe', {{ report }})); }}",
+            trial.before().exists()
+        ));
+        return;
+    }
     let walk = include_str!("../../tests/walk.js");
     let _ = window.eval(format!(
         "{walk}\n{{ const {{ invoke }} = window.__TAURI__.core;
@@ -68,9 +106,14 @@ pub fn probe_event(
     other: State<'_, Other>,
     name: &str,
 ) -> Result<(), String> {
-    let Some(folder) = &trial.0 else {
+    let Some(asked) = &trial.0 else {
         return Err("no trial".into());
     };
+    let folder = &asked.folder;
+    if name == "update" {
+        let kept = std::fs::copy(file(folder), asked.before());
+        return kept.map(drop).map_err(|error| error.to_string());
+    }
     let aside = folder.join("old");
     let acted = other.0.act(&Kdbx, name, &file(folder), &aside);
     acted.unwrap_or_else(|| system::imitate(name))
@@ -83,10 +126,18 @@ pub fn probe(
     watched: State<'_, Watched>,
     mut report: Value,
 ) {
-    if let Some(folder) = &trial.0 {
+    if let Some(Asked { folder, update }) = &trial.0 {
         report["system"] = json!(std::env::consts::OS);
         report["webview"] = json!(tauri::webview_version().unwrap_or_default());
         report["version"] = json!(app.package_info().version.to_string());
+        if *update {
+            let same =
+                std::fs::read(file(folder)).ok() == std::fs::read(folder.join("before.kdbx")).ok();
+            if !same && report["failed"].is_null() {
+                report["failed"] = json!("the database file is another one");
+            }
+            finish(folder, &report);
+        }
         let good = |text: &str| Ok(text.to_owned());
         for (name, found) in [
             (
@@ -171,7 +222,7 @@ fn untouched(folder: &Path) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn finish(folder: &Path, report: &Value) {
+fn finish(folder: &Path, report: &Value) -> ! {
     let written = std::fs::write(folder.join("report.json"), format!("{report:#}"));
     let passed = report["failed"].is_null() && written.is_ok();
     std::process::exit(i32::from(!passed));

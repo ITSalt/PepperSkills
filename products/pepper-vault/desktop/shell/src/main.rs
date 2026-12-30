@@ -8,9 +8,10 @@ mod probe;
 mod system;
 
 use arboard::Clipboard as System;
+use pepper_vault_desktop_logic::update::{self, Program, Source, Updates};
 use pepper_vault_desktop_logic::{Clipboard, Desk, Host, Kdbx, Language, Moment, Pick};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tauri::webview::NewWindowResponse;
@@ -107,7 +108,15 @@ impl Host for Desktop {
 /// The only way from the page into the program. It runs outside the thread
 /// of the window: opening and saving take seconds.
 #[tauri::command(async)]
-fn call(app: AppHandle, shared: State<'_, Shared>, request: Value) -> Value {
+fn call(
+    app: AppHandle,
+    shared: State<'_, Shared>,
+    updates: State<'_, Updates>,
+    request: Value,
+) -> Value {
+    if update::concerns(&request) {
+        return updates.call(request, &shared.desk, shared.now());
+    }
     // To ask for the language waits for a save. Only this request changes it.
     let renamed = request["op"] == "language";
     let answer = shared.desk.call(request, shared.now());
@@ -115,6 +124,36 @@ fn call(app: AppHandle, shared: State<'_, Shared>, request: Value) -> Value {
         menu(&app, shared.desk.language());
     }
     answer
+}
+
+/// Both are set where a release is built, and never at the start of the program.
+/// The port is for a trial with a server on the same computer.
+fn source() -> Option<Source> {
+    let key = option_env!("PEPPER_VAULT_UPDATE_PUBLIC");
+    match option_env!("PEPPER_VAULT_UPDATE_PORT") {
+        Some(port) => Source::local(key?, port.parse().ok()?),
+        None => Source::new(key),
+    }
+}
+
+/// Opens the new version, and then this one ends.
+fn updates(app: &AppHandle, trial: Option<&probe::Asked>, data: &Path) -> Updates {
+    let source = source().filter(|_| trial.is_none_or(|trial| trial.update));
+    let arguments = trial.map(probe::Asked::arguments).unwrap_or_default();
+    let version = app.package_info().version.to_string();
+    let app = app.clone();
+    let restart = move |program: &Program| {
+        let arguments: Vec<_> = arguments.iter().map(AsRef::as_ref).collect();
+        program.start(&arguments)?;
+        let app = app.clone();
+        // The page still gets its answer.
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            app.exit(0);
+        });
+        Ok(())
+    };
+    Updates::new(&version, source, Program::current(), data, restart)
 }
 
 /// The computer goes to sleep, its screen is locked or another user takes over.
@@ -182,7 +221,8 @@ fn menu(_app: &AppHandle, _language: Option<Language>) {}
 fn main() {
     system::no_dumps();
     let trial = probe::requested();
-    let folder = trial.clone();
+    let asked = trial.clone();
+    let folder = trial.as_ref().map(|trial| trial.folder.clone());
     let built = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             call,
@@ -201,13 +241,16 @@ fn main() {
                 trial: folder.clone(),
             };
             let start = Instant::now();
-            let desk = Desk::new(Kdbx, desktop, data.join("data"), Moment::now(start))?;
+            let data = data.join("data");
+            let desk = Desk::new(Kdbx, desktop, data.clone(), Moment::now(start))?;
             menu(app.handle(), desk.language());
             app.manage(Shared { desk, start });
+            app.manage(updates(app.handle(), asked.as_ref(), &data));
+            let handle = app.handle().clone();
+            std::thread::spawn(move || handle.state::<Updates>().clean());
             // Without this the database is still locked after idle minutes.
             app.manage(probe::Watched(system::watch(app.handle())));
 
-            let trial = folder.is_some();
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("Pepper Vault")
                 .inner_size(1080.0, 720.0)
@@ -220,8 +263,10 @@ fn main() {
                 })
                 .on_new_window(|_, _| NewWindowResponse::Deny)
                 .on_page_load(move |window, load| {
-                    if trial && load.event() == tauri::webview::PageLoadEvent::Finished {
-                        probe::start(&window);
+                    if let Some(asked) = &asked
+                        && load.event() == tauri::webview::PageLoadEvent::Finished
+                    {
+                        probe::start(&window, asked);
                     }
                 })
                 .build()?;

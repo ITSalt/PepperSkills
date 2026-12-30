@@ -2,7 +2,9 @@
 // Chromium or Chrome: set CHROME to its path.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
@@ -53,10 +55,10 @@ function connect(profile) {
 
 /** A server with an empty folder, and the page on it. The stand-in codec is
     fast, and a test can change its file like another program. */
-async function open(language = 'ru', codec = ['standin']) {
+async function open(language = 'ru', codec = ['standin'], env = {}) {
   const folder = mkdtempSync(join(tmpdir(), 'pepper-vault-page-'));
   const binary = process.env.DEV_SERVER ?? join(here, '../target/debug/pepper-vault-desktop-dev');
-  const server = spawn(binary, [folder, ...codec], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const server = spawn(binary, [folder, ...codec], { stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, ...env } });
   const address = await new Promise((resolve, reject) => {
     server.stdout.setEncoding('utf8').once('data', (text) => resolve(text.trim()));
     server.once('error', reject);
@@ -115,7 +117,7 @@ async function open(language = 'ru', codec = ['standin']) {
     && !document.body.classList.contains('working')`);
   page.create = async () => {
     await page.at('start');
-    await page.press('.actions .primary');
+    await page.press('#screen .actions .primary');
     await page.at('new');
     await page.type('#phrase', PHRASE);
     await page.type('#again', PHRASE);
@@ -127,7 +129,7 @@ async function open(language = 'ru', codec = ['standin']) {
   page.foreign = async (fields) => {
     await ask('/test/foreign', { phrase: PHRASE, fields });
     await page.at('start');
-    await page.press('.actions button:not(.primary)');
+    await page.press('#screen .actions button:not(.primary)');
     await page.at('locked');
     await page.type('#phrase', PHRASE);
     await page.press('form [type=submit]');
@@ -357,7 +359,7 @@ test('an unlock that an event overtakes opens nothing (F-1)', async () => {
     const { event, locked, unlock, again } = await between(page);
     // A new database as well.
     await page.at('start');
-    await page.press('.actions .primary');
+    await page.press('#screen .actions .primary');
     await page.at('new');
     await event('before', 'create', async () => {
       await page.type('#phrase', PHRASE);
@@ -1080,7 +1082,7 @@ test('without a former group the owner chooses where an entry returns to', async
     Object.assign(database.database.entries[0], { group: Array(16).fill(7), former: null });
     writeFileSync(file, JSON.stringify(database));
     await page.at('start');
-    await page.press('.actions button:not(.primary)');
+    await page.press('#screen .actions button:not(.primary)');
     await page.at('locked');
     await page.type('#phrase', PHRASE);
     await page.press('form [type=submit]');
@@ -2463,6 +2465,160 @@ test('a choice by field needs no mouse', async () => {
   }
 });
 
+/** A key of these tests, from its 32 bytes. */
+function updateKey(byte) {
+  const secret = createPrivateKey({
+    key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.alloc(32, byte)]), format: 'der', type: 'pkcs8',
+  });
+  return { secret, open: createPublicKey(secret).export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex') };
+}
+
+/** A server with one newer version, 0.0.2, and a page of version 0.0.1 that asks it.
+    `signer` is who has signed, and the page trusts the first key only. */
+async function openUpdate(language, signer = 1) {
+  const content = 'the new version';
+  const file = { name: 'program.bin', size: content.length, sha256: createHash('sha256').update(content).digest('hex') };
+  const system = { darwin: 'macos-arm64', win32: 'windows-x64' }[process.platform] ?? 'linux-x64';
+  const manifest = JSON.stringify({ version: '0.0.2', notes: { ru: 'Новое: <b>кнопка</b>', en: 'New: <b>a button</b>' }, files: { [system]: file } });
+  const signature = sign(null, Buffer.from(`pepper-vault update 1\n${manifest}`), updateKey(signer).secret).toString('hex');
+  const site = {
+    '/tags': JSON.stringify([{ ref: 'refs/tags/pepper-vault-v0.0.2' }]),
+    '/download/pepper-vault-v0.0.2/update.json': JSON.stringify({ manifest, signature }),
+    '/download/pepper-vault-v0.0.2/program.bin': content,
+  };
+  const asked = [];
+  const server = createServer(({ url }, answer) => {
+    asked.push(url);
+    if (url in site) answer.end(site[url]);
+    else answer.writeHead(404).end();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const page = await open(language, undefined, { UPDATE_KEY: updateKey(1).open, UPDATE_PORT: String(server.address().port) });
+  const program = () => readFileSync(join(page.folder, 'program/Pepper Vault'), 'utf8');
+  const close = async () => {
+    await page.close();
+    server.close();
+  };
+  return { page, asked, program, close };
+}
+
+test('one press updates the program, and what is not saved is asked about first', async () => {
+  const { page, asked, program, close } = await openUpdate('ru');
+  const there = (selector) => page.until(`document.querySelector('${selector}') !== null`);
+  try {
+    // At the start and without a press.
+    await there('#update-start');
+    assert.equal(asked.length, 2);
+    assert.match(await page.text('#version'), /^Версия 0\.0\.1 /);
+    assert.match(await page.text('#update-title'), /0\.0\.2/);
+    assert.equal(await page.text('#update-notes'), 'Новое: <b>кнопка</b>', 'the text is no markup');
+    await page.create();
+    await page.add('Mail');
+    const database = join(page.folder, 'base/demo.kdbx');
+    const before = readFileSync(database);
+
+    await page.press('#edit');
+    await page.type('#Notes', `${MARKER}-draft`);
+    await page.press('#update-start');
+    await there('#update-ask');
+    assert.equal(program(), 'the former version');
+    assert.equal(await page.value('#Notes'), `${MARKER}-draft`);
+    await page.press('#update-keep');
+    assert.equal(await page.value('#Notes'), `${MARKER}-draft`, 'the form is as it was');
+    await page.press('#update-start');
+    await there('#update-drop-yes');
+    // A lock drops the change, and the question with it.
+    await page.press('#lock');
+    await page.at('locked');
+    assert.equal(await page.run(`document.querySelector('#update-ask')`), null);
+    await page.type('#phrase', PHRASE);
+    await page.press('form [type=submit]');
+    await page.at('open');
+    await there('#entries li button');
+    // An import that is open counts as well.
+    await page.import('passwords.txt', 'Shop: user / invented');
+    await page.press('#update-start');
+    await there('#update-ask');
+    await page.press('#update-keep');
+    await page.press('#import-cancel');
+    await page.at('open');
+    assert.equal(program(), 'the former version');
+
+    await page.press('#update-start');
+    await page.until(`document.querySelector('#update-title').textContent.startsWith('Обновление установлено')`);
+    assert.equal(program(), 'the new version');
+    assert.deepEqual(readFileSync(database), before);
+    assert.equal(await page.run(`document.getElementById('screen').childElementCount`), 0);
+    assert.ok(!(await page.run('document.documentElement.outerHTML')).includes(MARKER));
+    assert.deepEqual(await page.ask('/call', { op: 'state' }), { ok: { session: 'working' } });
+    assert.equal(asked.filter((url) => url.endsWith('program.bin')).length, 1, 'it is loaded once');
+    assert.deepEqual(page.messages, []);
+    for (const url of page.requests) assert.ok(url.startsWith(`${page.address}/`), url);
+  } finally {
+    await close();
+  }
+});
+
+test('a change that is not saved goes with the update only after a yes', async () => {
+  const { page, program, close } = await openUpdate('en');
+  try {
+    await page.until(`document.querySelector('#update-start') !== null`);
+    assert.equal(await page.text('#update-notes'), 'New: <b>a button</b>');
+    await page.create();
+    await page.press('#add');
+    await page.type('#Title', `${MARKER}-draft`);
+    await page.press('#update-start');
+    await page.until(`document.querySelector('#update-drop-yes') !== null`);
+    await page.press('#update-drop-yes');
+    await page.until(`document.querySelector('#update-title').textContent.startsWith('The update is installed')`);
+    assert.equal(program(), 'the new version');
+    assert.ok(!(await page.run('document.documentElement.outerHTML')).includes(MARKER));
+  } finally {
+    await close();
+  }
+});
+
+test('an update with another signature is refused in words, and checks can be turned off', async () => {
+  const { page, asked, program, close } = await openUpdate('en', 2);
+  const failure = () => page.until(`document.getElementById('failure').textContent.includes('signature does not fit')`);
+  try {
+    await failure();
+    await page.create();
+    await page.press('#update-open');
+    assert.equal(await page.run(`document.querySelector('#update-start')`), null);
+    await page.press('#update-check');
+    await failure();
+    assert.equal(program(), 'the former version');
+    assert.equal(existsSync(join(page.folder, 'program/Pepper Vault.new')), false);
+    await page.press('#update-automatic');
+    await page.until(`!document.querySelector('#update-automatic').checked`);
+    // The database is open all the while.
+    await page.add('Mail');
+    const count = asked.length;
+    await page.ask('/test/later', 48 * 3600);
+    await page.send('Page.navigate', { url: page.address });
+    await page.until(`document.querySelector('#version button') !== null`);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(asked.length, count);
+  } finally {
+    await close();
+  }
+});
+
+test('a build without a key says that it does not update itself', async () => {
+  const page = await open('en');
+  try {
+    await page.until(`document.querySelector('#update-open') !== null`);
+    await page.press('#update-open');
+    assert.match(await page.text('#update'), /does not update itself/);
+    assert.equal(await page.run(`document.querySelector('#update-check')`), null);
+    await page.press('#update-hide');
+    assert.equal(await page.text('#update'), '');
+  } finally {
+    await page.close();
+  }
+});
+
 test('every text is there in both languages, and every failure has one', () => {
   // A second text of the same name would take the place of the first in silence.
   const names = [...read('../page/texts.js').matchAll(/^( {2,4}\w+): \[/gm)].map((match) => match[1]);
@@ -2477,7 +2633,7 @@ test('every text is there in both languages, and every failure has one', () => {
   const codes = [...read('../logic/src/failure.rs').matchAll(/^ {4}\w+ = "(\w+)",$/gm)].map((match) => match[1]);
   assert.ok(codes.length > 25);
   assert.deepEqual(Object.keys(failure).filter((code) => code !== 'lost').sort(), codes.sort());
-  for (const name of ['app.js', 'choose.js', 'import.js']) {
+  for (const name of ['app.js', 'choose.js', 'import.js', 'update.js']) {
     const keys = [...read(`../page/${name}`).matchAll(/\bt\('(\w+)'/g)];
     assert.ok(keys.length > 20, name);
     for (const [, key] of keys) assert.ok(key in texts, key);
@@ -2489,8 +2645,8 @@ test('every text is there in both languages, and every failure has one', () => {
 });
 
 test('the page has no way to the network, to files or to markup', () => {
-  assert.deepEqual(readdirSync(join(here, '../page')).sort(), ['app.js', 'choose.js', 'import.js', 'index.html', 'style.css', 'texts.js']);
-  for (const name of ['app.js', 'choose.js', 'import.js', 'texts.js', 'index.html', 'style.css']) {
+  assert.deepEqual(readdirSync(join(here, '../page')).sort(), ['app.js', 'choose.js', 'import.js', 'index.html', 'style.css', 'texts.js', 'update.js']);
+  for (const name of ['app.js', 'choose.js', 'import.js', 'texts.js', 'update.js', 'index.html', 'style.css']) {
     const text = read(`../page/${name}`);
     assert.doesNotMatch(text, /https?:|fetch\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|url\(|import\(/, name);
     assert.doesNotMatch(text, /innerHTML|insertAdjacentHTML|document\.write|\beval\b|localStorage|sessionStorage|indexedDB|console\./, name);
