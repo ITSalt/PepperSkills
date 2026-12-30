@@ -596,6 +596,8 @@ class Measurement:
             self.stand.file(f"{base}/code/access/{source.name}", source.read_bytes())
         self.stand.file(f"{base}/code/leftovers.py",
                         Path(__file__).with_name("leftovers.py").read_bytes())
+        # The probe keeps the list of its results with it, see `proof.Directory.listed`.
+        self.stand.file(f"{base}/code/proof.py", (STREAM / "proof.py").read_bytes())
         at = {name: self.stand.path(f"{base}/{name}")
               for name in ("code", "stand", "shared", "private")}
         python = sys.executable, "-B", "-m"
@@ -603,17 +605,22 @@ class Measurement:
                         session=self.stand.tokens["owner"].session_id)
         self.outside[base] = "BLOCKED", "nothing shows that it cleaned up"
         with self.start("owner", *python, "access.stand", at["stand"], "--markers",
-                        at["private"] + "\\markers.json", folder=at["code"],
+                        at["private"] + "\\markers.json", "--report-made", folder=at["code"],
                         environment=self.runner_variables()) as controller:
             name = None
             try:
-                if controller.find(lambda line: line, 90) != "READY":
+                # First what it made outside its own directory, then that it is ready.
+                first = controller.find(lambda line: line, 90) or ""
+                if not first.startswith("MADE ") or controller.find(
+                        lambda line: line if line != first else None, 90) != "READY":
                     raise stands.Failure("The access stand did not start")
                 state = json.loads(Path(at["stand"], "stand.json").read_bytes())
                 name = state["process"]["pipe"].rpartition("\\")[2]
                 self.stand.note("outside", base, name=name, digest=state["digests"]["registry"])
-                # It never writes over an existing file, so with READY this one is its own.
-                self.stand.adopt(f"{base}/private/markers.json")
+                # It never writes over an existing file, and it says which one it made: the
+                # volume and number from the descriptor of that creation.
+                self.stand.adopt(f"{base}/private/markers.json",
+                                 json.loads(first[5:]).get("markers"))
                 with self.start(role, *python, "access.probe", at["stand"], "--user",
                                 self.host.holder(self.stand.tokens[role].sid), "--expect",
                                 expected, "--expect-reverse", GRANTED, "--output",
@@ -625,7 +632,7 @@ class Measurement:
                         for name in ("stand.json", common.STATUS)}
             finally:
                 code = self.end_access(controller, base, name, at["code"])
-            errors = "\n".join(controller.lines[1:])
+            errors = "\n".join(controller.lines[2:])
         results = Path(at["shared"], "results", "runs.json")
         # A new directory of this run, held open. Every copy is a new file in it.
         with proof.temporary("pv-") as place:
@@ -636,12 +643,15 @@ class Measurement:
                     place.create(name, data)
                 wrong.create("stand.err", errors.encode("utf-8"))
                 place.copy("markers.json", Path(at["private"], "markers.json"))
-                # The probe makes both of them new, or it ends with an error and they are not
-                # its own.
+                # The probe makes its directory new and keeps the list of what it made in it,
+                # written through the descriptor of the list. Only what that list names is
+                # noted, by the numbers in it.
                 found = ended == 0 and results.is_file()
                 if found:
-                    self.stand.adopt(f"{base}/shared/results")
-                    self.stand.adopt(f"{base}/shared/results/runs.json")
+                    with proof.Directory.recorded(results.parent) as listed:
+                        self.stand.adopt(f"{base}/shared/results", listed.mark)
+                        for name, known in sorted(listed.files.items()):
+                            self.stand.adopt(f"{base}/shared/results/{name}", known)
                     copied.copy("runs.json", results)
             probes.search(place, text.encode(), root / "results" if found else None)
         print(text)

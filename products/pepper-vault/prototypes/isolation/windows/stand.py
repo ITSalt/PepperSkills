@@ -216,6 +216,23 @@ class Journal:
                           "where it is from")
 
 
+def short(made):
+    """The ends of a volume and a number that every way of asking Windows gives, or None.
+
+    A handle tells 32 bits of the volume and 64 of the number, Python may read longer ones.
+    """
+    try:
+        volume, number = (int(part) for part in made)
+    except (TypeError, ValueError):
+        return None
+    return [volume & 0xFFFFFFFF, number & 0xFFFFFFFFFFFFFFFF]
+
+
+def numbers(info):
+    """The same ends of what the stand read from an open object."""
+    return short([info.volume, int.from_bytes(bytes.fromhex(info.number), "little")])
+
+
 class Stand:
     def __init__(self, host):
         self.host, self.root = host, host.root
@@ -679,16 +696,18 @@ class Stand:
         return proof == "registry" or (inner in known["logs"] if proof == "log"
                                        else digest(file.read()) == proof)
 
-    def adopt(self, name):
-        """Note what a program of the owner has just made on behalf of the stand.
+    def adopt(self, name, made):
+        """Note what a program of the owner has made on behalf of the stand.
 
-        On a personal computer its owner is a person, which proves nothing. Only right after a
-        program has reported success that never uses an object which was there before, and only in
-        a new directory of the stand that nobody else knows.
+        On a personal computer its owner is a person, which proves nothing, and neither does a
+        look at the name afterwards. `made` is the volume and the number that the program itself
+        reported: it read them from the descriptor of the call that made the object under a
+        name that nothing had. Whatever has the name with other numbers is not noted and stays.
         """
         with self.within(name), self.host.take(self.path(name)) as file:
             if file.info.kind == "link" or file.info.volume != self.held.info.volume or (
-                    file.info.owner not in {self.owner, *self.accounts()}):
+                    file.info.owner not in {self.owner, *self.accounts()}) or (
+                        numbers(file.info) != short(made)):
                 raise Failure(f"{self.path(name)} is not from the measurement, it stays")
             if file.info.kind == "directory":
                 self.note("directories", name, number=file.info.number)

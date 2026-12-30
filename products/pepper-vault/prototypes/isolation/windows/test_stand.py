@@ -94,7 +94,8 @@ class Object:
 
     def __init__(self, kind, owner, data=b"", volume=1):
         self.kind, self.owner, self.data, self.volume = kind, owner, data, volume
-        self.number = f"{next(self.numbers):032x}"
+        # As Windows gives it: sixteen bytes, the low ones first.
+        self.number = next(self.numbers).to_bytes(16, "little").hex()
 
 
 class Handle:
@@ -952,12 +953,40 @@ class Proof(Case):
         made.directory("work/abc", "")
         for name, kind in (("results", "directory"), (r"results\runs.json", "file")):
             self.host.put(rf"{ROOT}\work\abc\{name}", kind, PERSON, b"")
-        made.adopt("work/abc/results")
-        made.adopt("work/abc/results/runs.json")
+        made.adopt("work/abc/results", self.reported("work/abc/results"))
+        made.adopt("work/abc/results/runs.json", self.reported("work/abc/results/runs.json"))
         made.close()
         self.host.restart()
         self.assertEqual(self.remove(), [])
         self.assert_clean()
+
+    def reported(self, name):
+        """What the program that made this object says about it: its volume and number."""
+        info = self.host.look(rf"{ROOT}\{name}".replace("/", "\\"))
+        return [info.volume, int.from_bytes(bytes.fromhex(info.number), "little")]
+
+    def test_a_file_that_its_maker_did_not_report_is_not_adopted(self):
+        """A look at the name after a program ended proves nothing about who made the file.
+
+        The file of a person took the name of the results. The program reported the numbers
+        of its own file, so this one is not noted, stays, and the removal names it.
+        """
+        made = self.install(person=Person())
+        made.directory("work/abc", "")
+        path = rf"{ROOT}\work\abc\runs.json"
+        self.host.put(path, "file", PERSON, b"of the probe")
+        reported = self.reported("work/abc/runs.json")
+        del self.host.objects[path]
+        self.host.put(path, "file", PERSON, b"of a person")
+        for value in (reported, None, [], ["x", 1]):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    Failure, "is not from the measurement, it stays"):
+                made.adopt("work/abc/runs.json", value)
+        self.assertNotIn("work/abc/runs.json", made.part("files"))
+        made.close()
+        self.host.restart()
+        self.stays(path)
+        self.assertEqual(self.host.objects[path].data, b"of a person")
 
     def displaced(self, made, name):
         """Another directory takes this name of the stand. Return what is in it."""
@@ -980,7 +1009,7 @@ class Proof(Case):
                 before = inside()
                 for action in (lambda: made.directory(f"{parent}/new", ""),
                                lambda: made.file(f"{parent}/new.txt", b"synthetic"),
-                               lambda: made.adopt(f"{parent}/runs.json")):
+                               lambda: made.adopt(f"{parent}/runs.json", [1, 1])):
                     with self.assertRaisesRegex(Failure, "is not the directory that the stand "
                                                 "made. Nothing in it was changed"):
                         action()
@@ -1022,6 +1051,36 @@ class Proof(Case):
                 self.assertRaisesRegex(Failure, "is not the stand's own account"):
             made.sign_in("agent")
         set_password.assert_not_called()
+
+    def test_the_account_of_a_person_is_never_proof_of_a_file(self):
+        """An object on no list goes only if its owner is an account that this stand created.
+
+        On a personal computer the person plays the owner. The stand did not create that
+        account, so it is not among those whose files go.
+        """
+        made = self.install(person=Person())
+        self.assertEqual(sorted(made.part("accounts")), ["agent", "other"])
+        self.assertNotIn(PERSON, made.accounts())
+        self.assertEqual(made.owner, PERSON)
+        made.directory("work/abc", "")
+        agent = made.part("accounts")["agent"]["sid"]
+        self.host.put(rf"{ROOT}\work\abc\left.bin", owner=agent)
+        self.host.put(rf"{ROOT}\work\abc\papers.txt", owner=PERSON, data=b"of a person")
+        self.host.restart()
+        self.stays(rf"{ROOT}\work\abc\papers.txt", text="is not from the stand, it stays")
+        self.assertNotIn(rf"{ROOT}\work\abc\left.bin", self.host.objects)
+
+    def test_the_owner_counts_where_the_stand_created_that_account(self):
+        """On a runner that is thrown away the stand creates the account of the owner too."""
+        made = self.install()
+        owner = made.part("accounts")["owner"]["sid"]
+        self.assertIn(owner, made.accounts())
+        self.assertNotEqual(owner, PERSON)
+        made.directory("work/abc", "")
+        self.host.put(rf"{ROOT}\work\abc\left.bin", owner=owner)
+        self.host.restart()
+        self.assertEqual(self.remove(), [])
+        self.assert_clean()
 
     def test_files_of_a_person_that_were_not_adopted_stay(self):
         made = self.install(person=Person())
