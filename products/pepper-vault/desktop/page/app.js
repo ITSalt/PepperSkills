@@ -497,6 +497,9 @@ function copySelected(event) {
   event.preventDefault();
   const { input, from, to, text } = secret;
   act(async () => {
+    // A browser may empty the clipboard at the end of a refused copy. Wait for
+    // that, or it could take the value of the program with it.
+    await new Promise((resolve) => setTimeout(resolve, 0));
     copied(t('Password'), await call('copy_shown', { text }));
     if (event.type !== 'cut' || !input?.isConnected || input.value.slice(from, to) !== text) return;
     input.setRangeText('', from, to, 'end');
