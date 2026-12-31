@@ -243,7 +243,7 @@ fn a_connection_that_needs_the_owner_stops_and_says_why() {
     stops(&lock, Trouble::Refused);
     let remove = |remote: &mut Remote| fs::remove_dir_all(remote.path("home/.local")).unwrap();
     stops(&remove, Trouble::NotInstalled);
-    let other = |remote: &mut Remote| remote.script("echo pepper-vault relay 2; cat");
+    let other = |remote: &mut Remote| remote.script("echo pepper-vault relay 1; cat");
     stops(&other, Trouble::OtherVersion);
     let option = |remote: &mut Remote| remote.host.address = "-oProxyCommand=true".into();
     stops(&option, Trouble::Invalid);
@@ -263,7 +263,7 @@ fn a_command_to_install_again_is_not_started_twice() {
     };
     // An earlier command answers `relay` as this one answers a word it does not know.
     let earlier = format!("exec {} no-such-word", real.display());
-    for other in [&*earlier, "echo pepper-vault relay 2; cat"] {
+    for other in [&*earlier, "echo pepper-vault relay 1; cat"] {
         let channel = start(other);
         until("the reason", || matches!(channel.link(), Link::Stopped(_)));
         assert_eq!(channel.link(), Link::Stopped(Trouble::OtherVersion));

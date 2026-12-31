@@ -10,3 +10,7 @@ pepper-vault-access = { path = "../../core/access" }
 pepper-vault-codec = { path = "../../core/codec" }
 pepper-vault-desktop-logic = { path = "../logic", features = ["standin"] }
 serde_json = "1"
+
+# It has nothing for Windows.
+[target.'cfg(unix)'.dependencies]
+pepper-vault-launcher = { path = "../../launcher", features = ["trial"] }

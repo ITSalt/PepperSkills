@@ -4,7 +4,7 @@
 use crate::controller::Moment;
 use crate::profile::{Address, Profile};
 use crate::traits::Source;
-use crate::wire::{Code, State};
+use crate::wire::{Code, Operation, State};
 use pepper_vault_codec::Uuid;
 use rusqlite::types::Value;
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction, params};
@@ -14,7 +14,11 @@ use std::path::Path;
 
 const FILE: &str = "access.sqlite";
 const APPLICATION: i32 = 0x5056_4131;
-const SCHEMA: i32 = 2;
+const SCHEMA: i32 = 3;
+/// Before there were calls of an API: every request was for a program.
+const FORMER: i32 = 2;
+const OPERATION: &str = "operation TEXT NOT NULL DEFAULT 'run.profile'";
+/// The table `request` gets `OPERATION` too.
 const TABLES: &str = "
     CREATE TABLE profile (address TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL,
         body TEXT NOT NULL) STRICT;
@@ -146,6 +150,7 @@ pub(crate) struct Record {
     pub account: String,
     pub attempt: String,
     pub task: String,
+    pub operation: Operation,
     pub address: Address,
     pub state: State,
     /// The number of the profile that the request was checked against.
@@ -193,8 +198,9 @@ pub(crate) fn open(directory: &Path) -> Result<Connection, Error> {
     if !new && pragma("application_id")? != APPLICATION {
         return Err(Error::Damaged);
     }
-    match pragma("user_version")? {
-        SCHEMA => (),
+    let version = pragma("user_version")?;
+    match version {
+        SCHEMA | FORMER => (),
         0 if new => (),
         other => return Err(Error::UnknownSchema(other)),
     }
@@ -216,13 +222,19 @@ pub(crate) fn open(directory: &Path) -> Result<Connection, Error> {
     }
     if new {
         connection.execute_batch(&format!(
-            "BEGIN EXCLUSIVE; {TABLES} PRAGMA application_id = {APPLICATION};
-             PRAGMA user_version = {SCHEMA}; COMMIT"
+            "BEGIN EXCLUSIVE; {TABLES} ALTER TABLE request ADD COLUMN {OPERATION};
+             PRAGMA application_id = {APPLICATION}; PRAGMA user_version = {SCHEMA}; COMMIT"
         ))?;
     }
     let sound: String = connection.pragma_query_value(None, "integrity_check", |row| row.get(0))?;
     if sound != "ok" {
         return Err(Error::Damaged);
+    }
+    if version == FORMER {
+        connection.execute_batch(&format!(
+            "BEGIN EXCLUSIVE; ALTER TABLE request ADD COLUMN {OPERATION};
+             PRAGMA user_version = {SCHEMA}; COMMIT"
+        ))?;
     }
     Ok(connection)
 }
@@ -318,6 +330,7 @@ fn record(row: &Row) -> rusqlite::Result<Record> {
         account: row.get("account")?,
         attempt: row.get("attempt")?,
         task: row.get("task")?,
+        operation: Operation::parse(&row.get::<_, String>("operation")?).ok_or_else(damaged)?,
         address: address(&row.get::<_, String>("address")?)?,
         state: state(&row.get::<_, String>("state")?)?,
         profile: row.get("profile")?,
@@ -359,7 +372,7 @@ pub(crate) fn add(
     };
     tx.execute(
         "INSERT INTO request
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             new.id,
             new.account,
@@ -374,7 +387,8 @@ pub(crate) fn add(
             running,
             wall,
             server,
-            connection
+            connection,
+            new.operation.name()
         ],
     )?;
     log(tx, &new.id, reason, None, now)

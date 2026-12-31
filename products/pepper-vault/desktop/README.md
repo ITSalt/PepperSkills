@@ -185,8 +185,9 @@ The logic is in [update.rs](./logic/src/update.rs), the panel in [update.js](./p
 - `update.json` holds the number of the version, what is new, and the size and SHA-256 of
   each file, under one Ed25519 signature. The open key is part of the build. The number is
   read from under the signature, so an old release under a new name is refused.
-- The new version is loaded next to the program, into a folder that is made for this update
-  under a random name, flushed and checked before anything is closed. On macOS the two
+- A folder for this update is made next to the program, under a random name. The new version is
+  loaded into the memory, and its file appears in that folder only after its size, SHA-256 and
+  signature have been checked. A failed download leaves nothing. On macOS the two
   versions change places in one step. On Windows the running file moves into that folder and
   the new one takes its place.
 - If the new version cannot take the place, or the system refuses to open it, the former one
@@ -195,11 +196,10 @@ The logic is in [update.rs](./logic/src/update.rs), the panel in [update.js](./p
 - The folder is noted in `updates.json`, and so is each file, folder and link that the update
   makes in there, a file with its SHA-256. The next start removes only what is still exactly
   that. A file of somebody else stays, also under a name that the update uses, and so does the
-  folder then. What a failed download has written is known by the bytes that came with it, and
-  not by what the file holds, and what an archive holds by unpacking it twice. A note counts
-  only for a folder of this program at this place. Without one nothing is removed. So a part of
-  a download stays after a crash in the middle of it, and the first update from a version
-  without this list leaves the folder with the former version.
+  folder then. What an archive holds is known by unpacking it twice. A note counts only for a
+  folder of this program at this place. Without one nothing is removed. So a part stays after a
+  crash while the checked file is written, and the first update from a version without this list
+  leaves the folder with the former version.
 - The database is locked right before the replacement, and nothing opens one until the
   program ends. A save that is under way refuses the update. The page asks about a change in
   the form, an import and a choice between versions, and the program itself about an import.
@@ -219,14 +219,29 @@ The logic is in [update.rs](./logic/src/update.rs), the panel in [update.js](./p
 ## The actions of agents
 
 The rules, the journal and the connection are in [access](../core/access/README.md), and the
-start of a program in the [launcher](../launcher/README.md). [agents.rs](./logic/src/agents.rs)
+start of a program and the call of an API in the [launcher](../launcher/README.md). [agents.rs](./logic/src/agents.rs)
 connects them to the open database, and [agents.js](./page/agents.js) shows them. macOS only:
-on Windows the section says that actions are off, and nothing of it runs.
+on Windows the section says that actions are off, and nothing of it runs. For the owner:
+[API-CALL.md](./API-CALL.md).
 
 - The page gets addresses, names of entries and fields, the program and its arguments. It never
   gets a value for an action, and none is in the journal or in the lists of this program.
 - The owner chooses the program in the dialog of the system, and this program computes its
   SHA-256. It is compared when a request is allowed and by the launcher right before the start.
+- An action runs a program or sends one GET to a pinned HTTPS address with the value of one field
+  as the key. The launcher checks the address, the header and the statuses when the action is saved,
+  with the same code as before the call. The request of an agent has to name the operation of that kind.
+- The key of a call comes only from a field that the window hides until Show, and never from the
+  title, the user name or the address. The form offers no other field, and saving refuses one. The
+  same is checked when the action is shown and when a request is allowed, since another program can
+  change the flag of a field: then the names of the entry are hidden and nothing is sent.
+- The card of a call shows the address, the header that carries the key, the statuses, whether the
+  server may have a private address, the entry and the name of the field. What goes out besides are
+  the headers `Host`, `Accept: */*` and `User-Agent: pepper-vault`.
+- The journal says of a call: accepted, rejected, the key was not sent, or no answer. The first is a
+  success, the next two are failures, and the last one, after a broken connection or 10 seconds, is
+  an unknown result that blocks the action until the owner settles it. The number of the status is
+  not kept.
 - A request shows the action as it is saved, and exactly that is carried out. A change of the
   action, of the database or of its file revokes what waits. A database that was locked and
   opened again is another one for this, also if its file is the same.
@@ -248,8 +263,8 @@ on Windows the section says that actions are off, and nothing of it runs.
 - The command for a server is built by [static.sh](../core/access/static.sh) on Linux and put into
   the application by [build.rs](./shell/build.rs) from `PEPPER_VAULT_SERVER`. A build without it
   says that it has none.
-- **Not covered:** an agent on this Mac. An action that calls an API. A program that needs the
-  network, other files or more than a minute.
+- **Not covered:** an agent on this Mac. A call with a body, with parameters or with another method
+  than GET, and one for dev or prod. A program that needs the network, other files or more than a minute.
 
 ## After a crash
 
@@ -298,9 +313,11 @@ switch of the user. The owner tries them by [README.ru.md](./README.ru.md).
 
 The page tests run the real command of an agent and the real relay on Linux, with a script in place
 of `ssh` and nothing in place of the launcher: the development server only notes what a program
-would get. CI on macOS tries the whole way with `--probe-agents FOLDER` ([ci/agents](./ci/agents)):
+would get. A call of an API is made by the real launcher to
+[a test server](../launcher/ci/server.py), and only its certificate is named to it. CI on macOS tries the whole way with `--probe-agents FOLDER` ([ci/agents](./ci/agents)):
 a request comes through a real sshd into the finished application, [a script](./tests/agents-walk.js)
-allows it in the window, the launcher starts the program, and the agent sees the result.
+allows it in the window, the launcher starts the program, and the agent sees the result. Then the
+same with an API on that computer, whose certificate is among those of the system for this run.
 `agents-report.json` has what the window showed. That server is the same Mac, so the command is a
 build for macOS that is put there beforehand. **Not tested:** the installation from the finished
 application on a Linux server. The page tests install through the same window on Linux.

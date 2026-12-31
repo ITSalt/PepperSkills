@@ -1,6 +1,6 @@
 //! The input against the published examples and rules.
 use pepper_vault_access::wire::{Answer, Call, Code, Method, encode, parse};
-use pepper_vault_access::{Address, State};
+use pepper_vault_access::{Address, Operation, State};
 use serde_json::{Value, json};
 
 fn example(name: &str) -> Value {
@@ -23,6 +23,16 @@ fn the_published_examples_are_understood() {
         panic!()
     };
     assert_eq!(read.address.to_string(), "vault://demo/stage/smoke");
+    assert_eq!(read.operation, Operation::Run);
+    let mut other = request.clone();
+    other["operation"] = "api.call".into();
+    let Ok(Call::Request(call)) = ask(&other) else {
+        panic!()
+    };
+    assert_eq!(
+        (call.operation, call.address),
+        (Operation::Call, read.address.clone())
+    );
     let state = State::Pending;
     let answer = encode(&Ok(Answer::Status {
         request: read.id,
@@ -67,7 +77,7 @@ fn every_other_input_is_refused() {
     for (operation, environment, expected) in [
         ("deploy.env", "prod", Code::Unsupported),
         ("deploy.env", "dev", Code::Invalid),
-        ("api.call", "stage", Code::Unsupported),
+        ("api.call", "dev", Code::Invalid),
         ("api.call", "prod", Code::Invalid),
     ] {
         let mut other = request.clone();

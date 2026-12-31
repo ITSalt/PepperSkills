@@ -39,7 +39,7 @@ impl Home {
         let mut from = BufReader::new(child.stdout.take().unwrap());
         let mut hello = String::new();
         from.read_line(&mut hello).unwrap();
-        assert_eq!(hello, "pepper-vault relay 1\n");
+        assert_eq!(hello, "pepper-vault relay 2\n");
         Relay {
             to: child.stdin.take(),
             from,

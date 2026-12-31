@@ -122,3 +122,42 @@ fn only_one_process_and_only_the_owner_open_the_file() {
     fs::write(&file, "not a registry, but long enough to be read as one").unwrap();
     assert_eq!(again(), Some(Error::Damaged));
 }
+
+/// `former.sqlite` was written by the version before there were calls of an API: one
+/// action that is asked about, one that is denied, a request that has succeeded and one
+/// that waited.
+#[test]
+fn the_file_of_the_former_version_opens_and_its_actions_run() {
+    let directory = Directory::new();
+    let file = directory.0.join("access.sqlite");
+    fs::write(&file, include_bytes!("former.sqlite")).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut denied = profile("vault://demo/dev/smoke");
+    denied.rule = Rule::Deny;
+    if let Action::Run { fields, .. } = &mut denied.action {
+        fields[0].to = Delivery::Stdin;
+    }
+    let mut around = Around::new();
+    // The second time it is a file of this version.
+    for number in [3, 4] {
+        let controller = open(&directory, &around);
+        controller.start().unwrap();
+        let world = World {
+            around: around.clone(),
+            controller,
+            directory: Directory(directory.0.clone()),
+        };
+        let known = world.controller.profiles().unwrap();
+        assert_eq!(known, [denied.clone(), profile("vault://demo/stage/smoke")]);
+        assert_eq!(world.ask(request(1)), Ok(State::Succeeded));
+        assert_eq!(world.ask(request(2)), Ok(State::Revoked));
+        assert_eq!(world.ask(request(number)), Ok(State::Pending));
+        let grant = world.controller.approve(&id(number)).unwrap();
+        assert_eq!(world.controller.run(grant), Ok(State::Succeeded));
+        assert_eq!(world.around.runs(), 1);
+        // Only the last one takes the directory away.
+        let World { directory, .. } = world;
+        std::mem::forget(directory);
+        around = Around::new();
+    }
+}

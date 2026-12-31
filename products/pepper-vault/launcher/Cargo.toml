@@ -7,6 +7,10 @@ edition = "2024"
 license = "GPL-3.0-only"
 publish = false
 
+[features]
+# `call` with the certificate of a test server. Never in the application.
+trial = []
+
 [dependencies]
 libc = "0.2"
 rustix = { version = "1", features = ["fs", "net", "process", "pty", "stdio", "termios"] }

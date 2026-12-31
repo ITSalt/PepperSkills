@@ -117,9 +117,12 @@ pub fn start(window: &WebviewWindow, trial: &Asked) {
     if trial.what == What::Agents {
         let walk = include_str!("../../tests/agents-walk.js");
         let account = json!(std::env::var("USER").unwrap_or_default());
+        // The address of a test server for the call of an API, if there is one.
+        let api = std::fs::read_to_string(trial.folder.join("api")).ok();
+        let api = json!(api.as_deref().map(str::trim));
         let _ = window.eval(format!(
             "{walk}\n{{ const {{ invoke }} = window.__TAURI__.core;
-            walkAgents({account}, () => invoke('probe_event', {{ name: 'agent' }}))
+            walkAgents({account}, {api}, () => invoke('probe_event', {{ name: 'agent' }}))
                 .then((report) => invoke('probe', {{ report }})); }}"
         ));
         return;

@@ -10,6 +10,8 @@ mod executor;
 mod installation;
 mod peer;
 
+#[cfg(feature = "trial")]
+pub use call::call_trusting;
 pub use call::{Answer, Authorization, Declined, Request, call};
 pub use executor::{Delivery, Outcome, Profile, Refused, digest, run};
 pub use installation::{ACCOUNT, BASE, Installation, LABEL};

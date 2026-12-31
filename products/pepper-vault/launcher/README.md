@@ -46,7 +46,7 @@ that none is left.
 | `open_session` | The session and the attempt that are open now, or none |
 | `Stranger` | Somebody else, or the agent outside the open session. Refuse it |
 | `run` | Starts a pinned program once with the values and returns `Passed`, `Failed` or `TimedOut` |
-| `call` | Asks a pinned address once with a key and returns `Accepted`, `Rejected`, `TimedOut` or `NoConnection` |
+| `call` | Asks a pinned address once with a key and returns `Accepted`, `Rejected`, `NotSent`, `Broken` or `TimedOut` |
 
 `run` compares the SHA-256 of the program, refuses one that others may replace, passes the values
 in variables or as standard input, and leaves everything else of the environment out. Seatbelt
@@ -57,19 +57,26 @@ refused by Seatbelt or before the start.
 ## Calling an API with a key
 
 `call(&Request, key)` sends one GET to the address that the owner registered. It blocks for up to
-10 seconds and a little more, so keep it off the thread of the window. Nothing calls it yet.
+10 seconds and a little more, so keep it off the thread of the window.
 
 | Part of `Request` | Meaning |
 | --- | --- |
 | `address` | `https://HOST[:PORT][/PATH]`, without parameters. An international name in its `xn--` form, no IPv6 number |
-| `authorization` | `Bearer`, `Header(name)` with the key alone, or `Basic(user)` with the key as the password |
+| `authorization` | `Bearer`, `Header(name)` with the key alone, but no name that the connection needs itself, such as `Host`, or `Basic(user)` with the key as the password |
 | `accepted` | Statuses that count as success. Empty: every 2xx. A redirect never counts |
 | `private` | The name may lead to a private, local or reserved address |
 
 `Request::check` tells whether a request is fit when the owner registers it. `Declined` says why
 nothing was sent, and its text can be shown. An `Answer` has the status at most: headers and the
-body are thrown away. `Accepted` says that the server took the request, not that anything happened
-there. `NoConnection` also covers a wrong certificate and a connection that broke after the key was sent.
+body are thrown away.
+
+| `Answer` | Meaning |
+| --- | --- |
+| `Accepted` | The server took the request. Not that anything happened there |
+| `Rejected` | Another status, also if the connection broke during the rest of the answer |
+| `NotSent` | The key has not left this computer: no such name, no connection, or a certificate that is not valid |
+| `Broken` | The connection broke later, so the server may have the key |
+| `TimedOut` | The time was over, wherever that was and whatever the status. The server may have the key |
 
 - The name is looked up once. If one of its addresses is not public and `private` is off, nothing
   is sent. The request goes only to the addresses that were checked.

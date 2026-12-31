@@ -22,7 +22,8 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 const DAY: i64 = 24 * 60 * 60;
 /// The answers about versions are short.
@@ -132,22 +133,23 @@ impl Source {
         Ok(Some(found))
     }
 
-    /// The program of this version, checked. Nothing of it was started. `to` is
-    /// also after a failure told what of the download is in its file.
-    fn load(&self, new: &Manifest, to: &mut Download) -> Result<()> {
+    /// The program of this version, checked. Until then it is in the memory only, and
+    /// nothing of it was started. `loaded` counts the bytes for the page.
+    fn load(&self, new: &Manifest, loaded: &AtomicU64) -> Result<Vec<u8>> {
         let file = new.file().ok_or(Code::UpdateRejected)?;
         let url = format!("{}{TAG}{}/{}", self.files, new.version, file.name);
         let mut command = self.ask(&url, file.size);
-        let disk = |error| Failure::new(Code::UpdatePlace, error);
+        let lost = |error| Failure::new(Code::UpdateUnreachable, error);
         // What it says of a failure is short enough to wait until the end.
         let started = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn();
-        let mut started = started.map_err(|error| Failure::new(Code::UpdateUnreachable, error))?;
+        let mut started = started.map_err(lost)?;
+        let mut to = Loaded(Vec::new(), loaded);
         let copied = match started.stdout.take() {
             // One more than there may be tells that it is too large.
-            Some(from) => io::copy(&mut from.take(file.size + 1), to),
+            Some(from) => io::copy(&mut from.take(file.size + 1), &mut to),
             None => Err(io::ErrorKind::BrokenPipe.into()),
         };
         let whole = matches!(copied, Ok(size) if size <= file.size);
@@ -155,10 +157,10 @@ impl Source {
             let _ = started.kill();
         }
         let answer = started.wait_with_output();
-        if copied.map_err(disk)? > file.size {
+        if copied.map_err(lost)? > file.size {
             return Err(Code::UpdateDamaged.into());
         }
-        let answer = answer.map_err(|error| Failure::new(Code::UpdateUnreachable, error))?;
+        let answer = answer.map_err(lost)?;
         if !answer.status.success() {
             // 63 and not the network: it is larger than the signed size.
             return Err(match answer.status.code() {
@@ -166,31 +168,26 @@ impl Source {
                 _ => unreachable(&answer.stderr),
             });
         }
-        to.open.sync_all().map_err(disk)?;
-        let bytes = fs::read(&to.path).map_err(disk)?;
-        file.is(&bytes)
-            .then_some(())
-            .ok_or(Code::UpdateDamaged.into())
+        let Loaded(bytes, _) = to;
+        match file.is(&bytes) {
+            true => Ok(bytes),
+            false => Err(Code::UpdateDamaged.into()),
+        }
     }
 }
 
-/// The file of a download, and what the download itself has written to it. Only
-/// this tells its part from what somebody else has saved there.
-struct Download {
-    open: fs::File,
-    path: PathBuf,
-    written: Vec<u8>,
-}
+/// What has come of a download, and how much for the page.
+struct Loaded<'a>(Vec<u8>, &'a AtomicU64);
 
-impl Write for Download {
+impl Write for Loaded<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let size = self.open.write(bytes)?;
-        self.written.extend_from_slice(&bytes[..size]);
-        Ok(size)
+        self.0.extend_from_slice(bytes);
+        self.1.store(self.0.len() as u64, Ordering::Relaxed);
+        Ok(bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.open.flush()
+        Ok(())
     }
 }
 
@@ -249,7 +246,8 @@ impl Habit {
 enum Stage {
     Nothing,
     Found(Manifest),
-    Loading(Manifest, Attempt),
+    /// With the number of bytes that are there.
+    Loading(Manifest, Arc<AtomicU64>),
     /// Loaded and checked.
     Ready(Manifest, Attempt),
     /// The next start is the new version.
@@ -417,10 +415,10 @@ impl Updates {
         if let Some(new) = new {
             state["new"] = json!({ "version": new.version.to_string(), "notes": new.notes });
         }
-        if let Stage::Loading(new, attempt) = &stage
+        if let Stage::Loading(new, loaded) = &stage
             && let Some(file) = new.file()
         {
-            let loaded = fs::metadata(attempt.download()).map_or(0, |file| file.len());
+            let loaded = loaded.load(Ordering::Relaxed);
             state["percent"] = json!((loaded.min(file.size) * 100) / file.size.max(1));
         }
         state
@@ -487,8 +485,9 @@ impl Updates {
             attempt.clean(&[], 1);
             return Err(failure);
         }
-        *held(&self.stage) = Stage::Loading(new.clone(), attempt.clone());
-        let loaded = self.fetch(source, &new, &attempt);
+        let count = Arc::default();
+        *held(&self.stage) = Stage::Loading(new.clone(), Arc::clone(&count));
+        let loaded = self.fetch(source, &new, &attempt, &count);
         *held(&self.stage) = match &loaded {
             Ok(()) => Stage::Ready(new, attempt),
             Err(_) => {
@@ -499,22 +498,18 @@ impl Updates {
         loaded
     }
 
-    fn fetch(&self, source: &Source, new: &Manifest, attempt: &Attempt) -> Result<()> {
+    fn fetch(
+        &self,
+        source: &Source,
+        new: &Manifest,
+        attempt: &Attempt,
+        count: &AtomicU64,
+    ) -> Result<()> {
         let file = new.file().ok_or(Code::UpdateRejected)?;
+        let bytes = source.load(new, count)?;
         self.record(vec![Attempt::whole(&file.sha256)])?;
-        let disk = |error| Failure::new(Code::UpdatePlace, error);
-        let mut to = Download {
-            open: attempt.create().map_err(disk)?,
-            path: attempt.download(),
-            written: Vec::new(),
-        };
-        if let Err(failure) = source.load(new, &mut to) {
-            if let Ok(Some(part)) = attempt.part(&to.open, &to.written) {
-                let _ = self.record(vec![part]);
-            }
-            return Err(failure);
-        }
-        drop(to);
+        let written = attempt.write(&bytes);
+        written.map_err(|error| Failure::new(Code::UpdatePlace, error))?;
         attempt.unpack(|made| self.record(made))
     }
 

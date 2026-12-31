@@ -100,6 +100,10 @@ codes! {
     AgentsAddress = "agents_address",
     AgentsTaken = "agents_taken",
     AgentsFields = "agents_fields",
+    AgentsKey = "agents_key",
+    AgentsUrl = "agents_url",
+    AgentsHeader = "agents_header",
+    AgentsStatuses = "agents_statuses",
     AgentsServer = "agents_server",
     AgentsNoFile = "agents_no_file",
     // The rest.

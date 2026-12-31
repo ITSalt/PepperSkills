@@ -133,12 +133,36 @@ impl State {
     }
 }
 
-/// A request to run a profile, the only operation there is.
+/// What a request asks for. The profile has to be of this kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation {
+    Run,
+    Call,
+}
+
+impl Operation {
+    pub const ALL: [Self; 2] = [Self::Run, Self::Call];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Run => "run.profile",
+            Self::Call => "api.call",
+        }
+    }
+
+    #[cfg_attr(not(feature = "controller"), allow(dead_code))]
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|one| one.name() == name)
+    }
+}
+
+/// A request for the action of a profile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub id: String,
     pub task: String,
     pub attempt: String,
+    pub operation: Operation,
     pub address: Address,
 }
 
@@ -217,15 +241,20 @@ fn lookup(raw: Lookup) -> Result<String, Code> {
 fn request(raw: Full) -> Result<Request, Code> {
     valid(raw.version == "1" && uuid(&raw.request_id) && uuid(&raw.attempt_id))?;
     valid(task(&raw.task_id) && alias(&raw.project) && alias(&raw.profile))?;
-    let environment = match (raw.operation.as_str(), raw.environment.as_str()) {
-        ("run.profile", name) => Environment::parse(name).ok_or(Code::Invalid)?,
-        ("api.call", "stage") | ("deploy.env", "stage" | "prod") => return Err(Code::Unsupported),
+    let (operation, environment) = match (raw.operation.as_str(), raw.environment.as_str()) {
+        ("run.profile", name) => (
+            Operation::Run,
+            Environment::parse(name).ok_or(Code::Invalid)?,
+        ),
+        ("api.call", "stage") => (Operation::Call, Environment::Stage),
+        ("deploy.env", "stage" | "prod") => return Err(Code::Unsupported),
         _ => return Err(Code::Invalid),
     };
     Ok(Request {
         id: raw.request_id,
         task: raw.task_id,
         attempt: raw.attempt_id,
+        operation,
         address: Address {
             project: raw.project,
             environment,
@@ -262,7 +291,8 @@ pub enum Answer {
 pub fn encode(answer: &Result<Answer, Code>) -> Value {
     match answer {
         Ok(Answer::Capabilities { enabled: true }) => {
-            json!({"version": "1", "operations": ["run.profile"], "mode": "bound"})
+            let operations = Operation::ALL.map(Operation::name);
+            json!({"version": "1", "operations": operations, "mode": "bound"})
         }
         Ok(Answer::Capabilities { enabled: false }) => {
             json!({"version": "1", "operations": [], "mode": "disabled"})

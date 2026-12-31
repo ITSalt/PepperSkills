@@ -1,13 +1,13 @@
 //! macOS runs the programs. On Linux this is for the tests: there the launcher
-//! starts nothing.
+//! starts nothing but the `curl` that calls an API.
 use super::{Owner, Setup};
-use crate::desk::{Desk, Host as System, hex, name, uuid};
+use crate::desk::{Desk, Host as System, Known, hex, name, uuid};
 use crate::engine::Engine;
 use crate::failure::{Code, Failure, Result};
 use pepper_vault_access::{
-    Address, Asked, Caller, Channel, Controller, Delivery, Error, Event, Executor, Field, Filter,
-    Fingerprint, Grant, Host, Input, Link, Outcome, Parts, Profile, Program, Rule, Source, State,
-    Subject, Trouble, Values, Waiting, install,
+    Action, Address, ApiCall, Asked, Authorization, Caller, Channel, Controller, Delivery, Error,
+    Event, Executor, Field, Filter, Fingerprint, Grant, Host, Input, Link, Outcome, Parts, Profile,
+    Program, Reply, Rule, Source, State, Subject, Trouble, Values, Waiting, install,
 };
 use pepper_vault_codec::{Secret, Uuid};
 use pepper_vault_launcher as launcher;
@@ -91,7 +91,11 @@ struct Wanted {
     environment: String,
     name: String,
     entry: String,
+    /// Then the next three are for nothing.
+    call: Option<ApiCall>,
+    #[serde(default)]
     fields: Vec<Given>,
+    #[serde(default)]
     arguments: Vec<String>,
     /// What the dialog has given. `None` leaves the program as it is.
     program: Option<u64>,
@@ -131,7 +135,7 @@ enum Request {
     #[serde(rename = "agents_program")]
     Program,
     #[serde(rename = "agents_action_save")]
-    ActionSave(Wanted),
+    ActionSave(Box<Wanted>),
     #[serde(rename = "agents_action_remove")]
     ActionRemove { address: String },
     #[serde(rename = "agents_approve")]
@@ -222,6 +226,54 @@ impl Executor for Launcher {
             Err(_) => Outcome::Failed,
         }
     }
+
+    fn call(&self, call: &ApiCall, key: Secret) -> Reply {
+        reply(&launcher::call(&asks(call), key.expose().to_vec()))
+    }
+}
+
+/// The request of the launcher for this call. There is nothing in it that the owner has
+/// not registered.
+pub fn asks(call: &ApiCall) -> launcher::Request {
+    launcher::Request {
+        address: call.url.clone(),
+        authorization: match &call.authorization {
+            Authorization::Bearer => launcher::Authorization::Bearer,
+            Authorization::Header(name) => launcher::Authorization::Header(name.clone()),
+            Authorization::Basic(user) => launcher::Authorization::Basic(user.clone()),
+        },
+        accepted: call.accepted.clone(),
+        private: call.private,
+    }
+}
+
+/// What the launcher says of a call, for the journal.
+pub fn reply(ended: &std::result::Result<launcher::Answer, launcher::Declined>) -> Reply {
+    match ended {
+        Ok(launcher::Answer::Accepted(_)) => Reply::Accepted,
+        Ok(launcher::Answer::Rejected(_)) => Reply::Rejected,
+        // Whoever is declined has sent nothing.
+        Ok(launcher::Answer::NotSent) | Err(_) => Reply::NotSent,
+        Ok(launcher::Answer::TimedOut | launcher::Answer::Broken) => Reply::NoAnswer,
+    }
+}
+
+/// The window shows the field of the key in the open, or the entry does not have it.
+/// Such a call is neither saved nor allowed, and the names of its entry stay hidden.
+fn exposed(call: &ApiCall, known: &Known) -> bool {
+    !known.keys.contains(&call.field)
+}
+
+/// The launcher would take this call.
+fn fit(call: &ApiCall) -> Result<()> {
+    asks(call).check().map_err(|declined| {
+        let code = match declined {
+            launcher::Declined::Header | launcher::Declined::User => Code::AgentsHeader,
+            launcher::Declined::Statuses => Code::AgentsStatuses,
+            _ => Code::AgentsUrl,
+        };
+        Failure::new(code, declined)
+    })
 }
 
 /// The program is still the one that the owner has chosen.
@@ -474,7 +526,7 @@ impl Inside {
                 drop(live);
             }
             Request::Program => return self.pick(),
-            Request::ActionSave(wanted) => self.save(wanted)?,
+            Request::ActionSave(wanted) => self.save(*wanted)?,
             Request::ActionRemove { address } => {
                 let parsed: Address = address.parse().map_err(|_| Code::Internal)?;
                 self.controller.remove_profile(&parsed)?;
@@ -571,25 +623,20 @@ impl Inside {
             name: own,
         } = &profile.address;
         let known = self.owner.known(&profile.base, profile.entry);
-        let entry = known.map(|known| {
+        // Something else than this program can have written the action or the flag of
+        // the field. The names of the entry could be the key then.
+        let open = match (&profile.action, &known) {
+            (Action::Call { call }, Some(known)) => exposed(call, known),
+            _ => false,
+        };
+        let entry = known.filter(|_| !open).map(|known| {
             json!({
                 "title": known.title,
                 "username": known.username,
                 "groups": known.groups,
             })
         });
-        let fields: Vec<_> = profile
-            .fields
-            .iter()
-            .map(|field| {
-                let variable = match &field.to {
-                    Delivery::Variable(name) => Some(name),
-                    Delivery::Stdin => None,
-                };
-                json!({ "name": field.name, "variable": variable })
-            })
-            .collect();
-        json!({
+        let mut row = json!({
             "address": profile.address.to_string(),
             "project": project,
             "environment": environment.name(),
@@ -597,11 +644,25 @@ impl Inside {
             "base": name(Path::new(&profile.base)),
             "id": hex(profile.entry),
             "entry": entry,
-            "fields": fields,
-            "program": profile.program.path,
-            "fingerprint": String::from(profile.program.fingerprint),
-            "arguments": profile.program.arguments,
-        })
+            "exposed": open,
+        });
+        match &profile.action {
+            Action::Call { call } => row["call"] = json!(call),
+            Action::Run { fields, program } => {
+                let fields = fields.iter().map(|field| {
+                    let variable = match &field.to {
+                        Delivery::Variable(name) => Some(name),
+                        Delivery::Stdin => None,
+                    };
+                    json!({ "name": field.name, "variable": variable })
+                });
+                row["fields"] = fields.collect();
+                row["program"] = json!(program.path);
+                row["fingerprint"] = json!(String::from(program.fingerprint));
+                row["arguments"] = json!(program.arguments);
+            }
+        }
+        row
     }
 
     fn journal(&self, project: Option<String>) -> Result<Value> {
@@ -642,13 +703,18 @@ impl Inside {
         let profile = one.ok_or(Code::AgentsGone)?.profile;
         let known = self.owner.known(&profile.base, profile.entry);
         let known = known.ok_or(Code::AgentsEntry)?;
-        let there = |field: &Field| known.fields.contains(&field.name);
-        if !profile.fields.iter().all(there) {
+        if !profile
+            .fields()
+            .iter()
+            .all(|name| known.fields.contains(name))
+        {
             return Err(Code::AgentsEntry.into());
         }
         // Another executor is a trial: it starts nothing.
-        if self.setup.executor.is_none() {
-            pinned(&profile.program)?;
+        match &profile.action {
+            Action::Call { call } if exposed(call, &known) => return Err(Code::AgentsKey.into()),
+            Action::Run { program, .. } if self.setup.executor.is_none() => pinned(program)?,
+            _ => (),
         }
         let grant = self.controller.approve(request)?;
         self.running.fetch_add(1, Ordering::SeqCst);
@@ -693,6 +759,39 @@ impl Inside {
         Ok(answer)
     }
 
+    /// `number` is what the dialog has given. Without it the former program stays.
+    fn program(
+        &self,
+        given: Vec<Given>,
+        known: &Known,
+        number: Option<u64>,
+        former: Option<Program>,
+        arguments: Vec<String>,
+    ) -> Result<Action> {
+        let mut fields = Vec::new();
+        for Given { name, variable } in given {
+            // The launcher is stricter than the profile about the first letter.
+            let odd = |name: &String| name.starts_with('_');
+            if !known.fields.contains(&name) || variable.as_ref().is_some_and(odd) {
+                return Err(Code::AgentsFields.into());
+            }
+            let to = variable.map_or(Delivery::Stdin, Delivery::Variable);
+            fields.push(Field { name, to });
+        }
+        let program = match number {
+            None => former,
+            Some(number) => {
+                let picked = lock(&self.picked).clone();
+                picked.filter(|(own, _)| *own == number).map(|(_, one)| one)
+            }
+        };
+        let program = Program {
+            arguments,
+            ..program.ok_or(Code::AgentsProgram)?
+        };
+        Ok(Action::Run { fields, program })
+    }
+
     fn save(self: &Arc<Self>, wanted: Wanted) -> Result<()> {
         let text = format!(
             "vault://{}/{}/{}",
@@ -714,32 +813,33 @@ impl Inside {
         let (base, _) = self.owner.held().ok_or(Code::NotOpen)?;
         let entry = uuid(&wanted.entry).map_err(|_| Code::AgentsEntry)?;
         let known = self.owner.known(&base, entry).ok_or(Code::AgentsEntry)?;
-        let mut fields = Vec::new();
-        for Given { name, variable } in wanted.fields {
-            // The launcher is stricter than the profile about the first letter.
-            let odd = |name: &String| name.starts_with('_');
-            if !known.fields.contains(&name) || variable.as_ref().is_some_and(odd) {
-                return Err(Code::AgentsFields.into());
+        let action = match wanted.call {
+            Some(call) => {
+                fit(&call)?;
+                if exposed(&call, &known) {
+                    return Err(Code::AgentsKey.into());
+                }
+                Action::Call { call }
             }
-            let to = variable.map_or(Delivery::Stdin, Delivery::Variable);
-            fields.push(Field { name, to });
-        }
-        let program = match wanted.program {
-            None => former.map(|former| former.program.clone()),
-            Some(number) => {
-                let picked = lock(&self.picked).clone();
-                picked.filter(|(own, _)| *own == number).map(|(_, one)| one)
+            None => {
+                let former = former.and_then(|former| match &former.action {
+                    Action::Run { program, .. } => Some(program.clone()),
+                    Action::Call { .. } => None,
+                });
+                self.program(
+                    wanted.fields,
+                    &known,
+                    wanted.program,
+                    former,
+                    wanted.arguments,
+                )?
             }
         };
         let profile = Profile {
             address,
             base,
             entry,
-            fields,
-            program: Program {
-                arguments: wanted.arguments,
-                ..program.ok_or(Code::AgentsProgram)?
-            },
+            action,
             rule: Rule::Ask,
         };
         self.controller.save_profile(&profile)?;

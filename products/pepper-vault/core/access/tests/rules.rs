@@ -2,7 +2,7 @@
 #![cfg(unix)]
 mod support;
 
-use pepper_vault_access::wire::{Call, Code};
+use pepper_vault_access::wire::{Call, Code, Request};
 use pepper_vault_access::*;
 use std::sync::atomic::Ordering;
 use support::*;
@@ -39,9 +39,23 @@ fn cancel(world: &World) {
     assert_eq!(cancelled, Ok(State::Revoked));
 }
 
+fn program(profile: &mut Profile) -> &mut Program {
+    match &mut profile.action {
+        Action::Run { program, .. } => program,
+        Action::Call { .. } => panic!("no program"),
+    }
+}
+
+fn fields(profile: &mut Profile) -> &mut Vec<Field> {
+    match &mut profile.action {
+        Action::Run { fields, .. } => fields,
+        Action::Call { .. } => panic!("no list of fields"),
+    }
+}
+
 fn change_profile(world: &World) {
     let mut changed = profile("vault://demo/stage/smoke");
-    changed.program.arguments.push("--slow".into());
+    program(&mut changed).arguments.push("--slow".into());
     world.controller.save_profile(&changed).unwrap();
 }
 
@@ -283,11 +297,99 @@ fn a_profile_that_cannot_work_is_refused() {
         assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
     };
     refused(|profile| profile.address.name = "Smoke".into());
-    refused(|profile| profile.fields.clear());
-    refused(|profile| profile.program.path = "check".into());
-    refused(|profile| profile.program.arguments = vec!["a\0b".into()]);
-    refused(|profile| profile.fields[0].to = Delivery::Variable("LD_PRELOAD".into()));
-    refused(|profile| profile.fields[0].to = Delivery::Variable("lower".into()));
-    refused(|profile| profile.fields.push(profile.fields[0].clone()));
+    refused(|profile| fields(profile).clear());
+    refused(|profile| program(profile).path = "check".into());
+    refused(|profile| program(profile).arguments = vec!["a\0b".into()]);
+    refused(|profile| fields(profile)[0].to = Delivery::Variable("LD_PRELOAD".into()));
+    refused(|profile| fields(profile)[0].to = Delivery::Variable("lower".into()));
+    refused(|profile| {
+        let twice = fields(profile)[0].clone();
+        fields(profile).push(twice);
+    });
+    // The address is one of dev.
+    refused(|profile| profile.action = api("vault://demo/dev/smoke").action);
     assert_eq!(world.controller.profiles().unwrap().len(), 1);
+}
+
+fn call(number: u32) -> Request {
+    Request {
+        operation: Operation::Call,
+        ..request(number)
+    }
+}
+
+/// With a call of an API in place of the program.
+fn with_api() -> World {
+    let world = World::new();
+    let profile = api("vault://demo/stage/smoke");
+    world.controller.save_profile(&profile).unwrap();
+    world
+}
+
+#[test]
+fn a_call_gets_the_key_once_and_its_end_is_told_in_words() {
+    for (reply, state, reason) in [
+        (
+            Reply::Accepted,
+            State::Succeeded,
+            "the server accepted the request",
+        ),
+        (
+            Reply::Rejected,
+            State::Failed,
+            "the server refused the request",
+        ),
+        (Reply::NotSent, State::Failed, "the key was not sent"),
+        (Reply::NoAnswer, State::Unknown, "no answer from the server"),
+    ] {
+        let world = with_api();
+        *world.around.reply.lock().unwrap() = reply;
+        assert_eq!(world.ask(call(1)), Ok(State::Pending));
+        let shown = world.controller.waiting().unwrap()[0].profile.clone();
+        let grant = world.controller.approve(&id(1)).unwrap();
+        assert_eq!(world.controller.run(grant), Ok(state));
+        assert_eq!(world.ask(call(1)), Ok(state));
+        assert_eq!(world.around.runs(), 1);
+        let called = world.around.called.lock().unwrap().clone();
+        let [call] = &called[..] else {
+            panic!("{called:?}")
+        };
+        assert_eq!(shown.action, Action::Call { call: call.clone() });
+        let received = world.around.received.lock().unwrap().clone();
+        assert_eq!(received, [MARKER.as_bytes()]);
+        let journal = world.controller.journal(&Filter::default(), 9).unwrap();
+        assert_eq!(journal[0].reason, reason);
+        assert_eq!(journal[1].given.as_ref().unwrap().fields, ["Password"]);
+        assert!(!format!("{journal:?}").contains(MARKER));
+    }
+}
+
+#[test]
+fn a_request_for_the_other_kind_of_action_finds_nothing() {
+    let world = World::new();
+    assert_eq!(world.ask(call(1)), Err(Code::NotFound));
+    assert_eq!(world.ask(request(2)), Ok(State::Pending));
+    // The same number for another operation is another request.
+    assert_eq!(world.ask(call(2)), Err(Code::Conflict));
+
+    let world = with_api();
+    assert_eq!(world.ask(request(1)), Err(Code::NotFound));
+    assert_eq!(world.ask(call(2)), Ok(State::Pending));
+    assert_eq!(world.ask(request(2)), Err(Code::Conflict));
+    // What waits for the call does not run the program that takes its place.
+    let grant = world.controller.approve(&id(2)).unwrap();
+    let program = profile("vault://demo/stage/smoke");
+    world.controller.save_profile(&program).unwrap();
+    assert_eq!(world.controller.run(grant), Ok(State::Revoked));
+    // Nor does a changed call go anywhere.
+    let mut changed = api("vault://demo/stage/smoke");
+    world.controller.save_profile(&changed).unwrap();
+    assert_eq!(world.ask(call(3)), Ok(State::Pending));
+    let grant = world.controller.approve(&id(3)).unwrap();
+    if let Action::Call { call } = &mut changed.action {
+        call.url = "https://other.example.com/".into();
+    }
+    world.controller.save_profile(&changed).unwrap();
+    assert_eq!(world.controller.run(grant), Ok(State::Revoked));
+    assert_eq!(world.around.runs(), 0);
 }

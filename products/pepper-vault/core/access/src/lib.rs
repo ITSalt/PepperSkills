@@ -30,7 +30,10 @@ pub mod wire;
 pub use channel::{Channel, Host, Link, Trouble, install};
 #[cfg(feature = "controller")]
 pub use controller::{Asked, Controller, Grant, Moment, Parts, Waiting};
-pub use profile::{Address, Delivery, Environment, Field, Fingerprint, Profile, Program, Rule};
+pub use profile::{
+    Action, Address, ApiCall, Authorization, Delivery, Environment, Field, Fingerprint, Profile,
+    Program, Rule,
+};
 #[cfg(feature = "controller")]
 pub use quiet::quietly;
 #[cfg(feature = "controller")]
@@ -38,5 +41,5 @@ pub use registry::{Error, Event, Filter, Given};
 #[cfg(all(unix, feature = "controller"))]
 pub use server::Server;
 #[cfg(feature = "controller")]
-pub use traits::{Caller, Executor, Input, Outcome, Source, Subject, Values};
-pub use wire::State;
+pub use traits::{Caller, Executor, Input, Outcome, Reply, Source, Subject, Values};
+pub use wire::{Operation, State};

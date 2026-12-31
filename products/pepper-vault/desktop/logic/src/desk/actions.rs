@@ -10,6 +10,15 @@ pub(crate) struct Known {
     /// Its groups, the outermost first.
     pub groups: Vec<String>,
     pub fields: Vec<String>,
+    /// Those of them that can hold the key of a call: the window shows none of these
+    /// before Show, and none of them names the entry.
+    pub keys: Vec<String>,
+}
+
+/// The title, the user name and the address stand for the entry in the window, also if
+/// another program has protected them.
+fn key(field: &FieldInfo) -> bool {
+    secret(field) && !["Title", "UserName", "URL"].contains(&&*field.name)
 }
 
 impl<E: Engine, H: Host> Desk<E, H> {
@@ -50,6 +59,12 @@ impl<E: Engine, H: Host> Desk<E, H> {
             fields: entry
                 .fields
                 .iter()
+                .map(|field| field.name.clone())
+                .collect(),
+            keys: entry
+                .fields
+                .iter()
+                .filter(|field| key(field))
                 .map(|field| field.name.clone())
                 .collect(),
         })

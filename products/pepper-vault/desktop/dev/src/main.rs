@@ -14,15 +14,16 @@
 //!
 //! The action of an agent starts nothing here. `/test/ran` tells what each program
 //! would have been given, and `/test/outcome` how the next ones end: `succeeded`,
-//! `failed`, `unknown`, or `hold` until another word. `SSH_SETTINGS` names a file in
+//! `failed`, `unknown`, or `hold` until another word. A call of an API is made for real,
+//! by the launcher, to a server whose certificate `API_CERTIFICATE` names. `SSH_SETTINGS` names a file in
 //! place of the settings of the user, and `AGENT_COMMAND` what is installed on a
 //! server.
 #[path = "../../tests/another.rs"]
 mod another;
 
 use another::Another;
-use pepper_vault_access::{Delivery, Executor, Input, Outcome, Program as Action};
-use pepper_vault_codec::{Edit, Key, Uuid};
+use pepper_vault_access::{ApiCall, Delivery, Executor, Input, Outcome, Program as Action, Reply};
+use pepper_vault_codec::{Edit, Key, Secret, Uuid};
 use pepper_vault_desktop_logic::agents::{self, Agents, Setup};
 use pepper_vault_desktop_logic::update::{self, Program, Source, Updates};
 use pepper_vault_desktop_logic::{
@@ -106,6 +107,22 @@ impl Executor for Pretended {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// The certificate is all that differs from the application.
+    #[cfg(unix)]
+    fn call(&self, call: &ApiCall, key: Secret) -> Reply {
+        let Some(certificate) = std::env::var_os("API_CERTIFICATE") else {
+            return Reply::NotSent;
+        };
+        let (request, key) = (agents::asks(call), key.expose().to_vec());
+        let ended = pepper_vault_launcher::call_trusting(&request, key, certificate.as_ref());
+        agents::reply(&ended)
+    }
+
+    #[cfg(not(unix))]
+    fn call(&self, _: &ApiCall, _: Secret) -> Reply {
+        Reply::NotSent
     }
 }
 
