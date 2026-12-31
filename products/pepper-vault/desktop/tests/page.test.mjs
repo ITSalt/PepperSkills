@@ -3500,6 +3500,8 @@ test('where actions are off, the section says so and offers nothing', async () =
   try {
     await page.run(`{ const invoke = window.__TAURI__.core.invoke;
       window.__TAURI__.core.invoke = async (command, values) => (values.request.op.startsWith('agents_') ? { ok: { here: false } } : invoke(command, values)); }`);
+    // The page is still asking for it right after the start.
+    await page.until(`document.querySelector('#agents-open') !== null`);
     await page.press('#agents-open');
     await page.until(`document.querySelector('#agents-not-here') !== null`);
     assert.match(await page.text('#agents'), /На Windows действия агентов выключены/);
