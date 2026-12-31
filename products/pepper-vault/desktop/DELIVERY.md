@@ -47,6 +47,8 @@ For a second file connect another delivery with another name and another directo
    name `settings`. Choose the entry and where to deliver. The window lists the settings that are sent.
 4. Select the server that may ask and choose Save. Then Accept requests.
 
+If the address of the entry is filled in, it is sent too, as the setting `URL`.
+
 **All settings of the entry are sent, and the file is replaced as a whole.** What the entry does not have
 is not in the file afterwards. So make an entry of its own for each file.
 
@@ -67,8 +69,10 @@ is not in the file afterwards. So make an entry of its own for each file.
 3. On the Mac the application asks the server what will change. Compare the server, the file, the
    environment and the names in the window of the request: `TOKEN` is new, `KEEP` is replaced, `OLD` is
    removed. Choose Allow.
-4. Restart the service. Run the command on the server again: it shows the result, and nothing is sent
-   a second time.
+4. Look at the file on the server: `sudo cat /srv/demo/env/app.env`. This trial has no service, so
+   there is nothing to restart. A real service is restarted by you after a delivery.
+5. Run the command of the agent on the server again: it shows the result, and nothing is sent a second
+   time.
 
 Until the server has answered, or if its answer is out of date (after 4 minutes), Allow does not work.
 The window says why, and Try again asks once more.
