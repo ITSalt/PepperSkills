@@ -3,9 +3,9 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import { join, relative } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { all } from '../page/texts.js';
@@ -2835,10 +2835,10 @@ const id = (number) => `${String(number).padStart(8, '0')}-ab20-4191-9694-a2c7d7
 
 /** The page with a server that is only a folder: in place of `ssh` a script runs the
     command there. The relay, the channel and the command of the agent are real. */
-async function openAgents(language, chromium, more = {}) {
+async function openAgents(language, chromium, more = {}, home = null) {
   const room = mkdtempSync(join(tmpdir(), 'pepper-vault-server-'));
-  const home = join(room, 'home');
-  mkdirSync(home);
+  home ??= join(room, 'home');
+  mkdirSync(home, { recursive: true });
   mkdirSync(join(room, 'bin'));
   writeFileSync(join(room, 'bin/ssh'), `#!/bin/sh\nfor word; do command=$word; done\nHOME='${home}' exec sh -c "$command"\n`, { mode: 0o755 });
   const command = join(room, 'pepper-vault');
@@ -2851,9 +2851,9 @@ async function openAgents(language, chromium, more = {}) {
       (error, stdout) => (stdout ? resolve(JSON.parse(stdout)) : reject(error)));
     child.stdin.end(JSON.stringify(input));
   });
-  const ask = (number, operation = 'run.profile') => agent('request', {
+  const ask = (number, operation = 'run.profile', environment = 'stage') => agent('request', {
     version: '1', task_id: 'WP-CLAIMED', attempt_id: 'f83e37d8-66d4-4fd7-8cb4-aab4dac13b98', request_id: id(number),
-    project: 'demo', environment: 'stage', operation, profile: 'smoke',
+    project: 'demo', environment, operation, profile: 'smoke',
   }).then((answer) => answer.state ?? answer.error);
   const status = (number) => agent('status', { version: '1', request_id: id(number) }).then((answer) => answer.state ?? answer.error);
   const cancel = (number) => agent('cancel', { version: '1', request_id: id(number) });
@@ -2867,8 +2867,8 @@ async function openAgents(language, chromium, more = {}) {
     assert.fail(`${number} is ${last}, not ${state}`);
   };
   /** A request, and its window. */
-  const appears = async (number, operation) => {
-    assert.equal(await ask(number, operation), 'pending');
+  const appears = async (number, operation, environment) => {
+    assert.equal(await ask(number, operation, environment), 'pending');
     await page.until(`document.querySelector('#asked-no') !== null`);
   };
   const ran = () => page.ask('/test/ran');
@@ -3772,6 +3772,232 @@ test('the key of a call comes only from a field that the window hides (WP-APP-21
   }
 });
 
+const tool = (program, ...words) => execFileSync(program, words, { encoding: 'utf8' }).trim();
+
+/** The page with a server that is a real sshd of this account, and in place of the
+    receiver tests/receiver.py. The server and the delivery are connected by the buttons
+    of the window, and the owner has run the command that it shows. */
+async function delivering(language) {
+  const room = mkdtempSync(join(tmpdir(), 'pepper-vault-target-'));
+  const path = (name) => join(room, name);
+  mkdirSync(path('home/receiver'), { recursive: true });
+  mkdirSync(path('bin'));
+  writeFileSync(path('bin/sudo'), '#!/bin/sh\nexec "$@"\n', { mode: 0o755 });
+  for (const key of ['host', 'login']) tool('ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', '', '-f', path(key));
+  copyFileSync(path('host.pub'), path('home/receiver/host.pub'));
+  const free = createServer();
+  const port = await new Promise((resolve) => free.listen(0, '127.0.0.1', () => resolve(free.address().port)));
+  await new Promise((resolve) => free.close(resolve));
+  writeFileSync(path('sshd.conf'), `ListenAddress 127.0.0.1\nPort ${port}\nHostKey ${path('host')}\n`
+    + `AuthorizedKeysFile ${path('login.pub')} ${path('home/receiver/authorized')}\nStrictModes no\nUsePAM no\nPidFile none\n`
+    + `PasswordAuthentication no\nKbdInteractiveAuthentication no\nSetEnv HOME=${path('home')}\n`);
+  writeFileSync(path('known'), `server ${readFileSync(path('host.pub'), 'utf8')}`);
+  writeFileSync(path('ssh.conf'), `Host stand\nHostName 127.0.0.1\nPort ${port}\nHostKeyAlias server\nIdentityFile ${path('login')}\n`
+    + `IdentitiesOnly yes\nIdentityAgent none\nUserKnownHostsFile ${path('known')}\nGlobalKnownHostsFile /dev/null\n`);
+  const sshd = spawn('/usr/sbin/sshd', ['-D', '-e', '-f', path('sshd.conf')], { stdio: 'ignore' });
+  const receiver = path('receiver.py');
+  copyFileSync(join(here, 'receiver.py'), receiver);
+  writeFileSync(`${receiver}.sha256`, `${createHash('sha256').update(readFileSync(receiver)).digest('hex')}  receiver.py\n`);
+  const file = path('app.env');
+  writeFileSync(file, 'KEEP=former\nOLD=former\n');
+  const all = await openAgents(language, browser, { PATH: process.env.PATH, SSH_SETTINGS: path('ssh.conf'), RECEIVER: receiver }, path('home'));
+  const { page } = all;
+  const close = async () => {
+    sshd.kill();
+    await all.close();
+    rmSync(room, { recursive: true, force: true });
+  };
+  const next = (what) => writeFileSync(path('home/receiver/next'), what);
+  const calls = (name) => readFileSync(path('home/receiver/calls'), 'utf8').split('\n').filter((one) => one === name).length;
+  try {
+    await page.create();
+    await page.add('App settings');
+    for (const [name, value] of [['TOKEN', `${MARKER}-token`], ['KEEP', `${MARKER}-keep`]]) {
+      await page.press('#setting');
+      await page.type('#setting-name', name);
+      await page.type('#setting-value', value);
+      await page.press('#setting-yes');
+      await page.until(`document.querySelector('[data-setting-remove=${name}]') !== null && !document.body.classList.contains('working')`);
+    }
+    await page.press('#agents-open');
+    await page.press('#server-add');
+    await page.type('#server-name', 'Test stand');
+    await page.type('#server-address', 'stand');
+    await page.type('#server-account', userInfo().username);
+    await page.press('#server-save');
+    await page.until(`document.querySelector('[data-install]')?.disabled === false`);
+    await page.press('[data-install]');
+    await page.until(`document.querySelector('[data-link=reached]') !== null`);
+    await page.press('#target-add');
+    await page.type('#target-name', 'app');
+    await page.type('#target-service', 'demo');
+    await page.type('#target-file', file);
+    await page.press('#target-save');
+    await page.until(`document.querySelector('[data-command]') !== null`);
+    const command = await page.text('[data-command]');
+    // What is typed stays while nothing changes there.
+    await page.type('[data-line]', 'half a line');
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    assert.equal(await page.value('[data-line]'), 'half a line');
+    await page.press('[data-connect]');
+    await page.until(`document.querySelector('#failure p') !== null`);
+    const printed = execFileSync('sh', ['-c', command], { input: 'yes\n', encoding: 'utf8', env: { HOME: path('home'), PATH: `${path('bin')}:${process.env.PATH}` } });
+    await page.type('[data-line]', printed.trim().split('\n').at(-1));
+    await page.press('[data-connect]');
+    await page.until(`document.querySelector('[data-checked=fine]') !== null`);
+    return { ...all, close, file, next, calls, room };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+/** A new action that delivers the settings of the only entry. */
+async function deliverAction({ page, connected }, environment) {
+  await page.press('#action-add');
+  await page.until(`document.querySelector('#action-entry option') !== null`);
+  await page.type('#action-project', 'demo');
+  await page.type('#action-name', 'smoke');
+  await page.run(`{ const entry = document.querySelector('#action-entry'); entry.selectedIndex = 0; entry.dispatchEvent(new Event('change'));
+    const kind = document.querySelector('#action-kind'); kind.value = 'deploy'; kind.dispatchEvent(new Event('change'));
+    document.querySelector('#action-environment').value = '${environment}'; }`);
+  await page.until(`document.querySelector('#deploy-settings').textContent.includes('KEEP, TOKEN')`);
+  assert.deepEqual(await page.run(`[...document.querySelector('#action-environment').options].map((one) => one.value)`), ['stage', 'prod']);
+  await page.press('#action-save');
+  await page.until(`document.querySelector('[data-action]') !== null`);
+  await page.press('#agents-switch');
+  await connected();
+}
+
+const planIs = (page, state) => page.until(`document.querySelector('#asked-plan')?.dataset.plan === '${state}'`);
+const namesIn = (page, kind) => page.run(`[...document.querySelectorAll('[data-names=${kind}] li')].map((one) => one.textContent)`);
+
+test('settings reach the file on the server as the card shows them, and no value is anywhere else (WP-APP-22)', async () => {
+  const all = await delivering('ru');
+  const { page, file, room, home, ask, until, appears, ran, ends, close } = all;
+  try {
+    await deliverAction(all, 'stage');
+    await page.press('#agents-back');
+    assert.equal(await ask(1), 'NOT_FOUND');
+    await appears(2, 'deploy.env');
+    await planIs(page, 'ready');
+    const text = await page.text('#asked');
+    for (const part of [ACTION, 'Test stand (127.0.0.1', 'цель app', file, 'demo', 'App settings', 'stage: проверочная среда', 'Новые: 1', 'Заменятся: 1',
+      'Удалятся: 1', 'исчезнут', 'Сервис перезапускаете вы', 'Не проверено']) assert.ok(text.includes(part), `${part}: ${text}`);
+    assert.deepEqual([await namesIn(page, 'added'), await namesIn(page, 'overwritten'), await namesIn(page, 'removed')], [['TOKEN'], ['KEEP'], ['OLD']]);
+    assert.ok(await page.run(`document.querySelector('[data-names=removed]').closest('.note') !== null`));
+    assert.equal(readFileSync(file, 'utf8'), 'KEEP=former\nOLD=former\n');
+    await page.press('#asked-yes');
+    await until(2, 'succeeded');
+    assert.match(await ends('succeeded'), /Перезапустите сервис/);
+    assert.equal(readFileSync(file, 'utf8'), `KEEP=${MARKER}-keep\nTOKEN=${MARKER}-token\n`);
+    assert.equal(await ask(2, 'deploy.env'), 'succeeded');
+    assert.equal(all.calls('apply'), 1);
+    assert.deepEqual(await ran(), []);
+    await page.press('#ended-close');
+    await page.press('#agents-open');
+    await page.until(`document.querySelector('#journal li') !== null`);
+    assert.match(await page.text('#journal'), /Переданы поля: KEEP, TOKEN/);
+
+    const data = join(page.folder, 'data');
+    const kept = files(data).filter((one) => /access|servers|targets/.test(one.slice(data.length)));
+    const key = kept.find((one) => one.endsWith('/key'));
+    assert.equal(statSync(key).mode & 0o777, 0o600);
+    const secret = readFileSync(key, 'utf8').split('\n')[3];
+    const html = await page.run('document.documentElement.outerHTML');
+    for (const value of [`${MARKER}-token`, `${MARKER}-keep`, secret]) {
+      assert.ok(!html.includes(value));
+      for (const one of [...kept.filter((one) => one !== key), ...files(home), ...files(room)]) {
+        if (one !== file) assert.ok(!readFileSync(one).includes(value), one);
+      }
+    }
+    assert.deepEqual(page.messages, []);
+    for (const url of page.requests) assert.ok(url.startsWith(`${page.address}/`), url);
+  } finally {
+    await close();
+  }
+});
+
+test('without a plan nothing can be allowed, and an unknown delivery is found out by a button (WP-APP-22)', async () => {
+  const all = await delivering('en');
+  const { page, file, room, next, ask, until, appears, ends, close } = all;
+  const own = (name) => join(room, 'home/receiver', name);
+  try {
+    await deliverAction(all, 'prod');
+    writeFileSync(own('gone'), '');
+    await appears(1, 'deploy.env', 'prod');
+    await planIs(page, 'failed');
+    assert.ok(await page.run(`document.querySelector('#asked [data-environment=prod].note') !== null`));
+    assert.match(await page.text('#asked-plan'), /does not have this target/);
+    assert.ok(await page.run(`document.querySelector('#asked-yes').disabled`));
+    rmSync(own('gone'));
+    writeFileSync(own('slow'), '');
+    await page.press('#asked-retry');
+    await planIs(page, 'asking');
+    assert.ok(await page.run(`document.querySelector('#asked-yes').disabled`));
+    rmSync(own('slow'));
+    await planIs(page, 'ready');
+    // The plan has come under the pointer: the yes takes a moment as in a new request.
+    assert.ok(await page.run(`document.querySelector('#asked-yes').matches('[data-waiting]')`));
+    await page.ask('/test/later', 240);
+    await planIs(page, 'stale');
+    assert.ok(await page.run(`document.querySelector('#asked-yes').disabled`));
+    await page.press('#asked-retry');
+    await planIs(page, 'ready');
+
+    next('cut');
+    await page.press('#asked-yes');
+    await until(1, 'unknown');
+    assert.match(await ends('unknown'), /the result is not known/);
+    await page.press('#ended-close');
+    assert.equal(await page.run(`document.querySelector('[data-settle]')`), null);
+    assert.equal(await ask(2, 'deploy.env', 'prod'), 'BUSY');
+    await page.press('[data-find-out]');
+    assert.match(await ends('succeeded'), /Restart the service/);
+    await until(1, 'succeeded');
+    assert.equal(readFileSync(file, 'utf8'), `KEEP=${MARKER}-keep\nTOKEN=${MARKER}-token\n`);
+    assert.equal(all.calls('apply'), 1);
+    await page.press('#ended-close');
+
+    // Nobody can tell, so the owner decides.
+    next('never');
+    await appears(3, 'deploy.env', 'prod');
+    await planIs(page, 'ready');
+    assert.deepEqual([await namesIn(page, 'added'), await namesIn(page, 'overwritten')], [[], ['KEEP', 'TOKEN']]);
+    await page.press('#asked-yes');
+    await until(3, 'unknown');
+    await page.until(`document.querySelector('[data-find-out]') !== null`);
+    await page.press('[data-find-out]');
+    await page.until(`document.querySelector('[data-check-said]') !== null`);
+    assert.match(await page.text('[data-check-said]'), /can still arrive/);
+    await page.until(`!document.querySelector('[data-settle=not]').matches('[data-waiting]')`);
+    await page.press('[data-settle=not]');
+    await until(3, 'failed');
+
+    // A setting is taken away, and one that fits no server is named.
+    await page.press('#agents-back');
+    await page.press('[data-setting-remove=TOKEN]');
+    await page.press('#setting_remove-yes');
+    await page.until(`document.querySelector('[data-setting-remove=TOKEN]') === null && !document.body.classList.contains('working')`);
+    await page.press('#setting');
+    await page.type('#setting-name', 'KEEP');
+    await page.type('#setting-value', 'two words');
+    await page.press('#setting-yes');
+    await page.until(`document.getElementById('status').textContent === 'Saved'`);
+    await page.press('#agents-open');
+    await page.press('[data-edit]');
+    await page.until(`document.querySelector('#deploy-settings').textContent.endsWith(': KEEP')`);
+    await page.press('#action-save');
+    await page.until(`document.querySelector('#failure p') !== null`);
+    const failure = await page.text('#failure');
+    assert.match(failure, /value of the field KEEP cannot be used/);
+    assert.ok(!failure.includes('two words'));
+    assert.deepEqual(page.messages, []);
+  } finally {
+    await close();
+  }
+});
+
 test('where actions are off, the section says so and offers nothing', async () => {
   const page = await open('ru');
   try {
@@ -4136,6 +4362,11 @@ test('every text is there in both languages, and every failure has one', () => {
   const codes = [...read('../logic/src/failure.rs').matchAll(/^ {4}\w+ = "(\w+)",$/gm)].map((match) => match[1]);
   assert.ok(codes.length > 25);
   assert.deepEqual(Object.keys(failure).filter((code) => code !== 'lost').sort(), codes.sort());
+  // The words for a delivery are made of parts: the page has a text for each of them.
+  const delivered = read('../logic/src/agents/works/deliveries.rs').split('words! {')[1].split('\n}\n')[0];
+  const why = [...delivered.matchAll(/=> "(\w+)"/g)].map((match) => match[1]);
+  assert.ok(why.length > 15);
+  assert.deepEqual(Object.keys(texts).filter((key) => key.startsWith('why_') && key !== 'why_value_named').sort(), why.map((word) => `why_${word}`).sort());
   // The reasons are those that the journal can hold.
   const source = read('../../core/access/src/controller.rs') + read('../../core/access/src/registry.rs');
   for (const [text, pair] of Object.entries(reason)) {

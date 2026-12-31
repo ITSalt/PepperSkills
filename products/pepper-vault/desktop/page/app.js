@@ -577,6 +577,9 @@ function fieldName(name) {
   return ['Title', 'UserName', 'URL'].includes(covered) ? t('name_hidden', { name: t(covered) }) : name;
 }
 
+/** A field that goes to a server as a setting. `URL` belongs to the entry itself. */
+const isSetting = (name) => /^[A-Z_][A-Z0-9_]*$/.test(name) && name !== 'URL';
+
 function card() {
   if (view.editor) return editor();
   const { entry } = view;
@@ -598,7 +601,10 @@ function card() {
         copied(label, await call('copy', { id: entry.id, field: one.name }));
       }), { 'data-copy': one.name, ...named('copy') })
       : null;
-    return h('div', { class: 'row' }, h('dt', {}, label), h('dd', {}, shown), h('div', { class: 'tools' }, show, copy));
+    const remove = isSetting(one.name) && !entry.in_bin && !state.read_only
+      ? button(t('setting_remove'), () => askSettingAway(one.name), { 'data-setting-remove': one.name, ...named('setting_remove') })
+      : null;
+    return h('div', { class: 'row' }, h('dt', {}, label), h('dd', {}, shown), h('div', { class: 'tools' }, show, copy, remove));
   });
   return [
     h('h2', { id: 'entry-title', tabindex: -1 }, title?.secret ? t('title_hidden') : title?.value || t('untitled')),
@@ -608,7 +614,7 @@ function card() {
     h('p', { class: 'muted', id: 'entry-group' }, entry.in_bin ? t('in_bin') : t('in_group', { group: groupPath(entry.group) })),
     state.read_only ? null : h('div', { class: 'actions', id: 'entry-actions' }, entry.in_bin
       ? [button(t('return'), () => askGroup('return'), { id: 'return' }), button(t('purge'), askPurge, { id: 'purge' })]
-      : [button(t('edit'), startEditing, { id: 'edit' }), button(t('move'), () => askGroup('move'), { id: 'move' }),
+      : [button(t('edit'), startEditing, { id: 'edit' }), button(t('setting'), askSetting, { id: 'setting' }), button(t('move'), () => askGroup('move'), { id: 'move' }),
         button(t('remove'), askRemoval, { id: 'remove' })]),
   ].filter(Boolean);
 }
@@ -742,9 +748,40 @@ function ask(name, content, action, first = `${name}-yes`) {
     answerButton(t(`${name}_yes`), action, { id: `${name}-yes` }),
     button(t('cancel'), () => {
       drawCard();
-      byId(name).focus();
+      byId(name)?.focus();
     }, { id: 'ask-cancel' }));
   byId(first).focus();
+}
+
+const changeSetting = (op, values) => long('saving', async () => {
+  const { id } = view.entry;
+  await edit(op, { id, ...values });
+  await loadList();
+  await select(id);
+  say(t('saved'));
+});
+
+/** A field for the settings of a server: any name of that form. */
+function askSetting() {
+  const submit = (event) => {
+    event.preventDefault();
+    changeSetting('set_setting', { name: byId('setting-name').value.trim(), value: byId('setting-value').value });
+  };
+  byId('entry-actions').replaceChildren(h('form', { onsubmit: submit },
+    field('setting-name', t('setting_name'), { required: true, maxlength: 200 }),
+    field('setting-value', t('setting_value'), { type: 'password', autocomplete: 'new-password' }),
+    h('div', { class: 'actions' },
+      h('button', { type: 'submit', class: 'primary', id: 'setting-yes', tabindex: 0 }, t('setting_yes')),
+      button(t('cancel'), () => {
+        drawCard();
+        byId('setting').focus();
+      }, { id: 'ask-cancel' }))));
+  byId('setting-name').focus();
+}
+
+function askSettingAway(name) {
+  ask('setting_remove', [h('p', { role: 'alert' }, t('setting_remove_ask', { name }))],
+    () => changeSetting('remove_setting', { name }), 'ask-cancel');
 }
 
 /** The entry leaves the list and the card. */
@@ -1449,7 +1486,7 @@ function become(next) {
 
 export {
   act, adrift, answerButton, become, button, byId, call, change, changed, clearFailure, compare, conceal, drawGroups, field, fieldName, focus, forget,
-  goesOn, h, hold, loadList, lock, long, poll, render, saved, say, screen, settled, showFailure, state, strip, view, warn, FIELDS, PLAIN, Refused,
+  goesOn, h, hold, isSetting, loadList, lock, long, poll, render, saved, say, screen, settled, showFailure, state, strip, view, warn, FIELDS, PLAIN, Refused,
 };
 
 async function start() {
