@@ -3,6 +3,7 @@
 use super::*;
 
 /// An entry as the owner knows it. A name that is a secret is `None`.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct Known {
     pub title: Option<String>,
     pub username: Option<String>,
