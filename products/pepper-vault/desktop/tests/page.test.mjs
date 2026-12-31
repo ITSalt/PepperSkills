@@ -298,9 +298,8 @@ test('after locking, by hand or by idleness, the page holds no value', async () 
     await page.until(`document.querySelector('[data-copy=Password]') !== null`);
     await page.press('[data-copy=Password]');
     await page.until(`document.getElementById('status').textContent.includes('30')`);
-    assert.equal(await page.ask('/test/event'), true);
+    assert.equal(await secured(page), '');
     assert.equal(await page.ask('/test/clipboard'), null);
-    assert.equal(await page.run(`window.pepperVaultSecured(); document.getElementById('screen').textContent`), '');
     await page.at('locked');
     assert.equal(await values(), false, 'after an event of the system');
     // A phrase that is not sent yet goes as well.
@@ -332,6 +331,23 @@ test('a change that comes right after an event is told as lost', async () => {
     await page.close();
   }
 });
+
+/** The system locks, and what the screen shows right after the page is told. The page
+    asks by itself once a second and could know it before: those questions wait here. */
+async function secured(page) {
+  await page.run(`{ const invoke = window.__TAURI__.core.invoke; const asked = [];
+    window.asking = asked;
+    window.answer = () => { window.__TAURI__.core.invoke = invoke; asked.splice(0).forEach((go) => go()); };
+    window.__TAURI__.core.invoke = async (command, values) => {
+      if (values.request.op === 'state') await new Promise((go) => asked.push(go));
+      return invoke(command, values);
+    }; }`);
+  await page.until('window.asking.length > 0');
+  assert.equal(await page.ask('/test/event'), true);
+  const shown = await page.run(`window.pepperVaultSecured(); document.getElementById('screen').textContent`);
+  await page.run('window.answer()');
+  return shown;
+}
 
 /** Lets a test act while one kind of question is on its way: before the program
     has it, or while its answer comes back. Counts what the screen has shown. */
@@ -1932,10 +1948,7 @@ test('a lock during an import leaves nothing of the file on the page', async () 
   const ways = {
     button: () => page.press('#lock'),
     idle: () => page.ask('/test/later', 301),
-    event: async () => {
-      await page.ask('/test/event');
-      assert.equal(await page.run(`window.pepperVaultSecured(); document.getElementById('screen').textContent`), '');
-    },
+    event: async () => assert.equal(await secured(page), ''),
   };
   try {
     await page.create();
@@ -2335,10 +2348,7 @@ test('a lock during the choice leaves nothing of either version on the page', as
       button: () => page.press('#lock'),
       key: () => page.key('l', 'KeyL', 2),
       idle: () => page.ask('/test/later', 700),
-      event: async () => {
-        await page.ask('/test/event');
-        assert.equal(await page.run(`window.pepperVaultSecured(); document.getElementById('screen').textContent`), '');
-      },
+      event: async () => assert.equal(await secured(page), ''),
     };
     for (const [name, way] of Object.entries(ways)) {
       await unlock();
@@ -3122,6 +3132,8 @@ test('an unknown result waits for the owner, and the journal is there by project
     await page.press('#agents-back');
     await page.press('#lock');
     await page.at('locked');
+    // The former button is off until the page has asked anew.
+    await page.until(`document.querySelector('#agents-open:not(:disabled)') !== null`);
     await page.press('#agents-open');
     await page.until(`document.querySelector('[data-action]') !== null`);
     assert.doesNotMatch(await page.text('#agents'), /Stage server|synthetic/);
