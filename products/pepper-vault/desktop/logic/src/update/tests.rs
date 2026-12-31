@@ -43,6 +43,10 @@ impl Host for Fake {
 struct Site {
     files: Mutex<BTreeMap<String, Vec<u8>>>,
     asked: Mutex<Vec<String>>,
+    /// What happens on the disk when the program is asked for.
+    during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// So many bytes of the program are promised and never come.
+    missing: AtomicUsize,
 }
 
 impl Site {
@@ -59,11 +63,22 @@ impl Site {
                 while reader.read_line(&mut request).unwrap() > 2 {}
                 let path = request.split(' ').nth(1).unwrap().to_owned();
                 own.asked.lock().unwrap().push(request);
+                if path.ends_with("/program.bin")
+                    && let Some(happens) = own.during.lock().unwrap().take()
+                {
+                    happens();
+                }
                 let (status, body) = match own.files.lock().unwrap().get(&path) {
                     Some(body) => ("200 OK", body.clone()),
                     None => ("404 Not Found", Vec::new()),
                 };
-                let length = body.len();
+                let missing = own.missing.load(Ordering::SeqCst);
+                let missing = if path.ends_with("/program.bin") {
+                    missing
+                } else {
+                    0
+                };
+                let length = body.len() + missing;
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
@@ -432,9 +447,13 @@ fn a_note_that_points_elsewhere_removes_nothing() {
             assert_eq!(kept, b"a letter", "{}", folder.display());
         }
     }
-    // The right form is that of `begin`, and there the note counts.
+    // The right form is that of `begin`, and there the note counts. This one is from
+    // a version that did not record what it has made: only an empty folder goes.
     let right = trial.program.begin().unwrap();
     fs::write(right.download(), "loaded").unwrap();
+    note(&mut trial, right.folder());
+    assert_eq!(fs::read(right.download()).unwrap(), b"loaded");
+    fs::remove_file(right.download()).unwrap();
     note(&mut trial, right.folder());
     assert!(!right.folder().exists());
 }
@@ -470,23 +489,208 @@ fn a_file_of_others_in_the_folder_of_an_update_stays() {
             assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
         }
     }
-    // An application of a Mac, and a crash while it was unpacked.
-    let trial = Trial::new("0.0.1");
-    let attempt = Program::at(trial.folder.join("Mine.app")).begin().unwrap();
-    let inside = attempt.folder().join("inside");
-    fs::create_dir_all(inside.join("Pepper Vault.app/Contents")).unwrap();
-    fs::write(attempt.download(), "loaded").unwrap();
-    fs::write(inside.join("mine.txt"), "mine").unwrap();
-    assert!(attempt.clean(1));
-    assert!(!attempt.download().exists() && !inside.join("Pepper Vault.app").exists());
-    assert_eq!(fs::read(inside.join("mine.txt")).unwrap(), b"mine");
-    // A folder where the update puts a file.
+}
+
+/// RB-233. A file of somebody else under a name of the update itself, at every
+/// step: it stays, and what the update has made goes all the same.
+#[test]
+fn a_foreign_file_under_a_name_of_the_update_stays() {
+    let mac = cfg!(target_os = "macos");
+    let program = if mac {
+        "Pepper Vault.app"
+    } else {
+        "Pepper Vault.exe"
+    };
+    let within = format!("{program}/Contents/mine.txt");
+    let unpacked = "inside/Pepper Vault.app/mine.txt";
+    let mut cases = vec![
+        // Loaded and not installed.
+        (false, unpacked),
+        (false, "new"),
+        // Installed: the former version is there under the name of the program.
+        (true, unpacked),
+        (true, "new"),
+    ];
+    match mac {
+        // Next to the files of the application, and in its place.
+        true => cases.extend([(false, &*within), (true, &*within)]),
+        false => cases.extend([(false, program), (true, program)]),
+    }
+    for (installed, foreign) in cases {
+        let mut trial = Trial::new("0.0.1");
+        trial.release("0.0.2");
+        trial.check();
+        assert_eq!(trial.load()["ok"]["stage"], "ready");
+        if installed {
+            assert_eq!(trial.install(false)["ok"]["stage"], "installed");
+        }
+        let folder = trial.beside().remove(0);
+        let file = folder.join(foreign);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // In the place of what the update had there, if it had something.
+        fs::write(&file, "mine").unwrap();
+        for _ in 0..2 {
+            trial.again("0.0.2");
+            trial.updates.clean();
+            assert_eq!(fs::read(&file).unwrap(), b"mine", "{installed} {foreign}");
+        }
+        let mut left = Vec::new();
+        let mut folders = vec![folder];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                match path.is_dir() {
+                    true => folders.push(path),
+                    false => left.push(path),
+                }
+            }
+        }
+        assert_eq!(left, [file], "{installed} {foreign}: only the foreign file");
+        assert_eq!(content(&trial.program), if installed { NEW } else { OLD });
+    }
+}
+
+/// A download that breaks off leaves nothing. A crash in the middle of one leaves a
+/// part that nobody can tell from a file of somebody else: it stays.
+#[test]
+fn a_part_of_a_download_goes_only_if_the_update_saw_it_last() {
+    let mut trial = Trial::new("0.0.1");
+    trial.database();
+    trial.release("0.0.2");
+    trial.check();
+    let path = "/download/pepper-vault-v0.0.2/program.bin";
+    trial.site.put(path, "a part");
+    failed(&trial.load(), "update_damaged");
+    assert_eq!(trial.beside().len(), 0);
+
     let attempt = trial.program.begin().unwrap();
-    let album = attempt.download().join("album.txt");
-    fs::create_dir(attempt.download()).unwrap();
-    fs::write(&album, "mine").unwrap();
-    assert!(attempt.clean(1));
-    assert_eq!(fs::read(&album).unwrap(), b"mine");
+    trial.updates.note(Some(&attempt)).unwrap();
+    let whole = File::of("program.bin", b"whole").sha256;
+    trial.updates.record(vec![Attempt::whole(&whole)]).unwrap();
+    fs::write(attempt.download(), "a part").unwrap();
+    trial.again("0.0.1");
+    trial.updates.clean();
+    assert_eq!(fs::read(attempt.download()).unwrap(), b"a part");
+}
+
+/// Another file takes the name of the download while that is loaded. The update does
+/// not take it for its own part, neither now nor at the next start.
+#[cfg(unix)]
+#[test]
+fn a_file_that_replaces_the_download_stays() {
+    let mut trial = Trial::new("0.0.1");
+    trial.database();
+    trial.release("0.0.2");
+    trial.check();
+    let home = trial.folder.join(HOME);
+    *trial.site.during.lock().unwrap() = Some(Box::new(move || {
+        let named = |path: &PathBuf| path.to_string_lossy().contains(".update-");
+        let entries = fs::read_dir(&home).unwrap();
+        let mut paths = entries.map(|entry| entry.unwrap().path());
+        let letter = home.join("letter");
+        fs::write(&letter, "mine").unwrap();
+        fs::rename(letter, paths.find(named).unwrap().join("new")).unwrap();
+    }));
+    failed(&trial.load(), "update_damaged");
+    for _ in 0..2 {
+        let left = trial.beside();
+        assert_eq!(left.len(), 1);
+        assert_eq!(fs::read(left[0].join("new")).unwrap(), b"mine");
+        trial.again("0.0.1");
+        trial.updates.clean();
+    }
+}
+
+/// Somebody saves into the file of the download itself. It stays, whatever comes of
+/// the download, and nothing is written over it. Without that, the part goes.
+#[test]
+fn contents_saved_into_the_download_stay() {
+    let path = "/download/pepper-vault-v0.0.2/program.bin";
+    for (kind, code) in [
+        ("empty", "update_damaged"),
+        ("none", "update_unreachable"),
+        ("half", "update_unreachable"),
+    ] {
+        for saved in [true, false] {
+            let mut trial = Trial::new("0.0.1");
+            trial.database();
+            trial.release("0.0.2");
+            trial.check();
+            let mut part = Vec::new();
+            {
+                let mut files = trial.site.files.lock().unwrap();
+                let body = files.remove(path).unwrap();
+                if kind == "half" {
+                    part.extend_from_slice(&body[..body.len() / 2]);
+                    let missing = body.len() - part.len();
+                    trial.site.missing.store(missing, Ordering::SeqCst);
+                }
+                if kind != "none" {
+                    files.insert(path.into(), part.clone());
+                }
+            }
+            let home = trial.folder.join(HOME);
+            let named = |path: &PathBuf| path.to_string_lossy().contains(".update-");
+            *trial.site.during.lock().unwrap() = Some(Box::new(move || {
+                let entries = fs::read_dir(&home).unwrap();
+                let mut paths = entries.map(|entry| entry.unwrap().path());
+                let file = paths.find(named).unwrap().join("new");
+                assert_eq!(fs::read(&file).unwrap(), b"");
+                if saved {
+                    fs::write(file, "mine, and longer than any part of a program").unwrap();
+                }
+            }));
+            failed(&trial.load(), code);
+            let mut expected = b"mine, and longer than any part of a program".to_vec();
+            expected.extend(part);
+            for _ in 0..2 {
+                let left = trial.beside();
+                assert_eq!(left.len(), usize::from(saved), "{kind} {saved}");
+                if saved {
+                    assert_eq!(fs::read(left[0].join("new")).unwrap(), expected, "{kind}");
+                }
+                trial.again("0.0.1");
+                trial.updates.clean();
+            }
+        }
+    }
+}
+
+/// The folder of the unpacked archive can get a file of somebody else as well.
+#[test]
+fn only_what_comes_from_the_archive_is_recorded() {
+    let trial = Trial::new("0.0.1");
+    let [one, two] = ["one", "two"].map(|name| {
+        let folder = trial.folder.join(name);
+        fs::create_dir_all(folder.join("app/inner")).unwrap();
+        fs::write(folder.join("app/inner/code"), NEW).unwrap();
+        folder
+    });
+    fs::write(one.join("app/letter"), "mine").unwrap();
+    let made = json!(program::both(&one, &two).unwrap());
+    let paths: Vec<_> = made.as_array().unwrap().iter().collect();
+    assert_eq!(paths.len(), 4, "{made}");
+    assert!(!made.to_string().contains("letter"));
+}
+
+/// A link in the place of a folder of the update leads to files of somebody else.
+#[cfg(unix)]
+#[test]
+fn nothing_is_removed_through_a_link() {
+    let trial = Trial::new("0.0.1");
+    let attempt = trial.program.begin().unwrap();
+    let (home, inside) = (trial.folder.join("home"), attempt.folder().join("inside"));
+    fs::create_dir(&home).unwrap();
+    fs::write(home.join("letter"), "mine").unwrap();
+    std::os::unix::fs::symlink(&home, &inside).unwrap();
+    let made = json!([
+        { "path": "inside/letter", "is": { "file": File::of("", b"mine").sha256 } },
+        { "path": "inside", "is": "folder" },
+    ]);
+    let made: Vec<Made> = serde_json::from_value(made).unwrap();
+    assert!(attempt.clean(&made, 1));
+    assert_eq!(fs::read(home.join("letter")).unwrap(), b"mine");
+    assert!(fs::symlink_metadata(&inside).is_ok());
 }
 
 /// The system does not open the new version: the former one is back in its place,

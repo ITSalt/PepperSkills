@@ -81,9 +81,9 @@ label { font-weight: 600; }
 #screen { flex: 1; min-height: 0; overflow: auto; }
 #screen > header { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1rem; }
 #screen > header h1 { margin-right: auto; }
-.start, .new, .locked, .blocked, .history { display: flex; flex-direction: column; gap: 1.1rem; width: min(40rem, 100%); margin: 0 auto; padding: 2.5rem 1.25rem; }
+.start, .new, .locked, .blocked, .history, .safety, .adrift { display: flex; flex-direction: column; gap: 1.1rem; width: min(40rem, 100%); margin: 0 auto; padding: 2.5rem 1.25rem; }
 .start h2 { margin-bottom: .5rem; }
-.start li { display: flex; gap: .5rem; padding: .25rem 0; }
+.start ul li { display: flex; gap: .5rem; padding: .25rem 0; }
 .start .recent { flex: 1; text-align: left; overflow-wrap: anywhere; }
 form { display: grid; gap: .9rem; }
 .blocked li, .history li { display: grid; gap: .5rem; justify-items: start; padding: 1rem 0; border-top: 1px solid var(--line); }
@@ -102,6 +102,14 @@ fieldset.question { margin: 0; min-width: 0; }
 #copies button { color: var(--ink); }
 
 .history li { padding: .5rem 0; }
+.elsewhere summary { cursor: pointer; }
+.elsewhere ol, .safety ul { display: grid; gap: .4rem; margin: .6rem 0 0; padding-left: 1.4rem; }
+.elsewhere ol { list-style: decimal; }
+.safety ul { list-style: disc; }
+.safety h2:focus, .safety [tabindex="-1"]:focus { outline: none; }
+#reminders { display: grid; gap: .5rem; }
+#reminders > div { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; }
+#reminders button, .safety .note button { color: var(--ink); }
 .found { display: grid; gap: .5rem; justify-items: start; }
 .found .actions p { flex-basis: 100%; }
 

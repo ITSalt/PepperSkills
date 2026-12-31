@@ -1,7 +1,7 @@
 // The version of the program and its update. Nothing in here comes from a
 // database, so it stays on the screen when one is locked.
 import { t } from './texts.js';
-import { answerButton, button, byId, changed, clearFailure, forget, h, hold, poll, say, showFailure, state, view } from './app.js';
+import { adrift, answerButton, button, byId, changed, clearFailure, forget, h, hold, poll, say, showFailure, state, view } from './app.js';
 
 /** What the program says of itself and of a newer version. */
 let known = null;
@@ -49,7 +49,7 @@ async function run(action) {
   } finally {
     busy = false;
     drawUpdate();
-    byId('update-title')?.focus();
+    (byId('adrift-again') ?? byId('update-title'))?.focus();
   }
 }
 
@@ -88,9 +88,9 @@ async function install(drops) {
     if (asking) return release();
     await request('update_install', { drops });
   } catch (failure) {
-    // The database can be closed by now. Its screen comes before any input, and
-    // without an answer the page is let go all the same.
-    await poll(true).finally(release);
+    // The database can be closed by now. Its screen comes before any input. Without an
+    // answer about it the form goes: nothing is lost with it that was not asked about.
+    await poll(true).then((seen) => { if (!seen) adrift(); }).finally(release);
     throw failure;
   }
   forget();

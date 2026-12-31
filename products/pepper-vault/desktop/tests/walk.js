@@ -1,8 +1,11 @@
 // The owner's path through the page, by its own buttons. The page test runs
 // it in Chromium, and `--probe` in the finished application. Invented data.
 // `event` makes the system tell of 'sleep', a locked 'screen' or another 'user'.
-async function walk(event) {
+// With `expected`, the records in the report of such a walk, it is another computer:
+// its only file is the last backup of that walk.
+async function walk(event, expected = null) {
   const PHRASE = 'invented phrase 7319';
+  const NEXT = 'changed phrase 2846';
   const FIRST = 'synthetic-first-7319';
   const GROUP = 'Synthetic bank cards';
   const report = { page: location.href, title: document.title, language: document.documentElement.lang, steps: [], milliseconds: {} };
@@ -46,10 +49,44 @@ async function walk(event) {
     type('#phrase', phrase);
     press('form [type=submit]');
   };
+  /** Every entry with every field, as the owner sees it after asking for each. */
+  const records = async () => {
+    const found = [];
+    for (const id of [...document.querySelectorAll('#entries [data-id]')].map((one) => one.dataset.id)) {
+      get(`[data-id="${id}"]`).click();
+      await until(`entry ${found.length + 1} of all`, () => idle() && get(`[data-id="${id}"][aria-current]`));
+      for (const show of document.querySelectorAll('#card [data-show]')) {
+        show.click();
+        await until(`its ${show.dataset.show}`, () => show.closest('.row').querySelector('[data-open]'));
+      }
+      found.push([get('#entry-title').textContent, get('#entry-group').textContent,
+        ...[...document.querySelectorAll('#card [data-value]')].map((one) => `${one.dataset.value}: ${one.textContent}`)]);
+    }
+    return found.sort((one, other) => (JSON.stringify(one) < JSON.stringify(other) ? -1 : 1));
+  };
   try {
     await until('the start screen', () => at('start') && get('#screen .actions .primary'));
     report.styled = getComputedStyle(document.body).display === 'flex';
     if (!report.styled) throw new Error('no styles');
+    if (expected) {
+      press('#screen .actions button:not(.primary)');
+      await until('the backup as a database', () => at('locked'));
+      await unlock(PHRASE);
+      await until('the refusal of the former phrase', () => at('locked') && get('#failure p'));
+      await unlock(NEXT);
+      await until('the database from the backup', () => at('open') && get('#entries li button'));
+      report.records = await records();
+      if (JSON.stringify(report.records) !== JSON.stringify(expected)) throw new Error('the backup holds other records');
+      // It is a database like any other.
+      press('#edit');
+      type('#Title', 'Written on another computer');
+      press('#save');
+      await until('a change on the other computer', () => idle() && card().includes('Written on another computer'));
+      press('#lock');
+      await until('the end', () => at('locked'));
+      report.failed = null;
+      return report;
+    }
     press('#screen .actions .primary');
     await until('the form of a new database', () => at('new'));
     type('#phrase', PHRASE);
@@ -282,9 +319,54 @@ async function walk(event) {
     report.chosen = status();
     await shop('and of this one', 'phone.example.com');
     if (!card().includes('own title') || !card().includes('phone-user')) throw new Error('a change is lost by the choice');
+    report.records = await records();
 
+    // A backup, and a look into it.
+    if (!get('#due')) throw new Error('nothing reminds of the first backup');
+    const saved = async (selector, time) => {
+      press(selector);
+      await until(`the backup, ${time}`, () => at('safety') && get('#backup-made'));
+    };
+    const checked = async (phrase, found) => {
+      press('#check-pick');
+      await until(`the file to check: ${found}`, () => idle() && document.activeElement.id === 'check-phrase' && !get('#check-found'));
+      type('#check-phrase', phrase);
+      press('#check-form [type=submit]');
+      await until(`the checked backup: ${found}`, () => idle() && get(`#check-found[data-found="${found}"]`));
+    };
+    press('#safety');
+    await until('the screen of the backups', () => at('safety'));
+    await saved('#backup-save', 'first');
+    await checked(PHRASE, 'same');
+
+    // Another phrase, and a backup under it.
+    type('#phrase-now', 'another phrase');
+    type('#phrase-next', NEXT);
+    type('#phrase-again', NEXT);
+    press('#change-form [type=submit]');
+    await until('the refusal of a wrong present phrase', () => idle() && get('#failure p'));
+    type('#phrase-now', PHRASE);
+    type('#phrase-next', NEXT);
+    type('#phrase-again', NEXT);
+    press('#change-form [type=submit]');
+    await until('the changed phrase', () => idle() && get('#changed'));
+    if ([...document.querySelectorAll('input')].some((input) => input.value)) throw new Error('a phrase stays in its field');
+    await saved('#changed-save', 'under the new phrase');
+    report.backup = get('#backup-name').textContent;
+    await checked(PHRASE, 'wrong');
+    await checked(NEXT, 'same');
+    press('#lock');
+    await until('locked after the change', () => at('locked'));
+    await unlock(PHRASE);
+    await until('the refusal of the former phrase', () => at('locked') && get('#failure p'));
+    await unlock(NEXT);
+    await until('the database with the new phrase', () => at('open') && get('#entries li button'));
+    if (get('#reminders')) throw new Error('a reminder after a fresh backup');
     press('#lock');
     await until('the end', () => at('locked'));
+    for (const phrase of [PHRASE, NEXT]) {
+      if (document.documentElement.outerHTML.includes(phrase)) throw new Error('a phrase stays on the page');
+    }
     report.failed = null;
   } catch (error) {
     report.failed = String(error.message ?? error);

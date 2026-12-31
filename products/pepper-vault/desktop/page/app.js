@@ -5,6 +5,7 @@ import { choiceScreen, copiesNote, startChoice } from './choose.js';
 import { importScreen, openImport, startImport } from './import.js';
 import { drawUpdate, startUpdates } from './update.js';
 import { drawAgents, dropAgents, escapeAgents, startAgents } from './agents.js';
+import { closeSafety, elsewhere, openSafety, reminders, safetyScreen } from './backup.js';
 
 const FIELDS = ['Title', 'UserName', 'Password', 'URL', 'Notes'];
 const byId = (id) => document.getElementById(id);
@@ -24,7 +25,7 @@ let aim = null;
 
 /** What the owner looks at. Everything from a database is in here. */
 function fresh() {
-  return { group: null, query: '', selected: null, entry: null, editor: null, list: null, versions: null, choosing: null, history: null, importing: null };
+  return { group: null, query: '', selected: null, entry: null, editor: null, list: null, versions: null, choosing: null, history: null, importing: null, safety: null };
 }
 
 // ---------------------------------------------------------------- program
@@ -180,20 +181,53 @@ const pauses = new Set();
  *  moment of the question was over. It can have the focus meanwhile. */
 function answerButton(text, action, attributes) {
   const from = performance.now() + PAUSE;
-  /** When the last press on this button began. A click without one, as a screen
-   *  reader makes it, counts by its own moment. */
-  let began = null;
+  /** The presses on this button, by the key or the pointer: when each began, and
+   *  whether it has ended, so that its click is the next one. A click without any,
+   *  as a screen reader makes it, counts by its own moment. */
+  const presses = new Map();
   const answer = button(text, (event) => {
-    if (event.detail <= 1 && Math.min(began ?? Infinity, event.timeStamp) >= from) action();
+    // The Enter key clicks while it is down, the others when they are let go. It does
+    // not count while another press is held, which could be an early one.
+    const causes = [...presses.values()].filter((press) => press.over || presses.has('Enter'));
+    const began = Math.min(event.timeStamp, ...causes.map((press) => press.began));
+    for (const [name, press] of presses) if (press.over) presses.delete(name);
+    if (event.detail <= 1 && began >= from) action();
   }, { class: 'primary', 'data-waiting': 'yes', ...attributes });
   // Next to a handler of the caller, and a lock ends these too.
   const { signal } = actions;
-  answer.addEventListener('pointerdown', (event) => { began = event.timeStamp; }, { signal });
+  /** The click comes right after the end of a press, or never. */
+  const end = (name) => {
+    const press = presses.get(name);
+    if (!press) return;
+    press.over = true;
+    setTimeout(() => { if (presses.get(name) === press) presses.delete(name); }, 0);
+  };
+  answer.addEventListener('pointerdown', (event) => {
+    const press = { began: event.timeStamp, over: false };
+    presses.set('pointer', press);
+    const ended = new AbortController();
+    const over = (last) => {
+      if (last.pointerId !== event.pointerId) return;
+      ended.abort();
+      if (presses.get('pointer') !== press) return;
+      // A finger is up some time before its click. Elsewhere there is no click.
+      if (last.type === 'pointerup' && answer.contains(last.target)) press.over = true;
+      else presses.delete('pointer');
+    };
+    for (const name of ['pointerup', 'pointercancel']) {
+      window.addEventListener(name, over, { signal: AbortSignal.any([signal, ended.signal]), capture: true });
+    }
+  }, { signal });
   answer.addEventListener('keydown', (event) => {
     if (![' ', 'Enter'].includes(event.key)) return;
     // A key that was down before it came here is older than anybody knows.
-    if (!event.repeat) began = event.timeStamp;
-    else began ??= 0;
+    if (!event.repeat) presses.set(event.key, { began: event.timeStamp, over: false });
+    else if (!presses.has(event.key)) presses.set(event.key, { began: 0, over: false });
+  }, { signal });
+  answer.addEventListener('keyup', (event) => end(event.key), { signal });
+  // Its keys do nothing here any more, and nobody hears of their end.
+  answer.addEventListener('blur', () => {
+    for (const key of [' ', 'Enter']) presses.delete(key);
   }, { signal });
   const pause = setTimeout(() => {
     pauses.delete(pause);
@@ -228,10 +262,12 @@ function clearFailure() {
   byId('failure').replaceChildren();
 }
 
-function showFailure({ code, saved, detail, edit, file }) {
-  const known = file ? `${file} ` : edit || saved !== 'no' ? t(`saved_${saved}`) + ' ' : '';
+function showFailure({ code, saved, detail, edit, file, left, opens }) {
+  // After a change of the phrase the first thing to know is which one opens the file.
+  const known = file ? `${file} ` : opens ? `${t(`opens_${opens}`)} `
+    : edit || saved !== 'no' ? t(`saved_${saved}`) + ' ' : '';
   byId('failure').replaceChildren(
-    h('p', {}, known + failureText(code, { detail })),
+    h('p', {}, known + failureText(code, { detail, name: left })),
     detail ? h('details', {}, h('summary', { tabindex: 0 }, t('details')), h('code', {}, detail)) : '',
     button(t('close'), clearFailure));
 }
@@ -277,11 +313,13 @@ function render() {
     locked: phraseScreen,
     open: openScreen,
     blocked: versionsScreen,
+    adrift: adriftScreen,
   };
   drawn = state.session;
-  const over = drawn !== 'open' ? null : view.importing ? 'import' : view.history ? 'history' : null;
-  screen.className = over ?? drawn;
-  screen.replaceChildren(...(over === 'import' ? importScreen() : over ? historyScreen() : screens[drawn]()));
+  const over = drawn !== 'open' ? null : ['importing', 'history', 'safety'].find((name) => view[name]);
+  const overs = { importing: importScreen, history: historyScreen, safety: safetyScreen };
+  screen.className = over === 'importing' ? 'import' : over ?? drawn;
+  screen.replaceChildren(...(overs[over] ?? screens[drawn])());
   if (view.editor) drawCard();
   const first = screen.querySelector('[data-first]') ?? screen;
   first.focus();
@@ -321,6 +359,7 @@ function startScreen() {
     recent.length
       ? h('section', { 'aria-labelledby': 'recent' }, h('h2', { id: 'recent' }, t('recent')), h('ul', {}, recent))
       : h('p', { class: 'muted' }, t('start_empty')),
+    elsewhere(),
   ];
 }
 
@@ -390,9 +429,11 @@ function openScreen() {
       state.read_only ? null : button(t('add'), startAdding, { class: 'primary', id: 'add' }),
       state.read_only ? null : button(t('import'), startImport, { id: 'import' }),
       button(t('history'), () => long('looking', openHistory), { id: 'history' }),
+      button(t('safety'), () => openSafety(), { id: 'safety' }),
       button(t('lock'), lock, { id: 'lock' }),
       languageButton()),
     state.read_only ? h('p', { class: 'note' }, t('read_only', { cause: t(state.read_only) })) : null,
+    reminders(),
     h('div', { class: 'columns' },
       h('nav', { id: 'groups', 'aria-label': t('groups') }, groupPane()),
       h('section', { id: 'entries', 'aria-label': t('entries') }),
@@ -524,7 +565,7 @@ function drawCard() {
     for (const name of FIELDS) if (name !== 'Password') drawSecret(name);
   }
   // Locking stays possible at any time.
-  for (const part of [byId('groups'), byId('entries'), byId('add'), byId('import'), byId('history'), byId('language'), screen.querySelector('.search')]) {
+  for (const part of [byId('groups'), byId('entries'), byId('add'), byId('import'), byId('history'), byId('safety'), byId('reminders'), byId('language'), screen.querySelector('.search')]) {
     if (part) part.inert = editing;
   }
 }
@@ -1058,8 +1099,11 @@ function rebaseGroup(draft) {
 
 /** Ask what there is to choose from. If nothing is left, the database is open. */
 async function loadVersions() {
-  const answer = await call('versions');
-  if (answer.session) return settled(answer, 'choice_none_left');
+  return showVersions(await call('versions'));
+}
+
+function showVersions(answer, message = 'choice_none_left') {
+  if (answer.session) return settled(answer, message);
   view.versions = answer;
   startChoice(answer.choice);
   render();
@@ -1094,6 +1138,7 @@ function versionsScreen() {
   // Without a usable file this is no choice between two: bring one back.
   const broken = rows.length > 0 && !onDisk?.opens;
   const what = !broken ? 'versions' : !onDisk ? 'missing' : onDisk.damaged ? 'damaged' : 'closed';
+  const asks = view.versions?.asks;
   return [
     h('header', {},
       h('h1', {}, t(`${what}_title`, { name: state.file.name })), button(t('lock'), lock, { id: 'lock' })),
@@ -1102,13 +1147,42 @@ function versionsScreen() {
     view.editor ? h('p', { class: 'note' }, t('versions_draft')) : null,
     state.importing ? h('p', { class: 'note' }, t('versions_import')) : null,
     ...(!view.versions ? [] : choice ? choiceScreen() : [
-      rows.length ? h('p', { id: 'versions-about' }, t(`${what}_about`)) : null,
-      h('ul', {}, versionRows(rows, broken))]),
-    view.versions?.copies.length ? copiesNote() : null,
+      // Without a need to choose, the question of the phrase stands alone.
+      rows.length && !asks?.waits ? h('p', { id: 'versions-about' }, t(asks?.kind === 'file' ? 'other_about' : `${what}_about`)) : null,
+      asks ? askPhrase(asks) : null,
+      asks && !asks.waits && rows.length ? h('p', {}, t('other_phrase_without')) : null,
+      asks?.waits ? null : h('ul', {}, versionRows(rows, broken))]),
+    // Nobody should move the file of a copy before that question has its answer.
+    view.versions?.copies.length && !asks ? copiesNote() : null,
     // A comparison that has failed can be repeated.
     view.versions && !choice && !rows.length && !view.versions.copies.length
       ? h('div', { class: 'actions' }, button(t('compare_again'), () => compare(), { id: 'compare-again' })) : null,
   ].filter(Boolean);
+}
+
+/** A version is under another phrase. That is no damage: with its phrase it is
+ *  compared like any other. */
+function askPhrase({ kind, name, waits }) {
+  const later = () => long('comparing', async () => showVersions(await call('phrase_later'), 'other_phrase_put_off'));
+  const submit = (event) => {
+    event.preventDefault();
+    const phrase = byId('phrase').value;
+    long('comparing', async () => {
+      let answer;
+      try {
+        answer = await call('other_phrase', { phrase });
+      } finally {
+        for (const input of screen.querySelectorAll('input')) input.value = '';
+      }
+      await showVersions(answer);
+    });
+  };
+  return h('form', { id: 'other-phrase', class: 'question', onsubmit: submit },
+    h('p', {}, t(`other_phrase_${kind}`, { name })),
+    waits ? h('p', {}, t('other_phrase_waits')) : null,
+    field('phrase', t('phrase_other'), { type: 'password', required: true, 'data-first': true }),
+    h('div', { class: 'actions' }, h('button', { type: 'submit', class: 'primary', tabindex: 0 }, t('compare_phrase')),
+      waits ? button(t('other_phrase_later'), later, { id: 'phrase-later' }) : null));
 }
 
 /** Versions that cannot be compared with each other: only one of them opens. */
@@ -1178,7 +1252,7 @@ function historyScreen() {
   const details = () => {
     const count = (found.added ?? 0) + (found.removed ?? 0) + (found.changed ?? 0);
     return h('div', { class: 'found', id: 'found', tabindex: -1 },
-      h('p', {}, !found.opens ? t(found.damaged ? 'history_damaged' : 'version_closed')
+      h('p', {}, !found.opens ? t(found.damaged ? 'history_damaged' : found.phrase ? 'history_phrase' : 'version_closed')
         : count ? t('history_differs', { count, ...found }) : t('history_same')),
       found.groups ? h('p', {}, t('history_groups')) : null,
       !found.opens ? null : asking
@@ -1252,15 +1326,16 @@ function lock() {
 }
 
 /** The program has locked by itself, or something else has changed. `held`: who
- *  asks holds the page, and lets it go only after the answer. */
+ *  asks holds the page, and lets it go only after the answer. True if the screen
+ *  shows the session as it is. */
 async function poll(held = false) {
-  if (working && !held) return;
+  if (working && !held) return false;
   const next = await call('state').catch(() => null);
-  if (!next || (working && !held) || next.session === 'working') return;
+  if (!next || (working && !held) || next.session === 'working') return false;
   if (state.clipboard && !next.clipboard) say(t('cleared'));
   state.clipboard = next.clipboard;
   state.locks = next.locks;
-  if (next.session === state.session) return;
+  if (next.session === state.session) return true;
   if (next.session === 'locked') {
     forget();
     state = next;
@@ -1270,6 +1345,34 @@ async function poll(held = false) {
     state = next;
     enter();
   }
+  return true;
+}
+
+/** Nobody knows whether the database is still open. A form would take a text that
+ *  is dropped with the next answer, so there is none until then. */
+function adrift() {
+  forget();
+  state = { session: 'adrift', locks: state.locks, language: state.language };
+  render();
+}
+
+function adriftScreen() {
+  return [
+    h('header', {}, h('h1', {}, t('adrift_title'))),
+    h('p', {}, t('adrift_about')),
+    h('div', { class: 'actions' },
+      button(t('adrift_again'), async () => { if (!await poll()) say(t('adrift_still')); }, { id: 'adrift-again', class: 'primary', 'data-first': true })),
+  ];
+}
+
+/** After a change that leaves the screen as it is. False if the database was locked
+ *  meanwhile: then that is said. */
+async function goesOn(next) {
+  state = next;
+  if (state.session === 'open') return true;
+  await enter();
+  say(t(confirmed ?? 'locked_now'));
+  return false;
 }
 
 /** The computer goes to sleep, the screen is locked, another user takes over or
@@ -1324,6 +1427,8 @@ window.addEventListener('keydown', (event) => {
     // Escape would drop every answer: only the button cancels an import.
   } else if (view.history) {
     if (event.key === 'Escape') closeHistory();
+  } else if (view.safety) {
+    if (event.key === 'Escape') closeSafety();
   } else if (view.editor) {
     if (event.key !== 'Escape') return;
     if (changed().length) say(t('unsaved'));
@@ -1343,8 +1448,8 @@ function become(next) {
 }
 
 export {
-  act, answerButton, become, button, byId, call, change, changed, clearFailure, compare, conceal, drawGroups, fieldName, focus, forget,
-  h, hold, loadList, lock, long, poll, render, saved, say, screen, settled, showFailure, state, strip, view, warn, FIELDS, PLAIN, Refused,
+  act, adrift, answerButton, become, button, byId, call, change, changed, clearFailure, compare, conceal, drawGroups, field, fieldName, focus, forget,
+  goesOn, h, hold, loadList, lock, long, poll, render, saved, say, screen, settled, showFailure, state, strip, view, warn, FIELDS, PLAIN, Refused,
 };
 
 async function start() {

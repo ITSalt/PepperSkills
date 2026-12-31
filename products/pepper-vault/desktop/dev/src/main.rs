@@ -4,7 +4,8 @@
 //! `pepper-vault-desktop-dev FOLDER [standin]` prints its address. With
 //! `standin` the file is readable JSON and nothing is encrypted. The dialog picks
 //! `base/demo.kdbx` in that folder, and `old/passwords.txt` or the file that
-//! `/test/import` names for an import. The clipboard is a variable, and
+//! `/test/import` names for an import. Backups go to `copies`, and the last one there
+//! is checked. The clipboard is a variable, and
 //! `/test/…` moves the clock, reads the clipboard, locks as the system does and
 //! writes the database as another program would.
 //!
@@ -39,6 +40,7 @@ const BRIDGE: &str = "window.__TAURI__ = { core: { invoke: async (command, { req
     (await fetch('/' + command, { method: 'POST', body: JSON.stringify(request) })).json() } };";
 
 struct Browser {
+    folder: PathBuf,
     file: PathBuf,
     /// The file to import. `None` as if the owner cancelled.
     old: Mutex<Option<PathBuf>>,
@@ -66,6 +68,8 @@ impl Host for Browser {
         match what {
             Pick::Import => self.old.lock().unwrap().clone(),
             Pick::New | Pick::Database => Some(self.file.clone()),
+            Pick::Backups => Some(another::copies(&self.folder)),
+            Pick::Backup => another::copy(&self.folder),
             // Each system has it, and no other account can write there.
             Pick::Program => Some("/usr/bin/env".into()),
         }
@@ -218,8 +222,8 @@ impl<E: Engine> Server<E> {
             _ => {
                 let kind = match path {
                     "/style.css" => "text/css",
-                    "/agents.js" | "/app.js" | "/choose.js" | "/import.js" | "/texts.js"
-                    | "/update.js" => "text/javascript",
+                    "/agents.js" | "/app.js" | "/backup.js" | "/choose.js" | "/import.js"
+                    | "/texts.js" | "/update.js" => "text/javascript",
                     _ => return None,
                 };
                 Some((kind, std::fs::read(self.page.join(&path[1..])).ok()?))
@@ -291,7 +295,9 @@ fn run<E: Engine + Sync>(engine: E) -> Result<(), Box<dyn std::error::Error>> {
         .as_str()
         .ok_or("no policy")?;
     let start = Instant::now();
+    std::fs::create_dir_all(another::copies(&folder))?;
     let browser = Browser {
+        folder: folder.clone(),
         file: folder.join("base/demo.kdbx"),
         old: Mutex::new(Some(folder.join("old/passwords.txt"))),
         clipboard: Mutex::default(),

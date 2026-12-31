@@ -602,6 +602,8 @@ export function dropAgents() {
   journal = null;
   drawn.clear();
   for (const id of ['asked', 'agents']) strip(byId(id));
+  // Until the next answer draws them anew these buttons do nothing, and look so.
+  for (const one of byId('agents-line')?.querySelectorAll('button') ?? []) one.disabled = true;
 }
 
 /** The program calls this when an agent asks, since the timers of a hidden page are slow. */

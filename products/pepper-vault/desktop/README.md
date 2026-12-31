@@ -66,7 +66,8 @@ only, not signed.** Instructions for trying a build are in
   group is made in it. The window renames neither the bin nor the root group.
 - The answer to a question needs a gesture of its own: the button ignores the rest of a
   multiple click and every press that began in the first 0.7 seconds, and a held key presses a
-  button only once. This holds for deleting, moving, returning and going back to an
+  button only once. Enter during such an early press does not count either. A press is
+  forgotten when it ends, so the next click counts by its own moment. This holds for deleting, moving, returning and going back to an
   earlier version, wherever the button comes to lie.
 - An import only reads its file, up to 1 MB, and leaves it where it is. The bytes and
   everything read from them belong to the session: every way to lock drops them, also
@@ -140,6 +141,39 @@ in [versions.rs](./logic/src/desk/versions.rs) and the screen in
   long as it is there. **Not covered:** a database that is opened here for the first time
   with a copy next to it. The copy has to be moved first and is not compared.
 
+## The backup and the phrase
+
+The way to the [store](../core/store/README.md) is in [safety.rs](./logic/src/desk/safety.rs), the
+screen in [backup.js](./page/backup.js).
+
+- The owner chooses the folder once, and it stays in the settings. A copy is shown as made only
+  after the store has written it, read it back, opened it and compared it. If the writing fails
+  and a file is left, the window names it and says that it is no copy.
+- The window reminds of a copy if there is none, if the last one is more than a week old or from
+  before a change of the phrase, and if the store cannot tell. Nothing is copied by itself.
+- A check opens a chosen file with a phrase and compares it with the database. It writes nothing.
+- A copy is an ordinary database file. On another computer Open a file takes it, and that
+  computer begins a history of its own. The store refuses to put a copy next to the database.
+- A change of the phrase asks for the present one, although the database is open. A failure says
+  which phrase opens the file: the former one, the new one, or that nobody knows.
+- Earlier versions and copies keep the phrase that they had. A version in the file, or a copy
+  next to it, that another phrase opens is a question about that phrase and not a damaged file.
+  With the answer both are compared as usual. If the phrases of the two versions differ, the
+  window says which one the database gets.
+- The version of such a copy is in the store and on the list next to the state directory before
+  the question. The window does not advise to move the file as long as the question is open.
+  Not now puts it off, and each next opening asks again, also if the file is gone. There is no
+  way to drop the version instead.
+- If the owner takes a version with the former phrase, the database opens with it again. The
+  window says so until the phrase is changed or confirmed. The note about it is a file next to
+  the state directory and holds no phrase.
+- No phrase is written down or stays in its field after the answer. The program holds the phrase
+  of an open database, and a second one only until a choice between versions or a change that
+  did not simply succeed is over.
+- **Not covered:** going back to an earlier version with the former phrase from the list of earlier
+  versions. A copy of the settings, the journal and the actions of agents: a backup is the
+  database alone.
+
 ## The update
 
 The logic is in [update.rs](./logic/src/update.rs), the panel in [update.js](./page/update.js).
@@ -158,15 +192,20 @@ The logic is in [update.rs](./logic/src/update.rs), the panel in [update.js](./p
 - If the new version cannot take the place, or the system refuses to open it, the former one
   goes back, and the update can be tried again. If even that fails, the program says where
   the former version is.
-- The folder is noted in `updates.json`. The next start removes what the update has put in
-  there and nothing else: a file of somebody else stays, and so does the folder then. A note
-  counts only for a folder of this program at this place. Without one nothing is removed,
-  even if something is left over.
+- The folder is noted in `updates.json`, and so is each file, folder and link that the update
+  makes in there, a file with its SHA-256. The next start removes only what is still exactly
+  that. A file of somebody else stays, also under a name that the update uses, and so does the
+  folder then. What a failed download has written is known by the bytes that came with it, and
+  not by what the file holds, and what an archive holds by unpacking it twice. A note counts
+  only for a folder of this program at this place. Without one nothing is removed. So a part of
+  a download stays after a crash in the middle of it, and the first update from a version
+  without this list leaves the folder with the former version.
 - The database is locked right before the replacement, and nothing opens one until the
   program ends. A save that is under way refuses the update. The page asks about a change in
   the form, an import and a choice between versions, and the program itself about an import.
   From this last look on the page takes no input until the program ends, or has refused and
-  the page shows the state of the database after that.
+  the page shows the state of the database after that. If the program does not tell that state,
+  the form goes and a screen without inputs asks again.
 - A check at the start comes at most once a day, also if it fails, and can be turned off. It
   fails in silence only if the network does.
 - A build gets the key from `PEPPER_VAULT_UPDATE_PUBLIC` when it is compiled. Without it, as
@@ -236,7 +275,13 @@ runs on a real file.
 CI builds the application on macOS and Windows and starts it with `--probe FOLDER`.
 The window then walks through its own page with invented data in that folder, and
 `probe-report.json` in the archive says what it saw and how long each step took. It
-fails unless the file is KDBX 4 without the texts of the walk in the open.
+fails unless the file is KDBX 4 without the texts of the walk in the open, or if a phrase is in
+any file of that folder.
+
+At its end the walk makes a copy, checks it, changes the phrase and makes another copy. Then
+`--probe-copy FOLDER` starts the application on a clean folder with nothing but that last copy:
+it has to open with the new phrase only and to hold the same records, field by field
+(`probe-copy-report.json`).
 
 In the middle of the walk [another program](./tests/another.rs) changes the file, then
 leaves a copy next to it, and the walk takes one version whole and the next one field by
