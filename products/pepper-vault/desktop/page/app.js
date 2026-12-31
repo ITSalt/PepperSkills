@@ -175,13 +175,41 @@ const PAUSE = 700;
  *  lock ends them: a computer that falls asleep would keep them. */
 const pauses = new Set();
 
+/** What can press a button and is down now, with the moment when it went down. */
+const presses = new Map();
+/** The press that has ended last, until the next one begins: a click can come of it. */
+const NONE = { began: 0, ended: 0 };
+let released = NONE;
+
+function pressBegins(what, event) {
+  if (presses.has(what)) return;
+  presses.set(what, event.timeStamp);
+  released = NONE;
+}
+
+function pressEnds(what, event) {
+  if (presses.has(what)) released = { began: presses.get(what), ended: event.timeStamp };
+  presses.delete(what);
+}
+
+/** Whether a press from before this moment is what clicks now. */
+const older = (from) => [...presses.values()].some((began) => began < from) || (released.began < from && released.ended >= from);
+
+// With the command key a Mac does not tell when the other key goes up.
+const pressing = (event) => ['Space', 'Enter', 'NumpadEnter'].includes(event.code) && !event.metaKey;
+window.addEventListener('keydown', (event) => { if (pressing(event)) pressBegins(event.code, event); }, true);
+window.addEventListener('keyup', (event) => pressEnds(event.code, event), true);
+window.addEventListener('pointerdown', (event) => pressBegins(event.pointerId, event), true);
+for (const name of ['pointerup', 'pointercancel']) window.addEventListener(name, (event) => pressEnds(event.pointerId, event), true);
+window.addEventListener('blur', () => presses.clear());
+
 /** The answer to a question. It needs a gesture of its own, wherever it comes to
- *  lie: not the rest of a multiple click, and nothing right after the question
- *  has appeared. It can have the focus meanwhile. */
+ *  lie: not the rest of a multiple click, and nothing that began before the first
+ *  moment of the question was over. It can have the focus meanwhile. */
 function answerButton(text, action, attributes) {
   const from = performance.now() + PAUSE;
   const answer = button(text, (event) => {
-    if (event.detail <= 1 && event.timeStamp >= from) action();
+    if (event.detail <= 1 && event.timeStamp >= from && !older(from)) action();
   }, { class: 'primary', 'data-waiting': 'yes', ...attributes });
   const pause = setTimeout(() => {
     pauses.delete(pause);
@@ -1332,7 +1360,7 @@ function become(next) {
 
 export {
   act, answerButton, become, button, byId, call, change, changed, clearFailure, compare, conceal, drawGroups, fieldName, focus, forget,
-  h, hold, loadList, lock, long, poll, render, saved, say, screen, settled, showFailure, state, strip, view, warn, PLAIN, Refused,
+  h, hold, loadList, lock, long, poll, render, saved, say, screen, settled, showFailure, state, strip, view, warn, FIELDS, PLAIN, Refused,
 };
 
 async function start() {

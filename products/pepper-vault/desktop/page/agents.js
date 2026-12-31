@@ -103,14 +103,15 @@ const act = (op, values, done, lane) => run(async () => {
 
 // ---------------------------------------------------------------- drawing
 
-/** Draw a part anew if it is made of something else than before. */
+/** Draw a part anew if it is made of something else than before. The focus stays, but
+ *  not in a request: the next one is another question. */
 function part(id, from, build) {
   const place = byId(id);
   if (!place) return;
   const key = JSON.stringify(from);
   if (drawn.get(id) === key) return;
   drawn.set(id, key);
-  const focused = place.contains(document.activeElement) ? document.activeElement.id : '';
+  const focused = id !== 'asked' && place.contains(document.activeElement) ? document.activeElement.id : '';
   place.replaceChildren(...build().flat().filter(Boolean));
   if (focused) byId(focused)?.focus();
 }
