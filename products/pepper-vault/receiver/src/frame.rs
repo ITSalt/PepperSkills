@@ -109,6 +109,20 @@ fn valid_generation(generation: &str) -> bool {
         && sequence.parse::<u64>().is_ok()
 }
 
+/// A new UUID, version 4.
+#[cfg(unix)]
+pub(crate) fn new_request() -> Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|_| Error::Unavailable)?;
+    bytes[6] = bytes[6] & 0x0f | 0x40;
+    bytes[8] = bytes[8] & 0x3f | 0x80;
+    let mut id = format!("{:032x}", u128::from_be_bytes(bytes));
+    for place in [20, 16, 12, 8] {
+        id.insert(place, '-');
+    }
+    Ok(id)
+}
+
 pub(crate) fn valid_request(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(i, b)| match i {

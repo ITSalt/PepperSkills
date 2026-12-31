@@ -3,10 +3,10 @@ set -euo pipefail
 
 features= packages=--workspace tested=--workspace
 case ${1:-} in
-    storage|isolation|receiver) workspace=prototypes/$1 scripts=../../scripts ;;
+    storage|isolation) workspace=prototypes/$1 scripts=../../scripts ;;
     # Optional parts of the product must not escape the audit and the checks.
     core) workspace=core scripts=../scripts features=--all-features ;;
-    launcher) workspace=launcher scripts=../scripts ;;
+    launcher|receiver) workspace=$1 scripts=../scripts ;;
     desktop)
         workspace=desktop scripts=../scripts
         # The window needs the WebKit of the system on Linux. The audit covers

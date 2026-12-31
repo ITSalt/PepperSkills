@@ -80,7 +80,7 @@ jobs:
           python-version: '3.12'
       - id: done
         shell: bash
-        working-directory: products/pepper-vault/prototypes/${{ matrix.stream }}
+        working-directory: products/pepper-vault/${{ matrix.stream == 'receiver' && 'receiver' || format('prototypes/{0}', matrix.stream) }}
         run: |
           PYTHON=python bash ci/${{ matrix.platform }}
           echo "${{ matrix.stream }}_${{ matrix.platform }}=passed" >> "$GITHUB_OUTPUT"
@@ -93,6 +93,31 @@ jobs:
           path: products/pepper-vault/prototypes/storage/target/bundle
           if-no-files-found: error
           retention-days: 3
+
+  # The receiver as an owner installs it, on the systems that servers have. The
+  # file for the owner comes from here: it is not signed.
+  receiver:
+    needs: contracts
+    if: contains(needs.contracts.outputs.jobs, '"receiver"')
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: bash ci/installed
+        working-directory: products/pepper-vault/receiver
+      - if: matrix.image == 'ubuntu-24.04'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pepper-vault-receiver-linux-x86_64-unsigned
+          path: products/pepper-vault/receiver/target/bundle
+          if-no-files-found: error
+          retention-days: 14
 
   # GitHub loses some of these runners, and the log with them. A job that ends
   # soon costs less then, and its steps still show the stage. The tests of access
@@ -272,7 +297,7 @@ jobs:
 
   vault:
     if: always()
-    needs: [contracts, prototype, core, core-macos, desktop, launcher]
+    needs: [contracts, prototype, receiver, core, core-macos, desktop, launcher]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -283,6 +308,8 @@ jobs:
           CONTRACTS: ${{ needs.contracts.result }}
           RESULT: ${{ needs.prototype.result }}
           OUTPUTS: ${{ toJSON(needs.prototype.outputs) }}
+          RECEIVER_RESULT: ${{ needs.receiver.result }}
+          RECEIVER_PLANNED: ${{ contains(needs.contracts.outputs.jobs, '"receiver"') }}
           CORE_RESULT: ${{ needs.core.result }}
           CORE_OUTPUTS: ${{ toJSON(needs.core.outputs) }}
           MACOS_RESULT: ${{ needs.core-macos.result }}
@@ -293,6 +320,8 @@ jobs:
           LAUNCHER_OUTPUTS: ${{ toJSON(needs.launcher.outputs) }}
         run: |
           test "$CONTRACTS" = success
+          [[ $RECEIVER_PLANNED == true ]] && expected=success || expected=skipped
+          test "$RECEIVER_RESULT" = "$expected"
           # The core has passed on macOS if each of its jobs there has.
           CORE_OUTPUTS=$(jq -c --arg result "$MACOS_RESULT" --argjson parts "$MACOS_OUTPUTS" '
             .core_macos = if $result == "success" and ($parts | [.access, .store, .rest] | all(. == "passed"))

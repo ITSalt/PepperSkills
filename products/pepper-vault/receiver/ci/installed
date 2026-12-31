@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Install the receiver on this machine as an owner does, use it over the sshd of
+# the system and remove it. For a disposable machine on GitHub only.
+set -euo pipefail
+[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]] || {
+    echo 'only for a disposable machine on GitHub' >&2
+    exit 1
+}
+python=${PYTHON:-python3}
+"$python" ../scripts/dependencies.py
+mkdir -p target/bundle target/faults
+bash static.sh target/bundle
+cp README.ru.md target/bundle
+file target/bundle/pepper-vault-receiver | grep -E 'static(ally|-pie) linked'
+cargo build --locked --features ci-faults --bin pepper-vault-receiver
+cp target/debug/pepper-vault-receiver target/faults
+sudo -n ssh-keygen -A
+sudo -n systemctl start ssh
+. /etc/os-release
+echo "$PRETTY_NAME; $(sudo --version | head -1); $(ssh -V 2>&1)"
+export RECEIVER_PROGRAM=$PWD/target/bundle/pepper-vault-receiver
+export RECEIVER_FAULTS=$PWD/target/faults/pepper-vault-receiver
+cargo test --locked --test installed -- --ignored --test-threads=1 --nocapture | "$python" ../scripts/test_results.py

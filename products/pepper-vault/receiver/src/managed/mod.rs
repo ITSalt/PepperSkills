@@ -1,16 +1,19 @@
 //! Linux service-identity worker. Paths, UID and initial inventory come from
 //! trusted owner configuration. Never expose owner methods to the SSH peer.
-mod dialect;
 mod files;
+mod look;
+mod owner;
 #[cfg(test)]
 mod tests;
 
 use self::files::Directory;
+pub(crate) use self::look::{look, remains};
+pub(crate) use self::owner::{list, service};
+use crate::dialect;
 use crate::{
     Error, Frame, Journal, Outcome, Plan, Receipt, Receiver, Registration, Result, Sender, Ticket,
     Values,
 };
-pub(super) use dialect::validate;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
