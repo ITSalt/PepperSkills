@@ -84,6 +84,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      # A draft has no tag yet, so the first job cannot see it.
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          releases=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName')
+          if grep -qxF "pepper-vault-v$PEPPER_VAULT_VERSION" <<< "$releases"; then
+            echo "::error::There is a draft of $PEPPER_VAULT_VERSION already: delete it or take a higher number / Черновик $PEPPER_VAULT_VERSION уже есть: удалите его или возьмите номер больше"
+            exit 1
+          fi
       # Without the secret: a dependency that is compiled could read it.
       - run: cargo build --locked --package pepper-vault-release
       - env:
