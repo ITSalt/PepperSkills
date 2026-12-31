@@ -75,6 +75,12 @@ pub enum Error {
     /// The directory for the backup is that of the file, where the backup would
     /// look like a conflict copy, or lies in the state directory.
     BackupNotApart,
+    /// The backup failed, and this file may be left in its directory. It was not
+    /// verified, and another writer may have changed it. Nothing removes it.
+    BackupLeft {
+        name: String,
+        cause: Box<Error>,
+    },
     /// Another account of this computer can change the file, for this reason.
     /// Its lock would not be seen here.
     OthersCanChange(String),
@@ -127,6 +133,9 @@ impl fmt::Display for Error {
             }
             Self::BackupNotApart => {
                 f.write_str("the backup needs another directory than the file and the state")
+            }
+            Self::BackupLeft { name, cause } => {
+                write!(f, "no backup: {cause}; the file {name:?} may be left")
             }
             Self::OthersCanChange(reason) => write!(f, "another account can change it: {reason}"),
             Self::Rejected(refusal) => write!(f, "reread: {refusal}"),
@@ -298,27 +307,37 @@ fn remove_drafts(directory: &Path) -> Result<()> {
 /// reread it. `check` looks at what was reread.
 ///
 /// Other programs write there too, without our lock. So nothing here replaces a
-/// file, and nothing goes that is not provably the one made here.
+/// file, and nothing removes or renames one that has its public name: another
+/// writer may have it open. Only the draft goes, whose name nobody else knows.
 pub fn write_backup(directory: &Path, name: &str, bytes: &[u8], check: Check) -> Result<()> {
     let path = directory.join(name);
-    // Nobody else knows this name.
     let draft = directory.join(format!(".pv-{}.tmp", hex(&os::random()?)));
     // Open until the end, so that no other file gets its number.
     let mut made = os::create_portable(&draft)?;
-    let result = publish_backup(&mut made, &draft, &path, bytes, check);
-    if result.is_err() {
-        // Report the first failure. The volume may be gone.
-        let _ = withdraw(&made, &draft, &path, bytes);
-    }
-    result
+    let mut left = Some(draft.as_path());
+    let result = publish_backup(&mut made, &draft, &path, bytes, check, &mut left);
+    result.map_err(|cause| {
+        if left == Some(draft.as_path()) && os::remove_made(&draft, &made).is_ok() {
+            left = None;
+        }
+        match left {
+            Some(file) => Error::BackupLeft {
+                name: named(file),
+                cause: Box::new(cause),
+            },
+            None => cause,
+        }
+    })
 }
 
-fn publish_backup(
+/// `left` is the file that is there, or may be, if this fails.
+fn publish_backup<'a>(
     made: &mut File,
-    draft: &Path,
-    path: &Path,
+    draft: &'a Path,
+    path: &'a Path,
     bytes: &[u8],
     check: Check,
+    left: &mut Option<&'a Path>,
 ) -> Result<()> {
     fill(made, draft, bytes)?;
     let reread = os::read(draft)?;
@@ -327,14 +346,25 @@ fn publish_backup(
     }
     check(&reread).map_err(Error::Rejected)?;
     match os::patient(|| os::rename_new(draft, path)) {
+        Ok(()) => *left = Some(path),
         // Then write it under its own name, which has to be new as well. The
         // volume may have no room for both.
         Err(error) if os::cannot_rename_new(&error) => {
             os::remove_made(draft, made)?;
-            *made = os::create_portable(path)?;
+            *left = None;
+            *made = os::create_portable(path).inspect_err(|error| {
+                *left = (error.kind() != ErrorKind::AlreadyExists).then_some(path);
+            })?;
+            *left = Some(path);
             fill(made, path, bytes)?;
         }
-        renamed => renamed?,
+        Err(error) => {
+            // It may have gone through all the same.
+            if !os::has_name(made, draft).unwrap_or(false) {
+                *left = Some(path);
+            }
+            return Err(error.into());
+        }
     }
     os::flush_entry(path)?;
     match listed(path)?.0.bytes == bytes {
@@ -342,22 +372,6 @@ fn publish_backup(
         // Another writer was here, or the volume is damaged.
         false => Err(ErrorKind::InvalidData.into()),
     }
-}
-
-/// Remove what `publish_backup` made. Under its own name another writer may have
-/// replaced it or written into it, so it first gets the name that nobody else
-/// knows. If it is not what was made here, it goes back. Where the volume cannot
-/// rename in this way, it stays.
-fn withdraw(made: &File, draft: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
-    if os::has_name(made, path).unwrap_or(false) {
-        os::rename_new(path, draft)?;
-        let ours = os::has_name(made, draft).unwrap_or(false)
-            && os::read(draft).is_ok_and(|found| found == bytes);
-        if !ours {
-            return Ok(os::rename_new(draft, path)?);
-        }
-    }
-    Ok(os::remove_made(draft, made)?)
 }
 
 /// Encrypted versions in a private directory, each under its fingerprint.

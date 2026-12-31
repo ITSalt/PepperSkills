@@ -180,17 +180,31 @@ fn a_backup_that_was_not_written_whole_is_no_success() {
         };
         let result = hooked(hook, || back_up(&scratch));
         assert!(matches!(result, Err(Error::File(_))), "{at}: {result:?}");
-        // Under its own name nobody can tell damage from another writer, so
-        // what is there stays.
-        let stays = harms && !at.contains(".pv-");
-        assert_eq!(made(&scratch).len(), usize::from(stays), "{at}");
+        // Under its own name it stays, and the owner is told so.
+        assert_left(&scratch, &result, !at.contains(".pv-"), at);
         assert_eq!(scratch.open().status().backup, Ok(None), "{at}");
         scratch.assert_ready(at);
     }
 }
 
+/// Whether the failure left the file of the backup, and named it.
+fn assert_left(scratch: &Scratch, failed: &Result<BackedUp, Error>, left: bool, at: &str) {
+    let names: Vec<_> = made(scratch).into_iter().map(|(name, _)| name).collect();
+    match failed {
+        Err(Error::File(FileError::BackupLeft { name, .. })) if left => {
+            assert_eq!(
+                (&**name, &names[..]),
+                (NAME, &[NAME.to_owned()][..]),
+                "{at}"
+            );
+        }
+        Err(_) if !left => assert_eq!(names, [""; 0], "{at}"),
+        other => panic!("{at}: {other:?}"),
+    }
+}
+
 type Volume = fn(&Request) -> Reply;
-type Write = fn(&Path);
+type Way = fn(&Path);
 
 fn able(_: &Request) -> Reply {
     Reply::Go
@@ -204,16 +218,16 @@ fn unable(request: &Request) -> Reply {
     }
 }
 
-/// F-1: another writer uses the same name at every request of a backup, and of
-/// the cleanup after one that fails. Its file is never replaced and never
+/// F-1: another writer uses the same name at every request of a backup, also of
+/// one that fails. Its file is never replaced and never
 /// removed, and a success means that the backup is there.
 #[test]
 fn another_writer_keeps_its_file() {
-    let rename: Write = |file| replace_by_rename(file, b"another writer");
-    let in_place: Write = |file| fs::write(file, b"another writer").unwrap();
+    let rename: Way = |file| replace_by_rename(file, b"another writer");
+    let in_place: Way = |file| fs::write(file, b"another writer").unwrap();
     // While our file is written under its own name, a program that writes into
     // it writes into ours.
-    let ways: [(Volume, Write); 3] = [(able, rename), (able, in_place), (unable, rename)];
+    let ways: [(Volume, Way); 3] = [(able, rename), (able, in_place), (unable, rename)];
     let (mut kept, mut done) = (0, 0);
     for (volume, write) in ways {
         for fails in [false, true] {
@@ -267,6 +281,45 @@ fn another_writer_keeps_its_file() {
     assert!(kept > 100 && done > 0, "{kept} {done}");
 }
 
+/// F-1: another writer opens the new backup before a step after the publication
+/// fails, and writes through its handle at any later moment.
+#[test]
+fn an_open_handle_keeps_what_it_writes() {
+    for failing in ["flush-entry", "inspect", "read"] {
+        for moment in 0..12 {
+            let scratch = ready();
+            let theirs = Arc::new(Mutex::new(None));
+            let handle = theirs.clone();
+            let mut since = None;
+            let hook = move |request: &Request| {
+                let own = request.path.file_name().is_some_and(|name| name == NAME);
+                let mut handle = handle.lock().unwrap();
+                if since.is_none() && own && request.name == failing {
+                    let file = fs::File::options().write(true).open(&request.path);
+                    *handle = Some(file.unwrap());
+                    since = Some(0);
+                    return Reply::Refuse(ErrorKind::Other);
+                }
+                if since == Some(moment)
+                    && let Some(mut file) = handle.take()
+                {
+                    file.write_all(b"theirs").unwrap();
+                }
+                since = since.map(|count| count + 1);
+                Reply::Go
+            };
+            let result = hooked(hook, || back_up(&scratch));
+            // The backup has given its answer already.
+            if let Some(mut file) = theirs.lock().unwrap().take() {
+                file.write_all(b"theirs").unwrap();
+            }
+            let at = format!("{failing}, {moment} requests later: {result:?}");
+            assert_left(&scratch, &result, true, &at);
+            assert!(made(&scratch)[0].1.starts_with(b"theirs"), "{at}");
+        }
+    }
+}
+
 /// Without that rename the backup is written under its own name.
 #[test]
 fn a_volume_that_cannot_rename_gets_a_backup_too() {
@@ -285,7 +338,7 @@ fn a_volume_that_cannot_rename_gets_a_backup_too() {
         }
     };
     let refused = hooked(hook, || back_up(&scratch));
-    assert!(matches!(refused, Err(Error::File(_))), "{refused:?}");
+    assert_left(&scratch, &refused, true, "half written");
     let left = made(&scratch);
     assert!(matches!(&left[..], [(name, bytes)] if name == NAME && first().starts_with(bytes)));
     assert_eq!(scratch.open().status().backup, Ok(None));

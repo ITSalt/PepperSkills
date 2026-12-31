@@ -180,22 +180,23 @@ directory that is there already:
    `backup`. If this fails, the backup is good all the same, and `unrecorded` says why.
 
 **A file of another writer is never replaced and never removed**, also if it comes while
-the backup runs. If the name is taken, the backup fails. After a failure only a file goes
-that is still the one made here, by its volume and number, and holds what was written. For
-this it first gets the random name back, which nobody else knows, and is looked at again
-there. If it is another one after all, it returns to its name.
+the backup runs. If the name is taken, the backup fails. Only the draft is ever removed,
+before it gets its name. From then on nothing removes or renames the file, whatever
+fails: another program may have opened it already and write to it.
 
-So something of ours can stay:
+So a failure can leave a file. The error is `FileError::BackupLeft` then, with its `name`
+for the owner and the `cause`:
 
-- a file under the name of the backup whose content is not what was written. Damage by the
-  volume and another writer look the same there;
+- a file under the name of the backup, if a later step failed or the content is not what
+  was written. It may well be whole, but it was not verified;
 - on a volume that cannot rename without replacing, such as some removable and network
-  ones. There the draft goes, and the backup is written straight under its own new name.
-  After a failure it stays, perhaps incomplete;
-- after a killed process, the draft, or on such a volume an incomplete backup.
+  ones, also an incomplete one. There the draft goes first, and the backup is written
+  straight under its own new name;
+- the draft, if it could not be removed.
 
-Nothing removes them later. None of them was reported as a success, and `check_backup`
-tells whether a file is whole. The directory of the database and the state directory are
+A killed process leaves the same without an answer. Nothing removes these files later.
+None of them was reported as a success, and `check_backup` tells whether a file is whole.
+The directory of the database and the state directory are
 refused: there the backup would be a conflict copy, or a part of the state.
 
 `status().backup` is an error, not `None`, if the record cannot be read. That blocks
