@@ -228,6 +228,8 @@ enum Request {
     OtherPhrase {
         phrase: Entered,
     },
+    /// Not now: the version stays, and the next opening asks for its phrase again.
+    PhraseLater,
     /// Choose the folder for backups. `null` if the owner cancelled.
     BackupPick,
     /// Write a backup into that folder.
@@ -291,7 +293,9 @@ struct Blocked<E: Engine> {
     vault: Vault<E>,
     keys: Keys,
     /// The version whose phrase the owner is asked for.
-    asked: Option<Choice>,
+    asked: Option<Asked>,
+    /// Those that the owner has put off until the next opening.
+    later: Vec<Digest>,
     /// The first key is from a change of the phrase that was not finished here.
     changing: bool,
     /// What the owner was shown. The decision counts for exactly this.
@@ -308,6 +312,7 @@ impl<E: Engine> Blocked<E> {
             vault,
             keys: Keys::new(key),
             asked: None,
+            later: Vec::new(),
             changing: false,
             seen: None,
             choosing: None,
@@ -736,6 +741,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 | Request::Compare { .. }
                 | Request::Restore { .. }
                 | Request::OtherPhrase { .. }
+                | Request::PhraseLater
                 | Request::BackUp
                 | Request::CheckBackup { .. }
                 | Request::ChangePhrase { .. }
@@ -936,6 +942,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
             Request::Compare { version } => return compare(opened(inner)?, &version),
             Request::Restore { version } => self.restore(inner, &version, now)?,
             Request::OtherPhrase { phrase } => return self.other_phrase(inner, phrase.0, now),
+            Request::PhraseLater => return self.phrase_later(inner, now),
             Request::BackUp => return self.back_up(inner, now),
             Request::CheckBackup { phrase } => return check_backup(opened(inner)?, phrase.0),
             Request::ChangePhrase { former, phrase } => {
@@ -1109,16 +1116,26 @@ impl<E: Engine, H: Host> Desk<E, H> {
             }
         };
         let open = Box::new(Open::new(&self.engine, vault, key, opened)?);
-        self.opened(inner, file, open, now);
+        self.opened(inner, file, open, &[], now);
         Ok(())
     }
 
-    fn opened(&self, inner: &mut Inner<E>, file: PathBuf, mut open: Box<Open<E>>, now: Moment) {
+    /// `later`: the versions that the next opening asks about again.
+    fn opened(
+        &self,
+        inner: &mut Inner<E>,
+        file: PathBuf,
+        mut open: Box<Open<E>>,
+        later: &[Digest],
+        now: Moment,
+    ) {
         self.note(&file, &open.accepted.id, now);
         open.returned |= self.was_returned(&file);
-        // Nothing waits any more, or it would not be open.
+        // Nothing else waits any more, or it would not be open.
         if let Some(pending) = self.pending(&file) {
-            let _ = pending.settle(&pending.read());
+            let mut done = pending.read();
+            done.retain(|id| !later.contains(id));
+            let _ = pending.settle(&done);
         }
         inner.settings.remember(&file);
         self.keep_settings(inner);
@@ -1164,7 +1181,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 let opened = match vault.read(&key) {
                     // Another version was not decided about when it closed.
                     Ok(opened) => {
-                        let waits = self.waits(&file, &mut vault, &opened.accepted.id);
+                        let waits = self.waits(&file, &mut vault, &opened.accepted.id, &[]);
                         (!waits).then_some(opened)
                     }
                     Err(Error::Blocked(blocks)) if blocks.iter().all(choosable) => None,
@@ -1183,7 +1200,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
             Err(error) => return Err(error.into()),
         };
         let open = Box::new(Open::new(&self.engine, vault, key, opened)?);
-        self.opened(inner, file, open, now);
+        self.opened(inner, file, open, &[], now);
         Ok(())
     }
 
@@ -1663,7 +1680,7 @@ mod safety;
 mod versions;
 
 use safety::{backup, check_backup};
-use versions::Keys;
+use versions::{Asked, Keys};
 
 pub(crate) use actions::Known;
 

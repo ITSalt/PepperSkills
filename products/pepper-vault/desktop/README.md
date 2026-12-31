@@ -160,6 +160,10 @@ screen in [backup.js](./page/backup.js).
   next to it, that another phrase opens is a question about that phrase and not a damaged file.
   With the answer both are compared as usual. If the phrases of the two versions differ, the
   window says which one the database gets.
+- The version of such a copy is in the store and on the list next to the state directory before
+  the question. The window does not advise to move the file as long as the question is open.
+  Not now puts it off, and each next opening asks again, also if the file is gone. There is no
+  way to drop the version instead.
 - If the owner takes a version with the former phrase, the database opens with it again. The
   window says so until the phrase is changed or confirmed. The note about it is a file next to
   the state directory and holds no phrase.

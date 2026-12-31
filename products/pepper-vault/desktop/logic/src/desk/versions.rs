@@ -64,10 +64,24 @@ impl Keys {
 
 /// A version that opens with none of the phrases, though it is not damaged.
 struct Closed {
-    choice: Choice,
+    /// The store keeps it since it was compared, also if a copy is moved away.
+    id: Digest,
     /// `file`, `accepted`, `copy` or `other`.
     kind: &'static str,
     name: Option<String>,
+}
+
+impl Closed {
+    /// The database opens without it, so the question can wait.
+    fn waits(&self) -> bool {
+        matches!(self.kind, "copy" | "other")
+    }
+}
+
+/// The version whose phrase the owner is asked for.
+pub(super) struct Asked {
+    id: Digest,
+    waits: bool,
 }
 
 /// What `pair` has found.
@@ -134,9 +148,20 @@ impl<E: Engine, H: Host> Desk<E, H> {
         ids
     }
 
-    pub(super) fn waits(&self, file: &Path, vault: &mut Vault<E>, now: &Digest) -> bool {
+    /// `later`: those that the owner has put off.
+    pub(super) fn waits(
+        &self,
+        file: &Path,
+        vault: &mut Vault<E>,
+        now: &Digest,
+        later: &[Digest],
+    ) -> bool {
         // Mostly there is no list, and the look at the disk can be spared.
-        !self.undecided(file).is_empty() && !self.waiting(file, &vault.status(), now).is_empty()
+        !self.undecided(file).is_empty()
+            && !self
+                .waiting(file, &vault.status(), now)
+                .iter()
+                .all(|id| later.contains(id))
     }
 
     /// The versions that the owner has decided about. A copy of a
@@ -233,7 +258,8 @@ impl<E: Engine, H: Host> Desk<E, H> {
         answer["copies"] = json!(copies(&status));
         let (mut choices, mut closed) = (Vec::new(), Vec::new());
         if let Disk::Version(id) = on_disk {
-            let waiting = self.waiting(file, &status, &id);
+            let mut waiting = self.waiting(file, &status, &id);
+            waiting.retain(|id| !blocked.later.contains(id));
             if status.blocks.is_empty() && waiting.is_empty() {
                 return self.resume(inner, now);
             }
@@ -258,12 +284,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
             }
         }
         if choices.is_empty() {
-            let known = closed.iter().filter_map(|one| match one.choice {
-                Choice::Known(id) => Some(id),
-                _ => None,
-            });
-            let known = known.collect();
-            let rows = self.rows(file, blocked, &status, on_disk, known, &mut choices)?;
+            let rows = self.rows(file, blocked, &status, on_disk, &mut choices)?;
             // With a wrong phrase no version opens: ask for it again.
             if !rows.is_empty() && rows.iter().all(|row| row["opens"] == false) {
                 let file = file.clone();
@@ -273,8 +294,9 @@ impl<E: Engine, H: Host> Desk<E, H> {
             answer["rows"] = json!(rows);
             // One after another: what opens is compared before the next question.
             if let Some(one) = closed.into_iter().next() {
-                answer["asks"] = json!({ "kind": one.kind, "name": one.name });
-                blocked.asked = Some(one.choice);
+                let waits = one.waits();
+                answer["asks"] = json!({ "kind": one.kind, "name": one.name, "waits": waits });
+                blocked.asked = Some(Asked { id: one.id, waits });
             }
         }
         blocked.seen = Some(Seen {
@@ -328,7 +350,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 [None, _] => {
                     if locked(found.first.refusal) {
                         closed.push(Closed {
-                            choice: Choice::Known(id),
+                            id,
                             kind: "file",
                             name: None,
                         });
@@ -341,24 +363,22 @@ impl<E: Engine, H: Host> Desk<E, H> {
                     });
                 }
                 [_, None] => {
-                    if locked(found.second.refusal) {
+                    let locked = locked(found.second.refusal);
+                    if locked {
+                        // It waits until its phrase is there, wherever its file goes.
+                        later.push(second);
+                    }
+                    if locked && !blocked.later.contains(&second) {
                         let accepted = status.accepted.is_some_and(|one| one.id == second);
-                        closed.push(match &rival.name {
-                            Some(name) => Closed {
-                                choice: Choice::Other(file.with_file_name(name)),
-                                kind: "copy",
-                                name: Some(name.clone()),
+                        closed.push(Closed {
+                            id: second,
+                            kind: match &rival.name {
+                                Some(_) => "copy",
+                                None if accepted => "accepted",
+                                None => "other",
                             },
-                            None => Closed {
-                                choice: Choice::Known(second),
-                                kind: if accepted { "accepted" } else { "other" },
-                                name: None,
-                            },
+                            name: rival.name.clone(),
                         });
-                        // It waits until its phrase is there.
-                        if rival.name.is_none() {
-                            later.push(second);
-                        }
                     }
                     if let Some(name) = rival.name {
                         let refusal = found.second.refusal.ok_or(Code::Internal)?;
@@ -366,7 +386,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
                         problems.push(json!({ "name": name, "code": code }));
                         // Its own file stays, so this keeps nothing from the
                         // owner and leaves the room to others.
-                        if !status.waiting.iter().any(|one| one.id == second) {
+                        if !locked && !status.waiting.iter().any(|one| one.id == second) {
                             let _ = blocked.vault.forget(&second);
                         }
                     }
@@ -396,11 +416,14 @@ impl<E: Engine, H: Host> Desk<E, H> {
         }
         if let Some(pair) = &pair {
             later.retain(|id| *id != pair.sides[1].id);
-            if let Some(list) = self.pending(file) {
-                // A failure is no reason not to go on: only a lock before the
-                // choice would then forget that another version is there.
-                let _ = list.add(&later);
-            }
+        }
+        // The accepted version needs no list as long as nothing is decided.
+        let accepted = status.accepted.map(|accepted| accepted.id);
+        later.retain(|id| pair.is_some() || accepted != Some(*id));
+        if let Some(list) = self.pending(file) {
+            // A failure is no reason not to go on: only a lock before the
+            // choice would then forget that another version is there.
+            let _ = list.add(&later);
         }
         Ok(Found {
             pair,
@@ -632,7 +655,6 @@ impl<E: Engine, H: Host> Desk<E, H> {
         blocked: &mut Blocked<E>,
         status: &Status,
         on_disk: Disk,
-        closed: Vec<Digest>,
         choices: &mut Vec<Digest>,
     ) -> Result<Vec<Value>> {
         let accepted = status.accepted.map(|accepted| accepted.id);
@@ -645,7 +667,6 @@ impl<E: Engine, H: Host> Desk<E, H> {
             ids.push(conflict.ours);
             ids.extend(&conflict.theirs);
         }
-        ids.extend(closed);
         let dated = self.dated(file, status.copies.clone());
         let mut rows = Vec::new();
         let look = |blocked: &mut Blocked<E>, id: Digest| -> Result<Option<Value>> {
@@ -764,7 +785,9 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 return Err(error.into());
             }
         };
-        let done = seen.choices.clone();
+        // One that was put off comes again.
+        let mut done = seen.choices.clone();
+        done.retain(|id| !blocked.later.contains(id));
         if opened.phrase_changed {
             self.moved(file, blocked, at);
         }
@@ -905,10 +928,10 @@ impl<E: Engine, H: Host> Desk<E, H> {
         let Session::Blocked { blocked, .. } = &mut inner.session else {
             return Err(Code::NotOpen.into());
         };
-        let choice = blocked.asked.clone().ok_or(Code::Internal)?;
+        let id = blocked.asked.as_ref().ok_or(Code::Internal)?.id;
         let key = phrased(phrase);
         let side = || Side {
-            choice: choice.clone(),
+            choice: Choice::Known(id),
             key: &key,
         };
         let found = blocked.vault.compare(side(), side())?;
@@ -916,6 +939,22 @@ impl<E: Engine, H: Host> Desk<E, H> {
             return Err(refusal.into());
         }
         blocked.keys.add(key);
+        self.versions(inner, now)
+    }
+
+    /// The owner does not have that phrase now. The version is on the list, so the
+    /// next opening asks again, also if the file of the copy is gone by then.
+    pub(super) fn phrase_later(&self, inner: &mut Inner<E>, now: Moment) -> Result<Value> {
+        let Session::Blocked { file, blocked } = &mut inner.session else {
+            return Err(Code::NotOpen.into());
+        };
+        let asked = blocked.asked.as_ref().filter(|asked| asked.waits);
+        let id = asked.ok_or(Code::Internal)?.id;
+        // Without the list the promise would not hold.
+        let list = self.pending(file).ok_or(Code::FolderMissing)?;
+        let added = list.add(&[id]);
+        added.map_err(|error| Failure::new(Code::Disk, error))?;
+        blocked.later.push(id);
         self.versions(inner, now)
     }
 
@@ -942,7 +981,8 @@ impl<E: Engine, H: Host> Desk<E, H> {
             let _ = list.settle(ids);
         }
         (blocked.seen, blocked.choosing) = (None, None);
-        if self.waits(file, &mut blocked.vault, &opened.accepted.id) {
+        let now_in_file = opened.accepted.id;
+        if self.waits(file, &mut blocked.vault, &now_in_file, &blocked.later) {
             self.note(file, &opened.accepted.id, now);
             return Ok(());
         }
@@ -993,6 +1033,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
             vault,
             keys,
             importing,
+            later,
             ..
         } = *blocked;
         let mut open = Box::new(Open::new(&self.engine, vault, keys.take(at), opened)?);
@@ -1001,7 +1042,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
         if holds_import(&open) {
             open.importing = None;
         }
-        self.opened(inner, file, open, now);
+        self.opened(inner, file, open, &later, now);
         Ok(())
     }
 }

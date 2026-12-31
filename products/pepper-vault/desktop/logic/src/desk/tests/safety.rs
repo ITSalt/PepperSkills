@@ -252,7 +252,12 @@ fn a_change_under_the_former_phrase_is_asked_for_and_kept() {
     fs::write(trial.file(), &arrived).unwrap();
     assert_eq!(trial.unlock_with(NEXT)["session"], "blocked");
     let found = trial.ok(json!({ "op": "versions" }));
-    assert_eq!(found["asks"], json!({ "kind": "file", "name": null }));
+    assert_eq!(
+        found["asks"],
+        json!({ "kind": "file", "name": null, "waits": false })
+    );
+    // The database does not open without an answer to this one.
+    trial.refused(json!({ "op": "phrase_later" }), "internal");
     assert!(
         found["rows"]
             .as_array()
@@ -368,6 +373,74 @@ fn changes_come_together_also_if_the_owner_begins_with_the_former_phrase() {
 #[test]
 fn a_copy_under_the_former_phrase_is_compared_as_well() {
     together(NEXT, true);
+}
+
+/// AC-4. A synchronization has put the change of the phone next to the database. It
+/// is not lost if the owner has no phrase for it now, wherever its file goes.
+#[test]
+fn a_copy_under_the_former_phrase_waits_for_its_phrase() {
+    let (mut trial, phone) = parted::<Kdbx>();
+    let arrived = trial.phone(&phone, PHRASE, "Notes", "from the phone");
+    trial.ok(json!({ "op": "lock" }));
+    let copy = trial.folder.join("base/demo (1).kdbx");
+    fs::write(&copy, &arrived).unwrap();
+    let asked = |name: Value| json!({ "kind": if name.is_null() { "other" } else { "copy" }, "name": name, "waits": true });
+
+    // Moved away before any answer, as the window once advised.
+    assert_eq!(trial.unlock_with(NEXT)["session"], "blocked");
+    let found = trial.ok(json!({ "op": "versions" }));
+    assert_eq!(found["asks"], asked(json!("demo (1).kdbx")));
+    let moved = trial.folder.join("moved.kdbx");
+    fs::rename(&copy, &moved).unwrap();
+    let found = trial.ok(json!({ "op": "versions" }));
+    assert_eq!(found["asks"], asked(Value::Null), "{found}");
+    let kept = |trial: &Trial<Kdbx>| {
+        let states = everything(&trial.folder.join("data/state"));
+        states.iter().any(|(_, bytes)| *bytes == arrived)
+    };
+    assert!(kept(&trial));
+
+    // Closed without an answer, and then put off: the question comes each time.
+    trial.ok(json!({ "op": "lock" }));
+    fs::rename(&moved, &copy).unwrap();
+    assert_eq!(trial.unlock_with(NEXT)["session"], "blocked");
+    trial.ok(json!({ "op": "versions" }));
+    let found = trial.ok(json!({ "op": "phrase_later" }));
+    // The copy itself still stands in the way of a change.
+    assert_eq!(found["asks"], Value::Null, "{found}");
+    assert_eq!(found["copies"], json!(["demo (1).kdbx"]));
+    assert_eq!(found["problems"][0]["code"], "wrong_phrase");
+    fs::rename(&copy, &moved).unwrap();
+    assert_eq!(trial.ok(json!({ "op": "versions" }))["session"], "open");
+    assert_eq!(trial.records()[0][1], "first\nsecond");
+    trial.add("Shop");
+    trial.ok(json!({ "op": "lock" }));
+    assert!(kept(&trial));
+
+    assert_eq!(trial.unlock_with(NEXT)["session"], "blocked");
+    let found = trial.ok(json!({ "op": "versions" }));
+    assert_eq!(found["asks"], asked(Value::Null));
+    let opened = trial.ok(json!({ "op": "phrase_later" }));
+    assert_eq!(opened["session"], "open", "{opened}");
+    trial.ok(json!({ "op": "lock" }));
+
+    // The phrase is there at last: the usual comparison, with the change in it.
+    trial.unlock_with(NEXT);
+    trial.ok(json!({ "op": "versions" }));
+    let found = trial.ok(json!({ "op": "other_phrase", "phrase": PHRASE }));
+    let choice = &found["choice"];
+    let notes = |item: &Value| item["name"] == "Notes";
+    assert!(
+        choice["items"].as_array().unwrap().iter().any(notes),
+        "{choice}"
+    );
+    let own = choice["sides"][0]["id"].clone();
+    assert_eq!(
+        trial.ok(json!({ "op": "decide", "version": own }))["session"],
+        "open"
+    );
+    trial.ok(json!({ "op": "lock" }));
+    assert_eq!(trial.unlock_with(NEXT)["session"], "open");
 }
 
 /// Without the former phrase there is a way on, and the version stays.

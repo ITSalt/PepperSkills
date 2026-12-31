@@ -1102,8 +1102,8 @@ async function loadVersions() {
   return showVersions(await call('versions'));
 }
 
-function showVersions(answer) {
-  if (answer.session) return settled(answer, 'choice_none_left');
+function showVersions(answer, message = 'choice_none_left') {
+  if (answer.session) return settled(answer, message);
   view.versions = answer;
   startChoice(answer.choice);
   render();
@@ -1147,11 +1147,13 @@ function versionsScreen() {
     view.editor ? h('p', { class: 'note' }, t('versions_draft')) : null,
     state.importing ? h('p', { class: 'note' }, t('versions_import')) : null,
     ...(!view.versions ? [] : choice ? choiceScreen() : [
-      rows.length ? h('p', { id: 'versions-about' }, t(asks?.kind === 'file' ? 'other_about' : `${what}_about`)) : null,
+      // Without a need to choose, the question of the phrase stands alone.
+      rows.length && !asks?.waits ? h('p', { id: 'versions-about' }, t(asks?.kind === 'file' ? 'other_about' : `${what}_about`)) : null,
       asks ? askPhrase(asks) : null,
-      asks && rows.length ? h('p', {}, t('other_phrase_without')) : null,
-      h('ul', {}, versionRows(rows, broken))]),
-    view.versions?.copies.length ? copiesNote() : null,
+      asks && !asks.waits && rows.length ? h('p', {}, t('other_phrase_without')) : null,
+      asks?.waits ? null : h('ul', {}, versionRows(rows, broken))]),
+    // Nobody should move the file of a copy before that question has its answer.
+    view.versions?.copies.length && !asks ? copiesNote() : null,
     // A comparison that has failed can be repeated.
     view.versions && !choice && !rows.length && !view.versions.copies.length
       ? h('div', { class: 'actions' }, button(t('compare_again'), () => compare(), { id: 'compare-again' })) : null,
@@ -1160,7 +1162,8 @@ function versionsScreen() {
 
 /** A version is under another phrase. That is no damage: with its phrase it is
  *  compared like any other. */
-function askPhrase({ kind, name }) {
+function askPhrase({ kind, name, waits }) {
+  const later = () => long('comparing', async () => showVersions(await call('phrase_later'), 'other_phrase_put_off'));
   const submit = (event) => {
     event.preventDefault();
     const phrase = byId('phrase').value;
@@ -1176,8 +1179,10 @@ function askPhrase({ kind, name }) {
   };
   return h('form', { id: 'other-phrase', class: 'question', onsubmit: submit },
     h('p', {}, t(`other_phrase_${kind}`, { name })),
+    waits ? h('p', {}, t('other_phrase_waits')) : null,
     field('phrase', t('phrase_other'), { type: 'password', required: true, 'data-first': true }),
-    h('div', { class: 'actions' }, h('button', { type: 'submit', class: 'primary', tabindex: 0 }, t('compare_phrase'))));
+    h('div', { class: 'actions' }, h('button', { type: 'submit', class: 'primary', tabindex: 0 }, t('compare_phrase')),
+      waits ? button(t('other_phrase_later'), later, { id: 'phrase-later' }) : null));
 }
 
 /** Versions that cannot be compared with each other: only one of them opens. */
