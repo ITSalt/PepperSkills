@@ -49,6 +49,8 @@ impl Subject for Everybody {
     }
 }
 
+mod deliveries;
+
 type Run = (Program, Vec<(Delivery, String)>);
 
 /// Writes down what it was given.
@@ -103,10 +105,15 @@ fn agents(
         let wall = Duration::from_secs(1_800_000_000);
         pepper_vault_access::Moment::new(after, wall + after)
     };
+    // Only where the test has made a server.
+    let ssh = Some(folder.join("server/ssh.conf")).filter(|file| file.exists());
+    let command = std::env::var("AGENT_COMMAND").ok();
     let setup = Setup {
+        command: command.map(|file| deliveries::carried(&file)),
+        receiver: ssh.is_some().then(deliveries::receiver),
+        ssh,
         executor: Some(recorder.clone()),
         clock: Some(Box::new(clock)),
-        ..Setup::default()
     };
     Agents::with(
         desk.clone(),
@@ -147,6 +154,22 @@ impl Trial {
         trial.save(json!({}));
         trial.ok(json!({ "op": "agents_start" }));
         trial
+    }
+
+    /// The program ends and starts again, with the same open database.
+    fn restart(&mut self) {
+        self.agents.close();
+        self.agents = Agents(Err("closed".into()));
+        let start = Instant::now();
+        loop {
+            self.agents = agents(&self.desk, &self.folder, &self.recorder, &self.later);
+            if self.agents.0.is_ok() {
+                break;
+            }
+            // The check of a server still holds the former one.
+            assert!(start.elapsed().as_secs() < 30, "{}", self.state());
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// As the application does it: every request is followed by a look.
@@ -206,7 +229,10 @@ impl Trial {
     }
 
     fn ask_for(&self, number: u32, operation: Operation) -> String {
-        let address: Address = ADDRESS.parse().unwrap();
+        self.ask_at(number, operation, ADDRESS.parse().unwrap())
+    }
+
+    fn ask_at(&self, number: u32, operation: Operation, address: Address) -> String {
         let caller = Caller {
             source: Source::Session,
             account: "agent".into(),
@@ -409,7 +435,12 @@ fn an_action_that_does_not_fit_is_refused() {
     let trial = Trial::new();
     let refused = |other: Value, code: &str| trial.refused(trial.wanted(other), code);
     refused(json!({}), "agents_taken");
-    for (name, value) in [("project", "Demo"), ("name", ""), ("environment", "prod")] {
+    refused(json!({ "environment": "prod" }), "agents_fields");
+    for (name, value) in [
+        ("project", "Demo"),
+        ("name", ""),
+        ("environment", "production"),
+    ] {
         refused(json!({ name: value }), "agents_address");
     }
     refused(json!({ "name": "new", "entry": "00" }), "agents_entry");
@@ -464,19 +495,7 @@ fn servers_stay_and_the_reception_does_not() {
     );
     trial.ask(1);
 
-    // The program starts again.
-    trial.agents.close();
-    trial.agents = Agents(Err("closed".into()));
-    let start = Instant::now();
-    loop {
-        trial.agents = agents(&trial.desk, &trial.folder, &trial.recorder, &trial.later);
-        if trial.agents.0.is_ok() {
-            break;
-        }
-        // The check of the server still holds the former one.
-        assert!(start.elapsed().as_secs() < 30, "{}", trial.state());
-        thread::sleep(Duration::from_millis(50));
-    }
+    trial.restart();
     let state = trial.state();
     assert_eq!(
         (&state["accepting"], &state["waiting"]),
@@ -633,10 +652,8 @@ fn only_what_is_proven_counts_as_a_refusal() {
     assert_eq!(Launcher.call(&call, key()), Reply::NotSent);
 }
 
-/// AC-2. The files of the version before there were calls.
-#[test]
-fn an_action_of_the_former_version_is_there_after_the_update() {
-    let trial = Trial::new();
+/// The section over the files of a former version.
+fn over(trial: &Trial, former: &[u8]) -> Value {
     let folder = trial.folder.join("other");
     let access = folder.join("data/access");
     fs::create_dir_all(&access).unwrap();
@@ -646,16 +663,37 @@ fn an_action_of_the_former_version_is_there_after_the_update() {
     };
     rights(&access, 0o700);
     let file = access.join("access.sqlite");
-    let former = include_bytes!("../../../../../core/access/tests/former.sqlite");
     fs::write(&file, former).unwrap();
     rights(&file, 0o600);
     let list = json!([{ "name": "Build", "address": "127.0.0.1", "port": 1, "account": "agent",
         "actions": [ADDRESS] }]);
     fs::write(folder.join("data/servers.json"), list.to_string()).unwrap();
     let agents = agents(&trial.desk, &folder, &trial.recorder, &trial.later);
-    let state = agents.call(json!({ "op": "agents_state" }));
-    let state = &state["ok"];
+    let mut state = agents.call(json!({ "op": "agents_state" }))["ok"].take();
     assert_eq!(state["broken"], Value::Null, "{state}");
+    let journal = json!({ "op": "agents_journal", "project": null });
+    state["journal"] = agents.call(journal)["ok"]["events"].take();
+    state
+}
+
+#[test]
+fn the_actions_of_each_former_version_are_there_after_the_update() {
+    let trial = Trial::new();
+    let with_calls = include_bytes!("../../../../../core/access/tests/calls.sqlite");
+    let state = over(&trial, with_calls);
+    let actions = state["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions[0]["program"], "/opt/example/check");
+    assert_eq!(actions[1]["call"]["url"], "https://api.example.com/health");
+    assert_eq!(state["targets"], json!([]));
+    let journal = state["journal"].as_array().unwrap();
+    let accepted = |one: &&Value| one["reason"] == "the server accepted the request";
+    assert_eq!(journal.iter().filter(accepted).count(), 1);
+    fs::remove_dir_all(trial.folder.join("other")).unwrap();
+
+    // Before there were calls.
+    let programs = include_bytes!("../../../../../core/access/tests/former.sqlite");
+    let state = over(&trial, programs);
     let action = &state["actions"][1];
     assert_eq!(action["address"], ADDRESS);
     assert_eq!(action["program"], "/opt/example/check");

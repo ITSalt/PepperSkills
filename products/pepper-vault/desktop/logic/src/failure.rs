@@ -42,6 +42,7 @@ codes! {
     ReadOnly = "read_only",
     NotFound = "not_found",
     InvalidEdit = "invalid_edit",
+    SettingName = "setting_name",
     NoRecycleBin = "no_recycle_bin",
     Clock = "clock",
     CheckFailed = "check_failed",
@@ -106,6 +107,15 @@ codes! {
     AgentsStatuses = "agents_statuses",
     AgentsServer = "agents_server",
     AgentsNoFile = "agents_no_file",
+    AgentsTarget = "agents_target",
+    AgentsNoTarget = "agents_no_target",
+    AgentsTargetUsed = "agents_target_used",
+    AgentsLine = "agents_line",
+    AgentsNoSettings = "agents_no_settings",
+    AgentsTooMuch = "agents_too_much",
+    // The detail is the name of the field.
+    AgentsValue = "agents_value",
+    AgentsPlan = "agents_plan",
     // The rest.
     VersionGone = "version_gone",
     TooManyVersions = "too_many_versions",

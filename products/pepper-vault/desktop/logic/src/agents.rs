@@ -2,6 +2,7 @@
 //! decision about each request. See ../../README.md.
 //!
 //! The rules are in the access crate and the start of a program in the launcher.
+//! The delivery of settings is in the receiver crate.
 //! This connects them to the open database and to the page. The page gets names,
 //! never a value.
 use crate::desk::{Desk, Host, Pick};
@@ -27,6 +28,8 @@ pub use works::{Agents, asks, reply};
 pub struct Setup {
     /// The command for a server and its SHA-256. Without it nothing is installed.
     pub command: Option<(Vec<u8>, String)>,
+    /// The receiver of settings for a server, in the same way.
+    pub receiver: Option<(Vec<u8>, String)>,
     /// A file in place of the SSH settings of the owner.
     pub ssh: Option<PathBuf>,
     /// In place of the launcher.
