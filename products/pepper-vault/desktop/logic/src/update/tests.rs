@@ -550,19 +550,108 @@ fn a_foreign_file_under_a_name_of_the_update_stays() {
     }
 }
 
-/// A download that breaks off leaves nothing. A crash in the middle of one leaves a
-/// part that nobody can tell from a file of somebody else: it stays.
+/// AC-8. While it is loaded nothing of it is on the disk, only the empty folder.
 #[test]
-fn a_part_of_a_download_goes_only_if_the_update_saw_it_last() {
-    let mut trial = Trial::new("0.0.1");
-    trial.database();
-    trial.release("0.0.2");
-    trial.check();
+fn a_download_is_on_the_disk_only_after_the_check() {
     let path = "/download/pepper-vault-v0.0.2/program.bin";
-    trial.site.put(path, "a part");
-    failed(&trial.load(), "update_damaged");
-    assert_eq!(trial.beside().len(), 0);
+    for (kind, code) in [
+        ("whole", ""),
+        ("other", "update_damaged"),
+        ("larger", "update_damaged"),
+        ("none", "update_unreachable"),
+        ("half", "update_unreachable"),
+    ] {
+        let mut trial = Trial::new("0.0.1");
+        trial.database();
+        trial.release("0.0.2");
+        trial.check();
+        {
+            let mut files = trial.site.files.lock().unwrap();
+            let mut body = files.remove(path).unwrap();
+            match kind {
+                "other" => body[0] ^= 1,
+                "larger" => body.push(0),
+                "half" => {
+                    let missing = body.len() - body.len() / 2;
+                    body.truncate(body.len() / 2);
+                    trial.site.missing.store(missing, Ordering::SeqCst);
+                }
+                _ => (),
+            }
+            if kind != "none" {
+                files.insert(path.into(), body);
+            }
+        }
+        let home = trial.folder.join(HOME);
+        let (seen, sight) = std::sync::mpsc::channel();
+        *trial.site.during.lock().unwrap() = Some(Box::new(move || {
+            let folder = update_folder(&home);
+            let count = fs::read_dir(folder).unwrap().count();
+            seen.send(count).unwrap();
+        }));
+        let answer = trial.load();
+        assert_eq!(sight.recv().unwrap(), 0, "{kind}");
+        if kind == "whole" {
+            assert_eq!(answer["ok"]["stage"], "ready", "{answer}");
+            assert_eq!(trial.install(false)["ok"]["stage"], "installed");
+            assert_eq!(content(&trial.program), NEW);
+            continue;
+        }
+        failed(&answer, code);
+        trial.untouched();
+        trial.again("0.0.1");
+        trial.updates.clean();
+        trial.untouched();
+    }
+}
 
+/// The folder that an update has made next to the program.
+fn update_folder(home: &Path) -> PathBuf {
+    let entries = fs::read_dir(home).unwrap();
+    let mut paths = entries.map(|entry| entry.unwrap().path());
+    let named = |path: &PathBuf| path.to_string_lossy().contains(".update-");
+    paths.find(named).unwrap()
+}
+
+/// RB-253. Somebody saves a file of their own under the name of the download, while that
+/// is loaded. Not a byte of it changes, and the update is refused.
+#[test]
+fn a_file_under_the_name_of_the_download_stays_as_it_is() {
+    for whole in [true, false] {
+        let mut trial = Trial::new("0.0.1");
+        trial.database();
+        trial.release("0.0.2");
+        trial.check();
+        if !whole {
+            trial.site.missing.store(9, Ordering::SeqCst);
+        }
+        let home = trial.folder.join(HOME);
+        *trial.site.during.lock().unwrap() = Some(Box::new(move || {
+            fs::write(update_folder(&home).join("new"), "mine").unwrap();
+        }));
+        let code = if whole {
+            "update_place"
+        } else {
+            // More is promised than the signature allows.
+            "update_damaged"
+        };
+        failed(&trial.load(), code);
+        for _ in 0..2 {
+            let left = trial.beside();
+            assert_eq!(left.len(), 1);
+            assert_eq!(fs::read(left[0].join("new")).unwrap(), b"mine");
+            trial.again("0.0.1");
+            trial.updates.clean();
+        }
+        assert_eq!(content(&trial.program), OLD);
+    }
+}
+
+/// A crash while the checked file is written leaves a part that nobody can tell from a
+/// file of somebody else: it stays.
+#[test]
+fn a_part_that_a_crash_has_left_stays() {
+    let mut trial = Trial::new("0.0.1");
     let attempt = trial.program.begin().unwrap();
     trial.updates.note(Some(&attempt)).unwrap();
     let whole = File::of("program.bin", b"whole").sha256;
@@ -571,89 +660,6 @@ fn a_part_of_a_download_goes_only_if_the_update_saw_it_last() {
     trial.again("0.0.1");
     trial.updates.clean();
     assert_eq!(fs::read(attempt.download()).unwrap(), b"a part");
-}
-
-/// Another file takes the name of the download while that is loaded. The update does
-/// not take it for its own part, neither now nor at the next start.
-#[cfg(unix)]
-#[test]
-fn a_file_that_replaces_the_download_stays() {
-    let mut trial = Trial::new("0.0.1");
-    trial.database();
-    trial.release("0.0.2");
-    trial.check();
-    let home = trial.folder.join(HOME);
-    *trial.site.during.lock().unwrap() = Some(Box::new(move || {
-        let named = |path: &PathBuf| path.to_string_lossy().contains(".update-");
-        let entries = fs::read_dir(&home).unwrap();
-        let mut paths = entries.map(|entry| entry.unwrap().path());
-        let letter = home.join("letter");
-        fs::write(&letter, "mine").unwrap();
-        fs::rename(letter, paths.find(named).unwrap().join("new")).unwrap();
-    }));
-    failed(&trial.load(), "update_damaged");
-    for _ in 0..2 {
-        let left = trial.beside();
-        assert_eq!(left.len(), 1);
-        assert_eq!(fs::read(left[0].join("new")).unwrap(), b"mine");
-        trial.again("0.0.1");
-        trial.updates.clean();
-    }
-}
-
-/// Somebody saves into the file of the download itself. It stays, whatever comes of
-/// the download, and nothing is written over it. Without that, the part goes.
-#[test]
-fn contents_saved_into_the_download_stay() {
-    let path = "/download/pepper-vault-v0.0.2/program.bin";
-    for (kind, code) in [
-        ("empty", "update_damaged"),
-        ("none", "update_unreachable"),
-        ("half", "update_unreachable"),
-    ] {
-        for saved in [true, false] {
-            let mut trial = Trial::new("0.0.1");
-            trial.database();
-            trial.release("0.0.2");
-            trial.check();
-            let mut part = Vec::new();
-            {
-                let mut files = trial.site.files.lock().unwrap();
-                let body = files.remove(path).unwrap();
-                if kind == "half" {
-                    part.extend_from_slice(&body[..body.len() / 2]);
-                    let missing = body.len() - part.len();
-                    trial.site.missing.store(missing, Ordering::SeqCst);
-                }
-                if kind != "none" {
-                    files.insert(path.into(), part.clone());
-                }
-            }
-            let home = trial.folder.join(HOME);
-            let named = |path: &PathBuf| path.to_string_lossy().contains(".update-");
-            *trial.site.during.lock().unwrap() = Some(Box::new(move || {
-                let entries = fs::read_dir(&home).unwrap();
-                let mut paths = entries.map(|entry| entry.unwrap().path());
-                let file = paths.find(named).unwrap().join("new");
-                assert_eq!(fs::read(&file).unwrap(), b"");
-                if saved {
-                    fs::write(file, "mine, and longer than any part of a program").unwrap();
-                }
-            }));
-            failed(&trial.load(), code);
-            let mut expected = b"mine, and longer than any part of a program".to_vec();
-            expected.extend(part);
-            for _ in 0..2 {
-                let left = trial.beside();
-                assert_eq!(left.len(), usize::from(saved), "{kind} {saved}");
-                if saved {
-                    assert_eq!(fs::read(left[0].join("new")).unwrap(), expected, "{kind}");
-                }
-                trial.again("0.0.1");
-                trial.updates.clean();
-            }
-        }
-    }
 }
 
 /// The folder of the unpacked archive can get a file of somebody else as well.

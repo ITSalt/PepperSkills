@@ -4,7 +4,7 @@ use crate::failure::{Code, Failure, Result};
 use pepper_vault_store::Digest;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -139,20 +139,6 @@ fn below(path: &str, made: &[Made]) -> Vec<Made> {
     moved.collect()
 }
 
-/// The name still belongs to this open file.
-#[cfg(unix)]
-fn same(own: &fs::File, path: &Path) -> io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    let place = |found: fs::Metadata| (found.dev(), found.ino());
-    Ok(place(own.metadata()?) == place(fs::symlink_metadata(path)?))
-}
-
-/// As long as `create` has the file open, Windows gives its name to no other.
-#[cfg(not(unix))]
-fn same(_: &fs::File, path: &Path) -> io::Result<bool> {
-    fs::symlink_metadata(path).map(|found| found.is_file())
-}
-
 impl Program {
     /// The one that runs.
     pub fn current() -> Result<Self> {
@@ -253,7 +239,7 @@ impl Attempt {
         &self.folder
     }
 
-    /// Where the new version is loaded to.
+    /// Where the new version lies once it is loaded and checked.
     pub(super) fn download(&self) -> PathBuf {
         self.folder.join(NEW)
     }
@@ -266,25 +252,18 @@ impl Attempt {
         }
     }
 
-    /// The file for the download. This fails if anything has the name already.
-    pub(super) fn create(&self) -> io::Result<fs::File> {
+    /// Write down the checked download. This fails if anything has the name already. Of
+    /// a file that could not be written to its end nothing stays.
+    pub(super) fn write(&self, bytes: &[u8]) -> io::Result<()> {
+        let path = self.download();
         let mut options = fs::OpenOptions::new();
-        #[cfg(windows)]
-        {
-            // Others can read and write it, but not remove or rename it.
-            const READ_AND_WRITE: u32 = 1 | 2;
-            std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, READ_AND_WRITE);
+        let mut open = options.write(true).create_new(true).open(&path)?;
+        let written = open.write_all(bytes).and_then(|()| open.sync_all());
+        drop(open);
+        if written.is_err() && fs::read(&path).is_ok_and(|part| bytes.starts_with(&part)) {
+            let _ = fs::remove_file(&path);
         }
-        // It never writes over what somebody else has saved in there meanwhile.
-        options.append(true).create_new(true).open(self.download())
-    }
-
-    /// What the download has written, if the loading has just failed. `own` is the
-    /// file that was made for it. Nothing if another one has the name by now. The
-    /// contents are compared when it is removed: with anything else in it, it stays.
-    pub(super) fn part(&self, own: &fs::File, written: &[u8]) -> io::Result<Option<Made>> {
-        let part = Self::whole(&Digest::of(written).to_string());
-        Ok(same(own, &self.download())?.then_some(part))
+        written
     }
 
     /// What changes places with the program, under the name of the program. After
