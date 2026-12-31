@@ -3081,9 +3081,8 @@ test('keys and a click at the moment a request appears allow nothing', async () 
     }).observe(document.getElementById('asked'), { childList: true })))`);
     await appears(2);
     assert.equal(await page.run('window.early'), true);
-    if (await page.run(`document.querySelector('#asked-yes').matches('[data-waiting]')`)) {
-      await page.run(`document.querySelector('#asked-yes').click()`);
-    }
+    // In one step: a click after that moment would be an answer.
+    await page.run(`{ const button = document.querySelector('#asked-yes'); if (button.matches('[data-waiting]')) button.click(); }`);
     await press('Enter');
     await page.until(`!document.querySelector('#asked-yes').matches('[data-waiting]')`);
     assert.equal(await page.run('document.activeElement.id'), 'asked-yes');
