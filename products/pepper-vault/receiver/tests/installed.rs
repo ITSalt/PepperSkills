@@ -778,7 +778,7 @@ fn what_somebody_else_has_put_there_stays_as_it_is() {
     };
 
     // It was there before: no question, no change, and `remove` keeps off too.
-    let home = format!("{directory}/taken/home/note");
+    let state_file = format!("{directory}/taken/state/note");
     let packaged = "/usr/lib/systemd/system/pepper-vault-receiver-taken.service";
     for path in [
         &unit("service"),
@@ -786,7 +786,7 @@ fn what_somebody_else_has_put_there_stays_as_it_is() {
         &rule,
         PROGRAM,
         packaged,
-        &home,
+        &state_file,
     ] {
         let (foreign, state) = Foreign::new(path);
         root(&["systemctl", "daemon-reload"]);
@@ -797,8 +797,8 @@ fn what_somebody_else_has_put_there_stays_as_it_is() {
         let (done, told) = console(&program, &["remove", "taken"], "yes\n");
         assert!(!done && told.contains("there is no target"), "{told}");
         assert_eq!(foreign.state(), state);
-        if path == home {
-            root(&["rm", "-r", &format!("{directory}/taken/home")]);
+        if path == state_file {
+            root(&["rm", "-r", &format!("{directory}/taken/state")]);
             root(&["rmdir", &format!("{directory}/taken"), directory]);
             assert_eq!(traces("taken"), [""; 0]);
         } else {
