@@ -91,8 +91,12 @@ fn only_the_new_phrase_opens_the_same_content() {
     let (mut vault, before) = scratch.adopted();
     let bytes = fs::read(scratch.place().file).unwrap();
     let wrong = vault.change_key(&key("wrong"), &key(NEW)).err().unwrap();
-    assert_eq!(wrong.opens, None);
-    assert_eq!(reason::<()>(Err(*wrong.cause)), Reason::Authentication);
+    let KeyError::Failed { opens: None, cause } = wrong else {
+        panic!("{wrong:?}");
+    };
+    assert_eq!(reason::<()>(Err(*cause)), Reason::Authentication);
+    let same = vault.change_key(&key(FORMER), &key(FORMER)).err().unwrap();
+    assert!(matches!(same, KeyError::SamePhrase), "{same:?}");
     assert_eq!(fs::read(scratch.place().file).unwrap(), bytes);
     assert_eq!(vault.read(&key(FORMER)).unwrap().accepted, before.accepted);
 
@@ -175,11 +179,12 @@ fn a_backup_opens_without_any_state() {
     let directory = scratch.0.join("backups");
     let done = vault.back_up(&key(FORMER), &directory, NOW).unwrap();
     assert_eq!(done.name, "vault 2027-01-01 00-00-00 UTC.kdbx");
-    assert_eq!(vault.status().backup, Some(done.backup));
+    assert_eq!(vault.status().backup, Ok(Some(done.backup)));
     let file = directory.join(&done.name);
 
     // After a change of the phrase it still opens with the former one.
     vault.change_key(&key(FORMER), &key(NEW)).unwrap();
+    assert!(vault.status().backup.unwrap().unwrap().phrase_changed);
     let mut check = |phrase| {
         let found = vault.check_backup(&key(NEW), &file, &key(phrase));
         found.unwrap()

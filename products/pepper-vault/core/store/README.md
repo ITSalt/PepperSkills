@@ -139,12 +139,24 @@ file.
 
 `change_key` opens the accepted revision with the former key, encrypts the same
 content with the new one and then takes the steps of a save from 4 on. A wrong former
-phrase changes nothing. A failure is a `KeyError`: its `cause` is that of a save, and
-`opens` says which of the two phrases opens the file now. It tries both on what the
-file holds. If the file cannot be read, the cause decides, or `opens` is `None`. After a
+phrase changes nothing. Nor does the present one: if the new key opens the database
+already, the answer is `KeyError::SamePhrase`. The codec says so, since two different key
+files can hold one key.
+
+Any other failure is `KeyError::Failed`: its `cause` is that of a save, and `opens` says
+which of the two phrases opens the file now. If the file cannot be read any more, this is
+the phrase of the version that was last read from it or put there, so what the exchange
+has shown is not lost. `None` means that neither opens it, or that nobody knows: it was
+never read, or the exchange itself failed and nobody could look. After a
 killed process, `compare` the file with each phrase: the one without a refusal opens
 it. If the new version was written and not accepted, the block is `ExternalChange`, and
 `decide` with the new phrase finishes the change.
+
+**A decision can bring the former phrase back.** A version from another device that still
+had it stays under it, and so does the whole database when `decide` takes that version.
+`Opened::phrase_changed` is true then: the key of the decision does not open the revision
+from before. Tell the owner, and call `change_key` with the key of the decision and the
+new one to change it again.
 
 **Nothing encrypts older files again.** Copies from before the change, backups and the
 file on another device still open with the former phrase, and only with it. They are not
@@ -160,18 +172,36 @@ so the owner can enter the former phrase for it.
 directory that is there already:
 
 1. Assess: any block ends it. Open the accepted revision with the key.
-2. Write a draft with the ending `.tmp`, flush it and reread it.
-3. Take the name with an empty new file and replace that by the draft. Not every
-   removable volume can rename without replacing.
-4. Flush the name, reread the file, compare every byte and `Codec::check` it.
+2. Write a draft under a random name, `.pv-<number>.tmp`, flush it, reread it and
+   `Codec::check` it.
+3. Give it its name with a rename that never replaces a file.
+4. Flush the name, reread the file and compare every byte.
 5. Record the time and the fingerprint in the registry. `status` returns them as
    `backup`. If this fails, the backup is good all the same, and `unrecorded` says why.
 
-A file that has the name or the name of the draft is never changed: the backup fails.
-After a failure the files made here are removed, if the volume still allows it. **A killed
-process can leave the draft or an empty file. Nothing removes them later.** The directory
-of the database and the state directory are refused: there the backup would be a conflict
-copy, or a part of the state.
+**A file of another writer is never replaced and never removed**, also if it comes while
+the backup runs. If the name is taken, the backup fails. After a failure only a file goes
+that is still the one made here, by its volume and number, and holds what was written. For
+this it first gets the random name back, which nobody else knows, and is looked at again
+there. If it is another one after all, it returns to its name.
+
+So something of ours can stay:
+
+- a file under the name of the backup whose content is not what was written. Damage by the
+  volume and another writer look the same there;
+- on a volume that cannot rename without replacing, such as some removable and network
+  ones. There the draft goes, and the backup is written straight under its own new name.
+  After a failure it stays, perhaps incomplete;
+- after a killed process, the draft, or on such a volume an incomplete backup.
+
+Nothing removes them later. None of them was reported as a success, and `check_backup`
+tells whether a file is whole. The directory of the database and the state directory are
+refused: there the backup would be a conflict copy, or a part of the state.
+
+`status().backup` is an error, not `None`, if the record cannot be read. That blocks
+nothing, and the next backup writes it anew. `phrase_changed` in it says that the phrase of
+the database was changed after the backup, by `change_key` or by a decision. **The present
+phrase may not open that backup.** It is time for another one.
 
 On Linux and macOS the file has the mode 0600. On Windows it takes the rights of its
 directory, so that another computer can open it. There, `set_up` with an empty state

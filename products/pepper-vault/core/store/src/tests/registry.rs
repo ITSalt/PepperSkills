@@ -34,7 +34,7 @@ fn a_revision_is_accepted_once() {
     let current = registry.accepted().unwrap().unwrap();
     assert_eq!(current.revision, 3);
     for stale in [None, Some(accepted(2, &second()))] {
-        let result = registry.accept(stale.as_ref(), id(&later()));
+        let result = registry.accept(stale.as_ref(), id(&later()), false);
         assert_eq!(result, Err(Error::Stale));
     }
     assert_eq!(registry.rows().unwrap(), rows);
@@ -74,13 +74,15 @@ fn damage_blocks_or_changes_nothing() {
     let backup = Backup {
         time: NOW,
         id: id(&second()),
+        phrase_changed: false,
     };
     registry.backed_up(&backup).unwrap();
-    let all = |registry: Registry| Ok((registry.rows()?, registry.backup()?));
-    let rows = all(registry).unwrap();
-    assert_eq!(rows.1, Some(backup));
+    assert_eq!(registry.backup(), Ok(Some(backup)));
+    let rows = registry.rows().unwrap();
+    drop(registry);
     let original = fs::read(scratch.registry()).unwrap();
     let blocked = AtomicUsize::new(0);
+    let costs_the_backup = AtomicUsize::new(0);
     in_lanes(16, |lane| {
         let path = scratch.root.join(format!("registry-{lane}"));
         let mut bytes = original.clone();
@@ -88,8 +90,19 @@ fn damage_blocks_or_changes_nothing() {
             bytes[index] ^= 0xff;
             fs::write(&path, &bytes).unwrap();
             bytes[index] = original[index];
-            match Registry::open(&path).and_then(all) {
-                Ok(found) => assert_eq!(found, rows, "byte {index}"),
+            match Registry::open(&path)
+                .and_then(|registry| Ok((registry.rows()?, registry.backup())))
+            {
+                Ok((found, record)) => {
+                    assert_eq!(found, rows, "byte {index}");
+                    // Never another one, nor none at all.
+                    match record {
+                        Ok(record) => assert_eq!(record, Some(backup), "byte {index}"),
+                        Err(_) => {
+                            costs_the_backup.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
                 Err(_) => {
                     blocked.fetch_add(1, Ordering::Relaxed);
                 }
@@ -98,17 +111,20 @@ fn damage_blocks_or_changes_nothing() {
     });
     let blocked = blocked.into_inner();
     assert!(blocked > 0);
+    let costs_the_backup = costs_the_backup.into_inner();
+    assert!(costs_the_backup > 32);
     let path = scratch.root.join("registry-cut");
     for length in [0, 1, 100, 4096, original.len() - 1] {
         fs::write(&path, &original[..length]).unwrap();
-        match Registry::open(&path).and_then(all) {
+        match Registry::open(&path).and_then(|registry| Ok((registry.rows()?, registry.backup()))) {
             Err(error) => assert_eq!(error, Error::Damaged, "length {length}"),
             // The last byte alone may lie in unused space.
-            Ok(found) => assert_eq!((found, length), (rows.clone(), original.len() - 1)),
+            Ok((found, _)) => assert_eq!((found, length), (rows.clone(), original.len() - 1)),
         }
     }
     report(&format!(
-        "registry: {blocked} of {} changed bytes blocked it, the others changed no row",
+        "registry: {blocked} of {} changed bytes blocked it, {costs_the_backup} more cost \
+         only the record of the backup, the others changed no row",
         original.len()
     ));
 }

@@ -73,22 +73,16 @@ pub fn prepare<C: Codec>(
     encrypted(codec, key, snapshot)
 }
 
-/// Open `base` with `former` and return the checked bytes of the same content
-/// that `new` opens.
-pub(crate) fn rekey<C: Codec>(
-    codec: &C,
-    former: &Key,
-    new: &Key,
-    base: &[u8],
-) -> Result<Prepared<C::Snapshot>, Failure> {
-    encrypted(codec, new, writable(codec, former, base)?)
-}
-
 fn at(step: Step) -> impl Fn(Refusal) -> Failure {
     move |refusal| Failure { step, refusal }
 }
 
-fn writable<C: Codec>(codec: &C, key: &Key, base: &[u8]) -> Result<C::Snapshot, Failure> {
+/// Open a database that may be saved.
+pub(crate) fn writable<C: Codec>(
+    codec: &C,
+    key: &Key,
+    base: &[u8],
+) -> Result<C::Snapshot, Failure> {
     let opened = codec.open(base, key).map_err(at(Step::Open))?;
     match codec.read_only(&opened) {
         Some(cause) => Err(at(Step::Open)(cause.into())),
@@ -96,7 +90,8 @@ fn writable<C: Codec>(codec: &C, key: &Key, base: &[u8]) -> Result<C::Snapshot, 
     }
 }
 
-fn encrypted<C: Codec>(
+/// The checked bytes of `snapshot` that `key` opens.
+pub(crate) fn encrypted<C: Codec>(
     codec: &C,
     key: &Key,
     snapshot: C::Snapshot,

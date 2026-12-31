@@ -2,6 +2,7 @@
 //! and keeps verified copies. This layer treats a file as opaque bytes.
 use crate::os::{self, DatabaseLock, Writers};
 use pepper_vault_codec::Refusal;
+use std::cell::Cell;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, ErrorKind};
@@ -245,20 +246,21 @@ fn is_draft(path: &Path) -> bool {
 
 /// Write a closed draft, flush it and reread it.
 fn write_draft(draft: &Path, bytes: &[u8]) -> Result<()> {
-    fill(os::create(draft)?, draft, bytes)
-}
-
-fn fill(mut file: File, draft: &Path, bytes: &[u8]) -> Result<()> {
-    // In two parts, so that the tests see a half written file too.
-    let (first, second) = bytes.split_at(bytes.len() / 2);
-    os::write(&mut file, draft, first)?;
-    os::write(&mut file, draft, second)?;
-    os::flush(&file, draft)?;
+    let mut file = os::create(draft)?;
+    fill(&mut file, draft, bytes)?;
     drop(file);
     if os::read(draft)? != bytes {
         return Err(ErrorKind::InvalidData.into());
     }
     Ok(())
+}
+
+fn fill(file: &mut File, path: &Path, bytes: &[u8]) -> Result<()> {
+    // In two parts, so that the tests see a half written file too.
+    let (first, second) = bytes.split_at(bytes.len() / 2);
+    os::write(file, path, first)?;
+    os::write(file, path, second)?;
+    Ok(os::flush(file, path)?)
 }
 
 /// Write a file of a private directory under a draft name, then give it its
@@ -293,37 +295,69 @@ fn remove_drafts(directory: &Path) -> Result<()> {
 }
 
 /// Write a file with a new name into a directory of the owner, flush it and
-/// reread it. `check` looks at what was reread. Nothing that was there is
-/// changed, and after a failure what was made here is removed again.
+/// reread it. `check` looks at what was reread.
 ///
-/// Not every removable volume can rename without replacing. So an empty file
-/// takes the name first, and the complete one then replaces it. A killed
-/// process leaves a draft, an empty file or a complete one.
+/// Other programs write there too, without our lock. So nothing here replaces a
+/// file, and nothing goes that is not provably the one made here.
 pub fn write_backup(directory: &Path, name: &str, bytes: &[u8], check: Check) -> Result<()> {
-    let (path, draft) = (directory.join(name), directory.join(format!("{name}.tmp")));
-    let file = os::create_portable(&draft)?;
-    let mut reserved = false;
-    let written = || {
-        fill(file, &draft, bytes)?;
-        drop(os::create_portable(&path)?);
-        reserved = true;
-        os::patient(|| os::rename(&draft, &path))?;
-        os::flush_entry(&path)?;
-        let (version, _) = listed(&path)?;
-        if version.bytes != bytes {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        check(&version.bytes).map_err(Error::Rejected)
-    };
-    let result = written();
+    let path = directory.join(name);
+    // Nobody else knows this name.
+    let draft = directory.join(format!(".pv-{}.tmp", hex(&os::random()?)));
+    // Open until the end, so that no other file gets its number.
+    let mut made = os::create_portable(&draft)?;
+    let result = publish_backup(&mut made, &draft, &path, bytes, check);
     if result.is_err() {
         // Report the first failure. The volume may be gone.
-        let _ = os::remove(&draft);
-        if reserved {
-            let _ = os::remove(&path);
-        }
+        let _ = withdraw(&made, &draft, &path, bytes);
     }
     result
+}
+
+fn publish_backup(
+    made: &mut File,
+    draft: &Path,
+    path: &Path,
+    bytes: &[u8],
+    check: Check,
+) -> Result<()> {
+    fill(made, draft, bytes)?;
+    let reread = os::read(draft)?;
+    if reread != bytes {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    check(&reread).map_err(Error::Rejected)?;
+    match os::patient(|| os::rename_new(draft, path)) {
+        // Then write it under its own name, which has to be new as well. The
+        // volume may have no room for both.
+        Err(error) if os::cannot_rename_new(&error) => {
+            os::remove_made(draft, made)?;
+            *made = os::create_portable(path)?;
+            fill(made, path, bytes)?;
+        }
+        renamed => renamed?,
+    }
+    os::flush_entry(path)?;
+    match listed(path)?.0.bytes == bytes {
+        true => Ok(()),
+        // Another writer was here, or the volume is damaged.
+        false => Err(ErrorKind::InvalidData.into()),
+    }
+}
+
+/// Remove what `publish_backup` made. Under its own name another writer may have
+/// replaced it or written into it, so it first gets the name that nobody else
+/// knows. If it is not what was made here, it goes back. Where the volume cannot
+/// rename in this way, it stays.
+fn withdraw(made: &File, draft: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+    if os::has_name(made, path).unwrap_or(false) {
+        os::rename_new(path, draft)?;
+        let ours = os::has_name(made, draft).unwrap_or(false)
+            && os::read(draft).is_ok_and(|found| found == bytes);
+        if !ours {
+            return Ok(os::rename_new(draft, path)?);
+        }
+    }
+    Ok(os::remove_made(draft, made)?)
 }
 
 /// Encrypted versions in a private directory, each under its fingerprint.
@@ -446,6 +480,8 @@ pub struct Files {
     pub copies: Copies,
     /// Foreign versions that wait for the owner's decision.
     pub waiting: Copies,
+    /// See `last_known`.
+    last: Cell<Option<Digest>>,
     // The system releases both locks when the process dies. The first one
     // belongs to the file, whatever the state directory is.
     _database: DatabaseLock,
@@ -562,6 +598,7 @@ impl Files {
             private,
             copies: Copies::open(state.join("copies"))?,
             waiting: Copies::open(state.join("waiting"))?,
+            last: Cell::new(None),
             _database: database,
             _state: lock,
         };
@@ -600,7 +637,18 @@ impl Files {
 
     /// The version in the file, or `None` if the file is gone.
     pub fn live(&self) -> Result<Option<Version>> {
-        existing(&self.target)
+        let live = existing(&self.target);
+        if let Ok(Some(live)) = &live {
+            self.last.set(Some(live.id));
+        }
+        live
+    }
+
+    /// The version that was last read from the file or put there. It outlives a
+    /// file that cannot be read any more. `None` if an exchange failed and
+    /// nobody could look whether it went through all the same.
+    pub fn last_known(&self) -> Option<Digest> {
+        self.last.get()
     }
 
     /// Why another account can change the file, if the lock would miss it.
@@ -766,6 +814,9 @@ impl Files {
             Some(_) => os::exchange(&self.target, &slots.stage, &slots.displaced),
             None => os::rename_new(&slots.stage, &self.target),
         };
+        // What is known from here on, whatever fails below. After an error only
+        // a look tells.
+        self.last.set(placed.is_ok().then_some(save.ours));
         if let Err(error) = placed {
             return Err(match self.live() {
                 _ if error.kind() == ErrorKind::AlreadyExists => Error::Appeared,

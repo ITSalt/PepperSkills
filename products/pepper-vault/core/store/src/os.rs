@@ -219,8 +219,8 @@ pub fn flush_removal(directory: &Path) -> io::Result<()> {
     call("flush-removal", directory, || sync_removal(directory))
 }
 
-/// Rename and replace what has the name: only a record, by one that says more,
-/// or the empty file that holds the name of a backup.
+/// Rename within a private directory. Replaces what has the name: only a record,
+/// by one that says more.
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     call("rename", to, || fs::rename(from, to))
 }
@@ -228,6 +228,29 @@ pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
 /// Rename only if nothing has the new name yet.
 pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     call("rename-new", to, || rename_exclusive(from, to))
+}
+
+/// `rename_new` failed because the volume cannot do it at all.
+pub fn cannot_rename_new(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    if rustix::io::Errno::from_io_error(error) == Some(rustix::io::Errno::NOTSUP) {
+        return true;
+    }
+    [ErrorKind::Unsupported, ErrorKind::InvalidInput].contains(&error.kind())
+}
+
+/// Whether the open file has this name now.
+pub fn has_name(file: &File, path: &Path) -> io::Result<bool> {
+    call("look", path, || is_at(file, path))
+}
+
+/// Remove the open file if it still has this name. The caller has made it, and
+/// nobody else knows the name.
+pub fn remove_made(path: &Path, made: &File) -> io::Result<()> {
+    call("remove", path, || match is_at(made, path)? {
+        true => fs::remove_file(path),
+        false => Err(moved()),
+    })
 }
 
 /// Put `stage` in the place of `target`. What was there stays, on Unix at
@@ -345,9 +368,8 @@ pub fn others_can_change(file: &Path) -> io::Result<Option<String>> {
     call("rights", file, || exposed(file))
 }
 
-/// Remove a file of the state directory, or one that a failed backup has just
-/// made, if it is there. Files next to the database go through `Claim::remove`
-/// alone.
+/// Remove a file of the state directory if it is there. Files next to the
+/// database go through `Claim::remove` alone.
 pub fn remove(path: &Path) -> io::Result<()> {
     call("remove", path, || match fs::remove_file(path) {
         Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
@@ -524,7 +546,7 @@ mod system {
     }
 
     /// Whether the file has this name.
-    fn is_at(file: &File, path: &Path) -> io::Result<bool> {
+    pub(super) fn is_at(file: &File, path: &Path) -> io::Result<bool> {
         Ok(same(&file.metadata()?, &fs::symlink_metadata(path)?))
     }
 
@@ -1450,12 +1472,7 @@ mod system {
         }
 
         fn is_at(&self, path: &Path) -> io::Result<bool> {
-            // Without rights, so that it is in nobody's way.
-            let named = File::options()
-                .access_mode(0)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(path)?;
-            Ok(identity(&self.0)? == identity(&named)?)
+            is_at(&self.0, path)
         }
 
         /// Mark the held file for removal. It goes with this handle. The old
@@ -1494,6 +1511,16 @@ mod system {
             let _ = set(FileDispositionInfoEx, (&raw const at_once).cast(), size);
             Ok(())
         }
+    }
+
+    /// Whether the file has this name.
+    pub(super) fn is_at(file: &File, path: &Path) -> io::Result<bool> {
+        // Without rights, so that it is in nobody's way.
+        let named = File::options()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        Ok(identity(file)? == identity(&named)?)
     }
 
     /// The volume and the number of a file. Some volumes know only the old

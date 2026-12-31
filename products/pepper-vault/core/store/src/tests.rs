@@ -576,21 +576,22 @@ fn attempt(mode: &str, scratch: &Scratch) -> (Option<Vault<Toy>>, Result<bool, E
     )
 }
 
-/// The answer of a failed change names the phrase that opens the file. Without
-/// one, nobody could look and nobody knows, or no file is there.
+/// The answer of a failed change names the phrase that opens the file, or that
+/// opens it again once it can be read. Only where nobody has seen the file at
+/// all, or the exchange itself failed and nobody could look, there is none.
+/// `the_exchange_is_not_forgotten` holds the second case to that request.
 fn checked(error: KeyError, scratch: &Scratch) -> Error {
+    let KeyError::Failed { opens, cause } = error else {
+        panic!("{error}");
+    };
     let nobody_knows = matches!(
-        *error.cause,
-        Error::Conflict(_)
-            | Error::FileChanged { .. }
-            | Error::ChangedAfter { .. }
-            | Error::Blocked(_)
-            | Error::File(FileError::Unconfirmed(_))
+        *cause,
+        Error::Blocked(_) | Error::File(FileError::Unconfirmed(_))
     );
-    if error.opens.is_some() || !nobody_knows {
-        assert_eq!(error.opens, scratch.phrase(), "{error}");
+    if opens.is_some() || !nobody_knows {
+        assert_eq!(opens, scratch.phrase(), "{cause}");
     }
-    *error.cause
+    *cause
 }
 
 /// The requests of a whole operation, in order.

@@ -35,15 +35,18 @@ fn made(scratch: &Scratch) -> Vec<(String, Vec<u8>)> {
     found
 }
 
-/// Under the name of the backup is the whole version, an empty file or none.
+/// Under the name of the backup is the whole version or nothing.
 pub fn assert_whole_or_nothing(scratch: &Scratch, at: &str) {
     for (name, bytes) in made(scratch) {
-        match name.strip_prefix(NAME) {
-            Some("") => assert!(bytes.is_empty() || bytes == first(), "{at}: torn"),
-            Some(".tmp") => (),
-            _ => panic!("{at}: made {name}"),
+        match name == NAME {
+            true => assert!(bytes == first(), "{at}: torn"),
+            false => assert!(is_draft(&name), "{at}: made {name}"),
         }
     }
+}
+
+fn is_draft(name: &str) -> bool {
+    name.starts_with(".pv-") && name.ends_with(".tmp")
 }
 
 pub fn assert_there(scratch: &Scratch) {
@@ -80,10 +83,11 @@ fn back_up(scratch: &Scratch) -> Result<BackedUp, Error> {
 #[test]
 fn a_backup_is_a_database_of_its_own() {
     let scratch = ready();
-    assert_eq!(scratch.open().status().backup, None);
+    assert_eq!(scratch.open().status().backup, Ok(None));
     let backup = Backup {
         time: NOW,
         id: id(&first()),
+        phrase_changed: false,
     };
     let done = back_up(&scratch).unwrap();
     let expected = BackedUp {
@@ -96,13 +100,13 @@ fn a_backup_is_a_database_of_its_own() {
     // Known after a restart and after later revisions, until the next one.
     scratch.save("two").unwrap();
     let status = scratch.open().status();
-    assert_eq!((status.blocks, status.backup), (vec![], Some(backup)));
+    assert_eq!((status.blocks, status.backup), (vec![], Ok(Some(backup))));
     let next = scratch
         .open()
         .back_up(&key(), &scratch.backups(), NOW + 86400)
         .unwrap();
     assert_eq!(next.name, "vault 1970-01-02 00-16-40 UTC.kdbx");
-    let now = scratch.open().status().backup.unwrap();
+    let now = scratch.open().status().backup.unwrap().unwrap();
     assert_eq!((now.time, now.id), (NOW + 86400, id(&second())));
     // Another computer: only the file and no state.
     let place = Place {
@@ -117,19 +121,19 @@ fn a_backup_is_a_database_of_its_own() {
 #[test]
 fn a_backup_never_takes_the_place_of_a_file() {
     let scratch = ready();
-    for name in [NAME.to_owned(), format!("{NAME}.tmp")] {
-        let taken = scratch.backups().join(&name);
-        fs::write(&taken, b"taken").unwrap();
-        match back_up(&scratch) {
+    let taken = scratch.backups().join(NAME);
+    fs::write(&taken, b"taken").unwrap();
+    for volume in [able, unable] {
+        match hooked(volume, || back_up(&scratch)) {
             Err(Error::File(FileError::Io(error))) => {
                 assert_eq!(error.kind(), ErrorKind::AlreadyExists);
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(made(&scratch), [(name, b"taken".to_vec())]);
-        fs::remove_file(taken).unwrap();
+        assert_eq!(made(&scratch), [(NAME.to_owned(), b"taken".to_vec())]);
     }
-    assert_eq!(scratch.open().status().backup, None);
+    fs::remove_file(taken).unwrap();
+    assert_eq!(scratch.open().status().backup, Ok(None));
     // In these places it would block the database or mix with the state.
     for directory in ["shared", "state", "state/copies", "shared/../shared"] {
         let directory = scratch.root.join(directory);
@@ -152,36 +156,296 @@ fn a_backup_never_takes_the_place_of_a_file() {
 /// No space, and bytes that change on the way to the disk.
 #[test]
 fn a_backup_that_was_not_written_whole_is_no_success() {
-    let draft = format!("{NAME}.tmp");
-    for (at, name, harm) in [
-        ("write", &*draft, None),
-        ("flush-file", &draft, None),
-        ("inspect", &draft, Some(&*draft)),
-        ("inspect", NAME, Some(NAME)),
+    for (at, harms) in [
+        ("write .pv-*.tmp", false),
+        ("flush-file .pv-*.tmp", false),
+        ("inspect .pv-*.tmp", true),
+        ("flush-entry vault 1970-01-01 00-16-40 UTC.kdbx", false),
+        ("inspect vault 1970-01-01 00-16-40 UTC.kdbx", true),
     ] {
         let scratch = ready();
-        let harmed = harm.map(|name| scratch.backups().join(name));
-        let name = name.to_owned();
         let mut done = false;
         let hook = move |request: &Request| {
-            if done || request.name != at || request.path.file_name().unwrap() != &*name {
+            if done || request.to_string() != at {
                 return Reply::Go;
             }
             done = true;
-            let Some(harmed) = &harmed else {
+            if !harms {
                 return Reply::Refuse(ErrorKind::StorageFull);
-            };
-            let mut bytes = fs::read(harmed).unwrap();
+            }
+            let mut bytes = fs::read(&request.path).unwrap();
             *bytes.last_mut().unwrap() ^= 1;
-            fs::write(harmed, bytes).unwrap();
+            fs::write(&request.path, bytes).unwrap();
             Reply::Go
         };
         let result = hooked(hook, || back_up(&scratch));
         assert!(matches!(result, Err(Error::File(_))), "{at}: {result:?}");
-        assert_eq!(made(&scratch), [], "{at}");
-        assert_eq!(scratch.open().status().backup, None, "{at}");
+        // Under its own name nobody can tell damage from another writer, so
+        // what is there stays.
+        let stays = harms && !at.contains(".pv-");
+        assert_eq!(made(&scratch).len(), usize::from(stays), "{at}");
+        assert_eq!(scratch.open().status().backup, Ok(None), "{at}");
         scratch.assert_ready(at);
     }
+}
+
+type Volume = fn(&Request) -> Reply;
+type Write = fn(&Path);
+
+fn able(_: &Request) -> Reply {
+    Reply::Go
+}
+
+/// A volume that cannot rename without replacing.
+fn unable(request: &Request) -> Reply {
+    match request.name == "rename-new" && request.path.parent().unwrap().ends_with("backups") {
+        true => Reply::Refuse(ErrorKind::Unsupported),
+        false => Reply::Go,
+    }
+}
+
+/// F-1: another writer uses the same name at every request of a backup, and of
+/// the cleanup after one that fails. Its file is never replaced and never
+/// removed, and a success means that the backup is there.
+#[test]
+fn another_writer_keeps_its_file() {
+    let rename: Write = |file| replace_by_rename(file, b"another writer");
+    let in_place: Write = |file| fs::write(file, b"another writer").unwrap();
+    // While our file is written under its own name, a program that writes into
+    // it writes into ours.
+    let ways: [(Volume, Write); 3] = [(able, rename), (able, in_place), (unable, rename)];
+    let (mut kept, mut done) = (0, 0);
+    for (volume, write) in ways {
+        for fails in [false, true] {
+            let own = |request: &Request| request.path.file_name().is_some_and(|name| name == NAME);
+            // The last step before the answer.
+            let answer = move |request: &Request| match fails
+                && request.name == "flush-entry"
+                && own(request)
+            {
+                true => Reply::Refuse(ErrorKind::Other),
+                false => volume(request),
+            };
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let note = move |request: &Request| {
+                sender.send(request.clone()).unwrap();
+                answer(request)
+            };
+            let scratch = ready();
+            assert_eq!(hooked(note, || back_up(&scratch)).is_err(), fails);
+            let requests: Vec<_> = receiver.try_iter().collect();
+            for (index, moment) in requests.iter().enumerate() {
+                if moment.only_asks() {
+                    continue;
+                }
+                let scratch = ready();
+                let file = scratch.backups().join(NAME);
+                let mut count = 0;
+                let hook = move |request: &Request| {
+                    if count == index {
+                        write(&file);
+                    }
+                    count += 1;
+                    answer(request)
+                };
+                let result = hooked(hook, || back_up(&scratch));
+                let at = format!("fails: {fails}, at {index} {moment}: {result:?}");
+                let there = fs::read(scratch.backups().join(NAME));
+                assert_eq!(there.unwrap(), b"another writer", "{at}");
+                let opens = |request: &Request| request.name == "open" && own(request);
+                match result {
+                    // It came after the last look had opened ours.
+                    Ok(_) => {
+                        assert!(!requests[index..].iter().any(opens), "{at}");
+                        done += 1;
+                    }
+                    Err(_) => kept += 1,
+                }
+            }
+        }
+    }
+    assert!(kept > 100 && done > 0, "{kept} {done}");
+}
+
+/// Without that rename the backup is written under its own name.
+#[test]
+fn a_volume_that_cannot_rename_gets_a_backup_too() {
+    let scratch = ready();
+    hooked(unable, || back_up(&scratch)).unwrap();
+    assert_there(&scratch);
+    // A part of it stays after a failure. Nothing goes that is not proved.
+    let scratch = ready();
+    let mut writes = 0;
+    let hook = move |request: &Request| {
+        let own = request.path.file_name().is_some_and(|name| name == NAME);
+        writes += usize::from(own && request.name == "write");
+        match writes == 2 {
+            true => Reply::Refuse(ErrorKind::StorageFull),
+            false => unable(request),
+        }
+    };
+    let refused = hooked(hook, || back_up(&scratch));
+    assert!(matches!(refused, Err(Error::File(_))), "{refused:?}");
+    let left = made(&scratch);
+    assert!(matches!(&left[..], [(name, bytes)] if name == NAME && first().starts_with(bytes)));
+    assert_eq!(scratch.open().status().backup, Ok(None));
+}
+
+/// F-4 and S-53: a record that cannot be read is no missing one, and the
+/// database works without it.
+#[test]
+fn an_unreadable_record_of_a_backup_is_named_and_blocks_nothing() {
+    for change in [
+        "UPDATE backup SET time = time + 1",
+        "UPDATE backup SET digest = x'00'",
+        "UPDATE backup SET phrase_changed = 7",
+        "DELETE FROM backup",
+    ] {
+        let scratch = ready();
+        back_up(&scratch).unwrap();
+        let connection = rusqlite::Connection::open(scratch.registry()).unwrap();
+        connection.execute(change, []).unwrap();
+        connection.close().unwrap();
+        let status = scratch.open().status();
+        assert_eq!(status.backup, Err(RegistryError::Damaged), "{change}");
+        assert_eq!(status.blocks, [], "{change}");
+        scratch.save("two").unwrap();
+        scratch.open().change_key(&key(), &new_key()).unwrap();
+        assert!(scratch.open().status().backup.is_err());
+        // The next backup makes it good again.
+        let mut vault = scratch.open();
+        let done = vault.back_up(&new_key(), &scratch.backups(), NOW + 1);
+        drop(vault);
+        assert_eq!(done.as_ref().unwrap().unrecorded, None);
+        let backup = scratch.open().status().backup;
+        assert_eq!(backup, Ok(Some(done.unwrap().backup)));
+        scratch.assert_ready(change);
+    }
+    // A read that fails at any time is an error or a block, never "none".
+    let scratch = ready();
+    back_up(&scratch).unwrap();
+    let mut failed = 0;
+    for index in 0.. {
+        let mut count = 0;
+        let last = Arc::new(AtomicUsize::new(0));
+        let seen = last.clone();
+        let hook = move |request: &Request| {
+            count += usize::from(request.name == "sqlite-read");
+            seen.store(count, Ordering::Relaxed);
+            match request.name == "sqlite-read" && count == index + 1 {
+                true => Reply::Refuse(ErrorKind::Other),
+                false => Reply::Go,
+            }
+        };
+        let mut vault = scratch.open();
+        let status = hooked(hook, || vault.status());
+        match status.backup {
+            Ok(backup) => assert!(backup.is_some(), "{index}"),
+            Err(_) => failed += 1,
+        }
+        if last.load(Ordering::Relaxed) <= index {
+            break;
+        }
+    }
+    assert!(failed > 0);
+}
+
+/// S-51 and S-50: the store says when the phrase of the database has changed,
+/// also when a version from another device has brought the former one back.
+#[test]
+fn a_change_of_the_phrase_is_said() {
+    let scratch = ready();
+    back_up(&scratch).unwrap();
+    let changed = || {
+        scratch
+            .open()
+            .status()
+            .backup
+            .unwrap()
+            .unwrap()
+            .phrase_changed
+    };
+    scratch.save("two").unwrap();
+    assert!(!changed());
+    let opened = scratch.open().change_key(&key(), &new_key()).unwrap();
+    assert!(opened.phrase_changed);
+    assert!(changed());
+    scratch
+        .open()
+        .back_up(&new_key(), &scratch.backups(), NOW + 1)
+        .unwrap();
+    assert!(!changed());
+
+    // The other device still had the former phrase.
+    let decide = |key: &Key, version: &[u8]| {
+        scratch.deliver(version);
+        let opened = scratch.open().decide(key, &take(version)).unwrap();
+        opened.phrase_changed
+    };
+    assert!(!decide(&new_key(), &locked(&new_key(), "same phrase")));
+    assert!(!changed());
+    assert!(decide(&key(), &foreign()));
+    assert!(changed());
+    assert!(!decide(&key(), &later()));
+    scratch.open().change_key(&key(), &new_key()).unwrap();
+    assert_eq!(scratch.phrase(), Some(Phrase::New));
+    scratch.assert_ready("changed again");
+}
+
+/// F-3: from the exchange on nothing can be read or written any more. The answer
+/// still names the version that has taken the place.
+#[test]
+fn the_exchange_is_not_forgotten() {
+    let requests = requests("change key");
+    let exchange = requests.iter().position(|r| r.name == "exchange").unwrap();
+    // The accepted revision is read and opened by then.
+    let marker = |request: &Request| request.to_string() == "create save-*.tmp";
+    let key_known = requests.iter().position(marker).unwrap();
+    for (index, request) in requests.iter().enumerate().skip(key_known) {
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::NotFound] {
+            let scratch = Scratch::adopted();
+            let mut count = 0;
+            let hook = move |_: &Request| {
+                count += 1;
+                match count > index {
+                    true => Reply::Refuse(kind),
+                    false => Reply::Go,
+                }
+            };
+            let failed = hooked(hook, || scratch.open().change_key(&key(), &new_key())).err();
+            let at = format!("{kind} from {index} {request} on: {failed:?}");
+            let expected = match index.cmp(&exchange) {
+                std::cmp::Ordering::Less => Some(Phrase::Former),
+                // Nobody knows whether it was carried out.
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(Phrase::New),
+            };
+            match failed {
+                Some(KeyError::Failed { opens, .. }) => assert_eq!(opens, expected, "{at}"),
+                None => assert!(requests[index..].iter().all(Request::only_looks), "{at}"),
+                Some(KeyError::SamePhrase) => panic!("{at}"),
+            }
+            if index != exchange {
+                assert_eq!(scratch.phrase(), expected, "{at}");
+            }
+        }
+    }
+}
+
+/// F-2: nothing is written, and the reason is its own.
+#[test]
+fn the_same_phrase_is_refused() {
+    let scratch = Scratch::adopted();
+    let before = scratch.everything();
+    let refused = scratch.open().change_key(&key(), &key()).err().unwrap();
+    assert!(matches!(refused, KeyError::SamePhrase), "{refused:?}");
+    assert_eq!(scratch.everything(), before);
+    // Another key file is another key.
+    let other = Key {
+        key_file: None,
+        ..key()
+    };
+    scratch.open().change_key(&key(), &other).unwrap();
 }
 
 /// What the owner learns about a given backup, also when the file is gone.
@@ -220,10 +484,10 @@ fn a_wrong_former_phrase_changes_nothing() {
     let before = scratch.everything();
     let wrong = standin::key("wrong");
     let refused = scratch.open().change_key(&wrong, &new_key()).err().unwrap();
-    assert_eq!(refused.opens, None);
     assert!(
-        matches!(&*refused.cause, Error::Refused(failure)
-            if failure.step == Step::Open && failure.refusal.reason == Reason::Authentication),
+        matches!(&refused, KeyError::Failed { opens: None, cause }
+            if matches!(&**cause, Error::Refused(failure) if failure.step == Step::Open
+                && failure.refusal.reason == Reason::Authentication)),
         "{refused:?}"
     );
     assert_eq!(scratch.everything(), before);

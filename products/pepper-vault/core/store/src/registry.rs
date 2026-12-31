@@ -13,7 +13,8 @@ const TABLE: &str = "CREATE TABLE accepted (store TEXT PRIMARY KEY NOT NULL, \
     revision INTEGER NOT NULL, digest BLOB NOT NULL, seal BLOB NOT NULL) STRICT, WITHOUT ROWID";
 
 const BACKUP: &str = "CREATE TABLE backup (store TEXT PRIMARY KEY NOT NULL, \
-    time INTEGER NOT NULL, digest BLOB NOT NULL, seal BLOB NOT NULL) STRICT, WITHOUT ROWID";
+    time INTEGER NOT NULL, digest BLOB NOT NULL, phrase_changed INTEGER NOT NULL, \
+    seal BLOB NOT NULL) STRICT, WITHOUT ROWID";
 
 /// The row of the current revision. Replaced revisions are `vault@N`.
 const NAME: &str = "vault";
@@ -94,6 +95,16 @@ pub struct Backup {
     pub time: i64,
     /// The version in it. If another one is accepted now, the backup is older.
     pub id: Digest,
+    /// The phrase of the database was changed since. **The present one may not
+    /// open this backup**, only the one that was right at its time.
+    pub phrase_changed: bool,
+}
+
+impl Backup {
+    fn seal(&self) -> Digest {
+        let name = format!("{BACKUP_NAME}, {}", self.phrase_changed);
+        seal(&name, self.time, &self.id)
+    }
 }
 
 #[derive(Debug)]
@@ -160,58 +171,37 @@ impl Registry {
                 .query_map([], |row| row.get(0))?
                 .collect()
         };
-        if texts("PRAGMA integrity_check")? != ["ok"]
-            || texts("SELECT sql FROM sqlite_schema ORDER BY name")? != tables
-        {
+        // Damage in the table of the backup alone costs its record, not the
+        // database.
+        let sound = texts("PRAGMA integrity_check")? == ["ok"]
+            || tables.contains(&BACKUP) && texts("PRAGMA integrity_check(accepted)")? == ["ok"];
+        if !sound || texts("SELECT sql FROM sqlite_schema ORDER BY name")? != tables {
             return Err(Error::Damaged);
         }
         let registry = Self(connection);
         if !complete(&registry.rows()?) {
             return Err(Error::Damaged);
         }
-        registry.backup()?;
         Ok(registry)
     }
 
-    /// The last verified backup, or `None` if there was none yet.
+    /// The last verified backup, or `None` if there was none yet. An error is
+    /// neither: there was one, or nobody can tell.
     pub fn backup(&self) -> Result<Option<Backup>> {
-        let schema: i32 = self
-            .0
-            .pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if schema == SCHEMA {
-            return Ok(None);
-        }
-        // The table comes with its row.
-        let (backup, stored) =
-            self.0
-                .query_row("SELECT time, digest, seal FROM backup", [], |row| {
-                    let backup = Backup {
-                        time: row.get(0)?,
-                        id: Digest(row.get(1)?),
-                    };
-                    Ok((backup, Digest(row.get(2)?)))
-                })?;
-        match seal(BACKUP_NAME, backup.time, &backup.id) == stored {
-            true => Ok(Some(backup)),
-            false => Err(Error::Damaged),
-        }
+        load_backup(&self.0)
     }
 
     /// Remember a verified backup instead of the one before. An older program
     /// does not know the table and refuses the registry from then on.
     pub fn backed_up(&mut self, backup: &Backup) -> Result<()> {
-        let known = self.backup()?.is_some();
         let transaction = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !known {
-            transaction.execute_batch(&format!("{BACKUP}; PRAGMA user_version = {WITH_BACKUP}"))?;
-        }
-        let seal = seal(BACKUP_NAME, backup.time, &backup.id);
-        transaction.execute(
-            "INSERT OR REPLACE INTO backup VALUES (?1, ?2, ?3, ?4)",
-            params![BACKUP_NAME, backup.time, backup.id.0, seal.0],
-        )?;
+        // Made anew, whatever the one before holds.
+        transaction.execute_batch(&format!(
+            "DROP TABLE IF EXISTS backup; {BACKUP}; PRAGMA user_version = {WITH_BACKUP}"
+        ))?;
+        store_backup(&transaction, backup)?;
         Ok(transaction.commit()?)
     }
 
@@ -249,12 +239,19 @@ impl Registry {
     /// Record the next revision after `current`. The row of the replaced
     /// one is written first, so that it is known later. When this returns,
     /// SQLite has committed and flushed both. After an error only a new look
-    /// tells whether the last commit went through.
-    pub fn accept(&mut self, current: Option<&Accepted>, id: Digest) -> Result<Accepted> {
+    /// tells whether the last commit went through. With `phrase_changed` the
+    /// record of the backup says so from the same commit on.
+    pub fn accept(
+        &mut self,
+        current: Option<&Accepted>,
+        id: Digest,
+        phrase_changed: bool,
+    ) -> Result<Accepted> {
         if let Some(current) = current {
             self.remember(current)?;
         }
-        self.write(NAME, current.map_or(0, |row| row.revision), id)
+        let expected = current.map_or(0, |row| row.revision);
+        self.write(NAME, expected, id, phrase_changed)
     }
 
     /// Record `current` among the earlier revisions.
@@ -262,12 +259,19 @@ impl Registry {
         let name = format!("{NAME}@{}", current.revision);
         let seen = load(&self.0, &name)?;
         if seen.map(|row| row.id) != Some(current.id) {
-            self.write(&name, seen.map_or(0, |row| row.revision), current.id)?;
+            let expected = seen.map_or(0, |row| row.revision);
+            self.write(&name, expected, current.id, false)?;
         }
         Ok(())
     }
 
-    fn write(&mut self, name: &str, expected: i64, id: Digest) -> Result<Accepted> {
+    fn write(
+        &mut self,
+        name: &str,
+        expected: i64,
+        id: Digest,
+        phrase_changed: bool,
+    ) -> Result<Accepted> {
         let transaction = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -287,6 +291,17 @@ impl Registry {
                 seal(name, next.revision, &next.id).0
             ],
         )?;
+        if phrase_changed {
+            match load_backup(&transaction) {
+                Ok(Some(mut backup)) => {
+                    backup.phrase_changed = true;
+                    store_backup(&transaction, &backup)?;
+                }
+                // A damaged one says nothing that could be wrong now.
+                Ok(None) | Err(Error::Damaged) => (),
+                Err(error) => return Err(error),
+            }
+        }
         transaction.commit()?;
         Ok(next)
     }
@@ -346,6 +361,44 @@ fn load(connection: &Connection, name: &str) -> Result<Option<Accepted>> {
         }
         row => Ok(row.map(|(accepted, _)| accepted)),
     }
+}
+
+fn load_backup(connection: &Connection) -> Result<Option<Backup>> {
+    let schema: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if schema == SCHEMA {
+        return Ok(None);
+    }
+    // The table comes with its row, so a missing one is damage.
+    let (backup, stored) = connection.query_row(
+        "SELECT time, digest, phrase_changed, seal FROM backup WHERE store = ?1",
+        [BACKUP_NAME],
+        |row| {
+            let backup = Backup {
+                time: row.get(0)?,
+                id: Digest(row.get(1)?),
+                phrase_changed: row.get(2)?,
+            };
+            Ok((backup, Digest(row.get(3)?)))
+        },
+    )?;
+    match backup.seal() == stored {
+        true => Ok(Some(backup)),
+        false => Err(Error::Damaged),
+    }
+}
+
+fn store_backup(connection: &Connection, backup: &Backup) -> Result<()> {
+    connection.execute(
+        "INSERT OR REPLACE INTO backup VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            BACKUP_NAME,
+            backup.time,
+            backup.id.0,
+            backup.phrase_changed,
+            backup.seal().0
+        ],
+    )?;
+    Ok(())
 }
 
 /// Set and read back each setting. SQLite ignores what it does not support.
