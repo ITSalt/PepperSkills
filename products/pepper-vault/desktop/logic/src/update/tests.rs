@@ -45,6 +45,8 @@ struct Site {
     asked: Mutex<Vec<String>>,
     /// What happens on the disk when the program is asked for.
     during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// So many bytes of the program are promised and never come.
+    missing: AtomicUsize,
 }
 
 impl Site {
@@ -70,7 +72,13 @@ impl Site {
                     Some(body) => ("200 OK", body.clone()),
                     None => ("404 Not Found", Vec::new()),
                 };
-                let length = body.len();
+                let missing = own.missing.load(Ordering::SeqCst);
+                let missing = if path.ends_with("/program.bin") {
+                    missing
+                } else {
+                    0
+                };
+                let length = body.len() + missing;
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
@@ -590,6 +598,61 @@ fn a_file_that_replaces_the_download_stays() {
         assert_eq!(fs::read(left[0].join("new")).unwrap(), b"mine");
         trial.again("0.0.1");
         trial.updates.clean();
+    }
+}
+
+/// Somebody saves into the file of the download itself. It stays, whatever comes of
+/// the download, and nothing is written over it. Without that, the part goes.
+#[test]
+fn contents_saved_into_the_download_stay() {
+    let path = "/download/pepper-vault-v0.0.2/program.bin";
+    for (kind, code) in [
+        ("empty", "update_damaged"),
+        ("none", "update_unreachable"),
+        ("half", "update_unreachable"),
+    ] {
+        for saved in [true, false] {
+            let mut trial = Trial::new("0.0.1");
+            trial.database();
+            trial.release("0.0.2");
+            trial.check();
+            let mut part = Vec::new();
+            {
+                let mut files = trial.site.files.lock().unwrap();
+                let body = files.remove(path).unwrap();
+                if kind == "half" {
+                    part.extend_from_slice(&body[..body.len() / 2]);
+                    let missing = body.len() - part.len();
+                    trial.site.missing.store(missing, Ordering::SeqCst);
+                }
+                if kind != "none" {
+                    files.insert(path.into(), part.clone());
+                }
+            }
+            let home = trial.folder.join(HOME);
+            let named = |path: &PathBuf| path.to_string_lossy().contains(".update-");
+            *trial.site.during.lock().unwrap() = Some(Box::new(move || {
+                let entries = fs::read_dir(&home).unwrap();
+                let mut paths = entries.map(|entry| entry.unwrap().path());
+                let file = paths.find(named).unwrap().join("new");
+                assert_eq!(fs::read(&file).unwrap(), b"");
+                if saved {
+                    fs::write(file, "mine, and longer than any part of a program").unwrap();
+                }
+            }));
+            failed(&trial.load(), code);
+            let mut expected = b"mine, and longer than any part of a program".to_vec();
+            expected.extend(part);
+            for _ in 0..2 {
+                let left = trial.beside();
+                assert_eq!(left.len(), usize::from(saved), "{kind} {saved}");
+                if saved {
+                    assert_eq!(fs::read(left[0].join("new")).unwrap(), expected, "{kind}");
+                }
+                trial.again("0.0.1");
+                trial.updates.clean();
+            }
+        }
     }
 }
 

@@ -4,7 +4,7 @@ use crate::failure::{Code, Failure, Result};
 use pepper_vault_store::Digest;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
-use std::io::{self, ErrorKind, Read, Seek};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -275,18 +275,16 @@ impl Attempt {
             const READ_AND_WRITE: u32 = 1 | 2;
             std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, READ_AND_WRITE);
         }
-        let options = options.read(true).write(true).create_new(true);
-        options.open(self.download())
+        // It never writes over what somebody else has saved in there meanwhile.
+        options.append(true).create_new(true).open(self.download())
     }
 
-    /// What has come of the download, if the loading has just failed. `own` is the
-    /// file that was made for it. Nothing if another one has the name by now.
-    pub(super) fn part(&self, mut own: fs::File) -> io::Result<Option<Made>> {
-        let mut bytes = Vec::new();
-        own.rewind()?;
-        own.read_to_end(&mut bytes)?;
-        let part = Self::whole(&Digest::of(&bytes).to_string());
-        Ok(same(&own, &self.download())?.then_some(part))
+    /// What the download has written, if the loading has just failed. `own` is the
+    /// file that was made for it. Nothing if another one has the name by now. The
+    /// contents are compared when it is removed: with anything else in it, it stays.
+    pub(super) fn part(&self, own: &fs::File, written: &[u8]) -> io::Result<Option<Made>> {
+        let part = Self::whole(&Digest::of(written).to_string());
+        Ok(same(own, &self.download())?.then_some(part))
     }
 
     /// What changes places with the program, under the name of the program. After

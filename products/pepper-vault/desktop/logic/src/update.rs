@@ -19,7 +19,7 @@ use crate::failure::{Code, Failure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard, TryLockError};
@@ -132,14 +132,32 @@ impl Source {
         Ok(Some(found))
     }
 
-    /// The program of this version, checked. Nothing of it was started.
-    fn load(&self, new: &Manifest, open: fs::File, to: &Path) -> Result<()> {
+    /// The program of this version, checked. Nothing of it was started. `to` is
+    /// also after a failure told what of the download is in its file.
+    fn load(&self, new: &Manifest, to: &mut Download) -> Result<()> {
         let file = new.file().ok_or(Code::UpdateRejected)?;
         let url = format!("{}{TAG}{}/{}", self.files, new.version, file.name);
         let mut command = self.ask(&url, file.size);
         let disk = |error| Failure::new(Code::UpdatePlace, error);
-        // No path is among the arguments: Windows would change some letters.
-        let answer = command.stdout(open.try_clone().map_err(disk)?).output();
+        // What it says of a failure is short enough to wait until the end.
+        let started = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut started = started.map_err(|error| Failure::new(Code::UpdateUnreachable, error))?;
+        let copied = match started.stdout.take() {
+            // One more than there may be tells that it is too large.
+            Some(from) => io::copy(&mut from.take(file.size + 1), to),
+            None => Err(io::ErrorKind::BrokenPipe.into()),
+        };
+        let whole = matches!(copied, Ok(size) if size <= file.size);
+        if !whole {
+            let _ = started.kill();
+        }
+        let answer = started.wait_with_output();
+        if copied.map_err(disk)? > file.size {
+            return Err(Code::UpdateDamaged.into());
+        }
         let answer = answer.map_err(|error| Failure::new(Code::UpdateUnreachable, error))?;
         if !answer.status.success() {
             // 63 and not the network: it is larger than the signed size.
@@ -148,11 +166,31 @@ impl Source {
                 _ => unreachable(&answer.stderr),
             });
         }
-        open.sync_all().map_err(disk)?;
-        let bytes = fs::read(to).map_err(disk)?;
+        to.open.sync_all().map_err(disk)?;
+        let bytes = fs::read(&to.path).map_err(disk)?;
         file.is(&bytes)
             .then_some(())
             .ok_or(Code::UpdateDamaged.into())
+    }
+}
+
+/// The file of a download, and what the download itself has written to it. Only
+/// this tells its part from what somebody else has saved there.
+struct Download {
+    open: fs::File,
+    path: PathBuf,
+    written: Vec<u8>,
+}
+
+impl Write for Download {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let size = self.open.write(bytes)?;
+        self.written.extend_from_slice(&bytes[..size]);
+        Ok(size)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.open.flush()
     }
 }
 
@@ -465,16 +503,18 @@ impl Updates {
         let file = new.file().ok_or(Code::UpdateRejected)?;
         self.record(vec![Attempt::whole(&file.sha256)])?;
         let disk = |error| Failure::new(Code::UpdatePlace, error);
-        let open = attempt.create().map_err(disk)?;
-        // What this writes is known by this handle, whatever has the name later.
-        let own = open.try_clone().map_err(disk)?;
-        if let Err(failure) = source.load(new, open, &attempt.download()) {
-            if let Ok(Some(part)) = attempt.part(own) {
+        let mut to = Download {
+            open: attempt.create().map_err(disk)?,
+            path: attempt.download(),
+            written: Vec::new(),
+        };
+        if let Err(failure) = source.load(new, &mut to) {
+            if let Ok(Some(part)) = attempt.part(&to.open, &to.written) {
                 let _ = self.record(vec![part]);
             }
             return Err(failure);
         }
-        drop(own);
+        drop(to);
         attempt.unpack(|made| self.record(made))
     }
 
