@@ -53,9 +53,21 @@ function connect(profile) {
   return { process, send, listeners };
 }
 
+function start() {
+  const profile = mkdtempSync(join(tmpdir(), 'pepper-vault-chrome-'));
+  return { ...connect(profile), profile };
+}
+
+async function stop(chromium) {
+  const ended = new Promise((resolve) => chromium.process.once('exit', resolve));
+  await chromium.send('Browser.close').catch(() => {});
+  await ended;
+  rmSync(chromium.profile, { recursive: true, force: true, maxRetries: 5 });
+}
+
 /** A server with an empty folder, and the page on it. The stand-in codec is
     fast, and a test can change its file like another program. */
-async function open(language = 'ru', codec = ['standin'], env = {}) {
+async function open(language = 'ru', codec = ['standin'], env = {}, chromium = browser) {
   const folder = mkdtempSync(join(tmpdir(), 'pepper-vault-page-'));
   const binary = process.env.DEV_SERVER ?? join(here, '../target/debug/pepper-vault-desktop-dev');
   const server = spawn(binary, [folder, ...codec], { stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, ...env } });
@@ -65,11 +77,11 @@ async function open(language = 'ru', codec = ['standin'], env = {}) {
   });
   const ask = async (path, body) => (await fetch(address + path, { method: 'POST', body: JSON.stringify(body ?? null) })).json();
   await ask('/call', { op: 'language', language });
-  const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank' });
-  const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
-  const send = (method, params) => browser.send(method, params, sessionId);
+  const { targetId } = await chromium.send('Target.createTarget', { url: 'about:blank' });
+  const { sessionId } = await chromium.send('Target.attachToTarget', { targetId, flatten: true });
+  const send = (method, params) => chromium.send(method, params, sessionId);
   const page = { folder, address, ask, send, requests: [], messages: [], heap: '' };
-  browser.listeners.push((message) => {
+  chromium.listeners.push((message) => {
     if (message.sessionId !== sessionId) return;
     if (message.method === 'Network.requestWillBeSent') page.requests.push(message.params.request.url);
     if (message.method === 'Runtime.consoleAPICalled' || message.method === 'Runtime.exceptionThrown'
@@ -174,7 +186,7 @@ async function open(language = 'ru', codec = ['standin'], env = {}) {
     await page.until(`document.querySelector('#import-counts') !== null`);
   };
   page.close = async () => {
-    await browser.send('Target.closeTarget', { targetId });
+    await chromium.send('Target.closeTarget', { targetId });
     server.kill();
     rmSync(folder, { recursive: true, force: true });
   };
@@ -189,16 +201,10 @@ async function open(language = 'ru', codec = ['standin'], env = {}) {
 describe('the page', { concurrency: true }, () => {
 before(() => {
   assert.ok(chrome, 'no Chromium found: set CHROME');
-  const profile = mkdtempSync(join(tmpdir(), 'pepper-vault-chrome-'));
-  browser = { ...connect(profile), profile };
+  browser = start();
 });
 
-after(async () => {
-  const ended = new Promise((resolve) => browser.process.once('exit', resolve));
-  await browser.send('Browser.close').catch(() => {});
-  await ended;
-  rmSync(browser.profile, { recursive: true, force: true, maxRetries: 5 });
-});
+after(() => stop(browser));
 
 test('the whole path of the owner, without a request to anywhere else', async () => {
   // With the codec of the application, on a real file.
@@ -2771,7 +2777,7 @@ const id = (number) => `${String(number).padStart(8, '0')}-ab20-4191-9694-a2c7d7
 
 /** The page with a server that is only a folder: in place of `ssh` a script runs the
     command there. The relay, the channel and the command of the agent are real. */
-async function openAgents(language) {
+async function openAgents(language, chromium) {
   const room = mkdtempSync(join(tmpdir(), 'pepper-vault-server-'));
   const home = join(room, 'home');
   mkdirSync(home);
@@ -2780,7 +2786,7 @@ async function openAgents(language) {
   const command = join(room, 'pepper-vault');
   copyFileSync(process.env.AGENT_COMMAND ?? join(here, '../target/agent/debug/pepper-vault'), command);
   writeFileSync(`${command}.sha256`, `${createHash('sha256').update(readFileSync(command)).digest('hex')}  pepper-vault\n`);
-  const page = await open(language, ['standin'], { PATH: `${join(room, 'bin')}:${process.env.PATH}`, AGENT_COMMAND: command });
+  const page = await open(language, ['standin'], { PATH: `${join(room, 'bin')}:${process.env.PATH}`, AGENT_COMMAND: command }, chromium);
   /** What the agent on the server gets. */
   const agent = (method, input) => new Promise((resolve, reject) => {
     const child = execFile(join(home, '.local/bin/pepper-vault'), [method, '--json'], { env: { HOME: home, PATH: '/usr/bin:/bin' } },
@@ -2822,8 +2828,8 @@ async function openAgents(language) {
 }
 
 /** By its own buttons: a server with the command on it, an action, and requests are taken. */
-async function prepared(language = 'en') {
-  const all = await openAgents(language);
+async function prepared(language = 'en', chromium = browser) {
+  const all = await openAgents(language, chromium);
   const { page, connected } = all;
   try {
     await page.create();
@@ -3126,6 +3132,101 @@ test('a press that spans the change of the card allows nothing (WP-APP-19 F-1)',
     await until(2, 'succeeded');
     assert.equal((await ran()).length, 1);
     assert.equal(await status(1), 'revoked');
+  } finally {
+    await close();
+  }
+});
+
+const space = (page, type, more = {}) => page.send('Input.dispatchKeyEvent', { type, key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: type === 'keyDown' ? ' ' : undefined, ...more });
+const early = (page, yes) => page.until(`document.querySelector('#asked-yes').matches('[data-waiting]') === ${yes}`);
+/** The card of a request anew, in its first moment. */
+async function anew(page) {
+  await page.press('#asked-aside');
+  await page.press('#asked-back');
+  assert.equal(await page.run(`document.querySelector('#asked-yes').matches('[data-waiting]')`), true);
+}
+
+test('an early press allows nothing after the focus was lost and came back (WP-APP-19 F-4)', async () => {
+  // Its own browser: a page of another test would take the focus as well.
+  const alone = start();
+  const { page, ask, status, cancel, appears, ran, close } = await prepared('en', alone).catch(async (error) => { await stop(alone); throw error; });
+  const mouse = (type, { x, y }) => page.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
+  const nothing = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(await status(2), 'pending');
+    assert.deepEqual(await ran(), []);
+  };
+  try {
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 1080, height: 720, deviceScaleFactor: 1, mobile: false });
+    // Only what reaches the button counts.
+    await page.run(`window.blurs = 0; window.on = { pointerdown: 0, click: 0 };
+      window.addEventListener('blur', () => { window.blurs += 1; });
+      for (const name of Object.keys(window.on)) window.addEventListener(name, (event) => { if (event.target.id === 'asked-yes') window.on[name] += 1; }, true)`);
+    await page.press('#agents-back');
+    await appears(1);
+    assert.equal(await ask(2), 'pending');
+    await page.until(`document.querySelector('#asked-more').textContent === 'More waiting: 1'`);
+    await early(page, false);
+    await cancel(1);
+    await early(page, true);
+    // The press begins in the first moment, and another page takes the focus before it ends:
+    // without a screen a second window of Chromium does not take it.
+    await page.run(`document.querySelector('#asked-yes').scrollIntoView()`);
+    await mouse('mousePressed', await middle(page, '#asked-yes'));
+    assert.equal(await page.run(`document.querySelector('#asked-yes').matches('[data-waiting]')`), true);
+    assert.deepEqual(await page.run('window.on'), { pointerdown: 1, click: 0 });
+    assert.equal(await page.run('window.blurs'), 0);
+    await page.send('Emulation.setFocusEmulationEnabled', { enabled: false });
+    await alone.send('Target.activateTarget', await alone.send('Target.createTarget', { url: 'about:blank' }));
+    await page.until('window.blurs > 0');
+    await page.send('Page.bringToFront');
+    await page.send('Emulation.setFocusEmulationEnabled', { enabled: true });
+    await early(page, false);
+    await mouse('mouseReleased', await middle(page, '#asked-yes'));
+    assert.deepEqual(await page.run('window.on'), { pointerdown: 1, click: 1 });
+    await nothing();
+
+    // A key that was down before the button had the focus.
+    await anew(page);
+    await page.run('document.activeElement.blur()');
+    await space(page, 'keyDown');
+    await early(page, false);
+    await page.run(`document.querySelector('#asked-yes').focus()`);
+    await space(page, 'keyDown', { autoRepeat: true });
+    await space(page, 'keyUp');
+    await nothing();
+  } finally {
+    await close();
+    await stop(alone);
+  }
+});
+
+test('after a release that never came the next click or key answers at once (WP-APP-19 S-10)', async () => {
+  const { page, until, appears, ran, close } = await prepared();
+  try {
+    await page.press('#agents-back');
+    await appears(1);
+    await anew(page);
+    await page.run(`document.querySelector('#asked-yes').focus()`);
+    await space(page, 'keyDown');
+    await early(page, false);
+    await page.run(`document.querySelector('#asked-yes').blur()`);
+    await page.click(await middle(page, '#asked-yes'), 1);
+    await until(1, 'succeeded');
+    assert.equal((await ran()).length, 1);
+
+    // The same with a pointer, and one press of the space bar.
+    await page.until(`document.querySelector('#ended-close') !== null`);
+    await page.press('#ended-close');
+    await appears(2);
+    await anew(page);
+    await page.run(`document.querySelector('#asked-yes').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 77 }))`);
+    await early(page, false);
+    await page.run(`document.querySelector('#asked-yes').focus()`);
+    await space(page, 'keyDown');
+    await space(page, 'keyUp');
+    await until(2, 'succeeded');
+    assert.equal((await ran()).length, 2);
   } finally {
     await close();
   }
