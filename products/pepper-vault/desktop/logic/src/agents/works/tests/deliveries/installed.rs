@@ -136,7 +136,8 @@ fn the_request_of_an_agent_reaches_the_service_on_a_real_server() {
     );
     edit(UNIT, &unit);
     root(&["systemctl", "daemon-reload"]);
-    assert!(restarted().contains("OLD=former-7319\n"));
+    let has = |seen: &str, line: &str| seen.lines().any(|one| one == line);
+    assert!(has(&restarted(), "OLD=former-7319"));
 
     let trial = Trial::new();
     let remote = system(trial.folder.join("server"), file.clone());
@@ -170,7 +171,7 @@ fn the_request_of_an_agent_reaches_the_service_on_a_real_server() {
     assert_eq!(asks(1), "succeeded");
     let seen = restarted();
     for line in NEW.lines() {
-        assert!(seen.lines().any(|one| one == line), "{line}");
+        assert!(has(&seen, line), "{line}");
     }
     assert!(!seen.contains("OLD="));
 
