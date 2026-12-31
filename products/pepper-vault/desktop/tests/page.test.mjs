@@ -2588,6 +2588,7 @@ test('an update with another signature is refused in words, and checks can be tu
     assert.equal(await page.run(`document.querySelector('#update-start')`), null);
     await page.press('#update-check');
     await failure();
+    await page.until(`document.querySelector('#update-said') === null`);
     assert.equal(program(), 'the former version');
     assert.equal(existsSync(join(page.folder, 'program/Pepper Vault.new')), false);
     await page.press('#update-automatic');

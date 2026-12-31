@@ -37,6 +37,8 @@ async function run(action) {
   try {
     await action();
   } catch (failure) {
+    // Nothing is being asked any more.
+    said = null;
     if (!failure.code) throw failure;
     if (failure.code === 'update_unsaved') asking = true;
     else {
