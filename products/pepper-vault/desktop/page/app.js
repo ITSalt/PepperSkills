@@ -310,6 +310,7 @@ function render() {
     locked: phraseScreen,
     open: openScreen,
     blocked: versionsScreen,
+    adrift: adriftScreen,
   };
   drawn = state.session;
   const over = drawn !== 'open' ? null : view.importing ? 'import' : view.history ? 'history' : null;
@@ -1285,15 +1286,16 @@ function lock() {
 }
 
 /** The program has locked by itself, or something else has changed. `held`: who
- *  asks holds the page, and lets it go only after the answer. */
+ *  asks holds the page, and lets it go only after the answer. True if the screen
+ *  shows the session as it is. */
 async function poll(held = false) {
-  if (working && !held) return;
+  if (working && !held) return false;
   const next = await call('state').catch(() => null);
-  if (!next || (working && !held) || next.session === 'working') return;
+  if (!next || (working && !held) || next.session === 'working') return false;
   if (state.clipboard && !next.clipboard) say(t('cleared'));
   state.clipboard = next.clipboard;
   state.locks = next.locks;
-  if (next.session === state.session) return;
+  if (next.session === state.session) return true;
   if (next.session === 'locked') {
     forget();
     state = next;
@@ -1303,6 +1305,24 @@ async function poll(held = false) {
     state = next;
     enter();
   }
+  return true;
+}
+
+/** Nobody knows whether the database is still open. A form would take a text that
+ *  is dropped with the next answer, so there is none until then. */
+function adrift() {
+  forget();
+  state = { session: 'adrift', locks: state.locks, language: state.language };
+  render();
+}
+
+function adriftScreen() {
+  return [
+    h('header', {}, h('h1', {}, t('adrift_title'))),
+    h('p', {}, t('adrift_about')),
+    h('div', { class: 'actions' },
+      button(t('adrift_again'), async () => { if (!await poll()) say(t('adrift_still')); }, { id: 'adrift-again', class: 'primary', 'data-first': true })),
+  ];
 }
 
 /** The computer goes to sleep, the screen is locked, another user takes over or
@@ -1376,7 +1396,7 @@ function become(next) {
 }
 
 export {
-  act, answerButton, become, button, byId, call, change, changed, clearFailure, compare, conceal, drawGroups, fieldName, focus, forget,
+  act, adrift, answerButton, become, button, byId, call, change, changed, clearFailure, compare, conceal, drawGroups, fieldName, focus, forget,
   h, hold, loadList, lock, long, poll, render, saved, say, screen, settled, showFailure, state, strip, view, warn, FIELDS, PLAIN, Refused,
 };
 

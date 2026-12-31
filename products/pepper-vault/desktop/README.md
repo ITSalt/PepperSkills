@@ -169,7 +169,8 @@ The logic is in [update.rs](./logic/src/update.rs), the panel in [update.js](./p
   program ends. A save that is under way refuses the update. The page asks about a change in
   the form, an import and a choice between versions, and the program itself about an import.
   From this last look on the page takes no input until the program ends, or has refused and
-  the page shows the state of the database after that.
+  the page shows the state of the database after that. If the program does not tell that state,
+  the form goes and a screen without inputs asks again.
 - A check at the start comes at most once a day, also if it fails, and can be turned off. It
   fails in silence only if the network does.
 - A build gets the key from `PEPPER_VAULT_UPDATE_PUBLIC` when it is compiled. Without it, as

@@ -56,6 +56,12 @@ const texts = {
   unlock: ['Открыть', 'Unlock'],
   back: ['Назад', 'Back'],
 
+  adrift_title: ['Программа не ответила', 'The program did not answer'],
+  adrift_about: ['Обновление не установлено, и окно не знает, открыта ли ещё база. Файл базы цел. Окно спросит снова само, до этого вводить ничего нельзя.',
+    'The update was not installed, and the window does not know whether the database is still open. The database file is intact. The window asks again by itself, and until then nothing can be typed.'],
+  adrift_again: ['Спросить снова', 'Ask again'],
+  adrift_still: ['Ответа пока нет. Если он не появится, закройте окно и откройте программу снова.', 'There is no answer yet. If none comes, close the window and open the program again.'],
+
   search: ['Поиск', 'Search'],
   groups: ['Группы', 'Groups'],
   entries: ['Записи', 'Entries'],

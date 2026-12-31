@@ -2696,13 +2696,39 @@ test('after a refused replacement the page takes input only on the screen of the
     await page.press('form [type=submit]');
     await page.at('open');
 
-    // Without an answer about the database the page is not stuck.
+    // Without an answer about the database nobody knows whether the form is of any use:
+    // it goes, and nothing takes a text until the program answers (RB-232).
     await page.run(`{ const invoke = window.__TAURI__.core.invoke; window.broken = true; window.catches = false;
       window.__TAURI__.core.invoke = (command, values) => (window.broken && values.request.op === 'state'
         ? Promise.reject(new Error('no answer')) : invoke(command, values)); }`);
     await refused();
     await failed();
+    await page.at('adrift');
     assert.equal(await page.run(`document.getElementById('screen').inert || document.body.classList.contains('working')`), false);
+    assert.equal(await page.run('document.activeElement.id'), 'adrift-again');
+    const typed = 'typed into a stale form';
+    await page.send('Input.insertText', { text: typed });
+    for (let count = 0; count < 12; count += 1) {
+      await page.key('Tab', 'Tab');
+      if (await page.run(`document.activeElement.matches('button, summary, input[type=checkbox]')`)) continue;
+      await page.send('Input.insertText', { text: typed });
+    }
+    assert.equal(await page.run(`document.querySelectorAll('#screen :is(input, textarea, select)').length`), 0);
+    assert.ok(!(await page.run(`document.body.textContent + [...document.querySelectorAll('input, textarea')].map((one) => one.value)`)).includes(typed));
+    await page.press('#adrift-again');
+    await page.until(`document.getElementById('status').textContent.startsWith('There is no answer yet')`);
+    await page.at('adrift');
+    await page.run('window.broken = false');
+    await page.press('#adrift-again');
+    await page.at('locked');
+    await page.run(`document.querySelector('#phrase').focus()`);
+    await page.send('Input.insertText', { text: PHRASE });
+    await page.press('form [type=submit]');
+    await page.at('open');
+    // By itself as well, without a press.
+    await page.run('window.broken = true');
+    await refused();
+    await page.at('adrift');
     await page.run('window.broken = false');
     await page.at('locked');
   } finally {

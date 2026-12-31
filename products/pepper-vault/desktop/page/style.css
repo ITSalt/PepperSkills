@@ -81,7 +81,7 @@ label { font-weight: 600; }
 #screen { flex: 1; min-height: 0; overflow: auto; }
 #screen > header { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1rem; }
 #screen > header h1 { margin-right: auto; }
-.start, .new, .locked, .blocked, .history { display: flex; flex-direction: column; gap: 1.1rem; width: min(40rem, 100%); margin: 0 auto; padding: 2.5rem 1.25rem; }
+.start, .new, .locked, .blocked, .history, .adrift { display: flex; flex-direction: column; gap: 1.1rem; width: min(40rem, 100%); margin: 0 auto; padding: 2.5rem 1.25rem; }
 .start h2 { margin-bottom: .5rem; }
 .start li { display: flex; gap: .5rem; padding: .25rem 0; }
 .start .recent { flex: 1; text-align: left; overflow-wrap: anywhere; }
