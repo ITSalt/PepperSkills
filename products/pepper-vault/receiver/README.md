@@ -5,7 +5,10 @@ confirmed it in Pepper Vault. The rules come from the
 [contracts](../../../docs/pepper-vault/03-contracts.ru.md), section 4, `deploy.env`.
 Use synthetic data only. The page for the owner is [README.ru.md](./README.ru.md), in Russian.
 
-One static file for Linux x86_64 with systemd, built by `bash static.sh DIRECTORY`:
+One static file for Linux x86_64 with systemd. For now it comes from GitHub Actions: the archive
+`pepper-vault-receiver-linux-x86_64-unsigned` of the job `receiver` in the workflow `Pepper Vault`
+has the program and its `.sha256`, and is kept for 14 days. Later the application will bring it.
+`bash static.sh DIRECTORY` builds the same here.
 
 ```console
 $ sudo ./pepper-vault-receiver add app --user demo --file /srv/demo/env/app.env --key "ssh-ed25519 ..."
@@ -16,6 +19,8 @@ $ sudo pepper-vault-receiver remove app
 ```
 
 `add` shows the names in the file, tells what it adds, asks, and prints one line for the sender.
+It refuses if anything of these names is there already and not from a receiver. If it fails later,
+it takes back only what this run has added.
 
 ## How a call gets to the file
 
@@ -36,15 +41,20 @@ ssh, key of this target only -> sshd -> pv-app, whose shell is the receiver
 
 ```rust,ignore
 let sender = Sender { target: Target::parse(line)?, address, port: None, key, directory };
-let plan = sender.plan(&names)?;             // plan.names: added, overwritten, removed
+let plan = sender.plan(&names)?;             // plan.names(): added, overwritten, removed
 let report = sender.deliver(&plan, &values); // Applied, Rejected, NotSent or Unknown, and why
-let report = sender.check();                 // after Unknown, also after a restart
+let last = sender.check()?;                  // the last delivery, also after a restart
 ```
 
 - Values go only through the standard input of `ssh`, after the server has shown that it means the
   same target. The settings, the agent and the known hosts of the owner are not used.
-- Nothing is sent twice. While an end is unknown, `plan` refuses. `check` asks for the receipt.
-- `directory` holds the last delivery without values. Each target needs a directory of its own.
+- Nothing is sent twice. A plan is good for one delivery to the target that has made it.
+- `NotSent` means that the values have not left this computer. If they have, and the server has no
+  record of the delivery after the plan has ended, the end stays `Unknown`: the file is most likely
+  as it was. The next delivery is possible then.
+- While the server can still tell the end, `plan` refuses, and `check` asks for the receipt.
+- `directory` holds the last delivery and its end, without values. `check` repeats the end until the
+  next delivery begins. Each target needs a directory of its own.
 
 ## Checks
 
@@ -56,4 +66,7 @@ and a killed worker in each phase, a full disk, removal.
 
 - One key and one directory for each target. Two targets never share a directory.
 - A server that was put back to an old snapshot is not noticed.
-- After `remove` and `add`, an unknown end of an earlier delivery is told as not sent.
+- The key gives no login and runs no command, but settings can change how the service starts, and so
+  what it does. Remove the target at once if its key is lost.
+- `docker run --env-file` reads the file itself: run it as root or as the account of the service.
+- After moving the settings to their own directory, delete the old copy.
