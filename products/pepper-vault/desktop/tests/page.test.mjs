@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
@@ -3573,7 +3573,8 @@ const safety = (page) => {
     },
     check: async (phrase) => {
       await page.press('#check-pick');
-      await page.until(`document.querySelector('#check-form') !== null && document.querySelector('#check-found') === null`);
+      // The answer of the dialog leads to the phrase.
+      await page.until(`document.activeElement.id === 'check-phrase' && document.querySelector('#check-found') === null`);
       await page.type('#check-phrase', phrase);
       await page.press('#check-form [type=submit]');
       await said('#check-found');
@@ -3599,6 +3600,7 @@ test('a copy is made and checked, and the new phrase brings a new copy', async (
   const { open: openScreen, save, check, change, unlock, failed, said } = safety(page);
   /** Neither the page nor an input nor a file has a phrase. The stand-in codec keeps
       its own in the open, so this looks at the files of the program only. */
+  const inputs = `[...document.querySelectorAll('input')].map((one) => one.value).join('')`;
   const nowhere = async () => {
     const seen = await page.run(`document.documentElement.outerHTML + [...document.querySelectorAll('input')].map((one) => one.value)`);
     for (const phrase of [PHRASE, NEXT, 'not the phrase']) {
@@ -3635,9 +3637,13 @@ test('a copy is made and checked, and the new phrase brings a new copy', async (
 
     // What the owner has to know comes before the change.
     const about = await page.text('#change-about');
-    for (const part of ['On the phone, enter the new phrase', 'only the former phrase opens them', 'Save a new copy']) assert.ok(about.includes(part), part);
+    for (const part of ['On the phone, enter the new phrase', 'Each opens with the phrase that it was made with', 'Save a new copy']) assert.ok(about.includes(part), part);
     await change(PHRASE, NEXT, `${NEXT}!`);
-    await page.until(`document.getElementById('status').textContent !== ''`);
+    await page.until(`document.getElementById('status').textContent.startsWith('The two new phrases differ')`);
+    // Before anything else is typed over them.
+    await nowhere();
+    assert.equal(await page.run(inputs), '');
+    assert.equal(await page.run('document.activeElement.id'), 'phrase-now');
     await change('not the phrase', NEXT);
     await failed('The present phrase is wrong. Nothing has changed, and the former phrase opens the database.');
     await nowhere();
@@ -3678,7 +3684,7 @@ test('a copy is made and checked, and the new phrase brings a new copy', async (
 
 test('a copy or a change of the phrase that fails is told as it is', async () => {
   const page = await open('en');
-  const { open: openScreen, save, check, change, failed } = safety(page);
+  const { open: openScreen, save, check, change, failed, said } = safety(page);
   const copies = join(page.folder, 'copies');
   /** The answer of the program to the next such request. */
   const answers = (op, failure) => page.run(`{ const invoke = window.__TAURI__.core.invoke;
@@ -3706,13 +3712,31 @@ test('a copy or a change of the phrase that fails is told as it is', async () =>
     assert.equal(await page.run(`document.querySelector('#backup-made')`), null);
     assert.doesNotMatch(await failure(), /opened and checked/);
 
-    // A damaged copy, and one that is gone.
+    // The same file once more, and now it is gone: no word of the check before.
     const [name] = readdirSync(copies);
+    const again = async (phrase) => {
+      await page.type('#check-phrase', phrase);
+      await page.press('#check-form [type=submit]');
+    };
+    assert.equal(await check(PHRASE), 'same');
+    renameSync(join(copies, name), join(page.folder, 'away.kdbx'));
+    await again(PHRASE);
+    await failed('The file of the copy cannot be read');
+    assert.equal(await page.run(`document.querySelector('#check-found')`), null);
+    renameSync(join(page.folder, 'away.kdbx'), join(copies, name));
+    await again(PHRASE);
+    await page.until(`document.querySelector('#check-found')?.dataset.found === 'same'`);
+    // Another action leaves nothing of it either.
+    await change('not the phrase', NEXT);
+    await failed('The present phrase is wrong');
+    assert.equal(await page.run(`document.querySelector('#check-found')`), null);
+
+    // A damaged copy, and one that is gone.
     writeFileSync(join(copies, name), readFileSync(join(copies, name)).subarray(0, 40));
     assert.equal(await check(PHRASE), 'damaged');
     assert.match(await page.text('#check-found'), /is no use as a copy/);
     await page.press('#check-pick');
-    await page.until(`document.querySelector('#check-found') === null`);
+    await page.until(`document.activeElement.id === 'check-phrase' && document.querySelector('#check-found') === null`);
     rmSync(join(copies, name));
     await page.type('#check-phrase', PHRASE);
     await page.press('#check-form [type=submit]');
@@ -3728,6 +3752,19 @@ test('a copy or a change of the phrase that fails is told as it is', async () =>
       assert.equal(await page.run(`document.querySelector('#changed')`), null);
       assert.equal(await page.run(`[...document.querySelectorAll('input')].map((one) => one.value).join('')`), '');
     }
+
+    // A second change that is refused does not stand next to the success of the first.
+    const gone = async () => assert.equal(await page.run(`document.querySelector('#changed')`), null);
+    await change(PHRASE, NEXT);
+    await said('#changed');
+    await change(PHRASE, 'third phrase 5591');
+    await failed('The present phrase is wrong');
+    await gone();
+    await change(NEXT, PHRASE);
+    await said('#changed');
+    await change(PHRASE, NEXT, 'another one');
+    await page.until(`document.getElementById('status').textContent.startsWith('The two new phrases differ')`);
+    await gone();
   } finally {
     await page.close();
   }
@@ -3754,6 +3791,8 @@ test('a change of the phone under the former phrase is a question and is not los
     await said('#other-phrase');
     const text = await page.text('#screen');
     assert.match(text, /The file is sound, but it was saved with another phrase/);
+    assert.match(text, /one of two: the new one or the former one/);
+    assert.equal(await page.run(`document.querySelector('#phrase-later')`), null);
     assert.doesNotMatch(text, /damaged/i);
     await page.type('#other-phrase #phrase', 'not the phrase');
     await page.press('#other-phrase [type=submit]');
@@ -3785,6 +3824,70 @@ test('a change of the phone under the former phrase is a question and is not los
   } finally {
     await page.close();
   }
+});
+
+test('a copy of the phone under the former phrase waits for its phrase', async () => {
+  const page = await open('en');
+  const { open: openScreen, change, unlock, said } = safety(page);
+  const copy = join(page.folder, 'base/demo (1).kdbx');
+  const moved = join(page.folder, 'moved.kdbx');
+  const none = (selector) => page.run(`document.querySelector('${selector}') === null`);
+  try {
+    await page.create();
+    await page.add('Example shop');
+    const phone = JSON.parse(readFileSync(join(page.folder, 'base/demo.kdbx'), 'utf8'));
+    phone.database.entries[0].fields.find((one) => one.name === 'Title').value = 'Shop of the phone';
+    await openScreen();
+    await change(PHRASE, NEXT);
+    await said('#changed');
+    await page.press('#lock');
+    await page.at('locked');
+    writeFileSync(copy, JSON.stringify(phone));
+    await unlock(NEXT);
+    await page.at('blocked');
+    await said('#other-phrase');
+    // As long as the question is open, nothing advises to move the file.
+    const text = await page.text('#screen');
+    assert.match(text, /demo \(1\)\.kdbx.*one of two: the new one or the former one/);
+    assert.match(text, /has already kept this version among the copies on this computer/);
+    assert.doesNotMatch(text, /[Mm]ove it|Check again|restore/);
+    assert.ok(await none('#copies') && await none('#copies-again') && await none('#versions-about'));
+
+    // Not now: only then the copy has to go, and the database opens without it.
+    await page.press('#phrase-later');
+    await said('#copies-again');
+    assert.ok(await none('#other-phrase'));
+    assert.match(await page.text('#screen'), /has kept that version and asks for its phrase again/);
+    renameSync(copy, moved);
+    await page.press('#copies-again');
+    await page.at('open');
+    await page.press('#lock');
+
+    // The next opening asks again, though the file is gone.
+    await unlock(NEXT);
+    await page.at('blocked');
+    await said('#other-phrase');
+    await page.press('#phrase-later');
+    await page.at('open');
+    await page.until(`document.getElementById('status').textContent.includes('asks about the other version the next time')`);
+    await page.press('#lock');
+    await unlock(NEXT);
+    await page.at('blocked');
+    await said('#other-phrase');
+    await page.type('#other-phrase #phrase', PHRASE);
+    await page.press('#other-phrase [type=submit]');
+    await said('#accept-yes, [data-whole="0"]');
+    assert.match(await page.text('#screen'), /Example shop|Shop of the phone/);
+  } finally {
+    await page.close();
+  }
+});
+
+test('the way to a new computer names the button as it is', () => {
+  const [ru, en] = all.open_file;
+  assert.ok(all.elsewhere_open[0].includes(`«${ru}»`) && all.elsewhere_open[1].includes(en));
+  assert.ok(read('../README.ru.md').includes(`Нажмите «${ru}» и выберите этот файл`));
+  assert.ok(read('../README.md').replaceAll(/\s+/g, ' ').includes(`On another computer ${en} takes it`));
 });
 
 test('every text is there in both languages, and every failure has one', () => {

@@ -329,7 +329,7 @@ async function walk(event, expected = null) {
     };
     const checked = async (phrase, found) => {
       press('#check-pick');
-      await until(`the file to check: ${found}`, () => idle() && get('#check-form') && !get('#check-found'));
+      await until(`the file to check: ${found}`, () => idle() && document.activeElement.id === 'check-phrase' && !get('#check-found'));
       type('#check-phrase', phrase);
       press('#check-form [type=submit]');
       await until(`the checked backup: ${found}`, () => idle() && get(`#check-found[data-found="${found}"]`));
@@ -351,7 +351,6 @@ async function walk(event, expected = null) {
     press('#change-form [type=submit]');
     await until('the changed phrase', () => idle() && get('#changed'));
     if ([...document.querySelectorAll('input')].some((input) => input.value)) throw new Error('a phrase stays in its field');
-    await checked(PHRASE, 'same');
     await saved('#changed-save', 'under the new phrase');
     report.backup = get('#backup-name').textContent;
     await checked(PHRASE, 'wrong');

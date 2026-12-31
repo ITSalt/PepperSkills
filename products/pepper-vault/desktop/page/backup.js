@@ -3,7 +3,7 @@
 // leaves its input with the answer.
 import { t } from './texts.js';
 import {
-  act, become, button, byId, call, change, clearFailure, field, focus, goesOn, h, loadList, lock, long, render, say, screen, state, view,
+  act, become, button, byId, call, change, clearFailure, field, focus, goesOn, h, loadList, lock, long, render, say, state, view,
 } from './app.js';
 
 const date = (seconds) => new Date(seconds * 1000).toLocaleString(document.documentElement.lang);
@@ -28,8 +28,14 @@ function redraw(first) {
   focus(byId(first));
 }
 
-function emptyInputs() {
-  for (const input of screen.querySelectorAll('input')) input.value = '';
+/** An action of this screen begins. What the last one has said would stand next to
+ *  its outcome, so everything goes, whatever becomes of this one. The inputs are new
+ *  ones: whoever needs a phrase has read it before. */
+function begin(first) {
+  clearFailure();
+  say('');
+  Object.assign(view.safety, { made: null, found: null, changed: false });
+  redraw(first);
 }
 
 // ----------------------------------------------------------------- reminders
@@ -57,6 +63,7 @@ export function reminders() {
 
 /** The first copy asks for the folder, and so does the button for another one. */
 async function save(another) {
+  begin(another ? 'backup-another' : 'backup-save');
   let ready = true;
   if (another || !state.backup.folder) {
     ready = false;
@@ -70,17 +77,9 @@ async function save(another) {
   }
   if (!ready) return;
   await long('backing_up', async () => {
-    view.safety.made = null;
-    let next;
-    try {
-      next = await change('back_up', {}, 'backup_locked');
-    } catch (error) {
-      // What was said of an earlier copy must not stand next to the failure.
-      if (view.safety) redraw('safety-title');
-      throw error;
-    }
+    const next = await change('back_up', {}, 'backup_locked');
     if (!await goesOn(next)) return;
-    Object.assign(view.safety, { made: next.made, changed: false });
+    view.safety.made = next.made;
     redraw('backup-made');
   });
 }
@@ -119,22 +118,21 @@ function checkResult() {
 
 function checkPart() {
   const { chosen } = view.safety;
-  const pick = () => act(async () => {
-    const name = await call('check_pick');
-    if (!name) return;
-    Object.assign(view.safety, { chosen: name, found: null });
-    redraw('check-phrase');
-  });
+  const pick = () => {
+    begin('check-pick');
+    return act(async () => {
+      const name = await call('check_pick');
+      if (!name) return;
+      view.safety.chosen = name;
+      redraw('check-phrase');
+    });
+  };
   const submit = (event) => {
     event.preventDefault();
     const phrase = byId('check-phrase').value;
+    begin('check-phrase');
     long('checking', async () => {
-      view.safety.found = null;
-      try {
-        view.safety.found = await call('check_backup', { phrase });
-      } finally {
-        emptyInputs();
-      }
+      view.safety.found = await call('check_backup', { phrase });
       redraw('check-found');
       say('');
     });
@@ -158,20 +156,15 @@ function changePart() {
   const submit = (event) => {
     event.preventDefault();
     const [former, phrase, again] = ['phrase-now', 'phrase-next', 'phrase-again'].map((id) => byId(id).value);
+    begin('phrase-now');
     if (phrase !== again) {
-      say(t('phrases_differ'));
-      byId('phrase-again').select();
+      say(t('change_differs'));
       return;
     }
     long('changing', async () => {
-      let next;
-      try {
-        next = await change('change_phrase', { former, phrase }, 'changed_locked');
-      } finally {
-        emptyInputs();
-      }
+      const next = await change('change_phrase', { former, phrase }, 'changed_locked');
       if (!await goesOn(next)) return;
-      Object.assign(view.safety, { changed: true, made: null, found: null });
+      view.safety.changed = true;
       redraw('changed');
     });
   };

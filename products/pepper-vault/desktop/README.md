@@ -152,7 +152,7 @@ screen in [backup.js](./page/backup.js).
 - The window reminds of a copy if there is none, if the last one is more than a week old or from
   before a change of the phrase, and if the store cannot tell. Nothing is copied by itself.
 - A check opens a chosen file with a phrase and compares it with the database. It writes nothing.
-- A copy is an ordinary database file. On another computer Open database takes it, and that
+- A copy is an ordinary database file. On another computer Open a file takes it, and that
   computer begins a history of its own. The store refuses to put a copy next to the database.
 - A change of the phrase asks for the present one, although the database is open. A failure says
   which phrase opens the file: the former one, the new one, or that nobody knows.
