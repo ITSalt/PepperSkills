@@ -250,6 +250,38 @@ fn a_connection_that_needs_the_owner_stops_and_says_why() {
 }
 
 #[test]
+fn a_command_to_install_again_is_not_started_twice() {
+    let (world, remote) = (World::new(), Remote::new());
+    let real = remote.path("real");
+    copy(std::path::Path::new(COMMAND), &real);
+    let starts = remote.path("starts");
+    let count = || fs::read_to_string(&starts).map_or(0, |text| text.lines().count());
+    let start = |then: &str| {
+        let _ = fs::remove_file(&starts);
+        remote.script(&format!("echo >> {}\n{then}", starts.display()));
+        Channel::start(remote.host.clone(), world.controller.clone())
+    };
+    // An earlier command answers `relay` as this one answers a word it does not know.
+    let earlier = format!("exec {} no-such-word", real.display());
+    for other in [&*earlier, "echo pepper-vault relay 2; cat"] {
+        let channel = start(other);
+        until("the reason", || matches!(channel.link(), Link::Stopped(_)));
+        assert_eq!(channel.link(), Link::Stopped(Trouble::OtherVersion));
+        // The first pause would be over.
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(count(), 1, "{other}");
+    }
+    // What can pass is tried again: a failure, and a connection lost in the hello.
+    for other in ["exit 4", "printf \"pepper-vault relay \"; kill -9 $PPID"] {
+        let channel = start(other);
+        until("another attempt", || count() > 1);
+        assert!(!matches!(channel.link(), Link::Stopped(_)), "{other}");
+    }
+    remote.install();
+    remote.connect(&world);
+}
+
+#[test]
 fn only_the_expected_file_is_installed() {
     let remote = Remote::new();
     remote.script("exit 7");

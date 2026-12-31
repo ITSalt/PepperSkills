@@ -99,7 +99,8 @@ pub enum Trouble {
     /// The server does not let the owner in without a question.
     Refused,
     NotInstalled,
-    /// The command on the server speaks another version. Install it again.
+    /// The command on the server speaks another version or knows no relay yet.
+    /// Install it again.
     OtherVersion,
     /// The command on the server has failed, or could not be installed.
     Command,
@@ -306,6 +307,8 @@ fn keep(host: &Host, controller: &Controller, shared: &Shared) {
     if let Err(trouble) = host.check() {
         return shared.set(Link::Stopped(trouble));
     }
+        // The command does not know what it was asked for: `Code::Invalid`.
+        Some(2) => Trouble::OtherVersion,
     let [first, longest] = PAUSES;
     let mut pause = first;
     while let Some(launched) = shared.launch(host.ssh(RELAY)) {
@@ -346,7 +349,8 @@ fn keep(host: &Host, controller: &Controller, shared: &Shared) {
     }
 }
 
-/// Whether the relay speaks this version. `None` if there is no relay.
+/// Whether the relay speaks this version. `None` if there is no relay, or if the
+/// connection was lost before the line was whole.
 fn greet(output: &mut impl BufRead) -> Option<bool> {
     let mut output = output.take(PROLOGUE);
     let mut line = Vec::new();
@@ -379,6 +383,9 @@ fn serve(
     input: ChildStdin,
 ) {
     let connection = Connection(controller, controller.connection_began());
+            if !version.ends_with(b"\n") {
+                return None;
+            }
     let caller = Caller {
         source: Source::Server {
             name: host.name.clone(),
@@ -445,5 +452,26 @@ pub fn install(host: &Host, file: &[u8], fingerprint: Fingerprint) -> Result<(),
         Some(status) if status.code() == Some(3) => Err(Trouble::Damaged),
         Some(status) if status.code() == Some(4) => Err(Trouble::Unsuitable),
         status => Err(trouble(status, &errors)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::greet;
+
+    #[test]
+    fn only_a_whole_line_tells_the_version() {
+        let greeted = |text: &str| greet(&mut text.as_bytes());
+        assert_eq!(greeted("Welcome\npepper-vault relay 1\n"), Some(true));
+        assert_eq!(greeted("pepper-vault relay 2\n"), Some(false));
+        // The connection was lost here. That passes.
+        for text in [
+            "",
+            "Welcome\n",
+            "pepper-vault relay ",
+            "pepper-vault relay 1",
+        ] {
+            assert_eq!(greeted(text), None, "{text}");
+        }
     }
 }
