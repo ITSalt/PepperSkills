@@ -80,7 +80,7 @@ jobs:
           python-version: '3.12'
       - id: done
         shell: bash
-        working-directory: products/pepper-vault/prototypes/${{ matrix.stream }}
+        working-directory: products/pepper-vault/${{ matrix.stream == 'receiver' && 'receiver' || format('prototypes/{0}', matrix.stream) }}
         run: |
           PYTHON=python bash ci/${{ matrix.platform }}
           echo "${{ matrix.stream }}_${{ matrix.platform }}=passed" >> "$GITHUB_OUTPUT"

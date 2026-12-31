@@ -7,8 +7,11 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCT = "products/pepper-vault/"
-STREAMS = ("storage", "isolation", "receiver")
-WORKSPACES = {"core": "core/", "desktop": "desktop/", "launcher": "launcher/"} | {stream: f"prototypes/{stream}/" for stream in STREAMS}
+PROTOTYPES = ("storage", "isolation")
+# These share one job of the workflow.
+STREAMS = (*PROTOTYPES, "receiver")
+WORKSPACES = ({name: f"{name}/" for name in ("core", "desktop", "launcher", "receiver")}
+              | {name: f"prototypes/{name}/" for name in PROTOTYPES})
 RUNNERS = {"linux": "ubuntu-latest", "macos": "macos-latest", "windows": "windows-latest"}
 
 
@@ -24,7 +27,7 @@ def plan(paths, ready, root=ROOT):
         # Files next to the prototypes are shared by them, everything else by all.
         if "core" in owners or "launcher" in owners:
             owners.append("desktop")  # The window is built on both.
-        affected.update(owners or (STREAMS if path.startswith("prototypes/") else WORKSPACES))
+        affected.update(owners or (PROTOTYPES if path.startswith("prototypes/") else WORKSPACES))
     jobs = []
     for stream in sorted(affected):
         ci = root / WORKSPACES[stream] / "ci"
@@ -60,7 +63,7 @@ def changed_paths(event):
 
 
 def split(jobs):
-    """The prototypes, the core, the window and the launcher are separate jobs."""
+    """The prototypes with the receiver, the core, the window and the launcher are separate jobs."""
     return ([job for job in jobs if job["stream"] in STREAMS],
             [job for job in jobs if job["stream"] == "core"],
             [job for job in jobs if job["stream"] == "desktop"],

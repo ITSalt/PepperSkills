@@ -24,12 +24,13 @@ class Pipeline(unittest.TestCase):
         storage = product + "prototypes/storage/src/lib.rs"
         core = product + "core/store/src/lib.rs"
         docs = "docs/pepper-vault/examples/test.json"
-        prototypes = set(ci.STREAMS)
-        everything = prototypes | {"core", "desktop", "launcher"}
+        prototypes = set(ci.PROTOTYPES)
+        everything = prototypes | {"core", "desktop", "launcher", "receiver"}
         window = product + "desktop/page/app.js"
         for paths, expected in [
                 ([storage], {"storage"}), ([storage, docs], {"storage"}),
                 ([window], {"desktop"}),
+                ([product + "receiver/src/sender.rs"], {"receiver"}),
                 ([product + "launcher/src/peer.rs"], {"desktop", "launcher"}),
                 ([core], {"core", "desktop"}), ([core, docs], {"core", "desktop"}),
                 ([core, storage], {"core", "desktop", "storage"}),
@@ -68,15 +69,18 @@ class Pipeline(unittest.TestCase):
 
     def test_plan_outputs(self):
         linux = dict(platform="linux", runner="ubuntu-latest")
-        prototypes = [dict(stream=s, **linux) for s in sorted(ci.STREAMS)]
+        prototypes = [dict(stream=s, **linux) for s in sorted(ci.PROTOTYPES)]
+        receiver = [dict(stream="receiver", **linux)]
+        together = sorted(prototypes + receiver, key=lambda job: job["stream"])
         core = [dict(stream="core", **linux)]
         desktop = [dict(stream="desktop", **linux)]
         launcher = [dict(stream="launcher", **linux)]
         for path, expected in [
-                ("scripts/ci.py", dict(jobs=prototypes, core=core, desktop=desktop, launcher=launcher)),
+                ("scripts/ci.py", dict(jobs=together, core=core, desktop=desktop, launcher=launcher)),
                 ("core/Cargo.toml", dict(jobs=[], core=core, desktop=desktop, launcher=[])),
                 ("desktop/Cargo.toml", dict(jobs=[], core=[], desktop=desktop, launcher=[])),
                 ("launcher/Cargo.toml", dict(jobs=[], core=[], desktop=desktop, launcher=launcher)),
+                ("receiver/Cargo.toml", dict(jobs=receiver, core=[], desktop=[], launcher=[])),
                 ("prototypes/.gitignore", dict(jobs=prototypes, core=[], desktop=[], launcher=[]))]:
             with self.subTest(path=path):
                 self.assertEqual(self.run_script("plan", ["products/pepper-vault/" + path]), expected)

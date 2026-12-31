@@ -77,6 +77,8 @@
 //! Local snapshots alone cannot detect a rollback of both journal and file.
 
 mod client;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod dialect;
 mod frame;
 mod journal;
 #[cfg(target_os = "linux")]
@@ -618,7 +620,7 @@ impl Receiver {
         }
         #[cfg(target_os = "linux")]
         if managed && restore_revision.is_none() {
-            managed::validate(&frame.values)?;
+            dialect::validate(&frame.values)?;
         }
         target.sequence = target.next()?;
         // Only terminal records can precede this intent. Evicted tickets

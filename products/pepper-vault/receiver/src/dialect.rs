@@ -20,7 +20,7 @@ pub(crate) fn validate(values: &Values) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn parse(bytes: &[u8]) -> Result<Values> {
+pub(crate) fn parse(bytes: &[u8]) -> Result<Values> {
     if bytes.len() > MAX_FRAME || (!bytes.is_empty() && !bytes.ends_with(b"\n")) {
         return Err(Error::Invalid);
     }
@@ -42,7 +42,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Values> {
     Ok(values)
 }
 
-pub(super) fn encode(values: &Values) -> Result<Vec<u8>> {
+pub(crate) fn encode(values: &Values) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     for (name, value) in values {
         bytes.extend(name.as_bytes());
