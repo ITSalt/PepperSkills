@@ -4,6 +4,7 @@ import { speak, t, failureText } from './texts.js';
 import { choiceScreen, copiesNote, startChoice } from './choose.js';
 import { importScreen, openImport, startImport } from './import.js';
 import { drawUpdate, startUpdates } from './update.js';
+import { drawAgents, dropAgents, escapeAgents, startAgents } from './agents.js';
 
 const FIELDS = ['Title', 'UserName', 'Password', 'URL', 'Notes'];
 const byId = (id) => document.getElementById(id);
@@ -83,18 +84,18 @@ async function act(action, keepFailure = false, lasting = false) {
   }
 }
 
+const HELD = ['screen', 'update', 'agents'];
+
 /** From here on the page takes no input, until the answer to this is called.
  *  No answer if something works already. */
 function hold() {
   if (working) return null;
   working = true;
-  screen.inert = true;
-  byId('update').inert = true;
+  for (const part of HELD) byId(part).inert = true;
   document.body.classList.add('working');
   return () => {
     working = false;
-    screen.inert = false;
-    byId('update').inert = false;
+    for (const part of HELD) byId(part).inert = false;
     if (aim?.isConnected) aim.focus();
     aim = null;
     document.body.classList.remove('working');
@@ -257,6 +258,7 @@ async function edit(op, values) {
 function render() {
   byId('preview').replaceChildren(h('strong', {}, t('preview')));
   drawUpdate();
+  drawAgents();
   const screens = {
     start: startScreen,
     new: phraseScreen,
@@ -1199,13 +1201,17 @@ function historyScreen() {
 function dismantle() {
   actions.abort();
   actions = new AbortController();
-  for (const element of screen.querySelectorAll('*')) {
+  strip(screen);
+}
+
+function strip(root) {
+  for (const element of root.querySelectorAll('*')) {
     if (element.matches('input, textarea')) element.value = '';
     element.replaceChildren();
     // A label for a screen reader can name an entry.
     for (const name of element.getAttributeNames()) element.removeAttribute(name);
   }
-  screen.replaceChildren();
+  root.replaceChildren();
 }
 
 /** Forget everything from the database before anything else happens. */
@@ -1216,6 +1222,7 @@ function forget() {
   for (const pause of pauses) clearTimeout(pause);
   pauses.clear();
   dismantle();
+  dropAgents();
   clearFailure();
   // It can name a group or a field. That something works stays there: its end
   // says what became of it.
@@ -1290,10 +1297,13 @@ window.addEventListener('blur', concealAll);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
 
 window.addEventListener('keydown', (event) => {
-  if (working || !['open', 'blocked'].includes(state.session)) return;
+  if (working) return;
   const command = (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey;
+  const locks = command && event.code === 'KeyL';
+  if (event.key === 'Escape' ? escapeAgents() : !locks && screen.hidden) return;
+  if (!['open', 'blocked'].includes(state.session)) return;
   // By the place of the key, so that it works in the Russian layout too.
-  if (command && event.code === 'KeyL') {
+  if (locks) {
     event.preventDefault();
     lock();
   } else if (state.session === 'blocked') {
@@ -1322,7 +1332,7 @@ function become(next) {
 
 export {
   act, answerButton, become, button, byId, call, change, changed, clearFailure, compare, conceal, drawGroups, fieldName, focus, forget,
-  h, hold, loadList, lock, long, poll, render, saved, say, screen, settled, showFailure, state, view, warn, PLAIN, Refused,
+  h, hold, loadList, lock, long, poll, render, saved, say, screen, settled, showFailure, state, strip, view, warn, PLAIN, Refused,
 };
 
 async function start() {
@@ -1334,6 +1344,7 @@ async function start() {
   enter();
   pollAlways();
   startUpdates();
+  startAgents();
 }
 
 start();

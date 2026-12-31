@@ -6,6 +6,7 @@ license = "GPL-3.0-only"
 publish = false
 
 [dependencies]
+pepper-vault-access = { path = "../../core/access" }
 pepper-vault-codec = { path = "../../core/codec" }
 pepper-vault-desktop-logic = { path = "../logic", features = ["standin"] }
 serde_json = "1"

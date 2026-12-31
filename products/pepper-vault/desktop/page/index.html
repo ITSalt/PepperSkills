@@ -8,10 +8,12 @@
   <script type="module" src="app.js"></script>
 </head>
 <body>
-  <div id="top"><p id="preview" role="note"></p><p id="version"></p></div>
+  <div id="top"><p id="preview" role="note"></p><p id="agents-line"></p><p id="version"></p></div>
   <section id="update"></section>
   <div id="failure" role="alert"></div>
   <main id="screen" tabindex="-1"></main>
+  <main id="agents" hidden></main>
+  <section id="asked" aria-live="assertive"></section>
   <div id="status" role="status"></div>
 </body>
 </html>

@@ -1,9 +1,9 @@
 // The page in Chromium over the development server. Needs only Node and a
 // Chromium or Chrome: set CHROME to its path.
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -2766,11 +2766,337 @@ test('a build without a key says that it does not update itself', async () => {
   }
 });
 
+const ACTION = 'vault://demo/stage/smoke';
+const id = (number) => `${String(number).padStart(8, '0')}-ab20-4191-9694-a2c7d7a11ede`;
+
+/** The page with a server that is only a folder: in place of `ssh` a script runs the
+    command there. The relay, the channel and the command of the agent are real. */
+async function openAgents(language) {
+  const room = mkdtempSync(join(tmpdir(), 'pepper-vault-server-'));
+  const home = join(room, 'home');
+  mkdirSync(home);
+  mkdirSync(join(room, 'bin'));
+  writeFileSync(join(room, 'bin/ssh'), `#!/bin/sh\nfor word; do command=$word; done\nHOME='${home}' exec sh -c "$command"\n`, { mode: 0o755 });
+  const command = join(room, 'pepper-vault');
+  copyFileSync(process.env.AGENT_COMMAND ?? join(here, '../target/agent/debug/pepper-vault'), command);
+  writeFileSync(`${command}.sha256`, `${createHash('sha256').update(readFileSync(command)).digest('hex')}  pepper-vault\n`);
+  const page = await open(language, ['standin'], { PATH: `${join(room, 'bin')}:${process.env.PATH}`, AGENT_COMMAND: command });
+  /** What the agent on the server gets. */
+  const agent = (method, input) => new Promise((resolve, reject) => {
+    const child = execFile(join(home, '.local/bin/pepper-vault'), [method, '--json'], { env: { HOME: home, PATH: '/usr/bin:/bin' } },
+      (error, stdout) => (stdout ? resolve(JSON.parse(stdout)) : reject(error)));
+    child.stdin.end(JSON.stringify(input));
+  });
+  const ask = (number) => agent('request', {
+    version: '1', task_id: 'WP-CLAIMED', attempt_id: 'f83e37d8-66d4-4fd7-8cb4-aab4dac13b98', request_id: id(number),
+    project: 'demo', environment: 'stage', operation: 'run.profile', profile: 'smoke',
+  }).then((answer) => answer.state ?? answer.error);
+  const status = (number) => agent('status', { version: '1', request_id: id(number) }).then((answer) => answer.state ?? answer.error);
+  const until = async (number, state) => {
+    let last;
+    for (let count = 0; count < 400; count += 1) {
+      last = await status(number);
+      if (last === state) return;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.fail(`${number} is ${last}, not ${state}`);
+  };
+  /** A request, and its window. */
+  const appears = async (number) => {
+    assert.equal(await ask(number), 'pending');
+    await page.until(`document.querySelector('#asked-no') !== null`);
+  };
+  const ran = () => page.ask('/test/ran');
+  const ends = async (state) => {
+    await page.until(`document.querySelector('#asked [data-ended]') !== null`);
+    assert.equal(await page.run(`document.querySelector('#asked [data-ended]').dataset.ended`), state);
+    return page.text('#asked');
+  };
+  const connected = () => page.until(`document.querySelector('[data-link=connected]') !== null`);
+  const close = async () => {
+    await page.close();
+    rmSync(room, { recursive: true, force: true });
+  };
+  return { page, home, ask, status, until, appears, ran, ends, connected, close };
+}
+
+/** By its own buttons: a server with the command on it, an action, and requests are taken. */
+async function prepared(language = 'en') {
+  const all = await openAgents(language);
+  const { page, connected } = all;
+  try {
+    await page.create();
+    await page.add('Stage server');
+    await page.press('#agents-open');
+    await page.press('#server-add');
+    await page.type('#server-name', 'Test stand');
+    await page.type('#server-address', 'stand.example');
+    await page.type('#server-account', 'deployer');
+    await page.press('#server-save');
+    await page.until(`document.querySelector('[data-install]')?.disabled === false`);
+    await page.press('[data-install]');
+    await page.until(`document.querySelector('[data-install]') === null && document.querySelector('[data-check]').disabled === false`);
+    await page.press('#action-add');
+    await page.until(`document.querySelector('#action-entry option') !== null`);
+    await page.type('#action-project', 'demo');
+    await page.run(`{ document.querySelector('#action-environment').value = 'stage';
+      const entry = document.querySelector('#action-entry'); entry.selectedIndex = 0; entry.dispatchEvent(new Event('change')); }`);
+    await page.type('#action-name', 'smoke');
+    await page.until(`document.querySelector('[data-field=Password]') !== null`);
+    await page.press('[data-field=Password] input[type=checkbox]');
+    await page.run(`document.querySelector('[data-field=Password] input:not([type])').value = 'TOKEN'`);
+    await page.press('[data-field=UserName] input[type=checkbox]');
+    await page.run(`document.querySelector('[data-field=UserName] select').value = 'input'`);
+    await page.press('#action-choose');
+    await page.until(`document.querySelector('#action-program code') !== null`);
+    await page.type('#action-arguments', '--quick\ntwo words');
+    await page.press('#action-save');
+    await page.until(`document.querySelector('[data-action]') !== null`);
+    await page.press('#agents-switch');
+    await connected();
+    return all;
+  } catch (error) {
+    await all.close();
+    throw error;
+  }
+}
+
+test('the owner sees what an agent asks for and allows it once, and no value leaves', async () => {
+  const { page, home, ask, until, appears, ran, close } = await prepared('ru');
+  try {
+    // The request comes over any screen.
+    await page.press('#agents-back');
+    await appears(1);
+    const text = await page.text('#asked');
+    for (const part of [ACTION, '/env', '--quick', 'two words', 'Stage server', `${MARKER}-user`, 'Пароль → переменная TOKEN',
+      'Имя пользователя → стандартный ввод', 'Test stand', 'deployer', 'WP-CLAIMED', 'Не проверено', 'Осталось']) assert.ok(text.includes(part), `${part}: ${text}`);
+    assert.ok(!text.includes(`${MARKER}-password`));
+    await page.ask('/test/outcome', 'hold');
+    await page.press('#asked-yes');
+    await page.until(`document.querySelector('#asked').textContent.includes('Выполняется')`);
+    assert.equal(await ask(1), 'executing');
+    await page.ask('/test/outcome', 'succeeded');
+    await until(1, 'succeeded');
+    await page.until(`document.querySelector('#asked [data-ended=succeeded]') !== null`);
+    // The same request again is the same answer, and not a second start.
+    assert.equal(await ask(1), 'succeeded');
+    const [one, ...more] = await ran();
+    assert.deepEqual(more, []);
+    assert.ok(text.includes(one.program), one.program);
+    assert.deepEqual(one.arguments, ['--quick', 'two words']);
+    assert.deepEqual(one.given, [['', `${MARKER}-user`], ['TOKEN', `${MARKER}-password`]]);
+
+    await page.press('#ended-close');
+    await page.press('#agents-open');
+    await page.until(`document.querySelector('#journal li') !== null`);
+    assert.match(await page.text('#journal'), /Выполнено/);
+    page.heap = '';
+    await page.send('HeapProfiler.collectGarbage');
+    await page.send('HeapProfiler.takeHeapSnapshot', { reportProgress: false });
+    // The journal and the lists of the application, and all that the server has.
+    const base = readFileSync(join(page.folder, 'base/demo.kdbx'), 'utf8');
+    assert.ok(base.includes(`${MARKER}-password`), 'this check finds a value that is there');
+    const own = files(join(page.folder, 'data')).filter((file) => /access|servers|settings/.test(file.slice(page.folder.length)));
+    assert.ok(own.length > 1, String(own));
+    for (const file of [...own, ...files(home)]) assert.ok(!readFileSync(file).includes(`${MARKER}-password`), file);
+    assert.ok(!(await page.run('document.documentElement.outerHTML')).includes(`${MARKER}-password`));
+    assert.deepEqual(page.messages, []);
+    for (const url of page.requests) assert.ok(url.startsWith(`${page.address}/`), url);
+  } finally {
+    await close();
+  }
+});
+
+test('a refusal, the end of the time, a lock and Stop start nothing, and the window says why', async () => {
+  const { page, ask, status, appears, ran, ends, connected, close } = await prepared();
+  try {
+    await appears(1);
+    await page.press('#asked-no');
+    await page.until(`document.querySelector('#asked').textContent === ''`);
+    assert.equal(await page.text('#status'), 'Refused');
+    assert.equal(await status(1), 'denied');
+
+    await appears(2);
+    // The owner works meanwhile, or the idle minutes would lock the database first.
+    await page.ask('/test/later', 200);
+    await page.ask('/call', { op: 'list', group: null, query: '' });
+    await page.until(`document.querySelector('#asked-time').textContent.includes(' 1:') || document.querySelector('#asked-time').textContent.startsWith('1:')`);
+    await page.ask('/test/later', 101);
+    assert.match(await ends('expired'), /No answer for five minutes/);
+    assert.equal(await status(2), 'expired');
+    await page.press('#ended-close');
+
+    const unlock = async () => {
+      await page.type('#phrase', PHRASE);
+      await page.press('form [type=submit]');
+      await page.at('open');
+    };
+    await appears(3);
+    await page.press('#agents-back');
+    await page.press('#lock');
+    await page.at('locked');
+    assert.match(await ends('revoked'), /nothing was started.*The database was locked or changed/);
+    assert.equal(await ask(4), 'LOCKED');
+    await page.press('#ended-close');
+    await unlock();
+
+    await appears(5);
+    await page.press('#agents-open');
+    await page.press('#agents-switch');
+    assert.match(await ends('revoked'), /Requests were stopped/);
+    await page.press('#ended-close');
+    // The agent cannot reach the application any more.
+    assert.equal(await ask(6), 'UNAVAILABLE');
+    await page.press('#agents-switch');
+    await connected();
+    assert.equal(await status(5), 'revoked');
+    assert.deepEqual(await ran(), []);
+  } finally {
+    await close();
+  }
+});
+
+test('a change of the action revokes its request, and the next one shows the change', async () => {
+  const { page, status, appears, ran, ends, connected, until, close } = await prepared();
+  try {
+    await appears(1);
+    assert.ok((await page.text('#asked')).includes('--quick'));
+    await page.press(`[data-edit]`);
+    await page.until(`document.querySelector('[data-field=Password] input:checked') !== null`);
+    // The form shows the action as it is.
+    assert.equal(await page.value('#action-arguments'), '--quick\ntwo words');
+    assert.equal(await page.run(`document.querySelector('[data-field=UserName] select').value`), 'input');
+    await page.press('[data-field=UserName] input[type=checkbox]');
+    await page.type('#action-arguments', '--slow');
+    await page.press('#action-save');
+    assert.match(await ends('revoked'), /The action was changed/);
+    await page.press('#ended-close');
+    await connected();
+    assert.equal(await status(1), 'revoked');
+    assert.deepEqual(await ran(), []);
+
+    await appears(2);
+    const text = await page.text('#asked');
+    assert.ok(text.includes('--slow') && !text.includes('--quick') && !text.includes('standard input'), text);
+    await page.press('#asked-yes');
+    await until(2, 'succeeded');
+    const [one, ...more] = await ran();
+    assert.deepEqual(more, []);
+    assert.deepEqual([one.arguments, one.given], [['--slow'], [['TOKEN', `${MARKER}-password`]]]);
+  } finally {
+    await close();
+  }
+});
+
+test('keys and a click at the moment a request appears allow nothing', async () => {
+  const { page, status, appears, ran, close } = await prepared();
+  const press = async (key) => {
+    const params = { key, code: key === ' ' ? 'Space' : key, windowsVirtualKeyCode: key === ' ' ? 32 : 13, text: key === ' ' ? ' ' : '\r' };
+    for (const type of ['keyDown', 'keyUp']) await page.send('Input.dispatchKeyEvent', { type, ...params });
+  };
+  try {
+    await page.press('#agents-back');
+    await page.press('#add');
+    await page.run(`document.querySelector('#Notes').focus()`);
+    await appears(1);
+    // Whoever types goes on typing, and the keys go where they went before.
+    for (const key of ['Enter', ' ', 'Enter', ' ']) await press(key);
+    assert.equal(await page.run('document.activeElement.id'), 'Notes');
+    assert.equal(await page.value('#Notes'), '\n \n ');
+    assert.equal(await status(1), 'pending');
+    await page.press('#asked-no');
+    await page.until(`document.querySelector('#asked').textContent === ''`);
+
+    // Even on the button itself: nothing in the first moment, and Enter never.
+    await page.run(`void (window.early = new Promise((resolve) => new MutationObserver(() => {
+      const button = document.querySelector('#asked-yes');
+      if (!button) return;
+      button.focus();
+      resolve(button.matches('[data-waiting]'));
+    }).observe(document.getElementById('asked'), { childList: true })))`);
+    await appears(2);
+    assert.equal(await page.run('window.early'), true);
+    if (await page.run(`document.querySelector('#asked-yes').matches('[data-waiting]')`)) {
+      await page.run(`document.querySelector('#asked-yes').click()`);
+    }
+    await press('Enter');
+    await page.until(`!document.querySelector('#asked-yes').matches('[data-waiting]')`);
+    assert.equal(await page.run('document.activeElement.id'), 'asked-yes');
+    for (let count = 0; count < 3; count += 1) await press('Enter');
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(await status(2), 'pending');
+    assert.deepEqual(await ran(), []);
+    // The second click of a double one, for something that lay here before.
+    await page.click(await middle(page, '#asked-yes'), 2);
+    assert.equal(await status(2), 'pending');
+    await page.key('Escape', 'Escape');
+    await page.until(`document.querySelector('#asked').textContent === ''`);
+    assert.equal(await status(2), 'denied');
+    assert.deepEqual(await ran(), []);
+  } finally {
+    await close();
+  }
+});
+
+test('an unknown result waits for the owner, and the journal is there by project', async () => {
+  const { page, ask, status, appears, ran, ends, until, close } = await prepared();
+  try {
+    await page.ask('/test/outcome', 'unknown');
+    await appears(1);
+    await page.press('#asked-yes');
+    assert.match(await ends('unknown'), /Result not known/);
+    await page.press('#ended-close');
+    await page.until(`document.querySelector('#unsettled li') !== null`);
+    // Nothing repeats it before the owner has said how it ended.
+    assert.equal(await ask(2), 'BUSY');
+    await page.until(`!document.querySelector('[data-settle=not]').matches('[data-waiting]')`);
+    await page.press('[data-settle=not]');
+    await page.until(`document.querySelector('#unsettled') === null`);
+    assert.equal(await status(1), 'failed');
+    await page.ask('/test/outcome', 'succeeded');
+    await appears(3);
+    await page.press('#asked-yes');
+    await until(3, 'succeeded');
+    assert.equal((await ran()).length, 2);
+
+    await page.until(`document.querySelector('#journal')?.textContent.includes('By your answer')`);
+    assert.deepEqual(await page.run(`[...document.querySelectorAll('#journal-project option')].map((one) => one.value)`), ['', 'demo']);
+    await page.run(`{ const project = document.querySelector('#journal-project'); project.value = 'demo'; project.dispatchEvent(new Event('change')); }`);
+    await page.until(`document.querySelector('#journal-project')?.value === 'demo' && document.querySelector('#journal li') !== null`);
+    // Locked, the page keeps no name of an entry.
+    await page.press('#agents-back');
+    await page.press('#lock');
+    await page.at('locked');
+    await page.press('#agents-open');
+    await page.until(`document.querySelector('[data-action]') !== null`);
+    assert.doesNotMatch(await page.text('#agents'), /Stage server|synthetic/);
+    assert.equal(await page.run(`document.querySelector('#action-add').disabled`), true);
+  } finally {
+    await close();
+  }
+});
+
+test('where actions are off, the section says so and offers nothing', async () => {
+  const page = await open('ru');
+  try {
+    await page.run(`{ const invoke = window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke = async (command, values) => (values.request.op.startsWith('agents_') ? { ok: { here: false } } : invoke(command, values)); }`);
+    await page.press('#agents-open');
+    await page.until(`document.querySelector('#agents-not-here') !== null`);
+    assert.match(await page.text('#agents'), /На Windows действия агентов выключены/);
+    assert.equal(await page.run(`document.querySelectorAll('#agents button').length`), 1);
+    await page.press('#agents-back');
+    await page.create();
+  } finally {
+    await page.close();
+  }
+});
+
 test('every text is there in both languages, and every failure has one', () => {
   // A second text of the same name would take the place of the first in silence.
   const names = [...read('../page/texts.js').matchAll(/^( {2,4}\w+): \[/gm)].map((match) => match[1]);
   assert.deepEqual(names.filter((name, at) => names.indexOf(name) !== at), []);
-  const { failure, ...texts } = all;
+  const { failure, reason, ...texts } = all;
   const holes = (text) => [...new Set(text.match(/\{\w+\}/g))].sort();
   for (const [key, pair] of [...Object.entries(texts), ...Object.entries(failure)]) {
     assert.equal(pair.length, 2, key);
@@ -2780,7 +3106,17 @@ test('every text is there in both languages, and every failure has one', () => {
   const codes = [...read('../logic/src/failure.rs').matchAll(/^ {4}\w+ = "(\w+)",$/gm)].map((match) => match[1]);
   assert.ok(codes.length > 25);
   assert.deepEqual(Object.keys(failure).filter((code) => code !== 'lost').sort(), codes.sort());
-  for (const name of ['app.js', 'choose.js', 'import.js', 'update.js']) {
+  // The reasons are those that the journal can hold.
+  const source = read('../../core/access/src/controller.rs') + read('../../core/access/src/registry.rs');
+  for (const [text, pair] of Object.entries(reason)) {
+    assert.ok(source.includes(`"${text}"`), text);
+    assert.equal(pair.filter(Boolean).length % 2, 0, text);
+  }
+  const words = (name) => [...read('../logic/src/agents/works.rs').split(`fn ${name}(`)[1].split('\n}\n')[0].matchAll(/"(\w+)"/g)].map((match) => match[1]);
+  for (const word of words('trouble')) assert.ok(`trouble_${word}` in texts, word);
+  for (const word of [...words('link'), 'off', 'reached']) assert.ok(`link_${word}` in texts, word);
+  for (const [, word] of read('../../core/access/src/wire.rs').split('impl State')[1].matchAll(/=> "(\w+)"/g)) assert.ok(`state_${word}` in texts, word);
+  for (const name of ['agents.js', 'app.js', 'choose.js', 'import.js', 'update.js']) {
     const keys = [...read(`../page/${name}`).matchAll(/\bt\('(\w+)'/g)];
     assert.ok(keys.length > 20, name);
     for (const [, key] of keys) assert.ok(key in texts, key);
@@ -2792,8 +3128,8 @@ test('every text is there in both languages, and every failure has one', () => {
 });
 
 test('the page has no way to the network, to files or to markup', () => {
-  assert.deepEqual(readdirSync(join(here, '../page')).sort(), ['app.js', 'choose.js', 'import.js', 'index.html', 'style.css', 'texts.js', 'update.js']);
-  for (const name of ['app.js', 'choose.js', 'import.js', 'texts.js', 'update.js', 'index.html', 'style.css']) {
+  assert.deepEqual(readdirSync(join(here, '../page')).sort(), ['agents.js', 'app.js', 'choose.js', 'import.js', 'index.html', 'style.css', 'texts.js', 'update.js']);
+  for (const name of ['agents.js', 'app.js', 'choose.js', 'import.js', 'texts.js', 'update.js', 'index.html', 'style.css']) {
     const text = read(`../page/${name}`);
     assert.doesNotMatch(text, /https?:|fetch\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|url\(|import\(/, name);
     assert.doesNotMatch(text, /innerHTML|insertAdjacentHTML|document\.write|\beval\b|localStorage|sessionStorage|indexedDB|console\./, name);

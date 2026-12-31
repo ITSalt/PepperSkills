@@ -10,11 +10,19 @@
 //!
 //! With `UPDATE_KEY` and `UPDATE_PORT` the page finds updates on a server of this
 //! computer, and `program/Pepper Vault` in the folder is what they replace.
+//!
+//! The action of an agent starts nothing here. `/test/ran` tells what each program
+//! would have been given, and `/test/outcome` how the next ones end: `succeeded`,
+//! `failed`, `unknown`, or `hold` until another word. `SSH_SETTINGS` names a file in
+//! place of the settings of the user, and `AGENT_COMMAND` what is installed on a
+//! server.
 #[path = "../../tests/another.rs"]
 mod another;
 
 use another::Another;
+use pepper_vault_access::{Delivery, Executor, Input, Outcome, Program as Action};
 use pepper_vault_codec::{Edit, Key, Uuid};
+use pepper_vault_desktop_logic::agents::{self, Agents, Setup};
 use pepper_vault_desktop_logic::update::{self, Program, Source, Updates};
 use pepper_vault_desktop_logic::{
     Clipboard, Desk, Engine, Host, Kdbx, Language, Moment, Pick, Standin,
@@ -25,7 +33,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BRIDGE: &str = "window.__TAURI__ = { core: { invoke: async (command, { request }) => \
     (await fetch('/' + command, { method: 'POST', body: JSON.stringify(request) })).json() } };";
@@ -58,17 +66,54 @@ impl Host for Browser {
         match what {
             Pick::Import => self.old.lock().unwrap().clone(),
             Pick::New | Pick::Database => Some(self.file.clone()),
+            // Each system has it, and no other account can write there.
+            Pick::Program => Some("/usr/bin/env".into()),
+        }
+    }
+}
+
+/// In place of the launcher.
+#[derive(Default)]
+struct Pretended {
+    ran: Mutex<Vec<Value>>,
+    outcome: Mutex<String>,
+}
+
+impl Executor for Pretended {
+    fn run(&self, program: &Action, inputs: Vec<Input>) -> Outcome {
+        let given = inputs.iter().map(|input| {
+            let to = match &input.to {
+                Delivery::Variable(name) => name,
+                Delivery::Stdin => "",
+            };
+            json!([to, String::from_utf8_lossy(input.value.expose())])
+        });
+        self.ran.lock().unwrap().push(json!({
+            "program": program.path,
+            "arguments": program.arguments,
+            "given": given.collect::<Vec<_>>(),
+        }));
+        loop {
+            match self.outcome.lock().unwrap().as_str() {
+                "hold" => (),
+                "failed" => return Outcome::Failed,
+                "unknown" => return Outcome::Unknown,
+                _ => return Outcome::Succeeded,
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 }
 
 struct Server<E: Engine> {
     engine: E,
-    desk: Desk<E, Browser>,
+    desk: Arc<Desk<E, Browser>>,
     updates: Updates,
+    agents: Agents,
+    pretended: Arc<Pretended>,
     start: Instant,
     /// Seconds that a test has added to the clock.
-    later: AtomicU64,
+    later: Arc<AtomicU64>,
     another: Another,
     folder: PathBuf,
     page: PathBuf,
@@ -127,15 +172,26 @@ impl<E: Engine> Server<E> {
             "/bridge.js" => Some(("text/javascript", BRIDGE.into())),
             "/call" => {
                 let request = serde_json::from_slice(body).ok()?;
-                json(match update::concerns(&request) {
+                if agents::concerns(&request) {
+                    return json(self.agents.call(request));
+                }
+                let answer = match update::concerns(&request) {
                     true => self.updates.call(request, &self.desk, self.now()),
                     false => self.desk.call(request, self.now()),
-                })
+                };
+                self.agents.notice();
+                json(answer)
             }
             "/test/later" => {
                 let seconds: u64 = serde_json::from_slice(body).ok()?;
                 self.later.fetch_add(seconds, Ordering::Relaxed);
                 self.desk.tick(self.now());
+                self.agents.notice();
+                json(json!(null))
+            }
+            "/test/ran" => json(json!(*self.pretended.ran.lock().unwrap())),
+            "/test/outcome" => {
+                *self.pretended.outcome.lock().unwrap() = serde_json::from_slice(body).ok()?;
                 json(json!(null))
             }
             "/test/import" => {
@@ -150,7 +206,11 @@ impl<E: Engine> Server<E> {
                 let name = name.unwrap_or_default();
                 match self.another.act(&self.engine, &name, file, &old) {
                     Some(done) => json(json!(done.err())),
-                    None => json(json!(self.desk.lock_now())),
+                    None => {
+                        let locked = self.desk.lock_now();
+                        self.agents.notice();
+                        json(json!(locked))
+                    }
                 }
             }
             "/test/foreign" => json(json!(self.foreign(&serde_json::from_slice(body).ok()?)?)),
@@ -158,9 +218,8 @@ impl<E: Engine> Server<E> {
             _ => {
                 let kind = match path {
                     "/style.css" => "text/css",
-                    "/app.js" | "/choose.js" | "/import.js" | "/texts.js" | "/update.js" => {
-                        "text/javascript"
-                    }
+                    "/agents.js" | "/app.js" | "/choose.js" | "/import.js" | "/texts.js"
+                    | "/update.js" => "text/javascript",
                     _ => return None,
                 };
                 Some((kind, std::fs::read(self.page.join(&path[1..])).ok()?))
@@ -210,6 +269,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+/// What the page installs on a server, with its SHA-256 from the file next to it.
+fn command() -> std::io::Result<Option<(Vec<u8>, String)>> {
+    let Ok(file) = std::env::var("AGENT_COMMAND") else {
+        return Ok(None);
+    };
+    let sum = std::fs::read_to_string(format!("{file}.sha256"))?;
+    let sum = sum.split_whitespace().next().unwrap_or_default().into();
+    Ok(Some((std::fs::read(file)?, sum)))
+}
+
 fn run<E: Engine + Sync>(engine: E) -> Result<(), Box<dyn std::error::Error>> {
     let folder = std::env::args_os().nth(1).ok_or("which folder?")?;
     let folder = PathBuf::from(folder);
@@ -236,12 +305,34 @@ fn run<E: Engine + Sync>(engine: E) -> Result<(), Box<dyn std::error::Error>> {
     // There is no window here that could open again.
     let restart = |_: &Program| Ok(());
     let (program, data) = (Ok(Program::at(program)), folder.join("data"));
+    let desk = Desk::new(engine.clone(), browser, data.clone(), Moment::now(start))?;
+    let (desk, later) = (Arc::new(desk), Arc::new(AtomicU64::new(0)));
+    let pretended = Arc::new(Pretended::default());
+    let clock = {
+        let later = later.clone();
+        move || {
+            let more = Duration::from_secs(later.load(Ordering::Relaxed));
+            let wall = SystemTime::now().duration_since(UNIX_EPOCH);
+            pepper_vault_access::Moment::new(
+                start.elapsed() + more,
+                wall.unwrap_or_default() + more,
+            )
+        }
+    };
+    let setup = Setup {
+        command: command()?,
+        ssh: wanted("SSH_SETTINGS").map(PathBuf::from),
+        executor: Some(pretended.clone()),
+        clock: Some(Box::new(clock)),
+    };
     let server = Arc::new(Server {
-        engine: engine.clone(),
+        engine,
         updates: Updates::new("0.0.1", source, program, &data, restart),
-        desk: Desk::new(engine, browser, data, Moment::now(start))?,
+        agents: Agents::new(desk.clone(), &data, setup),
+        desk,
+        pretended,
         start,
-        later: AtomicU64::new(0),
+        later,
         another: Another::default(),
         page: desktop.join("page"),
         folder,
@@ -254,6 +345,7 @@ fn run<E: Engine + Sync>(engine: E) -> Result<(), Box<dyn std::error::Error>> {
         loop {
             std::thread::sleep(Duration::from_secs(1));
             ticking.desk.tick(ticking.now());
+            ticking.agents.tick();
         }
     });
     for stream in listener.incoming() {
