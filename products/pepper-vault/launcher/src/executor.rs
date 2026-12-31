@@ -8,7 +8,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -142,17 +142,7 @@ fn run_as(
         })
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // SAFETY: only calls that are safe between fork and exec.
-    unsafe {
-        command.pre_exec(|| {
-            // No terminal of the owner, and nothing that the application has open.
-            libc::setsid();
-            for number in 3..65536 {
-                libc::fcntl(number, libc::F_SETFD, libc::FD_CLOEXEC);
-            }
-            Ok(())
-        });
-    }
+    detach(&mut command);
     // Last, so that as little as possible happens between the look and the start. Only the
     // owner and the administrators can change the program in between.
     if digest(&profile.program)? != profile.digest {
@@ -165,19 +155,37 @@ fn run_as(
         // ends itself.
         thread::spawn(move || pipe.write_all(&value));
     }
-    let end = Instant::now() + profile.limit;
+    Ok(match wait(&mut child, Instant::now() + profile.limit)? {
+        Some(status) if status.success() => Outcome::Passed,
+        Some(_) => Outcome::Failed,
+        None => Outcome::TimedOut,
+    })
+}
+
+/// The program gets no terminal of the owner, and nothing that the application has open.
+pub(crate) fn detach(command: &mut Command) {
+    // SAFETY: only calls that are safe between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            for number in 3..65536 {
+                libc::fcntl(number, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(())
+        });
+    }
+}
+
+/// The end of the program, or none if it had to be killed at this time.
+pub(crate) fn wait(child: &mut Child, end: Instant) -> io::Result<Option<ExitStatus>> {
     loop {
         if let Some(status) = child.try_wait()? {
-            return Ok(if status.success() {
-                Outcome::Passed
-            } else {
-                Outcome::Failed
-            });
+            return Ok(Some(status));
         }
         if Instant::now() >= end {
             child.kill()?;
             child.wait()?;
-            return Ok(Outcome::TimedOut);
+            return Ok(None);
         }
         thread::sleep(Duration::from_millis(20));
     }

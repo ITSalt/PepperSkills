@@ -46,12 +46,42 @@ that none is left.
 | `open_session` | The session and the attempt that are open now, or none |
 | `Stranger` | Somebody else, or the agent outside the open session. Refuse it |
 | `run` | Starts a pinned program once with the values and returns `Passed`, `Failed` or `TimedOut` |
+| `call` | Asks a pinned address once with a key and returns `Accepted`, `Rejected`, `TimedOut` or `NoConnection` |
 
 `run` compares the SHA-256 of the program, refuses one that others may replace, passes the values
 in variables or as standard input, and leaves everything else of the environment out. Seatbelt
 closes the network, other programs and all files besides the program. The limit is 60 seconds.
 Output is thrown away. A program needs to be a single file: scripts and libraries of its own are
 refused by Seatbelt or before the start.
+
+## Calling an API with a key
+
+`call(&Request, key)` sends one GET to the address that the owner registered. It blocks for up to
+10 seconds and a little more, so keep it off the thread of the window. Nothing calls it yet.
+
+| Part of `Request` | Meaning |
+| --- | --- |
+| `address` | `https://HOST[:PORT][/PATH]`, without parameters. An international name in its `xn--` form, no IPv6 number |
+| `authorization` | `Bearer`, `Header(name)` with the key alone, or `Basic(user)` with the key as the password |
+| `accepted` | Statuses that count as success. Empty: every 2xx. A redirect never counts |
+| `private` | The name may lead to a private, local or reserved address |
+
+`Request::check` tells whether a request is fit when the owner registers it. `Declined` says why
+nothing was sent, and its text can be shown. An `Answer` has the status at most: headers and the
+body are thrown away. `Accepted` says that the server took the request, not that anything happened
+there. `NoConnection` also covers a wrong certificate and a connection that broke after the key was sent.
+
+- The name is looked up once. If one of its addresses is not public and `private` is off, nothing
+  is sent. The request goes only to the addresses that were checked.
+- Redirects are not followed and nothing is repeated. The certificate is always checked, against
+  the authorities that the `curl` of the system trusts.
+- Proxies, `.curlrc` and variables of the environment are not read. A network that needs a proxy
+  does not work. A VPN that answers with addresses from `198.18.0.0/15` needs `private`.
+
+**What this computer sees.** The request is made by `/usr/bin/curl`, a separate process. Other
+accounts can see that it runs, but neither the address nor the key: both go through a pipe. The key is in
+the memory of the application and of `curl` for that time, and in no file. The DNS server learns
+the name, and the network sees the name and the address of the server.
 
 ## Limits
 
