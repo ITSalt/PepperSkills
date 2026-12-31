@@ -1,4 +1,16 @@
-//! Single-host delivery protocol prototype. Supply trusted registration data,
+//! The receiver of settings on a server, and the library that sends them.
+//!
+//! | Module | Content |
+//! | --- | --- |
+//! | `sender` | The side of the owner: plan, deliver, check |
+//! | `target` | The line that both sides know |
+//! | `install` | What root does on the server: add, list, remove |
+//! | `transport` | The way of a call: sshd, sudo, worker |
+//! | `managed` | The file, its former version, and what the owner does with them |
+//!
+//! # Protocol
+//!
+//! `Receiver` works on a single host. Supply trusted registration data,
 //! an authenticated installation and a protected journal directory. The journal
 //! lock covers state transitions. Each target has a separate effect lock.
 //!
@@ -15,7 +27,7 @@
 //! and both directories free of untrusted writers. Stop other writers during
 //! registration and reconciliation. Trust the service and administrator.
 //!
-//! Use register_files, plan and Client::send_file. Only names and counts
+//! Use register_files, plan and apply_file. Only names and counts
 //! participate in planning. The private journal holds file identities and
 //! HMAC-SHA-256 tags for detecting drift. Keep the sibling .key file private
 //! and separate from journal exports. Use a dedicated protected parent.
@@ -35,7 +47,7 @@
 //! revision and independently checked names, then close_and_reconcile_file
 //! with that observation and the original sender and ticket. This local
 //! action refuses a running worker or changed file, skips the possible write
-//! revision and starts a new generation. Client::resume records and ACKs
+//! revision and starts a new generation. The sender then learns
 //! OwnerClosedUnknown without resending values. Use close for proven outcomes.
 //! Owner reconciliation also adopts a verified replacement directory and
 //! discards an edited backup in its reserved slot. Inspect these along with
@@ -47,8 +59,7 @@
 //! of each unchanged slot. ReconciledFile lists their names and deadlines.
 //! Maintenance refuses to unlink a changed or replaced entry.
 //!
-//! Run receiver-maintain with the absolute journal directory at boot before
-//! serving requests and on a persistent service-manager timer as the same UID.
+//! Call maintain on a persistent service-manager timer as the same UID.
 //! Request-driven cleanup alone misses idle hosts. At 24 hours restoration
 //! is refused and the next sweep unlinks the backup, including after downtime.
 //! Use a trusted clock. Clock rollback before creation expires a backup early.
@@ -62,12 +73,14 @@
 //! files with systemd EnvironmentFile, Docker --env-file and Node's built-in
 //! dotenv parser. Validate the registered service's actual loader separately.
 //!
-//! The disposable Linux fixture installs receiver-ssh as the service account
-//! shell. A restricted forced command binds each key to an installation ID.
-//! Only an exact operation and public registration digest are accepted from
-//! SSH_ORIGINAL_COMMAND. The client requires the pinned SSH host and receiver
-//! readiness before sending a version 1 apply frame. The ci-faults feature
-//! belongs only in disposable tests. Never install the fixture for production.
+//! # Way of a call
+//!
+//! The account for deliveries has the program as its shell and one key with a
+//! restricted forced command. It accepts an exact operation and the digest of
+//! the public registration. One rule of sudoers starts the worker for these
+//! operations as the service. The sender requires the pinned SSH host and the
+//! readiness of the receiver before it gives a version 1 apply frame. The
+//! ci-faults feature belongs only in disposable tests.
 //!
 //! Snapshot rollback proposal: before allowing an effect, reserve its generation
 //! in an independent durable witness outside the VPS snapshot. Mirror outcomes
@@ -76,13 +89,20 @@
 //! or divergent witness state must stop delivery for owner reconciliation.
 //! Local snapshots alone cannot detect a rollback of both journal and file.
 
+#[cfg(test)]
 mod client;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod dialect;
 mod frame;
+#[cfg(target_os = "linux")]
+pub mod install;
 mod journal;
 #[cfg(target_os = "linux")]
 mod managed;
+#[cfg(unix)]
+pub mod sender;
+#[cfg_attr(windows, allow(dead_code))]
+pub mod target;
 #[cfg(target_os = "linux")]
 pub mod transport;
 #[cfg(target_os = "linux")]
@@ -90,6 +110,7 @@ pub use managed::{FileObservation, FileRegistration, ReconciledFile};
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
 pub use client::Client;
 pub use frame::{Frame, MAX_FRAME, Values};
 use journal::Journal;
@@ -164,9 +185,18 @@ pub struct Counts {
     pub removed: usize,
 }
 
+/// Names of the settings by what a delivery does to them. No values.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Changes {
+    pub added: Vec<String>,
+    pub overwritten: Vec<String>,
+    pub removed: Vec<String>,
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
     pub counts: Counts,
+    pub names: Changes,
     pub ticket: Ticket,
     pub expected_revision: u64,
 }
@@ -487,11 +517,15 @@ impl Receiver {
         let current = target.file.as_ref().map(|f| f.names()).unwrap_or(&empty);
         #[cfg(not(target_os = "linux"))]
         let current = &empty;
-        let overwritten = current.intersection(&approved).count();
+        let changes = Changes {
+            added: approved.difference(current).cloned().collect(),
+            overwritten: approved.intersection(current).cloned().collect(),
+            removed: current.difference(&approved).cloned().collect(),
+        };
         let counts = Counts {
-            added: approved.len() - overwritten,
-            overwritten,
-            removed: current.len() - overwritten,
+            added: changes.added.len(),
+            overwritten: changes.overwritten.len(),
+            removed: changes.removed.len(),
         };
         if let Some(existing) = target
             .plans
@@ -519,6 +553,7 @@ impl Receiver {
         }
         Ok(Plan {
             counts,
+            names: changes,
             ticket,
             expected_revision,
         })

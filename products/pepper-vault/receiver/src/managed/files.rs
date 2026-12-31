@@ -59,6 +59,11 @@ impl crate::Receiver {
     }
 }
 
+/// These names are reserved for the receiver.
+pub(super) fn own_slot(name: &[u8]) -> bool {
+    name.starts_with(b".pv-")
+}
+
 pub(super) struct Directory<'a> {
     key: Key,
     dir: File,
@@ -112,7 +117,7 @@ impl<'a> Directory<'a> {
 
     pub fn check_slots_empty(&self) -> Result<()> {
         for entry in fs::Dir::read_from(&self.dir)? {
-            if entry?.file_name().to_bytes().starts_with(b".pv-") {
+            if own_slot(entry?.file_name().to_bytes()) {
                 return Err(Error::OrphanedFiles);
             }
         }

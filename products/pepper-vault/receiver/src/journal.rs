@@ -78,17 +78,14 @@ pub(crate) fn checkpoint(step: &str) {
 #[cfg(all(not(test), not(feature = "ci-faults")))]
 pub(crate) fn checkpoint(_: &str) {}
 
-// Hosted fault fixture only. The administrator selects a boundary in the
-// root-owned installation directory. Peers cannot select a cut via SSH.
+// For the tests on a disposable machine only. They make this directory and name
+// a boundary in it. The program that `static.sh` builds does not have this.
 #[cfg(all(not(test), feature = "ci-faults"))]
 pub(crate) fn checkpoint(step: &str) {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let Some(root) = exe.parent() else { return };
+    let root = Path::new("/run/pepper-vault-faults");
     let pause = root.join("pause");
     if fs::read_to_string(&pause).as_deref().ok() == Some(step) {
-        let _ = fs::write(root.join("state/paused"), step);
+        let _ = fs::write(root.join("paused"), step);
         for _ in 0..1500 {
             if !pause.exists() {
                 break;
