@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# ci/agents APPLICATION: the action of an agent in the finished application, through a
+# real sshd on this computer. The agent asks with its own command, the window is
+# answered by tests/agents-walk.js, and the launcher starts the program. Invented data.
+set -euo pipefail
+app=$1
+export PATH="$PATH:$HOME/.cargo/bin"
+# Under the home directory: the path of a socket is short, and nobody else may write
+# next to the program.
+trial=$(mktemp -d "$HOME/pv-agents.XXXXXX")
+home=$trial/home
+mkdir -p "$home/.local/bin" "$trial/base"
+fail() { echo "FAILED: $*" >&2; exit 1; }
+cargo build --quiet --locked --release --manifest-path ../core/Cargo.toml --package pepper-vault-access \
+    --bin pepper-vault --no-default-features --target-dir target/agent
+cargo build --quiet --locked --release --manifest-path ../launcher/Cargo.toml --example stand \
+    --target-dir target/stand
+# The file that the window installs is for Linux. This server is a Mac.
+cp target/agent/release/pepper-vault "$home/.local/bin/"
+cp target/stand/release/examples/stand "$trial/stand"
+secret=$("$trial/stand" secret)
+
+account=$(id -un) port=47319
+export USER=$account
+for key in host key; do ssh-keygen -q -t ed25519 -N '' -C '' -f "$trial/$key"; done
+cp "$trial/key.pub" "$trial/authorized"
+echo "server $(cat "$trial/host.pub")" > "$trial/known"
+cat > "$trial/sshd.conf" <<END
+ListenAddress 127.0.0.1
+Port $port
+HostKey $trial/host
+AuthorizedKeysFile $trial/authorized
+StrictModes no
+UsePAM no
+PidFile $trial/sshd.pid
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+SetEnv HOME=$home
+END
+cat > "$trial/ssh.conf" <<END
+Host server
+HostName 127.0.0.1
+Port $port
+HostKeyAlias server
+IdentityFile $trial/key
+IdentitiesOnly yes
+IdentityAgent none
+UserKnownHostsFile $trial/known
+GlobalKnownHostsFile /dev/null
+END
+# The sshd of macOS gives each session an audit session, which takes root.
+rights=()
+[[ $(uname) != Darwin ]] || rights=(sudo -n)
+: > "$trial/sshd.log"
+${rights[@]+"${rights[@]}"} /usr/sbin/sshd -D -f "$trial/sshd.conf" -E "$trial/sshd.log" &
+counting=''
+finish() {
+    local code=$?
+    [[ -z $counting ]] || kill "$counting" 2>/dev/null || true
+    [[ ! -s $trial/sshd.pid ]] || ${rights[@]+"${rights[@]}"} kill "$(cat "$trial/sshd.pid")" || true
+    if ((code)); then
+        cat "$trial/report.json" 2>/dev/null || true
+        tail -n 40 "$trial/sshd.log"
+    fi
+    ${rights[@]+"${rights[@]}"} rm -rf "$trial"
+}
+trap finish EXIT
+
+# What the agent on the server gets.
+agent() {
+    env -i HOME="$home" PATH=/usr/bin:/bin "$home/.local/bin/pepper-vault" "$1" --json <<< "$2" || true
+}
+number=3fbd1c08-ab20-4191-9694-a2c7d7a11ede
+request='{"version":"1","task_id":"WP-CLAIMED","attempt_id":"f83e37d8-66d4-4fd7-8cb4-aab4dac13b98",
+    "request_id":"'$number'","project":"demo","environment":"stage","operation":"run.profile","profile":"smoke"}'
+state() { sed -n 's/.*"state":"\([a-z]*\)".*/\1/p' <<< "$1"; }
+
+# Every process that the program ever has. It runs for three seconds.
+while :; do pgrep -f "^$trial/stand check" || true; sleep 0.2; done > "$trial/processes" &
+counting=$!
+"$app" --probe-agents "$trial" &
+window=$!
+answer='' last=''
+# Until the window accepts requests nobody answers.
+for ((i = 0; i < 1200; i++)); do
+    kill -0 $window 2>/dev/null || break
+    answer=$(agent request "$request")
+    [[ $answer == "$last" ]] || echo "The agent gets: $answer"
+    last=$answer
+    case $(state "$answer") in succeeded | failed | denied | expired | revoked | unknown) break ;; esac
+    sleep 0.2
+done
+[[ $(state "$answer") == succeeded ]] || fail "the agent did not see a success"
+# To ask again starts nothing.
+[[ $(state "$(agent request "$request")") == succeeded ]] || fail "the second question has another answer"
+[[ $(state "$(agent status '{"version":"1","request_id":"'$number'"}')") == succeeded ]] || fail "the status is another one"
+sleep 1
+touch "$trial/seen"
+code=0
+wait $window || code=$?
+cat "$trial/report.json"
+[[ $code == 0 ]] || fail "the window ended with $code"
+started=$(sort -u "$trial/processes" | wc -l | tr -d ' ')
+echo "The program was started $started time(s)"
+[[ $started == 1 ]] || fail "not exactly one start"
+# Both sides of the connection, the journal and the report.
+if grep -rqF -- "$secret" "$trial"; then fail "a value is in a file: $(grep -rlF -- "$secret" "$trial")"; fi
+[[ ! -d target/bundle ]] || cp "$trial/report.json" target/bundle/agents-report.json
+echo 'The action of an agent works'
