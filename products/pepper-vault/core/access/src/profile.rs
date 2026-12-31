@@ -11,6 +11,8 @@ use std::str::FromStr;
 pub enum Environment {
     Dev,
     Stage,
+    /// Only for a delivery of settings.
+    Prod,
 }
 
 impl Environment {
@@ -18,11 +20,12 @@ impl Environment {
         match self {
             Self::Dev => "dev",
             Self::Stage => "stage",
+            Self::Prod => "prod",
         }
     }
 
     pub(crate) fn parse(name: &str) -> Option<Self> {
-        [Self::Dev, Self::Stage]
+        [Self::Dev, Self::Stage, Self::Prod]
             .into_iter()
             .find(|environment| environment.name() == name)
     }
@@ -141,8 +144,16 @@ pub struct ApiCall {
     pub field: String,
 }
 
-/// What is done after a yes. In the registry a program looks as it did before there
-/// were calls, so profiles of an earlier version open.
+/// All settings of the entry go to one target and replace its file as a whole. Which
+/// fields are settings, `Values` says.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deployment {
+    /// The name of the target, as the executor knows it.
+    pub target: String,
+}
+
+/// What is done after a yes. In the registry each kind looks as it did before there was
+/// another one, so profiles of an earlier version open.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Action {
@@ -152,6 +163,9 @@ pub enum Action {
     },
     Call {
         call: ApiCall,
+    },
+    Deploy {
+        deploy: Deployment,
     },
 }
 
@@ -181,14 +195,17 @@ impl Profile {
         match self.action {
             Action::Run { .. } => Operation::Run,
             Action::Call { .. } => Operation::Call,
+            Action::Deploy { .. } => Operation::Deploy,
         }
     }
 
-    /// The names of the fields whose values the action gets, in its order.
+    /// The names of the fields whose values the action gets, in its order. None for a
+    /// delivery: it gets what the entry has at that time.
     pub fn fields(&self) -> Vec<String> {
         match &self.action {
             Action::Run { fields, .. } => fields.iter().map(|field| field.name.clone()).collect(),
             Action::Call { call } => vec![call.field.clone()],
+            Action::Deploy { .. } => Vec::new(),
         }
     }
 
@@ -196,15 +213,27 @@ impl Profile {
         if !alias(&self.address.project) || !alias(&self.address.name) {
             return Err("the address is not valid");
         }
-        if self.base.is_empty() || self.fields().is_empty() {
+        let deploys = self.operation() == Operation::Deploy;
+        if self.base.is_empty() || (self.fields().is_empty() && !deploys) {
             return Err("the database or the fields are missing");
         }
+        let environment = self.address.environment;
         let (fields, program) = match &self.action {
+            Action::Run { .. } if environment == Environment::Prod => {
+                return Err("a program is for dev and stage only");
+            }
             Action::Run { fields, program } => (fields, program),
-            Action::Call { .. } if self.address.environment != Environment::Stage => {
+            Action::Call { .. } if environment != Environment::Stage => {
                 return Err("a call of an API is for stage only");
             }
             Action::Call { .. } => return Ok(()),
+            Action::Deploy { .. } if environment == Environment::Dev => {
+                return Err("a delivery of settings is for stage and prod only");
+            }
+            Action::Deploy { deploy } if deploy.target.is_empty() => {
+                return Err("the target is missing");
+            }
+            Action::Deploy { .. } => return Ok(()),
         };
         let path = &program.path;
         if !path.is_absolute() {

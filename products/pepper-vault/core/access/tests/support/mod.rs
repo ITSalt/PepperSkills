@@ -85,6 +85,18 @@ pub fn api(text: &str) -> Profile {
     }
 }
 
+/// The same address and entry, with a delivery of settings.
+pub fn delivery(text: &str) -> Profile {
+    Profile {
+        action: Action::Deploy {
+            deploy: Deployment {
+                target: "invented-target".into(),
+            },
+        },
+        ..profile(text)
+    }
+}
+
 /// Everything around the controller, and what the tests change in it.
 pub struct Around {
     pub caller: Mutex<Option<Caller>>,
@@ -94,6 +106,9 @@ pub struct Around {
     pub outcome: Mutex<Outcome>,
     pub reply: Mutex<Reply>,
     pub called: Mutex<Vec<ApiCall>>,
+    /// The names of the settings in the entry. Each has the marker as its value.
+    pub settings: Mutex<Vec<String>>,
+    pub delivered: Mutex<Vec<(String, Deployment, Vec<String>)>>,
     pub runs: AtomicUsize,
     pub received: Mutex<Vec<Vec<u8>>>,
     /// While it is closed, the executor waits.
@@ -115,6 +130,8 @@ impl Around {
             outcome: Mutex::new(Outcome::Succeeded),
             reply: Mutex::new(Reply::Accepted),
             called: Mutex::default(),
+            settings: Mutex::new(vec!["DEMO_TOKEN".into(), "DEMO_URL".into()]),
+            delivered: Mutex::default(),
             runs: AtomicUsize::new(0),
             received: Mutex::default(),
             gate: (Mutex::new(true), Condvar::new()),
@@ -170,10 +187,18 @@ impl Values for Around {
     }
 
     fn take(&self, _: &str, revision: &str, entry: Uuid, fields: &[String]) -> Option<Vec<Secret>> {
-        assert_eq!((entry, fields), (Uuid([7; 16]), &["Password".into()][..]));
+        let settings = self.settings.lock().unwrap().clone();
+        assert_eq!(entry, Uuid([7; 16]));
+        assert!(fields == ["Password"] || fields == settings);
         let same = self.revision.lock().unwrap().as_deref() == Some(revision);
-        (same && self.gives.load(Ordering::SeqCst))
-            .then(|| vec![Secret::from(String::from(MARKER))])
+        let value = |_: &String| Secret::from(String::from(MARKER));
+        (same && self.gives.load(Ordering::SeqCst)).then(|| fields.iter().map(value).collect())
+    }
+
+    fn settings(&self, _: &str, revision: &str, entry: Uuid) -> Option<Vec<String>> {
+        assert_eq!(entry, Uuid([7; 16]));
+        let same = self.revision.lock().unwrap().as_deref() == Some(revision);
+        same.then(|| self.settings.lock().unwrap().clone())
     }
 }
 
@@ -196,6 +221,24 @@ impl Executor for Around {
         self.called.lock().unwrap().push(call.clone());
         self.received.lock().unwrap().push(key.expose().to_vec());
         *self.reply.lock().unwrap()
+    }
+
+    fn deliver(
+        &self,
+        request: &str,
+        deploy: &Deployment,
+        settings: Vec<(String, Secret)>,
+    ) -> Delivered {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        let values = settings.iter().map(|(_, value)| value.expose().to_vec());
+        self.received.lock().unwrap().extend(values);
+        let names = settings.into_iter().map(|(name, _)| name).collect();
+        let delivered = (request.into(), deploy.clone(), names);
+        self.delivered.lock().unwrap().push(delivered);
+        Delivered {
+            outcome: *self.outcome.lock().unwrap(),
+            reason: "an invented reason",
+        }
     }
 }
 

@@ -30,6 +30,12 @@ impl Target {
         fine.then_some(target)
     }
 
+    /// Whether the receiver would take these words of the owner for a new target.
+    pub fn fits(name: &str, service: &str, path: &str) -> bool {
+        // The server puts `pv-` in front of it for the account.
+        valid_alias(name) && name.len() <= 29 && valid_account(service) && valid_path(path)
+    }
+
     pub fn line(&self) -> String {
         // Strings only, so this cannot fail.
         serde_json::to_string(self).unwrap_or_default()
@@ -77,6 +83,24 @@ pub(crate) fn key(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_words_of_the_owner_are_checked_as_the_server_does_it() {
+        assert!(Target::fits("app", "demo", "/srv/demo/app.env"));
+        assert!(Target::fits(&"a".repeat(29), "demo", "/srv/a b/app.env"));
+        for (name, service, path) in [
+            ("App", "demo", "/srv/demo/app.env"),
+            (&*"a".repeat(30), "demo", "/srv/demo/app.env"),
+            ("app", "-u root", "/srv/demo/app.env"),
+            ("app", "demo", "srv/demo/app.env"),
+            ("app", "demo", "/srv/../app.env"),
+        ] {
+            assert!(
+                !Target::fits(name, service, path),
+                "{name} {service} {path}"
+            );
+        }
+    }
 
     #[test]
     fn a_line_comes_back_and_a_changed_one_is_refused() {

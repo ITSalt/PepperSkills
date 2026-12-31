@@ -27,12 +27,12 @@ mod traits;
 pub mod wire;
 
 #[cfg(all(unix, feature = "controller"))]
-pub use channel::{Channel, Host, Link, Trouble, install};
+pub use channel::{Channel, Host, Link, Trouble, install, put_receiver, whereabouts};
 #[cfg(feature = "controller")]
 pub use controller::{Asked, Controller, Grant, Moment, Parts, Waiting};
 pub use profile::{
-    Action, Address, ApiCall, Authorization, Delivery, Environment, Field, Fingerprint, Profile,
-    Program, Rule,
+    Action, Address, ApiCall, Authorization, Delivery, Deployment, Environment, Field, Fingerprint,
+    Profile, Program, Rule,
 };
 #[cfg(feature = "controller")]
 pub use quiet::quietly;
@@ -41,5 +41,5 @@ pub use registry::{Error, Event, Filter, Given};
 #[cfg(all(unix, feature = "controller"))]
 pub use server::Server;
 #[cfg(feature = "controller")]
-pub use traits::{Caller, Executor, Input, Outcome, Reply, Source, Subject, Values};
+pub use traits::{Caller, Delivered, Executor, Input, Outcome, Reply, Source, Subject, Values};
 pub use wire::{Operation, State};

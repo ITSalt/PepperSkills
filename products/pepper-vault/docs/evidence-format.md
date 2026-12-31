@@ -1,8 +1,9 @@
-# Pepper Vault prototype checks
+# Pepper Vault checks
 
 Open each PR as a draft. Run local checks, then mark it ready for review once.
-From this product directory run `bash scripts/check.sh storage`, substituting
-`isolation` or `receiver` for the other workspaces. Use Python 3.10+ with
+From this product directory run `bash scripts/check.sh` with the name of a workspace:
+`core`, `desktop`, `launcher` or `receiver` for the product, `storage` or `isolation` for
+the prototypes. Use Python 3.10+ with
 `jsonschema` from the repository build requirements for evidence and unit tests.
 Run `python3 -m unittest discover -s scripts` to exercise the gates.
 
@@ -18,7 +19,7 @@ Workspace packages require GPL-3.0-only.
 The gate prints advisory IDs. Only RustSec `unmaintained` and `notice` entries
 are nonblocking for the affected crate. Every other advisory, including
 `unsound` and unknown kinds, fails unless the stream includes a
-reviewed exception in `prototypes/<stream>/advisory-exceptions.json`.
+reviewed exception in the `advisory-exceptions.json` of its workspace.
 Use a JSON array with one entry per exact OSV ID, crate name and version.
 Give a nonblank reason explaining the exception. For example, a synthetic
 test fixture could use the following entry.
@@ -39,7 +40,7 @@ the dependency changes or the advisory no longer applies.
 
 | Change | Draft or push to main | Ready PR |
 | --- | --- | --- |
-| One prototype | Linux for that stream | All its declared platforms |
+| One workspace | Linux for that stream | All its declared platforms |
 | Shared product files or Vault workflow | Linux for each stream | All declared combinations |
 | Only repository Vault specifications | Contracts | Contracts |
 | Only unrelated files | No Vault run | No Vault run |

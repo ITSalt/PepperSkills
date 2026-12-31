@@ -14,9 +14,12 @@ use std::path::Path;
 
 const FILE: &str = "access.sqlite";
 const APPLICATION: i32 = 0x5056_4131;
-const SCHEMA: i32 = 3;
+const SCHEMA: i32 = 4;
+/// Before there were deliveries of settings. Only the number is another one: a program of
+/// that version cannot read what they add.
+const WITH_CALLS: i32 = 3;
 /// Before there were calls of an API: every request was for a program.
-const FORMER: i32 = 2;
+const PROGRAMS_ONLY: i32 = 2;
 const OPERATION: &str = "operation TEXT NOT NULL DEFAULT 'run.profile'";
 /// The table `request` gets `OPERATION` too.
 const TABLES: &str = "
@@ -200,7 +203,7 @@ pub(crate) fn open(directory: &Path) -> Result<Connection, Error> {
     }
     let version = pragma("user_version")?;
     match version {
-        SCHEMA | FORMER => (),
+        SCHEMA | WITH_CALLS | PROGRAMS_ONLY => (),
         0 if new => (),
         other => return Err(Error::UnknownSchema(other)),
     }
@@ -230,10 +233,13 @@ pub(crate) fn open(directory: &Path) -> Result<Connection, Error> {
     if sound != "ok" {
         return Err(Error::Damaged);
     }
-    if version == FORMER {
+    let missing = match version {
+        PROGRAMS_ONLY => format!("ALTER TABLE request ADD COLUMN {OPERATION};"),
+        _ => String::new(),
+    };
+    if matches!(version, PROGRAMS_ONLY | WITH_CALLS) {
         connection.execute_batch(&format!(
-            "BEGIN EXCLUSIVE; ALTER TABLE request ADD COLUMN {OPERATION};
-             PRAGMA user_version = {SCHEMA}; COMMIT"
+            "BEGIN EXCLUSIVE; {missing} PRAGMA user_version = {SCHEMA}; COMMIT"
         ))?;
     }
     Ok(connection)

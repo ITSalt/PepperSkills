@@ -42,14 +42,14 @@ fn cancel(world: &World) {
 fn program(profile: &mut Profile) -> &mut Program {
     match &mut profile.action {
         Action::Run { program, .. } => program,
-        Action::Call { .. } => panic!("no program"),
+        _ => panic!("no program"),
     }
 }
 
 fn fields(profile: &mut Profile) -> &mut Vec<Field> {
     match &mut profile.action {
         Action::Run { fields, .. } => fields,
-        Action::Call { .. } => panic!("no list of fields"),
+        _ => panic!("no list of fields"),
     }
 }
 
@@ -392,4 +392,103 @@ fn a_request_for_the_other_kind_of_action_finds_nothing() {
     world.controller.save_profile(&changed).unwrap();
     assert_eq!(world.controller.run(grant), Ok(State::Revoked));
     assert_eq!(world.around.runs(), 0);
+}
+
+fn deploy(number: u32) -> Request {
+    Request {
+        operation: Operation::Deploy,
+        ..request(number)
+    }
+}
+
+#[test]
+fn a_delivery_gets_every_setting_with_its_name_once() {
+    for (outcome, state) in [
+        (Outcome::Succeeded, State::Succeeded),
+        (Outcome::Failed, State::Failed),
+        (Outcome::Unknown, State::Unknown),
+    ] {
+        let world = World::new();
+        let profile = delivery("vault://demo/stage/smoke");
+        world.controller.save_profile(&profile).unwrap();
+        *world.around.outcome.lock().unwrap() = outcome;
+        assert_eq!(world.ask(request(1)), Err(Code::NotFound));
+        assert_eq!(world.ask(deploy(1)), Ok(State::Pending));
+        let waiting = world.controller.waiting().unwrap();
+        assert_eq!(waiting[0].asked.operation, Operation::Deploy);
+        assert_eq!(waiting[0].profile, profile);
+        let grant = world.controller.approve(&id(1)).unwrap();
+        assert_eq!(world.controller.run(grant), Ok(state));
+        assert_eq!(world.ask(deploy(1)), Ok(state));
+        assert_eq!(world.around.runs(), 1);
+        let names = vec!["DEMO_TOKEN".to_owned(), "DEMO_URL".into()];
+        let target = Deployment {
+            target: "invented-target".into(),
+        };
+        let delivered = world.around.delivered.lock().unwrap().clone();
+        assert_eq!(delivered, [(id(1), target, names.clone())]);
+        let received = world.around.received.lock().unwrap().clone();
+        assert_eq!(received, [MARKER.as_bytes(), MARKER.as_bytes()]);
+        let journal = world.controller.journal(&Filter::default(), 9).unwrap();
+        assert_eq!(journal[0].reason, "an invented reason");
+        assert_eq!(journal[1].given.as_ref().unwrap().fields, names);
+        assert!(!format!("{journal:?}").contains(MARKER));
+
+        // What the server says later closes only what is unknown.
+        let told = world.controller.settle_as(&id(1), true, "told later");
+        assert_eq!(told.is_ok(), state == State::Unknown);
+        if told.is_ok() {
+            assert_eq!(world.status(1), Ok(State::Succeeded));
+            let journal = world.controller.journal(&Filter::default(), 1).unwrap();
+            assert_eq!(journal[0].reason, "told later");
+            assert_eq!(world.ask(deploy(2)), Ok(State::Pending));
+        }
+        assert_eq!(world.around.runs(), 1);
+    }
+}
+
+#[test]
+fn an_entry_without_settings_or_of_another_revision_sends_nothing() {
+    for (spoil, expected) in [
+        (
+            &(|world: &World| world.around.settings.lock().unwrap().clear()) as &dyn Fn(&World),
+            State::Failed,
+        ),
+        (
+            &|world: &World| *world.around.revision.lock().unwrap() = Some("2".into()),
+            State::Revoked,
+        ),
+    ] {
+        let world = World::new();
+        let profile = delivery("vault://demo/stage/smoke");
+        world.controller.save_profile(&profile).unwrap();
+        assert_eq!(world.ask(deploy(1)), Ok(State::Pending));
+        let grant = world.controller.approve(&id(1)).unwrap();
+        spoil(&world);
+        assert_eq!(world.controller.run(grant), Ok(expected));
+        assert_eq!(world.around.runs(), 0);
+    }
+}
+
+#[test]
+fn each_kind_of_action_has_its_environments() {
+    let world = World::new();
+    let kinds: [fn(&str) -> Profile; 3] = [profile, api, delivery];
+    let allowed = [
+        [true, true, false],
+        [false, true, false],
+        [false, true, true],
+    ];
+    for (kind, allowed) in kinds.into_iter().zip(allowed) {
+        for (environment, allowed) in ["dev", "stage", "prod"].into_iter().zip(allowed) {
+            let profile = kind(&format!("vault://demo/{environment}/kinds"));
+            let saved = world.controller.save_profile(&profile);
+            assert_eq!(saved.is_ok(), allowed, "{profile:?}");
+        }
+    }
+    let mut nowhere = delivery("vault://demo/prod/kinds");
+    if let Action::Deploy { deploy } = &mut nowhere.action {
+        deploy.target.clear();
+    }
+    assert!(world.controller.save_profile(&nowhere).is_err());
 }

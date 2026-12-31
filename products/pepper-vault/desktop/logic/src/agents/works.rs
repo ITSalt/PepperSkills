@@ -5,9 +5,10 @@ use crate::desk::{Desk, Host as System, Known, hex, name, uuid};
 use crate::engine::Engine;
 use crate::failure::{Code, Failure, Result};
 use pepper_vault_access::{
-    Action, Address, ApiCall, Asked, Authorization, Caller, Channel, Controller, Delivery, Error,
-    Event, Executor, Field, Filter, Fingerprint, Grant, Host, Input, Link, Outcome, Parts, Profile,
-    Program, Reply, Rule, Source, State, Subject, Trouble, Values, Waiting, install,
+    Action, Address, ApiCall, Asked, Authorization, Caller, Channel, Controller, Delivery,
+    Deployment, Error, Event, Executor, Field, Filter, Fingerprint, Grant, Host, Input, Link,
+    Operation, Outcome, Parts, Profile, Program, Reply, Rule, Source, State, Subject, Trouble,
+    Values, Waiting, install,
 };
 use pepper_vault_codec::{Secret, Uuid};
 use pepper_vault_launcher as launcher;
@@ -22,6 +23,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod deliveries;
+use deliveries::{Deliveries, Hands};
 
 /// SSH gives up a connection after 15 seconds.
 const CHECK: Duration = Duration::from_secs(20);
@@ -65,6 +69,7 @@ struct Inside {
     owner: Arc<dyn Owner>,
     setup: Setup,
     controller: Arc<Controller>,
+    deliveries: Arc<Deliveries>,
     file: PathBuf,
     servers: Mutex<Servers>,
     /// How many programs run now.
@@ -91,8 +96,10 @@ struct Wanted {
     environment: String,
     name: String,
     entry: String,
-    /// Then the next three are for nothing.
+    /// Then the next four are for nothing.
     call: Option<ApiCall>,
+    /// The target of a delivery. Then the next three are for nothing.
+    target: Option<String>,
     #[serde(default)]
     fields: Vec<Given>,
     #[serde(default)]
@@ -139,12 +146,40 @@ enum Request {
     #[serde(rename = "agents_action_remove")]
     ActionRemove { address: String },
     #[serde(rename = "agents_approve")]
-    Approve { request: String },
+    Approve {
+        request: String,
+        /// The number of the plan that the card of a delivery shows.
+        plan: Option<u64>,
+    },
     #[serde(rename = "agents_deny")]
     Deny { request: String },
     /// The owner has found out how an action ended.
     #[serde(rename = "agents_settle")]
     Settle { request: String, succeeded: bool },
+    /// Connect a delivery: a file on a server that takes requests.
+    #[serde(rename = "agents_target_add")]
+    TargetAdd {
+        server: String,
+        name: String,
+        service: String,
+        file: String,
+    },
+    /// Bring the receiver to the server once more.
+    #[serde(rename = "agents_target_prepare")]
+    TargetPrepare { id: String },
+    /// What the receiver has printed there.
+    #[serde(rename = "agents_target_line")]
+    TargetLine { id: String, line: String },
+    #[serde(rename = "agents_target_check")]
+    TargetCheck { id: String },
+    #[serde(rename = "agents_target_remove")]
+    TargetRemove { id: String },
+    /// Ask the server again what a waiting delivery would do.
+    #[serde(rename = "agents_plan")]
+    Plan { request: String },
+    /// Ask the server how an unknown delivery has ended.
+    #[serde(rename = "agents_find_out")]
+    FindOut { request: String },
     #[serde(rename = "agents_journal")]
     Journal { project: Option<String> },
 }
@@ -188,6 +223,20 @@ impl Values for Bases {
     fn take(&self, base: &str, revision: &str, entry: Uuid, of: &[String]) -> Option<Vec<Secret>> {
         self.0.take(base, revision, entry, of)
     }
+
+    fn settings(&self, base: &str, revision: &str, entry: Uuid) -> Option<Vec<String>> {
+        self.revision(base).filter(|own| own == revision)?;
+        // `take` compares the revision again.
+        Some(self.0.known(base, entry)?.settings)
+    }
+}
+
+/// The settings of an entry with their values, all of one revision.
+fn settings(owner: &dyn Owner, base: &str, entry: Uuid) -> Option<Vec<(String, Secret)>> {
+    let (own, revision) = owner.held()?;
+    let names = owner.known(base, entry).filter(|_| own == base)?.settings;
+    let values = owner.take(base, &revision, entry, &names)?;
+    Some(names.into_iter().zip(values).collect())
 }
 
 /// The launcher of this system.
@@ -297,6 +346,7 @@ fn trouble(trouble: Trouble) -> &'static str {
         Trouble::Command => "command",
         Trouble::Damaged => "damaged",
         Trouble::Unsuitable => "unsuitable",
+        Trouble::Indirect => "indirect",
         Trouble::Unreachable => "unreachable",
     }
 }
@@ -321,6 +371,7 @@ fn asked(asked: &Asked) -> Value {
     let (server, verified) = source(&asked.source);
     json!({
         "request": asked.request,
+        "operation": asked.operation.name(),
         "address": asked.address.to_string(),
         "environment": asked.address.environment.name(),
         "server": server,
@@ -358,7 +409,7 @@ fn load(file: &Path) -> std::result::Result<Vec<Server>, String> {
     }
 }
 
-fn save(file: &Path, all: &[Server]) -> Result<()> {
+fn write<T: Serialize>(file: &Path, all: &[T]) -> Result<()> {
     let new = file.with_extension("json.new");
     let written = || -> std::io::Result<()> {
         let mut open = fs::File::create(&new)?;
@@ -387,23 +438,29 @@ impl Agents {
         mut setup: Setup,
         subject: Arc<dyn Subject>,
     ) -> Self {
-        let parts = Parts {
-            subject,
-            values: Arc::new(Bases(owner.clone())),
-            executor: setup.executor.clone().unwrap_or(Arc::new(Launcher)),
-        };
         let file = directory.join("servers.json");
         let ready = load(&file).and_then(|all| {
+            let deliveries = Arc::new(Deliveries::open(directory, setup.receiver.take())?);
+            let parts = Parts {
+                subject,
+                values: Arc::new(Bases(owner.clone())),
+                executor: Arc::new(Hands {
+                    launcher: setup.executor.clone().unwrap_or(Arc::new(Launcher)),
+                    deliveries: deliveries.clone(),
+                }),
+            };
             let place = directory.join("access");
             let controller = match setup.clock.take() {
                 Some(clock) => Controller::open_with(&place, parts, clock),
                 None => Controller::open(&place, parts),
             };
-            let controller = controller.map_err(|error| error.to_string())?;
+            let controller = Arc::new(controller.map_err(|error| error.to_string())?);
+            deliveries.serve(&controller);
             Ok(Arc::new(Inside {
                 owner,
                 setup,
-                controller: Arc::new(controller),
+                controller,
+                deliveries,
                 file,
                 servers: Mutex::new(Servers {
                     all,
@@ -536,10 +593,47 @@ impl Inside {
                     }
                 })?;
             }
-            Request::Approve { request } => self.approve(&request)?,
+            Request::Approve { request, plan } => self.approve(&request, plan)?,
             Request::Deny { request } => self.controller.deny(&request)?,
             Request::Settle { request, succeeded } => {
                 self.controller.settle(&request, succeeded)?;
+            }
+            Request::TargetAdd {
+                server,
+                name,
+                service,
+                file,
+            } => {
+                let host = self.server(&server)?;
+                let words = (name.trim(), service.trim(), file.trim());
+                self.deliveries.add(host, words.0, words.1, words.2)?;
+            }
+            Request::TargetPrepare { id } => {
+                let host = self.server(&self.deliveries.server(&id)?)?;
+                self.deliveries.prepare(host, &id)?;
+            }
+            Request::TargetLine { id, line } => self.deliveries.line(&id, &line)?,
+            Request::TargetCheck { id } => self.deliveries.check(&id)?,
+            Request::TargetRemove { id } => {
+                let uses = |one: &Profile| matches!(&one.action, Action::Deploy { deploy } if deploy.target == id);
+                if self.controller.profiles()?.iter().any(uses) {
+                    return Err(Code::AgentsTargetUsed.into());
+                }
+                self.deliveries.remove(&id)?;
+            }
+            Request::Plan { request } => {
+                let waiting = self.controller.waiting()?;
+                let one = waiting.iter().find(|one| one.asked.request == request);
+                self.ask(one.ok_or(Code::AgentsGone)?)?;
+            }
+            Request::FindOut { request } => {
+                let all = self.controller.unsettled()?;
+                let own = |one: &&Asked| one.request == request;
+                let one = all.iter().find(own).ok_or(Code::AgentsGone)?;
+                if one.operation != Operation::Deploy {
+                    return Err(Code::AgentsGone.into());
+                }
+                self.deliveries.find_out(&request)?;
             }
             Request::Journal { project } => return self.journal(project),
         }
@@ -552,6 +646,7 @@ impl Inside {
             true => None,
             false => {
                 let waiting = self.controller.waiting()?;
+                self.look_ahead(&waiting);
                 Some(
                     waiting
                         .iter()
@@ -569,6 +664,10 @@ impl Inside {
         };
         let latest = self.controller.journal(&Filter::default(), LATEST)?;
         let list = |all: Vec<Asked>| all.iter().map(asked).collect::<Vec<_>>();
+        let mut unsettled = list(self.controller.unsettled()?);
+        for row in &mut unsettled {
+            row["check"] = (self.deliveries).checked(row["request"].as_str().unwrap_or_default());
+        }
         let servers = lock(&self.servers);
         let all: Vec<_> = servers
             .all
@@ -597,10 +696,11 @@ impl Inside {
             "accepting": servers.accepting,
             "waiting": waiting,
             "running": list(self.controller.running()?),
-            "unsettled": list(self.controller.unsettled()?),
+            "unsettled": unsettled,
             "servers": all,
+            "targets": self.deliveries.list(),
             "actions": actions,
-            "latest": latest.iter().filter(|one| one.request.is_some()).map(event).collect::<Vec<_>>(),
+            "latest": latest.iter().filter_map(|one| self.ended(one)).collect::<Vec<_>>(),
             "last": latest.first().map(|one| one.number),
             "broken": *lock(&self.broken),
         }))
@@ -610,10 +710,40 @@ impl Inside {
     fn waits(&self, waiting: &Waiting) -> Value {
         let mut row = self.action(&waiting.profile);
         row["seconds"] = json!(waiting.seconds_left);
+        if waiting.asked.operation == Operation::Deploy {
+            row["plan"] = self
+                .deliveries
+                .preview(&waiting.asked.request, waiting.seconds_left);
+        }
         if let (Value::Object(row), Value::Object(asked)) = (&mut row, asked(&waiting.asked)) {
             row.extend(asked);
         }
         row
+    }
+
+    /// Every delivery that waits gets its plan, without a click and not in this thread.
+    fn look_ahead(&self, waiting: &[Waiting]) {
+        let ids = waiting.iter().map(|one| &*one.asked.request).collect();
+        self.deliveries.keep(&ids);
+        for one in waiting {
+            if one.asked.operation == Operation::Deploy
+                && !self.deliveries.planned(&one.asked.request)
+            {
+                // It says in the plan why there is none.
+                let _ = self.ask(one);
+            }
+        }
+    }
+
+    fn ask(&self, waiting: &Waiting) -> Result<()> {
+        let profile = &waiting.profile;
+        let Action::Deploy { deploy } = &profile.action else {
+            return Err(Code::AgentsGone.into());
+        };
+        let (owner, base, entry) = (self.owner.clone(), profile.base.clone(), profile.entry);
+        let values = move || settings(&*owner, &base, entry);
+        let (request, left) = (&waiting.asked.request, waiting.seconds_left);
+        self.deliveries.plan(request, &deploy.target, left, values)
     }
 
     fn action(&self, profile: &Profile) -> Value {
@@ -629,6 +759,7 @@ impl Inside {
             (Action::Call { call }, Some(known)) => exposed(call, known),
             _ => false,
         };
+        let names = known.as_ref().map(|known| known.settings.clone());
         let entry = known.filter(|_| !open).map(|known| {
             json!({
                 "title": known.title,
@@ -648,6 +779,13 @@ impl Inside {
         });
         match &profile.action {
             Action::Call { call } => row["call"] = json!(call),
+            Action::Deploy { deploy } => {
+                row["deploy"] = json!({
+                    "id": deploy.target,
+                    "target": self.deliveries.shown(&deploy.target),
+                    "settings": names,
+                });
+            }
             Action::Run { fields, program } => {
                 let fields = fields.iter().map(|field| {
                     let variable = match &field.to {
@@ -679,6 +817,17 @@ impl Inside {
         Ok(json!({ "projects": projects, "events": events }))
     }
 
+    /// How a request has ended, for the window that tells it. After a delivery the owner has
+    /// to know which file can be restored.
+    fn ended(&self, one: &Event) -> Option<Value> {
+        let request = one.request.as_deref()?;
+        let mut row = event(one);
+        if one.reason == deliveries::APPLIED {
+            row["target"] = self.deliveries.delivered(request);
+        }
+        Some(row)
+    }
+
     fn notice(&self) {
         // Whoever works looks again when it is done.
         if self.owner.working() {
@@ -696,11 +845,15 @@ impl Inside {
 
     // The decision.
 
-    fn approve(self: &Arc<Self>, request: &str) -> Result<()> {
+    fn approve(self: &Arc<Self>, request: &str, plan: Option<u64>) -> Result<()> {
         let waiting = self.controller.waiting()?;
         let mut waiting = waiting.into_iter();
         let one = waiting.find(|one| one.asked.request == request);
-        let profile = one.ok_or(Code::AgentsGone)?.profile;
+        let Waiting {
+            profile,
+            seconds_left,
+            ..
+        } = one.ok_or(Code::AgentsGone)?;
         let known = self.owner.known(&profile.base, profile.entry);
         let known = known.ok_or(Code::AgentsEntry)?;
         if !profile
@@ -714,9 +867,11 @@ impl Inside {
         match &profile.action {
             Action::Call { call } if exposed(call, &known) => return Err(Code::AgentsKey.into()),
             Action::Run { program, .. } if self.setup.executor.is_none() => pinned(program)?,
+            Action::Deploy { .. } => self.deliveries.allow(request, plan, seconds_left)?,
             _ => (),
         }
-        let grant = self.controller.approve(request)?;
+        let grant = self.controller.approve(request);
+        let grant = grant.inspect_err(|_| self.deliveries.forget(request))?;
         self.running.fetch_add(1, Ordering::SeqCst);
         let running = Running(self.clone());
         thread::spawn(move || running.0.run(grant));
@@ -724,9 +879,11 @@ impl Inside {
     }
 
     fn run(&self, grant: Grant) {
+        let request = grant.request().to_owned();
         if let Err(error) = self.controller.run(grant) {
             *lock(&self.broken) = Some(error.to_string());
         }
+        self.deliveries.forget(&request);
     }
 
     // The actions.
@@ -813,18 +970,27 @@ impl Inside {
         let (base, _) = self.owner.held().ok_or(Code::NotOpen)?;
         let entry = uuid(&wanted.entry).map_err(|_| Code::AgentsEntry)?;
         let known = self.owner.known(&base, entry).ok_or(Code::AgentsEntry)?;
-        let action = match wanted.call {
-            Some(call) => {
+        let action = match (wanted.call, wanted.target) {
+            (None, Some(target)) => {
+                if !self.deliveries.ready(&target) {
+                    return Err(Code::AgentsNoTarget.into());
+                }
+                let values = settings(&*self.owner, &base, entry).ok_or(Code::AgentsEntry)?;
+                deliveries::fit(values)?;
+                let deploy = Deployment { target };
+                Action::Deploy { deploy }
+            }
+            (Some(call), _) => {
                 fit(&call)?;
                 if exposed(&call, &known) {
                     return Err(Code::AgentsKey.into());
                 }
                 Action::Call { call }
             }
-            None => {
+            (None, None) => {
                 let former = former.and_then(|former| match &former.action {
                     Action::Run { program, .. } => Some(program.clone()),
-                    Action::Call { .. } => None,
+                    Action::Call { .. } | Action::Deploy { .. } => None,
                 });
                 self.program(
                     wanted.fields,
@@ -889,7 +1055,7 @@ impl Inside {
         let mut servers = lock(&self.servers);
         let mut all = servers.all.clone();
         work(&mut all);
-        save(&self.file, &all)?;
+        write(&self.file, &all)?;
         let other = |server: &&Server| {
             let mut former = servers.all.iter();
             former.any(|former| former.name == server.name && former != *server)
@@ -899,6 +1065,13 @@ impl Inside {
         drop(servers);
         changed.iter().for_each(|name| self.connect(name));
         Ok(())
+    }
+
+    /// A server that the owner has added, for something else than its agents.
+    fn server(&self, name: &str) -> Result<Host> {
+        let servers = lock(&self.servers);
+        let server = servers.all.iter().find(|one| one.name == name);
+        Ok(self.host(server.ok_or(Code::AgentsServer)?))
     }
 
     fn host(&self, server: &Server) -> Host {

@@ -13,6 +13,15 @@ pub(crate) struct Known {
     /// Those of them that can hold the key of a call: the window shows none of these
     /// before Show, and none of them names the entry.
     pub keys: Vec<String>,
+    /// Those that are settings for a server, by their names.
+    pub settings: Vec<String>,
+}
+
+/// `[A-Z_][A-Z0-9_]*`, the names of settings.
+pub(super) fn setting(name: &str) -> bool {
+    let first = |first: char| first.is_ascii_uppercase() || first == '_';
+    let known = |byte: u8| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_';
+    name.starts_with(first) && name.bytes().all(known)
 }
 
 /// The title, the user name and the address stand for the entry in the window, also if
@@ -67,6 +76,14 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 .filter(|field| key(field))
                 .map(|field| field.name.clone())
                 .collect(),
+            settings: {
+                // Every entry has the address, mostly an empty one. It counts if there is one.
+                let there = |name: &str| name != "URL" || !entry.url.expose().is_empty();
+                let names = entry.fields.iter().map(|field| field.name.clone());
+                let mut names: Vec<_> = names.filter(|one| setting(one) && there(one)).collect();
+                names.sort();
+                names
+            },
         })
     }
 

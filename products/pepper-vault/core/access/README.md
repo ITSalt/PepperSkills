@@ -5,10 +5,16 @@ The owner confirms it in the application, and the agent learns only how it ended
 The rules come from the [contracts](../../../../docs/pepper-vault/03-contracts.ru.md),
 sections 1 to 4. Use synthetic data only.
 
-**There are two operations: `run.profile` runs a program, for dev and stage, and `api.call` sends
-one GET with a key, for stage only.** A profile is for one of them, and a request for the other one
-gets `NOT_FOUND`. It works on macOS and
-Linux. On Windows the crate builds, `Controller::open` refuses, and the command
+**There are three operations.** A profile is for one of them, and a request for another one gets
+`NOT_FOUND`.
+
+| Operation | What it does | Environments |
+| --- | --- | --- |
+| `run.profile` | Runs a program | dev, stage |
+| `api.call` | Sends one GET with a key | stage |
+| `deploy.env` | Replaces the file with the settings of a service on a server | stage, prod |
+
+It works on macOS and Linux. On Windows the crate builds, `Controller::open` refuses, and the command
 answers `disabled`.
 
 | Module | Content |
@@ -36,8 +42,8 @@ let server = Server::start(listener, controller.clone())?; // until it is droppe
 | Trait | Who asks what |
 | --- | --- |
 | `Subject` | Who is at the other end: the verified account, the attempt, its task and the actions that the owner allowed it. And whether that session still runs |
-| `Values` | The revision of an open database, and the fields of one entry at exactly this revision |
-| `Executor` | `run`: compare the fingerprint, run the program once, say how it ended. `call`: send one GET with the key, say whether it was accepted, rejected, not sent or without an answer |
+| `Values` | The revision of an open database, and the fields of one entry at exactly this revision. `settings` gives all settings of the entry for a delivery |
+| `Executor` | `run`: compare the fingerprint, run the program once, say how it ended. `call`: send one GET with the key, say whether it was accepted, rejected, not sent or without an answer. `deliver`: send the settings to the target of the action, say how it ended and why. An executor without it sends nothing |
 
 The controller calls them without holding its lock, so they may call it back. Whoever
 makes the socket decides where it lies and who reaches it.
@@ -52,7 +58,7 @@ closed or saved, `attempt_ended` when a session ends.
 | `deny`, `stop_all` | `stop_all` also accepts and runs nothing until the next `start`, even if it cannot be written down. This is not remembered after a restart |
 | `profiles`, `save_profile`, `remove_profile` | A change revokes the requests that wait for the profile |
 | `running` | Actions that have begun and not ended |
-| `unsettled`, `settle` | Actions without a known result, and what the owner has found out |
+| `unsettled`, `settle`, `settle_as` | Actions without a known result, and what the owner has found out. `settle_as` is for an answer of the server and keeps its reason in the journal |
 | `journal` | By project, attempt, time and state |
 
 ## Agents on a server
@@ -73,6 +79,11 @@ new channel. `bash access/static.sh DIRECTORY` builds the `file` on Linux x86_64
 writes its SHA-256 next to it. `install` puts it into `~/.local/bin` and needs no root.
 It replaces only a regular file. If a directory, a link or anything else is there, it
 refuses with `Command` and leaves nothing behind.
+
+`put_receiver` brings the receiver of settings to `~/.local/bin/pepper-vault-receiver` in the same
+way and returns its full path. It starts nothing as root: the owner does. `whereabouts` tells the address and
+the port behind the SSH settings of a host, for a delivery with a key of its own. A host that is
+reached through another one gives `Indirect`.
 
 | `Channel::link` | Meaning |
 | --- | --- |
@@ -151,8 +162,9 @@ the input of both ways with the same code.
 - **`failed` is proven, `unknown` is not.** A call fails if the server has answered with another
   status or if the key has not left this computer. If the connection broke after that, or the time
   was over, nobody knows.
-- **A registry of the version before `api.call` is taken over when it is opened.** Its profiles stay
-  as they are. That version does not open it afterwards.
+- **A registry of an earlier version is taken over when it is opened**, from before `deploy.env` and
+  from before `api.call`. Its profiles and its journal stay as they are. The earlier version does not
+  open it afterwards.
 - **One process has the registry open.** The file has mode 0600. If somebody else owns it or
   has rights to it, or can write to its directory, it is refused.
 

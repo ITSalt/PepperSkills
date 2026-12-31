@@ -24,7 +24,7 @@ only, not signed.** Instructions for trying a build are in
   generator. The password is a secret whatever flag its field has in the file, and
   so is every field with the flag for protection. The list says that such a title
   or user name is hidden, and the search still finds it. The program never changes
-  the flag of a field. The Copy button passes the page by. Copying or cutting a shown
+  the flag of a field, except that a value entered by Add a setting is always protected. The Copy button passes the page by. Copying or cutting a shown
   secret by the keys goes through the program too, so the clipboard is cleared
   after 30 seconds. Such a value cannot be dragged and has no context menu, which
   could look it up or search the web for it.
@@ -218,11 +218,12 @@ The logic is in [update.rs](./logic/src/update.rs), the panel in [update.js](./p
 
 ## The actions of agents
 
-The rules, the journal and the connection are in [access](../core/access/README.md), and the
-start of a program and the call of an API in the [launcher](../launcher/README.md). [agents.rs](./logic/src/agents.rs)
+The rules, the journal and the connection are in [access](../core/access/README.md), the
+start of a program and the call of an API in the [launcher](../launcher/README.md), and the delivery of
+settings in the [receiver](../receiver/README.md). [agents.rs](./logic/src/agents.rs)
 connects them to the open database, and [agents.js](./page/agents.js) shows them. macOS only:
 on Windows the section says that actions are off, and nothing of it runs. For the owner:
-[API-CALL.md](./API-CALL.md).
+[API-CALL.md](./API-CALL.md) and [DELIVERY.md](./DELIVERY.md).
 
 - The page gets addresses, names of entries and fields, the program and its arguments. It never
   gets a value for an action, and none is in the journal or in the lists of this program.
@@ -242,12 +243,27 @@ on Windows the section says that actions are off, and nothing of it runs. For th
   success, the next two are failures, and the last one, after a broken connection or 10 seconds, is
   an unknown result that blocks the action until the owner settles it. The number of the status is
   not kept.
+- A delivery replaces the file with the settings of a service on a server. Its settings are all fields
+  of the entry whose names have capital Latin letters, digits and underscores. A value that the receiver
+  would refuse is named by its field when the action is saved and before anything is sent.
+- A target has a key of its own. It is made here, readable by this account only, and lies next to what the
+  sender remembers in `targets`; `targets.json` lists the targets. The application puts the receiver
+  into the home directory on the server. Every process of that account can change it there, so the
+  command for the owner takes a copy as root, compares its SHA-256 and runs only the copy.
+- The application asks the receiver for a plan as soon as the request is there, in a thread of its own.
+  The card shows the server, the file, the account of the service, the environment and the names that are
+  new, replaced or removed. Without a plan that is younger than 4 minutes Allow is off. Allow names the
+  plan on the screen, and only that one is sent, once.
+- A delivery ends as applied, which is a success, as rejected or not sent, which are failures, or as an
+  unknown result. Before anything leaves, a file names the delivery of the request. So Find out can ask
+  the receiver later, also after a restart, and closes the result without sending anything.
+  As long as it is open, nothing else goes to that target.
 - A request shows the action as it is saved, and exactly that is carried out. A change of the
   action, of the database or of its file revokes what waits. A database that was locked and
   opened again is another one for this, also if its file is the same.
 - Locking in any way, Stop and the end of the program revoke all that waits. The page says
   why each request has ended. An action that has begun goes on: the window does not close and no
-  update is installed until its end, a minute at most.
+  update is installed until its end, two minutes at most.
 - One request is shown at a time, over every screen and without taking the focus. Allow ignores
   the rest of a multiple click and every press that began in the first 0.7 seconds, like every
   answer here, and the Enter key at all times. Escape refuses, but only from inside the request.
@@ -261,10 +277,13 @@ on Windows the section says that actions are off, and nothing of it runs. For th
 - A server without a session of the launcher proves its name and the account. The task and the
   attempt are only what the agent claims, and the window says so.
 - The command for a server is built by [static.sh](../core/access/static.sh) on Linux and put into
-  the application by [build.rs](./shell/build.rs) from `PEPPER_VAULT_SERVER`. A build without it
-  says that it has none.
+  the application by [build.rs](./shell/build.rs) from `PEPPER_VAULT_SERVER`, and the receiver from
+  `PEPPER_VAULT_RECEIVER` in the same way. A build without one of them says that it has none.
 - **Not covered:** an agent on this Mac. A call with a body, with parameters or with another method
   than GET, and one for dev or prod. A program that needs the network, other files or more than a minute.
+A delivery to a server that is reached through another one, a restart of the service, and `restore` or
+`accept` from the window. If somebody edits the file on the server while the card is shown, the card
+does not change: the receiver refuses the delivery and the edit stays.
 
 ## After a crash
 
@@ -317,10 +336,16 @@ would get. A call of an API is made by the real launcher to
 [a test server](../launcher/ci/server.py), and only its certificate is named to it. CI on macOS tries the whole way with `--probe-agents FOLDER` ([ci/agents](./ci/agents)):
 a request comes through a real sshd into the finished application, [a script](./tests/agents-walk.js)
 allows it in the window, the launcher starts the program, and the agent sees the result. Then the
-same with an API on that computer, whose certificate is among those of the system for this run.
+same with an API on that computer, whose certificate is among those of the system for this run, and
+with a delivery of settings. The receiver needs Linux, so [a script](./tests/receiver.py) answers there in its place,
+and the script connects it by the buttons of the window and by the command that the window shows.
 `agents-report.json` has what the window showed. That server is the same Mac, so the command is a
 build for macOS that is put there beforehand. **Not tested:** the installation from the finished
 application on a Linux server. The page tests install through the same window on Linux.
+
+[ci/delivery](./ci/delivery) tries a delivery as a whole on a clean Ubuntu, without the window: the command of the
+agent asks over the sshd of the system, the logic of the window shows the plan and sends, the receiver was
+installed as root by the command for the owner, and a service of systemd reads the new values.
 
 ## Licenses
 

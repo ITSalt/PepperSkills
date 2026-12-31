@@ -19,6 +19,7 @@ zeroize = { version = "1", default-features = false, features = ["alloc"] }
 # It has nothing for Windows.
 [target.'cfg(unix)'.dependencies]
 pepper-vault-launcher = { path = "../../launcher" }
+pepper-vault-receiver = { path = "../../receiver" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

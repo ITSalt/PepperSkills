@@ -440,3 +440,24 @@ fn a_lost_answer_is_unknown_until_the_server_tells_and_nothing_is_sent_twice() {
     assert_eq!(server.calls(), ["ack", "plan"]);
     assert_eq!(check(""), (DONE, vec![]));
 }
+
+#[test]
+fn unfit_settings_are_named_before_there_is_a_plan() {
+    let values = |all: &[(&str, &str)]| -> Values {
+        let pair = |(name, value): &(&str, &str)| ((*name).into(), (*value).into());
+        all.iter().map(pair).collect()
+    };
+    assert_eq!(fit(&values(&[("TOKEN", MARKER), ("_URL2", "a/b")])), Ok(()));
+    assert_eq!(fit(&values(&[])), Err(Reason::Names));
+    assert_eq!(fit(&values(&[("Token", MARKER)])), Err(Reason::Names));
+    for value in ["", "two words", "\"quoted\"", "a#b", "line\nline"] {
+        let result = fit(&values(&[("GOOD", MARKER), ("TOKEN", value)]));
+        assert_eq!(result, Err(Reason::Value("TOKEN".into())), "{value}");
+    }
+    let long = "a".repeat(MAX_FRAME);
+    assert!(fit(&values(&[("TOKEN", &long)])).is_err());
+    let many: Values = (0..=frame::MAX_NAMES)
+        .map(|number| (format!("NAME_{number}"), "a".into()))
+        .collect();
+    assert_eq!(fit(&many), Err(Reason::TooLarge));
+}

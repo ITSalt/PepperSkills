@@ -411,6 +411,37 @@ fn a_password_without_the_flag_is_a_secret_and_keeps_its_field_as_it_is() {
     assert!(!password.unwrap().protected);
 }
 
+/// WP-APP-22, F-1. In a real file, and in the one of the stand-in.
+#[test]
+fn a_setting_that_was_in_the_open_is_a_secret_once_it_is_entered_here() {
+    entered_as_a_secret(Trial::<Kdbx>::created());
+    entered_as_a_secret(Trial::<Standin>::created());
+}
+
+fn entered_as_a_secret<E: Engine + Default>(mut trial: Trial<E>) {
+    let id = trial.add("Settings");
+    trial.foreign_field("TOKEN", "in-the-open", false);
+    trial.foreign_field("OTHER", "in-the-open", false);
+    trial.first_look();
+    let field = |trial: &mut Trial<E>, name: &str| {
+        let entry = trial.ok(json!({ "op": "entry", "id": id }));
+        let mut fields = entry["fields"].as_array().unwrap().iter();
+        fields.find(|field| field["name"] == name).unwrap().clone()
+    };
+    assert_eq!(field(&mut trial, "TOKEN")["value"], "in-the-open");
+    trial.ok(json!({ "op": "set_setting", "id": id, "name": "TOKEN", "value": MARKER }));
+    let shown = field(&mut trial, "TOKEN");
+    assert_eq!(
+        (&shown["secret"], &shown["value"]),
+        (&json!(true), &Value::Null)
+    );
+    assert!(trial.answers.iter().all(|answer| !answer.contains(MARKER)));
+    // The others stay as they are.
+    assert_eq!(field(&mut trial, "OTHER")["value"], "in-the-open");
+    let reveal = json!({ "op": "reveal", "id": id, "field": "TOKEN" });
+    assert_eq!(trial.ok(reveal), MARKER);
+}
+
 #[test]
 fn without_a_recycle_bin_nothing_is_deleted() {
     let mut trial = Trial::<Standin>::named("no-bin");

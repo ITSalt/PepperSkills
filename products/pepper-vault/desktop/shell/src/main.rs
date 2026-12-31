@@ -165,10 +165,22 @@ fn source() -> Option<Source> {
 
 /// What the page installs on a server: see build.rs. A build without it says so.
 fn setup(trial: Option<&probe::Asked>) -> Setup {
-    let file: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/server"));
-    let digest = include_str!(concat!(env!("OUT_DIR"), "/server.sha256"));
+    let carried = |file: &[u8], digest: &str| {
+        let there = !file.is_empty();
+        there.then(|| (file.to_vec(), digest.to_owned()))
+    };
+    let command = carried(
+        include_bytes!(concat!(env!("OUT_DIR"), "/server")),
+        include_str!(concat!(env!("OUT_DIR"), "/server.sha256")),
+    );
+    let receiver = carried(
+        include_bytes!(concat!(env!("OUT_DIR"), "/receiver")),
+        include_str!(concat!(env!("OUT_DIR"), "/receiver.sha256")),
+    );
     Setup {
-        command: (!file.is_empty()).then(|| (file.to_vec(), digest.to_owned())),
+        command,
+        // The one for Linux does not run on the computer of the trial.
+        receiver: trial.and_then(probe::Asked::receiver).or(receiver),
         ssh: trial.and_then(probe::Asked::ssh),
         ..Setup::default()
     }

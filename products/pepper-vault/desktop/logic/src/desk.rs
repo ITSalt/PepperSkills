@@ -167,6 +167,16 @@ enum Request {
         id: String,
         fields: Vec<FieldChange>,
     },
+    /// Add a setting for a server to an entry, or replace its value.
+    SetSetting {
+        id: String,
+        name: String,
+        value: Entered,
+    },
+    RemoveSetting {
+        id: String,
+        name: String,
+    },
     Remove {
         id: String,
     },
@@ -871,6 +881,33 @@ impl<E: Engine, H: Host> Desk<E, H> {
                     });
                 }
                 self.save(inner, &edits, now)?;
+                return Ok(json!(id));
+            }
+            Request::SetSetting { id, name, value } => {
+                let entry = opened(inner)?.entry(&id)?;
+                if !setting(&name) || EDITABLE.contains(&name.as_str()) {
+                    return Err(Code::SettingName.into());
+                }
+                // Typed as a secret, so it is one, also if another program had it in the open.
+                let edit = Edit::SetField {
+                    entry: entry.id,
+                    protected: true,
+                    name,
+                    value: value.0,
+                };
+                self.save(inner, &[edit], now)?;
+                return Ok(json!(id));
+            }
+            Request::RemoveSetting { id, name } => {
+                let entry = opened(inner)?.entry(&id)?;
+                if !setting(&name) || EDITABLE.contains(&name.as_str()) {
+                    return Err(Code::InvalidEdit.into());
+                }
+                let edit = Edit::RemoveField {
+                    entry: entry.id,
+                    name,
+                };
+                self.save(inner, &[edit], now)?;
                 return Ok(json!(id));
             }
             Request::Remove { id } => {
@@ -1683,6 +1720,7 @@ use safety::{backup, check_backup};
 use versions::{Asked, Keys};
 
 pub(crate) use actions::Known;
+use actions::setting;
 
 #[cfg(test)]
 mod tests;

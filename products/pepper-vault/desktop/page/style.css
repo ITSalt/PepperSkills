@@ -180,6 +180,11 @@ code { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; overflow
   border: 1px solid var(--soft); border-radius: 3px; unicode-bidi: isolate-override; direction: ltr;
 }
 .exact, .spaces { white-space: break-spaces; overflow-wrap: anywhere; }
+/* A click takes the whole command. */
+[data-command] { display: block; user-select: all; -webkit-user-select: all; }
+#asked-plan h3 { margin: .6rem 0 .2rem; font-size: 1rem; }
+#asked-plan ul { margin: 0; }
+#asked [data-environment=prod] { font-weight: 700; }
 .sign { padding: 0 .2em; border-radius: 3px; background: var(--ink); color: var(--raised); font-size: .85em; }
 /* Over everything, and apart from it: nothing below moves. The buttons come after all
    that is asked, so whoever allows a long request has scrolled past the whole of it. */

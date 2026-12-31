@@ -3,13 +3,14 @@
 # number and puts into the folder what a release holds of it.
 # PEPPER_VAULT_UPDATE_PUBLIC is the key of its updates. Without it the build does
 # not update itself. PEPPER_VAULT_SERVER is the command for a server, from
-# ../core/access/static.sh. Without it the build cannot install one.
+# ../core/access/static.sh, and PEPPER_VAULT_RECEIVER is the receiver of settings, from
+# ../receiver/static.sh. Without one of them the build cannot install it.
 set -euo pipefail
 version=$1 out=$2
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a version: $version" >&2; exit 2; }
-if [[ -n ${PEPPER_VAULT_SERVER:-} ]]; then
-    (cd "$(dirname "$PEPPER_VAULT_SERVER")" && shasum -a 256 -c "$(basename "$PEPPER_VAULT_SERVER").sha256")
-fi
+for file in "${PEPPER_VAULT_SERVER:-}" "${PEPPER_VAULT_RECEIVER:-}"; do
+    [[ -z $file ]] || (cd "$(dirname "$file")" && shasum -a 256 -c "$(basename "$file").sha256")
+done
 export TAURI_CONFIG="{\"version\":\"$version\"}"
 cargo build --locked --release --package pepper-vault-desktop
 mkdir -p "$out"

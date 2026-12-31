@@ -256,6 +256,27 @@ impl Failure {
     }
 }
 
+/// Whether a field of this name is a setting.
+pub fn is_name(name: &str) -> bool {
+    frame::valid_name(name)
+}
+
+/// Whether the format takes these settings, before there is a plan. It names the one
+/// that does not fit, and never its value.
+pub fn fit(values: &Values) -> Result<(), Reason> {
+    if values.is_empty() || !values.keys().all(|name| is_name(name)) {
+        return Err(Reason::Names);
+    }
+    if let Err(Error::InvalidValue(name)) = dialect::validate(values) {
+        return Err(Reason::Value(name));
+    }
+    // What stands around each of them in the frame, and then around all.
+    let size = |(name, value): (&String, &String)| name.len() + value.len() + 6;
+    let whole = 512 + values.iter().map(size).sum::<usize>();
+    let fine = values.len() <= frame::MAX_NAMES && whole <= MAX_FRAME;
+    fine.then_some(()).ok_or(Reason::TooLarge)
+}
+
 fn now() -> u64 {
     let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     since.map_or(0, |since| since.as_secs())

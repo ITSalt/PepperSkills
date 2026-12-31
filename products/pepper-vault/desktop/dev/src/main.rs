@@ -17,7 +17,7 @@
 //! `failed`, `unknown`, or `hold` until another word. A call of an API is made for real,
 //! by the launcher, to a server whose certificate `API_CERTIFICATE` names. `SSH_SETTINGS` names a file in
 //! place of the settings of the user, and `AGENT_COMMAND` what is installed on a
-//! server.
+//! server. A delivery of settings is made for real too: `RECEIVER` names what goes there.
 #[path = "../../tests/another.rs"]
 mod another;
 
@@ -291,8 +291,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// What the page installs on a server, with its SHA-256 from the file next to it.
-fn command() -> std::io::Result<Option<(Vec<u8>, String)>> {
-    let Ok(file) = std::env::var("AGENT_COMMAND") else {
+fn installed(name: &str) -> std::io::Result<Option<(Vec<u8>, String)>> {
+    let Ok(file) = std::env::var(name) else {
         return Ok(None);
     };
     let sum = std::fs::read_to_string(format!("{file}.sha256"))?;
@@ -343,7 +343,8 @@ fn run<E: Engine + Sync>(engine: E) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let setup = Setup {
-        command: command()?,
+        command: installed("AGENT_COMMAND")?,
+        receiver: installed("RECEIVER")?,
         ssh: wanted("SSH_SETTINGS").map(PathBuf::from),
         executor: Some(pretended.clone()),
         clock: Some(Box::new(clock)),

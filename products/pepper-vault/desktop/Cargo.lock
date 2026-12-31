@@ -2391,6 +2391,7 @@ dependencies = [
  "pepper-vault-codec",
  "pepper-vault-import",
  "pepper-vault-launcher",
+ "pepper-vault-receiver",
  "pepper-vault-store",
  "serde",
  "serde_json",
@@ -2425,6 +2426,18 @@ version = "0.0.0"
 dependencies = [
  "libc",
  "rustix",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "pepper-vault-receiver"
+version = "0.0.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "hmac",
+ "rustix",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
 ]
 

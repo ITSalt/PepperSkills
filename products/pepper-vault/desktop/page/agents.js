@@ -2,7 +2,7 @@
 // program decides, and this shows. What is asked lies over every screen.
 import { reasonText, t } from './texts.js';
 import {
-  answerButton, button, byId, call, clearFailure, fieldName, h, FIELDS, PLAIN, say, screen, showFailure, state, strip,
+  answerButton, button, byId, call, clearFailure, fieldName, h, isSetting, settingName, FIELDS, PLAIN, say, screen, showFailure, state, strip,
 } from './app.js';
 
 /** What the program said last. Null if it was dropped since. */
@@ -19,6 +19,8 @@ let project = null;
 /** The requests that the owner has seen, until it is told how they ended. */
 const followed = new Map();
 let ended = [];
+/** The deliveries whose end the owner has asked the server for. */
+const sought = new Map();
 /** The requests whose card the owner has put aside. They go on waiting. */
 const aside = new Set();
 /** What each part was drawn from. A part that is the same stays as it is. */
@@ -66,6 +68,11 @@ async function take(next) {
 /** What has waited or run and does neither now has ended, and the owner is told how. */
 function follow() {
   const now = new Set();
+  for (const [id, address] of sought) {
+    if (known.unsettled.some((one) => one.request === id)) continue;
+    sought.delete(id);
+    followed.set(id, address);
+  }
   for (const { request: id, address } of [...known.waiting, ...known.running]) {
     now.add(id);
     followed.set(id, address);
@@ -76,7 +83,7 @@ function follow() {
     // It has begun after the first of these lists was made.
     if (now.has(id) || ['approved', 'executing'].includes(last?.state)) continue;
     followed.delete(id);
-    if (last?.state !== 'denied') ended.push({ id, address, state: last?.state ?? 'unknown', reason: last?.reason ?? '' });
+    if (last?.state !== 'denied') ended.push({ id, address, state: last?.state ?? 'unknown', reason: last?.reason ?? '', target: last?.target });
   }
 }
 
@@ -141,6 +148,7 @@ function draw() {
   part('agents-reception', accepting, reception);
   part('agents-work', [known.running, known.unsettled], work);
   part('agents-servers', form?.of === 'server' ? 'form' : [known.servers, removing], servers);
+  part('agents-targets', form?.of === 'target' ? 'form' : [known.targets, known.servers.length > 0, removing], targets);
   part('agents-actions', form?.of === 'action' ? 'form' : [known.actions, removing, state.session], actionList);
   part('agents-journal', [journal?.events, journal?.projects, project], journalPart);
 }
@@ -173,11 +181,11 @@ function frame() {
   if (!known.here) return [head, h('p', { id: 'agents-not-here' }, t('agents_not_here'))];
   const broken = known.broken ? h('div', { class: 'note' }, h('p', {}, t('agents_broken')), h('code', {}, known.broken)) : null;
   // The parts are drawn into this frame.
-  for (const id of ['reception', 'work', 'servers', 'actions', 'journal']) drawn.delete(`agents-${id}`);
+  for (const id of ['reception', 'work', 'servers', 'targets', 'actions', 'journal']) drawn.delete(`agents-${id}`);
   const place = (id) => h('section', { id: `agents-${id}` });
   if (broken && !known.servers) return [head, broken];
   return [head, broken, h('p', {}, t('agents_about')),
-    place('reception'), place('work'), place('servers'), place('actions'), place('journal')];
+    place('reception'), place('work'), place('servers'), place('targets'), place('actions'), place('journal')];
 }
 
 function reception() {
@@ -200,12 +208,29 @@ function work() {
     running.length ? h('h2', {}, t('running')) : null,
     running.length ? h('ul', {}, running.map((one) => h('li', {}, h('code', {}, one.address), ` ${from(one)}`))) : null,
     unsettled.length ? h('h2', {}, t('unsettled')) : null,
-    unsettled.length ? h('p', {}, t('unsettled_about')) : null,
+    unsettled.some((one) => !delivers(one)) ? h('p', {}, t('unsettled_about')) : null,
     unsettled.length ? h('ul', { id: 'unsettled' }, unsettled.map((one) => h('li', {},
       h('p', {}, h('code', {}, one.address), ` ${time(one.at)}. ${from(one)}`),
-      h('div', { class: 'actions' }, [true, false].map((succeeded) => answerButton(t(succeeded ? 'settle_done' : 'settle_not'),
+      delivers(one) ? askServer(one) : null,
+      // The server knows more than the owner, so it is asked first.
+      delivers(one) && !one.check?.reason ? null : h('div', { class: 'actions' }, [true, false].map((succeeded) => answerButton(t(succeeded ? 'settle_done' : 'settle_not'),
         () => act('agents_settle', { request: one.request, succeeded }, 'settled'),
         { class: null, 'data-settle': succeeded ? 'done' : 'not' })))))) : null,
+  ];
+}
+
+const delivers = (one) => one.operation === 'deploy.env';
+
+/** Ask the receiver how a delivery has ended. */
+function askServer({ request: id, address, check }) {
+  const ask = () => {
+    sought.set(id, address);
+    act('agents_find_out', { request: id });
+  };
+  return [
+    h('p', {}, t('unsettled_deploy')),
+    check?.reason ? h('p', { 'data-check-said': '' }, `${reasonText(check.reason)} ${t('unsettled_ask')}`) : null,
+    h('div', { class: 'actions' }, button(t(check?.doing ? 'finding_out' : 'find_out'), ask, { 'data-find-out': id, class: 'primary', disabled: Boolean(check?.doing) })),
   ];
 }
 
@@ -297,6 +322,84 @@ function serverForm() {
       button(t('cancel'), () => closeForm('server-add'), { id: 'server-cancel' })))];
 }
 
+// ---------------------------------------------------------------- targets
+
+const whyText = (word, name = null) => (name ? t(`why_${word}_named`, { name: settingName(name) }) : t(`why_${word}`));
+
+function targets() {
+  if (form?.of === 'target') return targetForm();
+  const row = (target) => {
+    const { id, name, server, file, service, ready, doing, trouble, checked, command } = target;
+    const own = known.servers.find((one) => one.name === server);
+    const login = own ? `ssh ${own.port ? `-p ${own.port} ` : ''}${own.account}@${own.address}` : 'ssh';
+    const what = `target ${id}`;
+    const line = `line-${id}`;
+    const connect = (event) => {
+      event.preventDefault();
+      act('agents_target_line', { id, line: byId(line).value }, 'target_connected');
+    };
+    const said = trouble ? [trouble === 'command' ? t('target_command') : t(`trouble_${trouble}`, { command: login })]
+      : !ready ? [] : !checked ? [t('target_unchecked')] : checked === 'fine' ? [t('target_fine')] : [t('target_not_fine'), ' ', whyText(checked)];
+    return h('li', { 'data-target': name },
+      h('h3', {}, `${name}: ${server}`),
+      h('p', { class: 'muted' }, exact(file), ` ${t('target_service')}: ${service}`),
+      doing ? h('p', { 'data-doing': doing }, t(`target_${doing}`)) : h('p', { 'data-checked': checked ?? '' }, ...said),
+      doing || ready || !command ? null : [
+        h('p', {}, t('target_step_command', { login })),
+        h('p', {}, h('code', { class: 'exact', 'data-command': name }, command)),
+        h('form', { onsubmit: connect },
+          h('p', {}, t('target_step_line')),
+          input(line, t('target_line'), { required: true, rows: 3, 'data-line': name }, 'textarea'),
+          h('div', { class: 'actions' }, h('button', { type: 'submit', class: 'primary', tabindex: 0, 'data-connect': name }, t('target_connect')))),
+      ],
+      removing === what
+        ? question(t('target_remove_ask', { name }), () => act('agents_target_remove', { id }, 'target_removed'))
+        : h('div', { class: 'actions' },
+          ready ? button(t('server_check'), () => act('agents_target_check', { id }), { 'data-check-target': name, disabled: Boolean(doing) }) : null,
+          !ready && !command ? button(t('target_retry'), () => act('agents_target_prepare', { id }), { 'data-prepare': name, disabled: Boolean(doing), class: 'primary' }) : null,
+          button(t('agents_remove'), askRemoval(what), { 'data-remove': id, disabled: Boolean(doing) })));
+  };
+  const none = !known.servers.length;
+  return [
+    h('h2', {}, t('targets')),
+    h('p', { class: 'muted' }, t('targets_about'), none ? ` ${t('targets_no_server')}` : ''),
+    known.targets.length ? h('ul', {}, known.targets.map(row)) : null,
+    h('div', { class: 'actions' }, button(t('target_add'), () => {
+      form = { of: 'target' };
+      draw();
+      byId('target-server').focus();
+    }, { id: 'target-add', disabled: none })),
+  ];
+}
+
+function targetForm() {
+  const submit = (event) => {
+    event.preventDefault();
+    const value = (id) => byId(id).value.trim();
+    run(async () => {
+      const own = era;
+      const next = await request('agents_target_add', {
+        server: byId('target-server').value, name: value('target-name'), service: value('target-service'), file: value('target-file'),
+      });
+      form = null;
+      if (own === era) await take(next);
+      byId('target-add')?.focus();
+    });
+  };
+  return [h('form', { onsubmit: submit },
+    h('h2', {}, t('target_add')),
+    h('div', { class: 'field' }, h('label', { for: 'target-server' }, t('target_server')),
+      h('select', { id: 'target-server' }, known.servers.map(({ name }) => h('option', { value: name }, name)))),
+    input('target-name', t('target_name'), { required: true, maxlength: 29 }),
+    h('p', { class: 'muted' }, t('target_name_about')),
+    input('target-service', t('target_service'), { required: true }),
+    input('target-file', t('target_file'), { required: true }),
+    h('p', { class: 'muted' }, t('target_file_about')),
+    h('div', { class: 'actions' },
+      h('button', { type: 'submit', class: 'primary', id: 'target-save', tabindex: 0 }, t('target_add')),
+      button(t('cancel'), () => closeForm('target-add'), { id: 'target-cancel' })))];
+}
+
 // ---------------------------------------------------------------- actions
 
 function entryText({ entry, base, exposed }) {
@@ -340,8 +443,38 @@ function aboutCall({ call: { url, authorization, accepted, private: inside, fiel
   ];
 }
 
+/** The file that a delivery replaces. What changes in it, the plan says. */
+function aboutDeploy({ deploy: { target, settings }, plan, ...action }) {
+  const prod = action.environment === 'prod';
+  return [
+    row(t('action_environment'), h(prod ? 'strong' : 'span', { 'data-environment': action.environment, class: prod ? 'note' : null }, t(prod ? 'place_prod' : 'place_stage'))),
+    target ? row(t('target_server'), t('target_at', target)) : row(t('target_server'), t('target_gone')),
+    target ? row(t('target_file'), exact(target.file)) : null,
+    target ? row(t('target_service'), exact(target.service)) : null,
+    row(t('action_entry'), h('span', { class: 'spaces' }, marked(entryText(action)))),
+    plan || !settings ? null : row(t('settings'), settings.length ? settings.join(', ') : t('settings_none')),
+  ].filter(Boolean);
+}
+
+/** What changes in the file, by name, or why nobody can tell. */
+function planned({ request: id, plan }) {
+  if (plan.state === 'asking') return h('p', { id: 'asked-plan', 'data-plan': 'asking' }, t('plan_asking'));
+  if (plan.state !== 'ready') {
+    return h('div', { id: 'asked-plan', class: 'note', 'data-plan': plan.state },
+      h('p', {}, t(`plan_${plan.state}`), plan.reason ? ` ${whyText(plan.reason, plan.name)}` : ''),
+      h('div', { class: 'actions' }, button(t('plan_retry'), () => act('agents_plan', { request: id }, null, 'answer'), { id: 'asked-retry' })));
+  }
+  const names = (kind) => h('ul', { 'data-names': kind }, plan[kind].map((name) => h('li', {}, h('code', {}, name))));
+  return h('div', { id: 'asked-plan', 'data-plan': 'ready' },
+    ['added', 'overwritten'].map((kind) => [h('h3', {}, t(`plan_${kind}`, { count: plan[kind].length })), plan[kind].length ? names(kind) : null]).flat(),
+    h('div', { class: plan.removed.length ? 'note' : null },
+      h('h3', {}, t('plan_removed', { count: plan.removed.length })),
+      plan.removed.length ? [h('p', {}, t('plan_removed_about')), names('removed')] : null));
+}
+
 /** Everything that an action does, in the list and in a request alike. */
 function about(action) {
+  if (action.deploy) return aboutDeploy(action);
   if (action.call) return aboutCall(action);
   const { program, arguments: words, fields } = action;
   return [
@@ -381,7 +514,7 @@ function actionList() {
 
 function startAction(action) {
   form = {
-    of: 'action', action, entry: action?.entry ? action.id : null, fields: [], program: null,
+    of: 'action', action, entry: action?.entry ? action.id : null, fields: [], program: null, environment: action?.environment ?? 'dev',
     servers: new Set(known.servers.filter((server) => (action ? server.actions.includes(action.address) : known.servers.length === 1)).map(({ name }) => name)),
   };
   draw();
@@ -417,13 +550,14 @@ async function find(query) {
  *  that is not chosen any more changes nothing. */
 async function chooseEntry(id) {
   const own = form;
-  Object.assign(own, { entry: id, fields: null, keys: null });
+  Object.assign(own, { entry: id, fields: null, keys: null, settings: null });
   drawFields();
   const entry = await asked('entry', { id });
   if (!entry || form !== own || own.entry !== id || own.fields) return;
   own.fields = entry.fields.map(({ name }) => name);
   // The program refuses any other field: it would show the key in the open.
   own.keys = entry.fields.filter(({ name, secret }) => secret && !['Title', 'UserName', 'URL'].includes(name)).map(({ name }) => name);
+  own.settings = entry.fields.filter(({ name, value, secret }) => isSetting(name) || (name === 'URL' && (secret || value))).map(({ name }) => name).sort();
   drawFields();
 }
 
@@ -435,6 +569,8 @@ function drawFields() {
   const chosen = (same && form.action.fields) || [];
   byId('action-save').disabled = !form.fields;
   const key = (same && form.action.call?.field) || 'Password';
+  byId('deploy-settings').textContent = !form.settings ? '' : form.settings.length ? t('deploy_settings', { names: form.settings.join(', ') }) : t('deploy_no_settings');
+  byId('deploy-url').hidden = !form.settings?.includes('URL');
   byId('call-no-field').hidden = !form.keys || form.keys.length > 0;
   byId('call-field').replaceChildren(...(form.keys ?? []).map((name) => h('option', { value: name, selected: name === key }, fieldName(name))));
   byId('action-chosen').replaceChildren(...(form.fields ?? []).map((name, index) => {
@@ -460,18 +596,19 @@ function drawProgram() {
 const words = (text) => text.replace(/\n$/, '').split('\n').slice(text ? 0 : 1);
 const lines = (all) => all.join('\n') + (all.at(-1) === '' ? '\n' : '');
 
-/** Show the parts of the form for a program or for a call. A call is for stage only. */
+/** Where each kind of action is allowed. */
+const PLACES = { program: ['dev', 'stage'], call: ['stage'], deploy: ['stage', 'prod'] };
+const kindOf = (action) => (action?.call ? 'call' : action?.deploy ? 'deploy' : 'program');
+
+/** Show the parts of the form for this kind of action. */
 function drawKind() {
-  const call = byId('action-kind').value === 'call';
-  byId('for-call').hidden = !call;
-  byId('for-program').hidden = call;
+  const kind = byId('action-kind').value;
+  for (const one of Object.keys(PLACES)) byId(`for-${one}`).hidden = one !== kind;
   const environment = byId('action-environment');
-  // The choice of the owner comes back with a program.
-  if (call && !environment.disabled) {
-    form.environment = environment.value;
-    environment.value = 'stage';
-  } else if (!call && environment.disabled) environment.value = form.environment;
-  environment.disabled = call;
+  // The choice of the owner comes back with the kind that has it.
+  if (environment.options.length > 1) form.environment = environment.value;
+  environment.replaceChildren(...PLACES[kind].map((name) => h('option', { value: name, selected: name === form.environment }, name)));
+  environment.disabled = PLACES[kind].length === 1;
   const way = byId('call-way').value;
   byId('call-name').parentElement.hidden = way === 'bearer';
   byId('call-name').previousElementSibling.textContent = t(way === 'basic' ? 'call_user' : 'call_header');
@@ -504,6 +641,17 @@ function callPart(call) {
     h('p', { class: 'muted' }, t('call_private_about')));
 }
 
+function deployPart(deploy) {
+  const ready = known.targets.filter((one) => one.ready);
+  return h('fieldset', { id: 'for-deploy' }, h('legend', {}, t('kind_deploy')),
+    h('div', { class: 'field' }, h('label', { for: 'deploy-target' }, t('deploy_target')),
+      h('select', { id: 'deploy-target' }, ready.map(({ id, name, server, file }) => h('option', { value: id, selected: id === deploy?.id }, `${name}: ${server}, ${file}`)))),
+    ready.length ? null : h('p', { id: 'deploy-no-target' }, t('deploy_no_target')),
+    h('p', { id: 'deploy-settings' }),
+    h('p', { id: 'deploy-url', hidden: true }, t('deploy_url')),
+    h('p', { class: 'muted' }, t('deploy_about')));
+}
+
 function actionForm() {
   const own = form;
   const { action } = own;
@@ -517,15 +665,15 @@ function actionForm() {
   const submit = (event) => {
     event.preventDefault();
     const value = (id) => byId(id).value;
-    const calls = value('action-kind') === 'call';
-    const fields = calls ? [] : form.fields.map((name, index) => ({ name, index })).filter(({ index }) => byId(`field-${index}`).checked)
+    const kind = value('action-kind');
+    const fields = kind !== 'program' ? [] : form.fields.map((name, index) => ({ name, index })).filter(({ index }) => byId(`field-${index}`).checked)
       .map(({ name, index }) => ({ name, variable: value(`how-${index}`) === 'variable' ? value(`variable-${index}`).trim() : null }));
     run(async () => {
       const before = era;
       const next = await request('agents_action_save', {
         former: action?.address ?? null,
         project: value('action-project').trim(), environment: value('action-environment'), name: value('action-name').trim(),
-        entry: form.entry ?? '', call: calls ? typedCall(value) : null,
+        entry: form.entry ?? '', call: kind === 'call' ? typedCall(value) : null, target: kind === 'deploy' ? value('deploy-target') : null,
         fields, program: form.program?.number ?? null, arguments: words(value('action-arguments')),
         servers: known.servers.map(({ name }) => name).filter((name) => form.servers.has(name)),
       });
@@ -537,16 +685,17 @@ function actionForm() {
   const section = [h('form', { onsubmit: submit },
     h('h2', {}, t(action ? 'action_edit' : 'action_add')),
     h('div', { class: 'field' }, h('label', { for: 'action-kind' }, t('action_kind')),
-      h('select', { id: 'action-kind', onchange: drawKind }, ['program', 'call'].map((name) => h('option', { value: name, selected: name === (action?.call ? 'call' : 'program') }, t(`kind_${name}`))))),
+      h('select', { id: 'action-kind', onchange: drawKind }, Object.keys(PLACES).map((name) => h('option', { value: name, selected: name === kindOf(action) }, t(`kind_${name}`))))),
     h('p', { class: 'muted' }, t('action_address')),
     input('action-project', t('action_project'), { required: true, value: action?.project ?? '' }),
     h('div', { class: 'field' }, h('label', { for: 'action-environment' }, t('action_environment')),
-      h('select', { id: 'action-environment' }, ['dev', 'stage'].map((name) => h('option', { value: name, selected: action?.environment === name }, name)))),
+      h('select', { id: 'action-environment' })),
     input('action-name', t('action_name'), { required: true, value: action?.name ?? '' }),
     input('action-search', t('action_search'), { type: 'search', oninput: (event) => attempt(find(event.target.value)) }),
     h('div', { class: 'field' }, h('label', { for: 'action-entry' }, t('action_entry')),
       h('select', { id: 'action-entry', size: 6, onchange: (event) => attempt(chooseEntry(event.target.value)) })),
     callPart(action?.call),
+    deployPart(action?.deploy),
     h('div', { id: 'for-program' },
       h('fieldset', {}, h('legend', {}, t('action_fields')), h('p', { class: 'muted' }, t('fields_about')), h('ul', { id: 'action-chosen' })),
       h('div', { class: 'field' }, h('strong', {}, t('action_program')), h('div', { id: 'action-program' }),
@@ -608,14 +757,16 @@ const clock = (seconds) => `${Math.floor(seconds / 60)}:${String(seconds % 60).p
 function drawAsked() {
   const { waiting = [], running = [] } = known;
   const first = waiting.find((one) => !aside.has(one.request));
-  part('asked', first ? first.request : running.length ? running.map((one) => one.request) : ended, () => {
+  // Another plan is another question: its answer has to wait like that of a new request.
+  part('asked', first ? [first.request, first.plan] : running.length ? running.map((one) => one.request) : ended, () => {
     if (first) return askedCard(first);
     if (running.length) {
       return [h('h2', {}, t('running')), running.map((one) => h('p', {}, h('code', {}, one.address))), h('p', { class: 'muted' }, t('running_about'))];
     }
     if (!ended.length) return [];
     return [h('h2', {}, t('ended')),
-      ended.map((one) => h('p', { 'data-ended': one.state }, h('code', {}, one.address), ' ', h('strong', {}, t(`state_${one.state}`)), ` ${reasonText(one.reason)}`)),
+      ended.map((one) => h('p', { 'data-ended': one.state }, h('code', {}, one.address), ' ', h('strong', {}, t(`state_${one.state}`)), ` ${reasonText(one.reason)}`,
+        one.target ? h('span', { 'data-restore': one.target.name }, ` ${t('delivery_restore', one.target)}`) : null)),
       h('div', { class: 'actions' }, button(t('close'), () => {
         ended = [];
         draw();
@@ -629,7 +780,7 @@ function drawAsked() {
 function askedCard(one) {
   const { request: id } = one;
   const deny = () => act('agents_deny', { request: id }, 'asked_denied', 'answer');
-  const allow = answerButton(t('asked_allow'), () => act('agents_approve', { request: id }, null, 'answer'), {
+  const allow = one.plan && one.plan.state !== 'ready' ? button(t('asked_allow'), null, { id: 'asked-yes', disabled: true }) : answerButton(t('asked_allow'), () => act('agents_approve', { request: id, plan: one.plan?.number ?? null }, null, 'answer'), {
     id: 'asked-yes', 'aria-describedby': 'asked-note',
     // Return is pressed too easily. The space bar and the pointer allow.
     onkeydown: (event) => { if (event.key === 'Enter') event.preventDefault(); },
@@ -645,7 +796,8 @@ function askedCard(one) {
     h('dl', {}, about(one),
       h('div', { class: 'row' }, h('dt', {}, t('asked_from')), h('dd', {}, from(one),
         one.verified ? null : h('p', { id: 'asked-unverified', class: 'note' }, t('asked_unverified', { task: one.task, attempt: one.attempt }))))),
-    h('p', { id: 'asked-note', class: 'muted' }, t(one.exposed ? 'asked_exposed' : !one.entry ? 'asked_no_entry' : one.call ? 'asked_note_call' : 'asked_note')),
+    one.plan ? planned(one) : null,
+    h('p', { id: 'asked-note', class: 'muted' }, t(one.exposed ? 'asked_exposed' : !one.entry ? 'asked_no_entry' : one.call ? 'asked_note_call' : one.deploy ? 'asked_note_deploy' : 'asked_note')),
     h('p', { id: 'asked-time', 'aria-live': 'off' }),
     h('div', { class: 'actions' }, button(t('asked_deny'), deny, { id: 'asked-no' }), one.entry ? allow : null),
   ];
@@ -691,7 +843,7 @@ export function dropAgents() {
 window.pepperVaultAsked = look;
 
 async function lookAlways() {
-  if (!known || known.accepting || open || followed.size) await look();
+  if (!known || known.accepting || open || followed.size || sought.size) await look();
   setTimeout(lookAlways, 1000);
 }
 
