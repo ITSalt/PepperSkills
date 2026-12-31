@@ -1,6 +1,6 @@
 //! What the controller needs from its neighbours. It calls none of them while
 //! it holds its own lock, so they may call it back.
-use crate::profile::{Address, ApiCall, Delivery, Program};
+use crate::profile::{Address, ApiCall, Delivery, Deployment, Program};
 use pepper_vault_codec::{Secret, Uuid};
 
 /// Where a request comes from.
@@ -66,6 +66,12 @@ pub trait Values: Send + Sync {
         entry: Uuid,
         fields: &[String],
     ) -> Option<Vec<Secret>>;
+
+    /// The names of the fields of this entry that are settings for a server. `None`
+    /// where `take` would give nothing, and without a delivery of settings.
+    fn settings(&self, _base: &str, _revision: &str, _entry: Uuid) -> Option<Vec<String>> {
+        None
+    }
 }
 
 /// One value for the program.
@@ -97,7 +103,15 @@ pub enum Reply {
     NoAnswer,
 }
 
-/// Runs a program or calls an API, once.
+/// How a delivery of settings ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Delivered {
+    pub outcome: Outcome,
+    /// For the journal. It is one of a few fixed texts, so no value can leave this way.
+    pub reason: &'static str,
+}
+
+/// Runs a program, calls an API or delivers settings, once.
 pub trait Executor: Send + Sync {
     /// Compare the fingerprint, run, wait within a limit of time. Never repeat.
     /// A panic counts as `Unknown`, and nothing of its text is printed. A thread
@@ -106,4 +120,18 @@ pub trait Executor: Send + Sync {
 
     /// Send one GET with this key and wait within a limit of time. The same holds.
     fn call(&self, call: &ApiCall, key: Secret) -> Reply;
+
+    /// Send all these settings, each with its name, as the owner has seen them for this
+    /// request. The same holds. Without a delivery of settings nothing is sent.
+    fn deliver(
+        &self,
+        _request: &str,
+        _deploy: &Deployment,
+        _settings: Vec<(String, Secret)>,
+    ) -> Delivered {
+        Delivered {
+            outcome: Outcome::Failed,
+            reason: "the settings were not sent",
+        }
+    }
 }

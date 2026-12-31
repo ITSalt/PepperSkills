@@ -4,7 +4,7 @@ use crate::profile::{Action, Address, Profile, Rule};
 use crate::quiet::{self, quietly};
 use crate::registry::{self, Error, Event, Filter, Given, Record};
 use crate::traits::{Caller, Executor, Input, Outcome, Reply, Source, Subject, Values};
-use crate::wire::{Answer, Call, Code, Request, State};
+use crate::wire::{Answer, Call, Code, Operation, Request, State};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::collections::HashSet;
 use std::path::Path;
@@ -71,6 +71,7 @@ pub struct Parts {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Asked {
     pub request: String,
+    pub operation: Operation,
     pub address: Address,
     pub source: Source,
     /// The verified account, on the server if it comes from there.
@@ -86,9 +87,9 @@ pub struct Asked {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Waiting {
     pub asked: Asked,
-    /// The program with its arguments or the call of an API, the entry and the
-    /// fields it gets. A change of the profile revokes the request, so this
-    /// cannot be out of date.
+    /// The program with its arguments, the call of an API or the target of a delivery,
+    /// the entry and the fields it gets. A change of the profile revokes the request, so
+    /// this cannot be out of date.
     pub profile: Profile,
     pub seconds_left: u64,
 }
@@ -123,9 +124,18 @@ const STOPPED: &str = "everything was stopped";
 
 const WAITS: [State; 2] = [State::Pending, State::Approved];
 
+fn ended(outcome: Outcome) -> State {
+    match outcome {
+        Outcome::Succeeded => State::Succeeded,
+        Outcome::Failed => State::Failed,
+        Outcome::Unknown => State::Unknown,
+    }
+}
+
 fn asked(record: Record) -> Asked {
     Asked {
         request: record.id,
+        operation: record.operation,
         address: record.address,
         source: record.source,
         account: record.account,
@@ -378,6 +388,10 @@ impl Controller {
         let record = self.within(|tx, _| find(tx))?;
         let active = self.active(&record.source, &record.account, &record.attempt);
         let revision = self.parts.values.revision(&record.base);
+        // The profile is compared below, under the lock, so this one can be used then.
+        let found = self.within(|tx, _| Ok::<_, Error>(registry::profile(tx, &record.address)?))?;
+        let names = found.map(|(profile, _)| self.names(&profile, &record.revision));
+        let names = names.unwrap_or_default();
         let begun = self.within(|tx, now| {
             let record = find(tx)?;
             if record.state != State::Approved {
@@ -397,7 +411,7 @@ impl Controller {
                 let given = Given {
                     base: profile.base.clone(),
                     entry: profile.entry,
-                    fields: profile.fields(),
+                    fields: names.clone(),
                 };
                 let reason = "the action begins";
                 registry::change(tx, &record, State::Executing, reason, Some(given), now)?;
@@ -413,7 +427,7 @@ impl Controller {
             Err(state) => return Ok(state),
         };
         // From here on there is no way back and no second run.
-        let (state, reason) = quietly(|| self.execute(&profile, &record.revision))
+        let (state, reason) = quietly(|| self.execute(&profile, &record, &names))
             .unwrap_or((State::Unknown, "the executor has failed"));
         self.within(|tx, now| {
             let record = find(tx)?;
@@ -422,13 +436,27 @@ impl Controller {
         })
     }
 
-    fn execute(&self, profile: &Profile, revision: &str) -> (State, &'static str) {
-        let fields = profile.fields();
+    /// The fields that the action gets. Asks the neighbour, so not under the lock.
+    fn names(&self, profile: &Profile, revision: &str) -> Vec<String> {
+        if profile.operation() != Operation::Deploy {
+            return profile.fields();
+        }
+        let values = &self.parts.values;
+        let names = values.settings(&profile.base, revision, profile.entry);
+        names.unwrap_or_default()
+    }
+
+    fn execute(
+        &self,
+        profile: &Profile,
+        record: &Record,
+        names: &[String],
+    ) -> (State, &'static str) {
         let values = self
             .parts
             .values
-            .take(&profile.base, revision, profile.entry, &fields)
-            .filter(|values| values.len() == fields.len());
+            .take(&profile.base, &record.revision, profile.entry, names)
+            .filter(|values| !names.is_empty() && values.len() == names.len());
         let Some(values) = values else {
             return (State::Failed, "the database gave no values");
         };
@@ -445,6 +473,12 @@ impl Controller {
                     Reply::NoAnswer => (State::Unknown, "no answer from the server"),
                 };
             }
+            Action::Deploy { deploy } => {
+                let settings = names.iter().cloned().zip(values).collect();
+                let executor = &self.parts.executor;
+                let delivered = executor.deliver(&record.id, deploy, settings);
+                return (ended(delivered.outcome), delivered.reason);
+            }
         };
         let inputs = fields
             .iter()
@@ -454,11 +488,13 @@ impl Controller {
                 value,
             })
             .collect();
-        match self.parts.executor.run(program, inputs) {
-            Outcome::Succeeded => (State::Succeeded, "succeeded"),
-            Outcome::Failed => (State::Failed, "the program failed or did not start"),
-            Outcome::Unknown => (State::Unknown, "the result is not known"),
-        }
+        let outcome = self.parts.executor.run(program, inputs);
+        let reason = match outcome {
+            Outcome::Succeeded => "succeeded",
+            Outcome::Failed => "the program failed or did not start",
+            Outcome::Unknown => "the result is not known",
+        };
+        (ended(outcome), reason)
     }
 
     /// The actions that have begun and not ended.
@@ -480,6 +516,16 @@ impl Controller {
 
     /// The owner has found out how an unknown action ended.
     pub fn settle(&self, request: &str, succeeded: bool) -> Result<(), Error> {
+        self.settle_as(request, succeeded, "settled by the owner")
+    }
+
+    /// The same, if the other side has told how it ended.
+    pub fn settle_as(
+        &self,
+        request: &str,
+        succeeded: bool,
+        reason: &'static str,
+    ) -> Result<(), Error> {
         self.within(|tx, now| {
             let record = registry::find(tx, request)?.ok_or(Error::NotFound)?;
             if record.state != State::Unknown {
@@ -490,7 +536,7 @@ impl Controller {
             } else {
                 State::Failed
             };
-            registry::change(tx, &record, state, "settled by the owner", None, now)?;
+            registry::change(tx, &record, state, reason, None, now)?;
             Ok(())
         })
     }

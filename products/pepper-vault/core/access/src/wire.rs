@@ -138,19 +138,20 @@ impl State {
 pub enum Operation {
     Run,
     Call,
+    Deploy,
 }
 
 impl Operation {
-    pub const ALL: [Self; 2] = [Self::Run, Self::Call];
+    pub const ALL: [Self; 3] = [Self::Run, Self::Call, Self::Deploy];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Run => "run.profile",
             Self::Call => "api.call",
+            Self::Deploy => "deploy.env",
         }
     }
 
-    #[cfg_attr(not(feature = "controller"), allow(dead_code))]
     pub(crate) fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|one| one.name() == name)
     }
@@ -241,15 +242,13 @@ fn lookup(raw: Lookup) -> Result<String, Code> {
 fn request(raw: Full) -> Result<Request, Code> {
     valid(raw.version == "1" && uuid(&raw.request_id) && uuid(&raw.attempt_id))?;
     valid(task(&raw.task_id) && alias(&raw.project) && alias(&raw.profile))?;
-    let (operation, environment) = match (raw.operation.as_str(), raw.environment.as_str()) {
-        ("run.profile", name) => (
-            Operation::Run,
-            Environment::parse(name).ok_or(Code::Invalid)?,
-        ),
-        ("api.call", "stage") => (Operation::Call, Environment::Stage),
-        ("deploy.env", "stage" | "prod") => return Err(Code::Unsupported),
-        _ => return Err(Code::Invalid),
-    };
+    let operation = Operation::parse(&raw.operation).ok_or(Code::Invalid)?;
+    let environment = Environment::parse(&raw.environment).ok_or(Code::Invalid)?;
+    valid(match operation {
+        Operation::Run => environment != Environment::Prod,
+        Operation::Call => environment == Environment::Stage,
+        Operation::Deploy => environment != Environment::Dev,
+    })?;
     Ok(Request {
         id: raw.request_id,
         task: raw.task_id,

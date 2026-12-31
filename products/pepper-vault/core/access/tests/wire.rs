@@ -33,6 +33,16 @@ fn the_published_examples_are_understood() {
         (call.operation, call.address),
         (Operation::Call, read.address.clone())
     );
+    for environment in ["stage", "prod"] {
+        other["operation"] = "deploy.env".into();
+        other["environment"] = environment.into();
+        let Ok(Call::Request(delivery)) = ask(&other) else {
+            panic!()
+        };
+        assert_eq!(delivery.operation, Operation::Deploy);
+        let address = format!("vault://demo/{environment}/smoke");
+        assert_eq!(delivery.address.to_string(), address);
+    }
     let state = State::Pending;
     let answer = encode(&Ok(Answer::Status {
         request: read.id,
@@ -74,16 +84,17 @@ fn every_other_input_is_refused() {
         other[name] = value;
         assert_eq!(ask(&other), Err(Code::Invalid), "{other}");
     }
-    for (operation, environment, expected) in [
-        ("deploy.env", "prod", Code::Unsupported),
-        ("deploy.env", "dev", Code::Invalid),
-        ("api.call", "dev", Code::Invalid),
-        ("api.call", "prod", Code::Invalid),
+    for (operation, environment) in [
+        ("deploy.env", "dev"),
+        ("deploy.env", "production"),
+        ("api.call", "dev"),
+        ("api.call", "prod"),
+        ("run.profile", "prod"),
     ] {
         let mut other = request.clone();
         other["operation"] = operation.into();
         other["environment"] = environment.into();
-        assert_eq!(ask(&other), Err(expected));
+        assert_eq!(ask(&other), Err(Code::Invalid), "{other}");
     }
     // serde would read a list as the values in their order.
     let list = json!(["1", id]);
@@ -108,7 +119,7 @@ fn an_address_has_one_spelling() {
         "vault://demo/stage/smoke#x",
         "vault://demo/stage/%73moke",
         "vault://demo/stage/../smoke",
-        "vault://demo/prod/smoke",
+        "vault://demo/production/smoke",
         "VAULT://demo/stage/smoke",
     ] {
         assert!(bad.parse::<Address>().is_err(), "{bad}");

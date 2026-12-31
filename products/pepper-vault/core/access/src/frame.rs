@@ -7,8 +7,9 @@ use std::io::{self, Read, Write};
 /// The start of the first line, before the version. The shell of the account may
 /// have printed something in front of it.
 pub(crate) const HELLO: &str = "pepper-vault relay ";
-/// Another one if the command on a server has to be installed again. 2: it knows `api.call`.
-pub(crate) const VERSION: &str = "2";
+/// Another one if the command on a server has to be installed again. 3: it knows
+/// `api.call` and `deploy.env`.
+pub(crate) const VERSION: &str = "3";
 
 /// A name of a method and a line feed go in front of the input.
 const LARGEST: usize = LIMIT + 64;

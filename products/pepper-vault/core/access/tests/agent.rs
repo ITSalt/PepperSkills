@@ -185,8 +185,7 @@ fn ordinary_panic() {
 fn every_state() {
     let mut session = Session::new();
     let (can, code) = session.both("capabilities", &json!({}));
-    let expected =
-        json!({"version": "1", "operations": ["run.profile", "api.call"], "mode": "bound"});
+    let expected = json!({"version": "1", "operations": ["run.profile", "api.call", "deploy.env"], "mode": "bound"});
     assert_eq!((can, code), (expected, 0));
 
     // The second way repeats the request of the first one.

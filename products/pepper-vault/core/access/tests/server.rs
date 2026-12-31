@@ -243,7 +243,7 @@ fn a_connection_that_needs_the_owner_stops_and_says_why() {
     stops(&lock, Trouble::Refused);
     let remove = |remote: &mut Remote| fs::remove_dir_all(remote.path("home/.local")).unwrap();
     stops(&remove, Trouble::NotInstalled);
-    let other = |remote: &mut Remote| remote.script("echo pepper-vault relay 1; cat");
+    let other = |remote: &mut Remote| remote.script("echo pepper-vault relay 2; cat");
     stops(&other, Trouble::OtherVersion);
     let option = |remote: &mut Remote| remote.host.address = "-oProxyCommand=true".into();
     stops(&option, Trouble::Invalid);
@@ -263,7 +263,7 @@ fn a_command_to_install_again_is_not_started_twice() {
     };
     // An earlier command answers `relay` as this one answers a word it does not know.
     let earlier = format!("exec {} no-such-word", real.display());
-    for other in [&*earlier, "echo pepper-vault relay 1; cat"] {
+    for other in [&*earlier, "echo pepper-vault relay 2; cat"] {
         let channel = start(other);
         until("the reason", || matches!(channel.link(), Link::Stopped(_)));
         assert_eq!(channel.link(), Link::Stopped(Trouble::OtherVersion));
@@ -428,6 +428,54 @@ fn only_the_expected_file_is_installed() {
     // Nothing else is left behind.
     let all = fs::read_dir(installed.parent().unwrap()).unwrap();
     assert_eq!(all.count(), 1);
+}
+
+#[test]
+fn the_receiver_comes_next_to_the_command_and_its_path_is_told() {
+    let remote = Remote::new();
+    remote.install();
+    // What it is without a word, as the receiver does it.
+    let file = remote.path("receiver");
+    fs::write(&file, "#!/bin/sh\necho usage >&2\nexit 1\n").unwrap();
+    let bytes = fs::read(&file).unwrap();
+    let path = put_receiver(&remote.host, &bytes, fingerprint(&file)).unwrap();
+    let expected = remote.path("home/.local/bin/pepper-vault-receiver");
+    assert_eq!(
+        std::path::Path::new(&path),
+        fs::canonicalize(&expected).unwrap()
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    let mode = fs::metadata(&path).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::mode(&mode.permissions());
+    assert_eq!(mode & 0o777, 0o700);
+
+    for (text, expected) in [
+        ("not a program", Trouble::Unsuitable),
+        ("#!/bin/sh\nexit 0\n", Trouble::Unsuitable),
+    ] {
+        fs::write(&file, text).unwrap();
+        let result = put_receiver(&remote.host, text.as_bytes(), fingerprint(&file));
+        assert_eq!(result, Err(expected));
+    }
+    let other = put_receiver(&remote.host, b"half", fingerprint(&file));
+    assert_eq!(other, Err(Trouble::Damaged));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn the_settings_of_the_owner_tell_where_a_server_is() {
+    let mut remote = Remote::new();
+    let (name, port) = whereabouts(&remote.host).unwrap();
+    assert_eq!(name, "127.0.0.1");
+    assert!(port > 1024);
+    remote.host.port = Some(2222);
+    assert_eq!(whereabouts(&remote.host), Ok((name, 2222)));
+    for more in ["ProxyJump other", "ProxyCommand nc %h %p"] {
+        remote.set(more);
+        assert_eq!(whereabouts(&remote.host), Err(Trouble::Indirect));
+    }
+    remote.set("ProxyCommand none");
+    assert!(whereabouts(&remote.host).is_ok());
 }
 
 /// The file that the owner's application brings along.

@@ -127,8 +127,9 @@ fn tool(method: Method) -> Value {
         Method::Capabilities => ("What Pepper Vault can do for this session.", json!({})),
         Method::Request => (
             "Ask the owner for the action vault://project/environment/profile. run.profile runs a \
-             program, and api.call sends one GET with a key, for stage only: each action takes \
-             one of them. The owner decides in a window of the application, so the first answer \
+             program, for dev and stage, api.call sends one GET with a key, for stage only, and \
+             deploy.env replaces the settings of a service on a server, for stage and prod: each \
+             action takes one of them. The owner decides in a window of the application, so the first answer \
              is usually pending: ask vault_status until the state is final. Values of secrets \
              and what a server answers are never returned. Make a new UUIDv4 for request_id, and \
              repeat a call with the same one.",
@@ -138,7 +139,7 @@ fn tool(method: Method) -> Value {
                 "attempt_id": uuid,
                 "request_id": uuid,
                 "project": alias,
-                "environment": {"type": "string", "enum": ["dev", "stage"]},
+                "environment": {"type": "string", "enum": ["dev", "stage", "prod"]},
                 "operation": {"type": "string", "enum": Operation::ALL.map(Operation::name)},
                 "profile": alias,
             }),
