@@ -96,24 +96,16 @@ jobs:
   # soon costs less then, and its steps still show the stage. The tests of access
   # start sshd as root, so they are apart. A limit is about twice the usual time.
   core-macos:
-    name: core (macos, ${{ matrix.part }} ${{ matrix.number }})
+    name: core (macos, ${{ matrix.part }})
     needs: contracts
     if: needs.contracts.outputs.core_macos == 'true'
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { part: probe, minutes: 5, number: 0 }
-          - { part: access, minutes: 6, number: 1 }
-          - { part: access, minutes: 6, number: 2 }
-          - { part: access, minutes: 6, number: 3 }
-          - { part: access, minutes: 6, number: 4 }
-          - { part: access, minutes: 6, number: 5 }
-          - { part: access, minutes: 6, number: 6 }
-          - { part: access, minutes: 6, number: 7 }
-          - { part: access, minutes: 6, number: 8 }
-          - { part: access, minutes: 6, number: 9 }
-          - { part: access, minutes: 6, number: 10 }
+          - { part: access, minutes: 6 }
+          - { part: store, minutes: 16 }
+          - { part: rest, minutes: 12 }
     runs-on: macos-latest
     timeout-minutes: ${{ matrix.minutes }}
     env:
@@ -133,11 +125,9 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
         with:
           python-version: '3.12'
-      - if: matrix.part == 'probe'
-        run: python -B ci/probe.py
-      - if: matrix.part == 'access'
+      - if: matrix.part != 'rest'
         run: bash ci/macos ${{ matrix.part }} build
-      - if: matrix.part == 'access'
+      - if: matrix.part != 'rest'
         run: bash ci/macos ${{ matrix.part }}
       - if: matrix.part == 'rest'
         run: bash ci/macos dependencies

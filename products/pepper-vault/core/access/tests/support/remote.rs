@@ -70,8 +70,9 @@ impl Door {
             .stdin(input)
             .stdout(OwnedFd::from(stream))
             .stderr(Stdio::null())
-            // If its command is stopped, sudo stops its whole group. That must not
-            // be the group of the test, which is that of everything above it too.
+            // On GitHub the test shares its process group with the runner and its
+            // agent. Whatever sudo and sshd do as root to their own group must not
+            // reach these.
             .process_group(0)
             .spawn()
             .unwrap();
