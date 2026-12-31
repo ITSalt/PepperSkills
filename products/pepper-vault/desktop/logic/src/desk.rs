@@ -888,11 +888,10 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 if !setting(&name) || EDITABLE.contains(&name.as_str()) {
                     return Err(Code::SettingName.into());
                 }
-                // Another program may have left it in the open on purpose.
-                let known = entry.fields.iter().find(|field| field.name == name);
+                // Typed as a secret, so it is one, also if another program had it in the open.
                 let edit = Edit::SetField {
                     entry: entry.id,
-                    protected: known.is_none_or(|field| field.protected),
+                    protected: true,
                     name,
                     value: value.0,
                 };

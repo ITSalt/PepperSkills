@@ -24,7 +24,7 @@ only, not signed.** Instructions for trying a build are in
   generator. The password is a secret whatever flag its field has in the file, and
   so is every field with the flag for protection. The list says that such a title
   or user name is hidden, and the search still finds it. The program never changes
-  the flag of a field. The Copy button passes the page by. Copying or cutting a shown
+  the flag of a field, except that a value entered by Add a setting is always protected. The Copy button passes the page by. Copying or cutting a shown
   secret by the keys goes through the program too, so the clipboard is cleared
   after 30 seconds. Such a value cannot be dragged and has no context menu, which
   could look it up or search the web for it.
