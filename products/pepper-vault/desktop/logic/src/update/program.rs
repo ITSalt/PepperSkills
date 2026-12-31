@@ -1,6 +1,8 @@
 //! The program on the disk: one file, or an application folder on a Mac. A new
 //! version is put together next to it, on the same disk, and then takes its place.
 use crate::failure::{Code, Failure, Result};
+use pepper_vault_store::Digest;
+use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -10,8 +12,9 @@ use std::{fs, thread};
 
 /// Between the name of the program and a random number.
 const MARK: &str = ".update-";
-/// The name of the application in the archive for a Mac.
-const PACKED: &str = "Pepper Vault.app";
+/// The names in the folder of an update, besides that of the program.
+const NEW: &str = "new";
+const INSIDE: &str = "inside";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
@@ -27,16 +30,85 @@ fn is_folder(path: &Path) -> bool {
     path.extension() == Some(OsStr::new("app"))
 }
 
-fn remove(path: &Path) -> io::Result<()> {
-    let removed = match fs::symlink_metadata(path) {
-        Ok(found) if found.is_dir() => fs::remove_dir_all(path),
-        Ok(_) => fs::remove_file(path),
-        Err(error) => Err(error),
-    };
-    match removed {
-        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
+/// Something that an update has put into its folder. The name alone proves nothing:
+/// only what still is exactly this is removed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Made {
+    /// Below the folder of the update.
+    path: PathBuf,
+    is: Is,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Is {
+    /// Removed only when it is empty.
+    Folder,
+    Link(PathBuf),
+    /// A file with this SHA-256.
+    File(String),
+}
+
+impl Is {
+    fn of(path: &Path) -> io::Result<Self> {
+        let found = fs::symlink_metadata(path)?;
+        Ok(if found.is_symlink() {
+            Self::Link(fs::read_link(path)?)
+        } else if found.is_dir() {
+            Self::Folder
+        } else if found.is_file() {
+            Self::File(Digest::of(&fs::read(path)?).to_string())
+        } else {
+            return Err(ErrorKind::Unsupported.into());
+        })
     }
+}
+
+impl Made {
+    /// Remove it. False if it is still there and still ours: Windows keeps the
+    /// file of a program until that has ended.
+    fn remove(&self, folder: &Path) -> bool {
+        // A link in the place of a folder leads to files of somebody else.
+        let mut above = self.path.ancestors().skip(1);
+        let real =
+            |part: &Path| fs::symlink_metadata(folder.join(part)).is_ok_and(|found| found.is_dir());
+        let path = folder.join(&self.path);
+        let removed = match Is::of(&path) {
+            Err(error) => Err(error),
+            Ok(is) if is != self.is || !above.all(real) => return true,
+            Ok(Is::Folder) => fs::remove_dir(&path),
+            // On Windows a link to a folder goes like a folder.
+            Ok(Is::Link(_)) => fs::remove_file(&path).or_else(|_| fs::remove_dir(&path)),
+            Ok(Is::File(_)) => fs::remove_file(&path),
+        };
+        removed.map_or_else(
+            |error| {
+                matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::DirectoryNotEmpty
+                )
+            },
+            |()| true,
+        )
+    }
+}
+
+/// What is in this place now, with all that lies in it, as if it were at `path` in
+/// the folder of the update.
+fn all(place: &Path, path: &Path) -> io::Result<Vec<Made>> {
+    let is = Is::of(place)?;
+    let mut made = Vec::new();
+    if is == Is::Folder {
+        for entry in fs::read_dir(place)? {
+            let name = entry?.file_name();
+            made.extend(all(&place.join(&name), &path.join(&name))?);
+        }
+    }
+    made.push(Made {
+        path: path.to_owned(),
+        is,
+    });
+    Ok(made)
 }
 
 impl Program {
@@ -126,8 +198,8 @@ impl Program {
     }
 }
 
-/// One update on the disk: a folder next to the program that was made for it.
-/// Only what an update itself has put there is ever removed.
+/// One update on the disk: a folder next to the program that was made for it. What
+/// it puts there is recorded, and nothing else is ever removed.
 #[derive(Clone, Debug)]
 pub(super) struct Attempt {
     target: PathBuf,
@@ -141,18 +213,40 @@ impl Attempt {
 
     /// Where the new version is loaded to.
     pub(super) fn download(&self) -> PathBuf {
-        self.folder.join("new")
+        self.folder.join(NEW)
+    }
+
+    /// The loaded file, if it is this one.
+    pub(super) fn whole(sha256: &str) -> Made {
+        Made {
+            path: NEW.into(),
+            is: Is::File(sha256.to_owned()),
+        }
+    }
+
+    /// The loaded file as it is: a part, if the loading has just failed.
+    pub(super) fn part(&self) -> Vec<Made> {
+        all(&self.download(), Path::new(NEW)).unwrap_or_default()
     }
 
     fn inside(&self) -> PathBuf {
-        self.folder.join("inside")
+        self.folder.join(INSIDE)
     }
 
     /// What changes places with the program, under the name of the program. After
     /// the replacement this is the former version, until the next start.
     fn aside(&self) -> PathBuf {
-        self.folder
-            .join(self.target.file_name().unwrap_or_default())
+        self.folder.join(self.name())
+    }
+
+    fn name(&self) -> &Path {
+        Path::new(self.target.file_name().unwrap_or_default())
+    }
+
+    /// The version that runs, as it will lie aside.
+    pub(super) fn former(&self) -> Result<Vec<Made>> {
+        let made = all(&self.target, self.name());
+        made.map_err(|error| Failure::new(Code::UpdateFailed, error))
     }
 
     fn is_folder(&self) -> bool {
@@ -160,7 +254,8 @@ impl Attempt {
     }
 
     /// After the check: make of the download what takes the place of the target.
-    pub(super) fn unpack(&self) -> Result<()> {
+    /// `record` keeps what this makes, before anything else happens to it.
+    pub(super) fn unpack(&self, record: impl Fn(Vec<Made>) -> Result<()>) -> Result<()> {
         let failed = |error: &dyn std::fmt::Display| Failure::new(Code::UpdateFailed, error);
         if !self.is_folder() {
             #[cfg(unix)]
@@ -170,10 +265,14 @@ impl Attempt {
             }
             return Ok(());
         }
+        // This fails if anything has the name already.
+        fs::create_dir(self.inside()).map_err(|error| failed(&error))?;
         // The archive holds the application under its own name.
         let mut ditto = Command::new("/usr/bin/ditto");
         let done = ditto.args(["-x", "-k"]).arg(self.download());
         let done = done.arg(self.inside()).output();
+        // A part as well, if it has failed.
+        record(all(&self.inside(), Path::new(INSIDE)).map_err(|error| failed(&error))?)?;
         let done = done.map_err(|error| failed(&error))?;
         if !done.status.success() {
             return Err(failed(&String::from_utf8_lossy(&done.stderr)));
@@ -182,7 +281,7 @@ impl Attempt {
         let mut found = entries.flatten().map(|entry| entry.path());
         let new = found.find(|path| is_folder(path));
         let new = new.ok_or_else(|| failed(&"no application in the archive"))?;
-        // The order counts: see `own`.
+        record(all(&new, self.name()).map_err(|error| failed(&error))?)?;
         flush(&new)
             .and_then(|()| fs::remove_file(self.download()))
             .and_then(|()| fs::rename(new, self.aside()))
@@ -224,37 +323,21 @@ impl Attempt {
         }
     }
 
-    /// What an update has put here and not taken away, by the order of its steps.
-    /// The former version comes last, so then everything else is of somebody else.
-    fn own(&self) -> Vec<PathBuf> {
-        let is = |path: &Path, folder: bool| {
-            fs::symlink_metadata(path).is_ok_and(|found| match folder {
-                true => found.is_dir(),
-                false => found.is_file(),
-            })
-        };
-        if is(&self.aside(), self.is_folder()) {
-            return vec![self.aside()];
-        }
-        let steps = [(self.download(), false), (self.inside().join(PACKED), true)];
-        let own = steps.into_iter().filter(|(path, folder)| is(path, *folder));
-        own.map(|(path, _)| path).collect()
-    }
-
-    /// Remove that and the folder, if nothing else is in it. Whether it is done:
-    /// Windows keeps the file of a program until that has ended.
-    pub(super) fn clean(&self, tries: usize) -> bool {
-        // Not asked again after a part is gone: what is left would look like ours.
-        let own = self.own();
+    /// Remove what is recorded and still the same, and then the folder, if nothing
+    /// else is in it. Whether it is done: Windows keeps the file of a program until
+    /// that has ended.
+    pub(super) fn clean(&self, made: &[Made], tries: usize) -> bool {
+        // What lies in a folder goes before it.
+        let mut made: Vec<_> = made.iter().collect();
+        made.sort_by_key(|one| std::cmp::Reverse(one.path.components().count()));
         (0..tries).any(|tried| {
             if tried > 0 {
                 thread::sleep(Duration::from_millis(250));
             }
-            if !own.iter().all(|path| remove(path).is_ok()) {
+            // Each is tried, also after one that stays.
+            if made.iter().filter(|one| !one.remove(&self.folder)).count() > 0 {
                 return false;
             }
-            // These two remove an empty folder only.
-            let _ = fs::remove_dir(self.inside());
             match fs::remove_dir(&self.folder) {
                 Ok(()) => true,
                 Err(error) => matches!(

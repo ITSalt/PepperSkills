@@ -10,8 +10,8 @@ mod program;
 #[cfg(any(test, feature = "signing"))]
 pub use manifest::signing;
 pub use manifest::{File, Manifest, Notes, Rejected, SYSTEM, Version, bytes};
-use program::Attempt;
 pub use program::Program;
+use program::{Attempt, Made};
 
 use crate::desk::{Desk, Host, Moment};
 use crate::engine::Engine;
@@ -133,13 +133,12 @@ impl Source {
     }
 
     /// The program of this version, checked. Nothing of it was started.
-    fn load(&self, new: &Manifest, to: &Path) -> Result<()> {
+    fn load(&self, new: &Manifest, open: fs::File, to: &Path) -> Result<()> {
         let file = new.file().ok_or(Code::UpdateRejected)?;
         let url = format!("{}{TAG}{}/{}", self.files, new.version, file.name);
         let mut command = self.ask(&url, file.size);
         let disk = |error| Failure::new(Code::UpdatePlace, error);
         // No path is among the arguments: Windows would change some letters.
-        let open = fs::File::create_new(to).map_err(disk)?;
         let answer = command.stdout(open.try_clone().map_err(disk)?).output();
         let answer = answer.map_err(|error| Failure::new(Code::UpdateUnreachable, error))?;
         if !answer.status.success() {
@@ -170,10 +169,12 @@ struct Habit {
     automatic: bool,
     /// When this program has asked last, in Unix seconds.
     asked: Option<i64>,
-    /// The folder of an update that is not over. This program has made it, and
-    /// nothing else is ever removed.
+    /// The folder of an update that is not over. This program has made it.
     #[serde(default)]
     attempt: Option<PathBuf>,
+    /// What this update has put in there. Nothing else is ever removed.
+    #[serde(default)]
+    made: Vec<Made>,
 }
 
 impl Habit {
@@ -184,6 +185,7 @@ impl Habit {
             automatic: true,
             asked: None,
             attempt: None,
+            made: Vec::new(),
         })
     }
 
@@ -293,10 +295,13 @@ impl Updates {
     /// Only what is noted, and only at the place of this program. What cannot be
     /// removed now stays noted.
     fn tidy(&self, tries: usize) {
-        let folder = held(&self.habit).attempt.clone();
+        let (folder, made) = {
+            let habit = held(&self.habit);
+            (habit.attempt.clone(), habit.made.clone())
+        };
         let program = self.program.as_ref().ok();
         let attempt = folder.and_then(|folder| program?.noted(&folder));
-        if attempt.is_some_and(|attempt| attempt.clean(tries)) {
+        if attempt.is_some_and(|attempt| attempt.clean(&made, tries)) {
             let _ = self.note(None);
         }
     }
@@ -304,6 +309,16 @@ impl Updates {
     fn note(&self, attempt: Option<&Attempt>) -> Result<()> {
         let mut habit = held(&self.habit);
         habit.attempt = attempt.map(|attempt| attempt.folder().to_owned());
+        habit.made.clear();
+        let kept = habit.save(&self.file);
+        kept.map_err(|error| Failure::new(Code::Disk, error))
+    }
+
+    /// Note this before it lies in the folder, or right after it was made there.
+    /// What a crash in between leaves is not ours for certain, and stays.
+    fn record(&self, made: Vec<Made>) -> Result<()> {
+        let mut habit = held(&self.habit);
+        habit.made.extend(made);
         let kept = habit.save(&self.file);
         kept.map_err(|error| Failure::new(Code::Disk, error))
     }
@@ -431,13 +446,11 @@ impl Updates {
         self.tidy(1);
         let attempt = program.begin()?;
         if let Err(failure) = self.note(Some(&attempt)) {
-            attempt.clean(1);
+            attempt.clean(&[], 1);
             return Err(failure);
         }
         *held(&self.stage) = Stage::Loading(new.clone(), attempt.clone());
-        let loaded = source
-            .load(&new, &attempt.download())
-            .and_then(|()| attempt.unpack());
+        let loaded = self.fetch(source, &new, &attempt);
         *held(&self.stage) = match &loaded {
             Ok(()) => Stage::Ready(new, attempt),
             Err(_) => {
@@ -446,6 +459,20 @@ impl Updates {
             }
         };
         loaded
+    }
+
+    fn fetch(&self, source: &Source, new: &Manifest, attempt: &Attempt) -> Result<()> {
+        let file = new.file().ok_or(Code::UpdateRejected)?;
+        self.record(vec![Attempt::whole(&file.sha256)])?;
+        let to = attempt.download();
+        // This fails if anything has the name already.
+        let open = fs::File::create_new(&to);
+        let open = open.map_err(|error| Failure::new(Code::UpdatePlace, error))?;
+        if let Err(failure) = source.load(new, open, &to) {
+            let _ = self.record(attempt.part());
+            return Err(failure);
+        }
+        attempt.unpack(|made| self.record(made))
     }
 
     /// The database is closed first and stays closed. If the replacement fails or
@@ -457,6 +484,7 @@ impl Updates {
             _ => return Err(Code::Internal.into()),
         };
         let program = self.program.clone()?;
+        self.record(attempt.former()?)?;
         let retired = desk.retire(drops)?;
         let done = attempt.replace().and_then(|()| {
             (self.restart)(&program).map_err(|error| attempt.back(Code::UpdateRestart, error))

@@ -158,10 +158,12 @@ The logic is in [update.rs](./logic/src/update.rs), the panel in [update.js](./p
 - If the new version cannot take the place, or the system refuses to open it, the former one
   goes back, and the update can be tried again. If even that fails, the program says where
   the former version is.
-- The folder is noted in `updates.json`. The next start removes what the update has put in
-  there and nothing else: a file of somebody else stays, and so does the folder then. A note
-  counts only for a folder of this program at this place. Without one nothing is removed,
-  even if something is left over.
+- The folder is noted in `updates.json`, and so is each file, folder and link that the update
+  makes in there, a file with its SHA-256. The next start removes only what is still exactly
+  that. A file of somebody else stays, also under a name that the update uses, and so does the
+  folder then. A note counts only for a folder of this program at this place. Without one
+  nothing is removed. So a part of a download stays after a crash in the middle of it, and the
+  first update from a version without this list leaves the folder with the former version.
 - The database is locked right before the replacement, and nothing opens one until the
   program ends. A save that is under way refuses the update. The page asks about a change in
   the form, an import and a choice between versions, and the program itself about an import.
