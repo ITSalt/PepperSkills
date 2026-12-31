@@ -16,13 +16,14 @@ use std::time::{Duration, Instant};
 
 /// These win over the settings of the owner. A host key has to be known, nobody
 /// is there to answer a question, and nothing but the command goes through.
-const OPTIONS: [&str; 15] = [
+const OPTIONS: [&str; 16] = [
     "StrictHostKeyChecking=yes",
     "VerifyHostKeyDNS=no",
     "UpdateHostKeys=no",
     "BatchMode=yes",
     "ForwardAgent=no",
     "ForwardX11=no",
+    "GSSAPIDelegateCredentials=no",
     "ClearAllForwardings=yes",
     "Tunnel=no",
     "PermitLocalCommand=no",
@@ -34,6 +35,13 @@ const OPTIONS: [&str; 15] = [
     "ServerAliveCountMax=3",
     // Its messages tell what is wrong.
     "LogLevel=ERROR",
+];
+/// These too, since OpenSSH 8.7. An older client stops at a name that it does not
+/// know. `IgnoreUnknown` is no way out: it would replace that of the owner.
+const NEWER: [&str; 3] = [
+    "StdinNull=no",
+    "ForkAfterAuthentication=no",
+    "SessionType=default",
 ];
 const RELAY: &str = r#"exec "$HOME/.local/bin/pepper-vault" relay"#;
 /// The relay gives up after five of these.
@@ -74,7 +82,8 @@ impl Host {
         if let Some(settings) = &self.settings {
             ssh.arg("-F").arg(settings);
         }
-        for option in OPTIONS {
+        let newer = if knows_newer() { &NEWER[..] } else { &[] };
+        for option in OPTIONS.iter().chain(newer) {
             ssh.args(["-o", option]);
         }
         if let Some(port) = self.port {
@@ -85,6 +94,19 @@ impl Host {
             .stderr(Stdio::piped());
         ssh
     }
+}
+
+/// Whether the SSH client takes the newer options. This connects to nothing.
+fn knows_newer() -> bool {
+    let mut ssh = Command::new("ssh");
+    ssh.args(["-G", "-F", "/dev/null"]);
+    for option in NEWER {
+        ssh.args(["-o", option]);
+    }
+    let ssh = ssh.arg("localhost").stdin(Stdio::null());
+    let status = ssh.stdout(Stdio::null()).stderr(Stdio::null()).status();
+    // Without a client, the attempt to connect says so.
+    status.map_or(true, |status| status.success())
 }
 
 /// Why there is no connection.
@@ -285,6 +307,8 @@ fn collect(mut from: ChildStderr) -> Receiver<String> {
 /// SSH ends with 255 for reasons of its own, else with the code of the command.
 fn trouble(status: Option<ExitStatus>, errors: &Receiver<String>) -> Trouble {
     match status.and_then(|status| status.code()) {
+        // The command does not know what it was asked for: `Code::Invalid`.
+        Some(2) => Trouble::OtherVersion,
         Some(126 | 127) => Trouble::NotInstalled,
         Some(255) | None => {
             let text = errors.recv_timeout(Duration::from_secs(1));
@@ -308,8 +332,6 @@ fn keep(host: &Host, controller: &Controller, shared: &Shared) {
     if let Err(trouble) = host.check() {
         return shared.set(Link::Stopped(trouble));
     }
-        // The command does not know what it was asked for: `Code::Invalid`.
-        Some(2) => Trouble::OtherVersion,
     let [first, longest] = PAUSES;
     let mut pause = first;
     while let Some(launched) = shared.launch(host.ssh(RELAY)) {
@@ -361,6 +383,9 @@ fn greet(output: &mut impl BufRead) -> Option<bool> {
             return None;
         }
         if let Some(version) = line.strip_prefix(frame::HELLO.as_bytes()) {
+            if !version.ends_with(b"\n") {
+                return None;
+            }
             return Some(version.trim_ascii_end() == frame::VERSION.as_bytes());
         }
     }
@@ -384,9 +409,6 @@ fn serve(
     input: ChildStdin,
 ) {
     let connection = Connection(controller, controller.connection_began());
-            if !version.ends_with(b"\n") {
-                return None;
-            }
     let caller = Caller {
         source: Source::Server {
             name: host.name.clone(),

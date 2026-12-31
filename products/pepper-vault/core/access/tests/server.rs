@@ -281,6 +281,86 @@ fn a_command_to_install_again_is_not_started_twice() {
     remote.connect(&world);
 }
 
+/// Runs the test of this name again in a process of its own, where `ssh` is this
+/// script. Returns the directory of the script there, and `None` here.
+fn with_client(test: &str, script: &str) -> Option<std::path::PathBuf> {
+    const PLACE: &str = "PEPPER_VAULT_TEST_CLIENT";
+    if let Some(place) = std::env::var_os(PLACE) {
+        return Some(place.into());
+    }
+    let directory = Directory::new();
+    let real = run("sh", &["-c", "command -v ssh"]);
+    let text = format!("#!/bin/sh\nreal={real}\n{script}\nexec $real \"$@\"\n");
+    let file = directory.0.join("script");
+    fs::write(&file, text).unwrap();
+    copy(&file, &directory.0.join("ssh"));
+    let path = std::env::var("PATH").unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env("PATH", format!("{}:{path}", directory.0.display()))
+        .env(PLACE, &directory.0)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    let passed = output.status.success() && said.contains("1 passed");
+    assert!(passed, "{said}{}", String::from_utf8_lossy(&output.stderr));
+    None
+}
+
+#[test]
+fn settings_that_would_break_the_connection_or_give_a_ticket_away_do_not_count() {
+    // Writes down what SSH makes of each command line and of the settings.
+    let script = r#"[ "$1" = -G ] || $real -G "$@" > "${0%/*}/effective" 2> /dev/null"#;
+    let test = "settings_that_would_break_the_connection_or_give_a_ticket_away_do_not_count";
+    let Some(place) = with_client(test, script) else {
+        return;
+    };
+    let (world, mut remote) = (World::new(), Remote::new());
+    let settings = remote.set(
+        "GSSAPIAuthentication yes\nGSSAPIDelegateCredentials yes\nStdinNull yes\n\
+         ForkAfterAuthentication yes\nSessionType none",
+    );
+    let names = [
+        ("gssapidelegatecredentials", "yes", "no"),
+        ("stdinnull", "yes", "no"),
+        ("forkafterauthentication", "yes", "no"),
+        ("sessiontype", "none", "default"),
+    ];
+    let has = |all: &str, name: &str, value: &str| {
+        let line = format!("{name} {value}");
+        assert!(all.lines().any(|one| one == line), "{line}: {all}");
+    };
+    let alone = run("ssh", &["-G", "-F", settings.to_str().unwrap(), "server"]);
+    let effective = || fs::read_to_string(place.join("effective")).unwrap();
+    remote.install();
+    let installing = effective();
+    fs::remove_file(place.join("effective")).unwrap();
+    let _channel = remote.connect(&world);
+    for (name, owner, ours) in names {
+        has(&alone, name, owner);
+        has(&installing, name, ours);
+        has(&effective(), name, ours);
+    }
+    assert_eq!(remote.ask(1), "pending");
+}
+
+#[test]
+fn an_older_client_still_connects() {
+    // OpenSSH before 8.7 says this. It does the same with the settings of the owner.
+    let script = r#"for one do case $one in StdinNull=*|ForkAfterAuthentication=*|SessionType=*)
+        echo "command-line: line 0: Bad configuration option: ${one%=*}" >&2; exit 255
+        esac; done"#;
+    if with_client("an_older_client_still_connects", script).is_none() {
+        return;
+    }
+    let (world, mut remote) = (World::new(), Remote::new());
+    // Usual for settings that are shared with a Mac.
+    remote.set("IgnoreUnknown InventedSetting\nInventedSetting yes");
+    remote.install();
+    let _channel = remote.connect(&world);
+    assert_eq!(remote.ask(1), "pending");
+}
+
 #[test]
 fn what_is_no_file_is_not_replaced() {
     let remote = Remote::new();
