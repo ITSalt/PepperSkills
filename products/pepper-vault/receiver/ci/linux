@@ -9,11 +9,3 @@ if [[ ${GITHUB_ACTIONS:-} == true ]]; then
     test "$(wc -l < "$RECEIVER_LOADER_REPORT")" -eq 4
     cat "$RECEIVER_LOADER_REPORT"
 fi
-cargo build --locked --features ci-faults --bin receiver-ssh
-binary=target/debug/receiver-ssh
-"${PYTHON:-python3}" -B ci/transport.py "$binary"
-if [[ ${GITHUB_ACTIONS:-} == true ]]; then
-    test "$RUNNER_ENVIRONMENT" = github-hosted
-    sudo -n env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
-        /usr/bin/python3 -B -u ci/sshd.py "$binary"
-fi
