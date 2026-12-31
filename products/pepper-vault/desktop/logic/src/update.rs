@@ -23,8 +23,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard, TryLockError};
-use std::thread;
-use std::time::Duration;
 
 const DAY: i64 = 24 * 60 * 60;
 /// The answers about versions are short.
@@ -292,24 +290,14 @@ impl Updates {
         }
     }
 
-    /// Only what is noted. What cannot be removed now stays noted.
+    /// Only what is noted, and only at the place of this program. What cannot be
+    /// removed now stays noted.
     fn tidy(&self, tries: usize) {
-        let noted = held(&self.habit).attempt.clone();
-        let (Some(folder), Ok(program)) = (noted, &self.program) else {
-            return;
-        };
-        // The owner has opened the former version where the update has left it.
-        if program.path().starts_with(&folder) {
-            return;
-        }
-        for left in (0..tries).rev() {
-            if Attempt::noted(&folder).is_none_or(|attempt| attempt.clean()) {
-                let _ = self.note(None);
-                return;
-            }
-            if left > 0 {
-                thread::sleep(Duration::from_millis(250));
-            }
+        let folder = held(&self.habit).attempt.clone();
+        let program = self.program.as_ref().ok();
+        let attempt = folder.and_then(|folder| program?.noted(&folder));
+        if attempt.is_some_and(|attempt| attempt.clean(tries)) {
+            let _ = self.note(None);
         }
     }
 
@@ -443,7 +431,7 @@ impl Updates {
         self.tidy(1);
         let attempt = program.begin()?;
         if let Err(failure) = self.note(Some(&attempt)) {
-            attempt.clean();
+            attempt.clean(1);
             return Err(failure);
         }
         *held(&self.stage) = Stage::Loading(new.clone(), attempt.clone());

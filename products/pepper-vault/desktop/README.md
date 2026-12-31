@@ -159,11 +159,14 @@ The logic is in [update.rs](./logic/src/update.rs), the panel in [update.js](./p
   goes back, and the update can be tried again. If even that fails, the program says where
   the former version is.
 - The folder is noted in `updates.json`. The next start removes what the update has put in
-  there and nothing else. Without a note nothing is removed, even if something is left over.
+  there and nothing else: a file of somebody else stays, and so does the folder then. A note
+  counts only for a folder of this program at this place. Without one nothing is removed,
+  even if something is left over.
 - The database is locked right before the replacement, and nothing opens one until the
   program ends. A save that is under way refuses the update. The page asks about a change in
   the form, an import and a choice between versions, and the program itself about an import.
-  From this last look on the page takes no input until the program ends or has refused.
+  From this last look on the page takes no input until the program ends, or has refused and
+  the page shows the state of the database after that.
 - A check at the start comes at most once a day, also if it fails, and can be turned off. It
   fails in silence only if the network does.
 - A build gets the key from `PEPPER_VAULT_UPDATE_PUBLIC` when it is compiled. Without it, as

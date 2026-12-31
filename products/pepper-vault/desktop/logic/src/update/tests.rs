@@ -396,6 +396,99 @@ fn files_of_others_next_to_the_program_stay() {
     stay(&trial, 1);
 }
 
+/// A note counts only for this program at this place and in the form that an
+/// update gives it. Whatever else it names stays whole.
+#[test]
+fn a_note_that_points_elsewhere_removes_nothing() {
+    let mut trial = Trial::new("0.0.1");
+    let own = trial.program.path().to_owned();
+    let name = own.file_name().unwrap().to_str().unwrap();
+    let home = trial.folder.join(HOME);
+    let elsewhere = trial.folder.join("elsewhere");
+    let number = "0123456789abcdef";
+    let wrong = [
+        elsewhere.join(format!("{name}.update-{number}")),
+        home.join(format!("Album.update-{number}")),
+        home.join(format!("{name}.update-2026")),
+        home.join(format!("{name}.update-{}", number.to_uppercase())),
+        home.join(format!("{name}.update-{number}0")),
+        home.join(format!("{name}.update-{number}")).join("deeper"),
+    ];
+    let note = |trial: &mut Trial, folder: &Path| {
+        let file = trial.folder.join("data/updates.json");
+        let habit = json!({ "automatic": true, "asked": null, "attempt": folder });
+        fs::write(file, habit.to_string()).unwrap();
+        trial.again("0.0.1");
+        trial.updates.clean();
+    };
+    for folder in &wrong {
+        fs::create_dir_all(folder).unwrap();
+        for file in ["new", name] {
+            fs::write(folder.join(file), "a letter").unwrap();
+        }
+        note(&mut trial, folder);
+        for file in ["new", name] {
+            let kept = fs::read(folder.join(file)).unwrap();
+            assert_eq!(kept, b"a letter", "{}", folder.display());
+        }
+    }
+    // The right form is that of `begin`, and there the note counts.
+    let right = trial.program.begin().unwrap();
+    fs::write(right.download(), "loaded").unwrap();
+    note(&mut trial, right.folder());
+    assert!(!right.folder().exists());
+}
+
+/// In the folder of an update, also under the names that it uses itself.
+#[test]
+fn a_file_of_others_in_the_folder_of_an_update_stays() {
+    // What the update has reached: loaded, or replaced.
+    for replaced in [false, true] {
+        for foreign in ["inside/mine.txt", "new/album.txt", "new", "notes"] {
+            if !replaced && foreign.starts_with("new") {
+                // There the loaded version has this name.
+                continue;
+            }
+            let mut trial = Trial::new("0.0.1");
+            trial.release("0.0.2");
+            trial.check();
+            assert_eq!(trial.load()["ok"]["stage"], "ready");
+            if replaced {
+                assert_eq!(trial.install(false)["ok"]["stage"], "installed");
+            }
+            let folder = trial.beside().remove(0);
+            let file = folder.join(foreign);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "mine").unwrap();
+            // Twice: the second start does not take the rest for its own.
+            for _ in 0..2 {
+                trial.again("0.0.2");
+                trial.updates.clean();
+                assert_eq!(fs::read(&file).unwrap(), b"mine", "{replaced} {foreign}");
+            }
+            // What the update has made is gone.
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        }
+    }
+    // An application of a Mac, and a crash while it was unpacked.
+    let trial = Trial::new("0.0.1");
+    let attempt = Program::at(trial.folder.join("Mine.app")).begin().unwrap();
+    let inside = attempt.folder().join("inside");
+    fs::create_dir_all(inside.join("Pepper Vault.app/Contents")).unwrap();
+    fs::write(attempt.download(), "loaded").unwrap();
+    fs::write(inside.join("mine.txt"), "mine").unwrap();
+    assert!(attempt.clean(1));
+    assert!(!attempt.download().exists() && !inside.join("Pepper Vault.app").exists());
+    assert_eq!(fs::read(inside.join("mine.txt")).unwrap(), b"mine");
+    // A folder where the update puts a file.
+    let attempt = trial.program.begin().unwrap();
+    let album = attempt.download().join("album.txt");
+    fs::create_dir(attempt.download()).unwrap();
+    fs::write(&album, "mine").unwrap();
+    assert!(attempt.clean(1));
+    assert_eq!(fs::read(&album).unwrap(), b"mine");
+}
+
 /// The system does not open the new version: the former one is back in its place,
 /// also if the new one is gone by then, and the update can be tried again.
 #[test]

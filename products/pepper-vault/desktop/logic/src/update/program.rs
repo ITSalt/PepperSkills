@@ -10,6 +10,8 @@ use std::{fs, thread};
 
 /// Between the name of the program and a random number.
 const MARK: &str = ".update-";
+/// The name of the application in the archive for a Mac.
+const PACKED: &str = "Pepper Vault.app";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
@@ -90,6 +92,22 @@ impl Program {
         })
     }
 
+    /// The update of an earlier start, if the note names a folder that `begin` could
+    /// have made for this program at this place.
+    pub(super) fn noted(&self, folder: &Path) -> Option<Attempt> {
+        let name = folder.file_name()?.as_encoded_bytes();
+        let own = self.target.file_name()?.as_encoded_bytes();
+        let number = name.strip_prefix(own)?.strip_prefix(MARK.as_bytes())?;
+        let digit = |sign: &u8| matches!(sign, b'0'..=b'9' | b'a'..=b'f');
+        let formed = number.len() == 16 && number.iter().all(digit);
+        let other = fs::symlink_metadata(folder).is_ok_and(|found| !found.is_dir());
+        let here = folder.parent() == self.target.parent();
+        (formed && here && !other).then(|| Attempt {
+            target: self.target.clone(),
+            folder: folder.to_owned(),
+        })
+    }
+
     /// Open it. This process has to end afterwards.
     pub fn start(&self, arguments: &[&OsStr]) -> io::Result<()> {
         if !self.is_folder() {
@@ -117,15 +135,6 @@ pub(super) struct Attempt {
 }
 
 impl Attempt {
-    /// That of an earlier start, from the note about it.
-    pub(super) fn noted(folder: &Path) -> Option<Self> {
-        let (name, _) = folder.file_name()?.to_str()?.rsplit_once(MARK)?;
-        Some(Self {
-            target: folder.with_file_name(name),
-            folder: folder.to_owned(),
-        })
-    }
-
     pub(super) fn folder(&self) -> &Path {
         &self.folder
     }
@@ -173,11 +182,13 @@ impl Attempt {
         let mut found = entries.flatten().map(|entry| entry.path());
         let new = found.find(|path| is_folder(path));
         let new = new.ok_or_else(|| failed(&"no application in the archive"))?;
+        // The order counts: see `own`.
         flush(&new)
+            .and_then(|()| fs::remove_file(self.download()))
             .and_then(|()| fs::rename(new, self.aside()))
-            .and_then(|()| remove(&self.inside()))
-            .and_then(|()| remove(&self.download()))
-            .map_err(|error| failed(&error))
+            .map_err(|error| failed(&error))?;
+        let _ = fs::remove_dir(self.inside());
+        Ok(())
     }
 
     /// The new version takes the place, and the former one stays aside.
@@ -213,21 +224,45 @@ impl Attempt {
         }
     }
 
-    /// Whether nothing of the update is left. Windows keeps the file of a program
-    /// until that has ended.
-    pub(super) fn clean(&self) -> bool {
-        let own = [self.download(), self.inside(), self.aside()];
-        if !own.iter().all(|path| remove(path).is_ok()) {
-            return false;
+    /// What an update has put here and not taken away, by the order of its steps.
+    /// The former version comes last, so then everything else is of somebody else.
+    fn own(&self) -> Vec<PathBuf> {
+        let is = |path: &Path, folder: bool| {
+            fs::symlink_metadata(path).is_ok_and(|found| match folder {
+                true => found.is_dir(),
+                false => found.is_file(),
+            })
+        };
+        if is(&self.aside(), self.is_folder()) {
+            return vec![self.aside()];
         }
-        match fs::remove_dir(&self.folder) {
-            Ok(()) => true,
-            // Something that is not of the update keeps the folder.
-            Err(error) => matches!(
-                error.kind(),
-                ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
-            ),
-        }
+        let steps = [(self.download(), false), (self.inside().join(PACKED), true)];
+        let own = steps.into_iter().filter(|(path, folder)| is(path, *folder));
+        own.map(|(path, _)| path).collect()
+    }
+
+    /// Remove that and the folder, if nothing else is in it. Whether it is done:
+    /// Windows keeps the file of a program until that has ended.
+    pub(super) fn clean(&self, tries: usize) -> bool {
+        // Not asked again after a part is gone: what is left would look like ours.
+        let own = self.own();
+        (0..tries).any(|tried| {
+            if tried > 0 {
+                thread::sleep(Duration::from_millis(250));
+            }
+            if !own.iter().all(|path| remove(path).is_ok()) {
+                return false;
+            }
+            // These two remove an empty folder only.
+            let _ = fs::remove_dir(self.inside());
+            match fs::remove_dir(&self.folder) {
+                Ok(()) => true,
+                Err(error) => matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+                ),
+            }
+        })
     }
 }
 
