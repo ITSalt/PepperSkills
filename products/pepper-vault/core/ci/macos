@@ -15,6 +15,19 @@ tests() {
     fi
 }
 
+# As in check.sh: every stage runs in a shell of its own, so each one makes sure
+# that it uses the Rust of the workspace.
+if [[ -n ${1:-} ]]; then
+    version=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+    if [[ $(rustc +stable --version 2>/dev/null || true) == "rustc $version "* ]]; then
+        export RUSTUP_TOOLCHAIN=stable
+    fi
+    [[ $(rustc --version) == "rustc $version "* ]] || {
+        echo "Rust $version required" >&2
+        exit 1
+    }
+fi
+
 build=${2:-}
 case ${1:-} in
     '') bash ../scripts/check.sh core ;;
