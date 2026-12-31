@@ -1505,6 +1505,8 @@ test('a mixed file: cancelled it changes nothing, confirmed it accounts for ever
     assert.equal(await page.run(`document.querySelector('#import-yes')`), null, 'no save before the answers');
     await page.run(showAll);
     await page.until(`document.querySelector('#import-open .secret').textContent === 'invented words without a name'`);
+    // Each value is a question of its own, and this one is not the last.
+    await page.until(`[...document.querySelectorAll('#screen [data-show]')].every((one) => one.hidden || one.textContent === 'Hide')`);
     await page.run(`window.dispatchEvent(new Event('blur'))`);
     assert.equal(await page.run(`document.querySelectorAll('[data-open]').length`), 0, 'the window is left');
     assert.ok(!(await html()).includes('invented words'));
