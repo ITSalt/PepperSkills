@@ -514,11 +514,14 @@ impl Controller {
         self.revoke(reason, |record| record.base == base)
     }
 
-    /// Call it when the session of an attempt ends.
+    /// Call it when the session of an attempt ends. A request from a server only
+    /// claims its attempt, so it stays.
     pub fn attempt_ended(&self, attempt: &str) -> Result<(), Error> {
         // First, so that a request on its way finds it.
         self.ended().insert(attempt.into());
-        self.revoke("the session has ended", |record| record.attempt == attempt)
+        self.revoke("the session has ended", |record| {
+            record.source.verified() && record.attempt == attempt
+        })
     }
 
     fn ended(&self) -> MutexGuard<'_, HashSet<String>> {

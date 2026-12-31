@@ -227,6 +227,25 @@ fn what_an_agent_on_a_server_claims_changes_nothing() {
 }
 
 #[test]
+fn the_end_of_a_session_leaves_the_requests_of_a_server_alone() {
+    let setup = Setup::new("ended");
+    let controller = &setup.controller;
+    let caller = on_server(controller.connection_began());
+    // Both name the attempt `A`.
+    assert_eq!(claim(&setup, &caller, 1, "A"), Ok(State::Pending));
+    assert_eq!(claim(&setup, &caller, 2, "A"), Ok(State::Pending));
+    assert_eq!(setup.ask(IDS[2]), Ok(State::Pending));
+    let grant = controller.approve(IDS[0]).unwrap();
+    controller.attempt_ended("A").unwrap();
+    assert_eq!(setup.status(IDS[2]), Ok(State::Revoked));
+    let waiting = controller.waiting().unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].asked.request, IDS[1]);
+    assert_eq!(controller.run(grant), Ok(State::Succeeded));
+    assert_eq!(claim(&setup, &caller, 4, "A"), Ok(State::Pending));
+}
+
+#[test]
 fn a_connection_that_has_ended_brings_nothing_more() {
     let setup = Setup::new("connections");
     let controller = &setup.controller;
