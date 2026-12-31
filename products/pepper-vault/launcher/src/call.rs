@@ -41,15 +41,19 @@ pub enum Authorization {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
     Accepted(u16),
-    /// Any other status. A redirect is one, and nobody follows it.
+    /// Any other status, also if the rest of the answer did not come. A redirect is one, and
+    /// nobody follows it.
     Rejected(u16),
-    /// The answer was not over in time.
+    /// The answer was not over in time. The server may have the key.
     TimedOut,
-    /// No such name, no connection, a certificate that is not valid, or a connection that broke.
-    NoConnection,
+    /// The key has not left this computer: no such name, no connection, or a certificate that
+    /// is not valid.
+    NotSent,
+    /// The connection broke later. The server may have the key.
+    Broken,
 }
 
-/// Why nothing was sent. The key is in none of these.
+/// Why nobody was asked: nothing was sent. The key is in none of these.
 #[derive(Debug)]
 pub enum Declined {
     NotHttps,
@@ -95,6 +99,27 @@ struct Target {
     path: String,
 }
 
+/// These say how a message is sent or belong to the connection, and curl writes some of them
+/// itself. A key in one of them would change the request.
+fn reserved(name: &str) -> bool {
+    const NAMES: [&str; 12] = [
+        "accept",
+        "connection",
+        "content-length",
+        "expect",
+        "host",
+        "http2-settings",
+        "keep-alive",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "user-agent",
+    ];
+    let name = name.to_ascii_lowercase();
+    NAMES.contains(&&*name) || name.starts_with("proxy-")
+}
+
 impl Request {
     /// Whether [`call`] would take this, for the moment when the owner registers it. Asks nobody.
     pub fn check(&self) -> Result<(), Declined> {
@@ -109,7 +134,9 @@ impl Request {
                     .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
         };
         match &self.authorization {
-            Authorization::Header(name) if !named(name) => return Err(Declined::Header),
+            Authorization::Header(name) if !named(name) || reserved(name) => {
+                return Err(Declined::Header);
+            }
             Authorization::Basic(user) if user.contains(':') || user.contains(char::is_control) => {
                 return Err(Declined::User);
             }
@@ -162,6 +189,16 @@ pub fn call(request: &Request, key: Vec<u8>) -> Result<Answer, Declined> {
     call_with(request, key, look_up, None)
 }
 
+/// The same with the certificate of a test server. Never in the application.
+#[cfg(feature = "trial")]
+pub fn call_trusting(
+    request: &Request,
+    key: Vec<u8>,
+    certificate: &Path,
+) -> Result<Answer, Declined> {
+    call_with(request, key, look_up, Some(certificate))
+}
+
 type LookUp = fn(&str, u16) -> io::Result<Vec<IpAddr>>;
 
 fn look_up(host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
@@ -189,7 +226,7 @@ fn call_with(
     let addresses = match told.recv_timeout(LONGEST) {
         Ok(Ok(addresses)) if !addresses.is_empty() => addresses,
         Err(RecvTimeoutError::Timeout) => return Ok(Answer::TimedOut),
-        _ => return Ok(Answer::NoConnection),
+        _ => return Ok(Answer::NotSent),
     };
     if !request.private
         && let Some(address) = addresses.iter().find(|address| !public(**address))
@@ -253,18 +290,26 @@ fn call_with(
         let _ = pipe.write_all(&settings.0);
     }
     // curl keeps the time itself. This is for a curl that does not.
-    let Some(ended) = wait(&mut child, end + Duration::from_secs(1))? else {
-        return Ok(Answer::TimedOut);
+    let ended = match wait(&mut child, end + Duration::from_secs(1)) {
+        Ok(Some(ended)) => ended,
+        Ok(None) => return Ok(Answer::TimedOut),
+        // From the start on nobody can say that nothing was sent.
+        Err(_) => return Ok(Answer::Broken),
     };
     let mut status = String::new();
     if let Some(pipe) = child.stdout.take() {
-        pipe.take(8).read_to_string(&mut status)?;
+        let _ = pipe.take(8).read_to_string(&mut status);
     }
-    Ok(match (ended.code(), status.parse()) {
-        (Some(0), Ok(status)) if request.accepts(status) => Answer::Accepted(status),
-        (Some(0), Ok(status)) => Answer::Rejected(status),
+    // An answer that only announces another one has a status below 200.
+    let status = status.parse().ok().filter(|status| *status >= 200);
+    Ok(match (ended.code(), status) {
+        (Some(0), Some(status)) if request.accepts(status) => Answer::Accepted(status),
+        (_, Some(status)) if !request.accepts(status) => Answer::Rejected(status),
         (Some(28), _) => Answer::TimedOut,
-        _ => Answer::NoConnection,
+        // No connection, no agreement on TLS, a certificate that is not valid, and no
+        // certificates to compare it with. curl gives these up before it writes a request.
+        (Some(7 | 35 | 51 | 60 | 77), None) => Answer::NotSent,
+        _ => Answer::Broken,
     })
 }
 

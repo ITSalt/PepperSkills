@@ -35,6 +35,17 @@ def serve(raw):
         path = request.split()[1].decode()
         if path == "/silent":
             time.sleep(60)
+        elif path == "/broken":
+            return
+        elif path.startswith("/cut/"):
+            # More is promised than comes.
+            client.sendall(head(path[5:], "Content-Length: 100") + b"a part")
+        elif path.startswith("/early/"):
+            # Not the answer yet, and there is none.
+            client.sendall(f"HTTP/1.1 {path[7:]} X\r\n\r\n".encode())
+        elif path == "/slow":
+            time.sleep(2)
+            client.sendall(head(200, "Content-Length: 0"))
         elif path == "/endless":
             client.sendall(head(200))
             while True:

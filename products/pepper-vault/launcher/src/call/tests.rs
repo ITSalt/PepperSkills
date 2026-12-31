@@ -133,6 +133,66 @@ fn the_key_arrives_once_and_the_status_decides() {
     }
 }
 
+/// After the key has gone out nobody says that it has not, and nobody asks again.
+#[test]
+fn a_connection_that_breaks_after_the_request_is_told_apart() {
+    let server = Server::start("broken");
+    for (path, answer) in [
+        ("/broken", Answer::Broken),
+        ("/early/103", Answer::Broken),
+        ("/cut/200", Answer::Broken),
+        ("/cut/401", Answer::Rejected(401)),
+        ("/cut/500", Answer::Rejected(500)),
+    ] {
+        let _ = fs::remove_file(server.directory.join("log"));
+        assert_eq!(server.ask(&server.request(path)), answer, "{path}");
+        let log = server.log();
+        assert_eq!(log.matches("CONNECTION\n").count(), 1, "{path}");
+        assert_eq!(log.matches(MARK).count(), 1, "{path}");
+    }
+}
+
+#[test]
+fn without_a_name_or_a_connection_the_key_is_not_sent() {
+    fn nobody(_: &str, _: u16) -> io::Result<Vec<IpAddr>> {
+        Err(io::ErrorKind::NotFound.into())
+    }
+    fn nowhere(_: &str, _: u16) -> io::Result<Vec<IpAddr>> {
+        Ok(vec![])
+    }
+    let request = |port| Request {
+        address: format!("https://localhost:{port}/"),
+        authorization: Authorization::Bearer,
+        accepted: vec![],
+        private: true,
+    };
+    for look_up in [nobody, nowhere] {
+        let answer = call_with(&request(443), MARK.into(), look_up, None).unwrap();
+        assert_eq!(answer, Answer::NotSent);
+    }
+    // Nobody listens there any more.
+    let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = door.local_addr().unwrap().port();
+    drop(door);
+    let answer = call_with(&request(port), MARK.into(), here, None).unwrap();
+    assert_eq!(answer, Answer::NotSent);
+    // Somebody listens who does not speak TLS.
+    let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = door.local_addr().unwrap().port();
+    let other = thread::spawn(move || {
+        let (mut stream, _) = door.accept().unwrap();
+        let _ = stream.write_all(b"220 another protocol\r\n");
+        let mut seen = Vec::new();
+        let _ = stream.read_to_end(&mut seen);
+        seen
+    });
+    let answer = call_with(&request(port), MARK.into(), here, None).unwrap();
+    assert_eq!(answer, Answer::NotSent);
+    let seen = other.join().unwrap();
+    let mut parts = seen.windows(MARK.len());
+    assert!(!parts.any(|part| part == MARK.as_bytes()));
+}
+
 #[test]
 fn a_redirect_is_not_followed() {
     let server = Server::start("redirect");
@@ -147,11 +207,11 @@ fn a_certificate_that_is_not_valid_gets_no_key() {
     let request = server.request("/200");
     // Of nobody that the system knows.
     let answer = call_with(&request, MARK.into(), here, None).unwrap();
-    assert_eq!(answer, Answer::NoConnection);
+    assert_eq!(answer, Answer::NotSent);
     // Of another name.
     let mut other = request.clone();
     other.address = request.address.replace("localhost", "other.test");
-    assert_eq!(server.ask(&other), Answer::NoConnection);
+    assert_eq!(server.ask(&other), Answer::NotSent);
     assert_eq!(server.log(), "CONNECTION\nCONNECTION\n");
 }
 
@@ -161,6 +221,12 @@ fn http_and_a_private_address_get_no_key() {
     let mut request = server.request("/200");
     request.private = false;
     let answer = call_with(&request, MARK.into(), here, Some(&server.certificate()));
+    assert!(matches!(answer, Err(Declined::Private(_))));
+    // One public address does not make up for it.
+    fn both(_: &str, _: u16) -> io::Result<Vec<IpAddr>> {
+        Ok(vec![[8, 8, 8, 8].into(), Ipv4Addr::LOCALHOST.into()])
+    }
+    let answer = call_with(&request, MARK.into(), both, Some(&server.certificate()));
     assert!(matches!(answer, Err(Declined::Private(_))));
     // The same with the names of the system.
     assert!(matches!(
@@ -186,7 +252,7 @@ fn the_name_is_asked_once_and_the_request_goes_to_that_address() {
     let request = server.request("/200");
     let trust = server.certificate();
     let answer = call_with(&request, MARK.into(), elsewhere, Some(&trust)).unwrap();
-    assert_eq!(answer, Answer::NoConnection);
+    assert_eq!(answer, Answer::NotSent);
     assert_eq!(ASKED.load(Ordering::SeqCst), 1);
     assert_eq!(server.log(), "");
     assert_eq!(server.ask(&request), Answer::Accepted(200));
@@ -207,7 +273,7 @@ fn settings_of_the_user_and_the_environment_do_nothing() {
         assert_eq!(answer, Answer::Accepted(200));
         // SSL_CERT_FILE and `insecure` would let this through.
         let answer = call_with(&request, MARK.into(), here, None).unwrap();
-        assert_eq!(answer, Answer::NoConnection);
+        assert_eq!(answer, Answer::NotSent);
         return;
     }
     let server = Server::start("settings");
@@ -379,7 +445,20 @@ fn requests_beyond_the_contract_are_refused() {
         };
         assert!(matches!(request.check(), Err(Declined::Parameters)));
     }
-    for name in ["", "X Key", "X:", "@file", "X\r\nY"] {
+    for name in [
+        "",
+        "X Key",
+        "X:",
+        "@file",
+        "X\r\nY",
+        "Host",
+        "hOST",
+        "Content-Length",
+        "Transfer-Encoding",
+        "Connection",
+        "Proxy-Authorization",
+        "User-Agent",
+    ] {
         let authorization = Authorization::Header(name.into());
         let request = Request {
             authorization,
