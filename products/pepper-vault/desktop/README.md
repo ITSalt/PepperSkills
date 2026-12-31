@@ -191,7 +191,8 @@ The logic is in [update.rs](./logic/src/update.rs), the panel in [update.js](./p
 - The folder is noted in `updates.json`, and so is each file, folder and link that the update
   makes in there, a file with its SHA-256. The next start removes only what is still exactly
   that. A file of somebody else stays, also under a name that the update uses, and so does the
-  folder then. A note counts only for a folder of this program at this place. Without one
+  folder then. What a failed download has written is known by the open file and not by its name,
+  and what an archive holds by unpacking it twice. A note counts only for a folder of this program at this place. Without one
   nothing is removed. So a part of a download stays after a crash in the middle of it, and the
   first update from a version without this list leaves the folder with the former version.
 - The database is locked right before the replacement, and nothing opens one until the

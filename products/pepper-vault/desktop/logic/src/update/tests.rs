@@ -43,6 +43,8 @@ impl Host for Fake {
 struct Site {
     files: Mutex<BTreeMap<String, Vec<u8>>>,
     asked: Mutex<Vec<String>>,
+    /// What happens on the disk when the program is asked for.
+    during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Site {
@@ -59,6 +61,11 @@ impl Site {
                 while reader.read_line(&mut request).unwrap() > 2 {}
                 let path = request.split(' ').nth(1).unwrap().to_owned();
                 own.asked.lock().unwrap().push(request);
+                if path.ends_with("/program.bin")
+                    && let Some(happens) = own.during.lock().unwrap().take()
+                {
+                    happens();
+                }
                 let (status, body) = match own.files.lock().unwrap().get(&path) {
                     Some(body) => ("200 OK", body.clone()),
                     None => ("404 Not Found", Vec::new()),
@@ -556,6 +563,51 @@ fn a_part_of_a_download_goes_only_if_the_update_saw_it_last() {
     trial.again("0.0.1");
     trial.updates.clean();
     assert_eq!(fs::read(attempt.download()).unwrap(), b"a part");
+}
+
+/// Another file takes the name of the download while that is loaded. The update does
+/// not take it for its own part, neither now nor at the next start.
+#[cfg(unix)]
+#[test]
+fn a_file_that_replaces_the_download_stays() {
+    let mut trial = Trial::new("0.0.1");
+    trial.database();
+    trial.release("0.0.2");
+    trial.check();
+    let home = trial.folder.join(HOME);
+    *trial.site.during.lock().unwrap() = Some(Box::new(move || {
+        let named = |path: &PathBuf| path.to_string_lossy().contains(".update-");
+        let entries = fs::read_dir(&home).unwrap();
+        let mut paths = entries.map(|entry| entry.unwrap().path());
+        let letter = home.join("letter");
+        fs::write(&letter, "mine").unwrap();
+        fs::rename(letter, paths.find(named).unwrap().join("new")).unwrap();
+    }));
+    failed(&trial.load(), "update_damaged");
+    for _ in 0..2 {
+        let left = trial.beside();
+        assert_eq!(left.len(), 1);
+        assert_eq!(fs::read(left[0].join("new")).unwrap(), b"mine");
+        trial.again("0.0.1");
+        trial.updates.clean();
+    }
+}
+
+/// The folder of the unpacked archive can get a file of somebody else as well.
+#[test]
+fn only_what_comes_from_the_archive_is_recorded() {
+    let trial = Trial::new("0.0.1");
+    let [one, two] = ["one", "two"].map(|name| {
+        let folder = trial.folder.join(name);
+        fs::create_dir_all(folder.join("app/inner")).unwrap();
+        fs::write(folder.join("app/inner/code"), NEW).unwrap();
+        folder
+    });
+    fs::write(one.join("app/letter"), "mine").unwrap();
+    let made = json!(program::both(&one, &two).unwrap());
+    let paths: Vec<_> = made.as_array().unwrap().iter().collect();
+    assert_eq!(paths.len(), 4, "{made}");
+    assert!(!made.to_string().contains("letter"));
 }
 
 /// A link in the place of a folder of the update leads to files of somebody else.

@@ -4,7 +4,7 @@ use crate::failure::{Code, Failure, Result};
 use pepper_vault_store::Digest;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -15,6 +15,8 @@ const MARK: &str = ".update-";
 /// The names in the folder of an update, besides that of the program.
 const NEW: &str = "new";
 const INSIDE: &str = "inside";
+/// The archive unpacked once more, to tell what comes from it.
+const AGAIN: &str = "again";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
@@ -65,6 +67,14 @@ impl Is {
 }
 
 impl Made {
+    /// A folder that was just made, and nothing about what lies in it.
+    fn folder() -> Self {
+        Self {
+            path: PathBuf::new(),
+            is: Is::Folder,
+        }
+    }
+
     /// Remove it. False if it is still there and still ours: Windows keeps the
     /// file of a program until that has ended.
     fn remove(&self, folder: &Path) -> bool {
@@ -109,6 +119,38 @@ fn all(place: &Path, path: &Path) -> io::Result<Vec<Made>> {
         is,
     });
     Ok(made)
+}
+
+/// What two folders both have. Nobody else puts the same into both, so this comes
+/// from the archive that was unpacked into each.
+pub(super) fn both(one: &Path, two: &Path) -> io::Result<Vec<Made>> {
+    let mut made = all(one, Path::new(""))?;
+    let other = all(two, Path::new(""))?;
+    made.retain(|one| other.contains(one));
+    Ok(made)
+}
+
+/// These, as they lie below another path of the folder of the update.
+fn below(path: &str, made: &[Made]) -> Vec<Made> {
+    let moved = made.iter().map(|one| Made {
+        path: Path::new(path).join(&one.path).components().collect(),
+        is: one.is.clone(),
+    });
+    moved.collect()
+}
+
+/// The name still belongs to this open file.
+#[cfg(unix)]
+fn same(own: &fs::File, path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let place = |found: fs::Metadata| (found.dev(), found.ino());
+    Ok(place(own.metadata()?) == place(fs::symlink_metadata(path)?))
+}
+
+/// As long as `create` has the file open, Windows gives its name to no other.
+#[cfg(not(unix))]
+fn same(_: &fs::File, path: &Path) -> io::Result<bool> {
+    fs::symlink_metadata(path).map(|found| found.is_file())
 }
 
 impl Program {
@@ -224,13 +266,27 @@ impl Attempt {
         }
     }
 
-    /// The loaded file as it is: a part, if the loading has just failed.
-    pub(super) fn part(&self) -> Vec<Made> {
-        all(&self.download(), Path::new(NEW)).unwrap_or_default()
+    /// The file for the download. This fails if anything has the name already.
+    pub(super) fn create(&self) -> io::Result<fs::File> {
+        let mut options = fs::OpenOptions::new();
+        #[cfg(windows)]
+        {
+            // Others can read and write it, but not remove or rename it.
+            const READ_AND_WRITE: u32 = 1 | 2;
+            std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, READ_AND_WRITE);
+        }
+        let options = options.read(true).write(true).create_new(true);
+        options.open(self.download())
     }
 
-    fn inside(&self) -> PathBuf {
-        self.folder.join(INSIDE)
+    /// What has come of the download, if the loading has just failed. `own` is the
+    /// file that was made for it. Nothing if another one has the name by now.
+    pub(super) fn part(&self, mut own: fs::File) -> io::Result<Option<Made>> {
+        let mut bytes = Vec::new();
+        own.rewind()?;
+        own.read_to_end(&mut bytes)?;
+        let part = Self::whole(&Digest::of(&bytes).to_string());
+        Ok(same(&own, &self.download())?.then_some(part))
     }
 
     /// What changes places with the program, under the name of the program. After
@@ -265,28 +321,43 @@ impl Attempt {
             }
             return Ok(());
         }
-        // This fails if anything has the name already.
-        fs::create_dir(self.inside()).map_err(|error| failed(&error))?;
         // The archive holds the application under its own name.
-        let mut ditto = Command::new("/usr/bin/ditto");
-        let done = ditto.args(["-x", "-k"]).arg(self.download());
-        let done = done.arg(self.inside()).output();
-        // A part as well, if it has failed.
-        record(all(&self.inside(), Path::new(INSIDE)).map_err(|error| failed(&error))?)?;
-        let done = done.map_err(|error| failed(&error))?;
-        if !done.status.success() {
-            return Err(failed(&String::from_utf8_lossy(&done.stderr)));
+        let [inside, again] = [INSIDE, AGAIN].map(|name| self.folder.join(name));
+        for (name, folder) in [(INSIDE, &inside), (AGAIN, &again)] {
+            // This fails if anything has the name already.
+            fs::create_dir(folder).map_err(|error| failed(&error))?;
+            record(below(name, &[Made::folder()]))?;
+            let mut ditto = Command::new("/usr/bin/ditto");
+            let done = ditto.args(["-x", "-k"]).arg(self.download());
+            let done = done.arg(folder).output();
+            let done = done.map_err(|error| failed(&error))?;
+            if !done.status.success() {
+                return Err(failed(&String::from_utf8_lossy(&done.stderr)));
+            }
         }
-        let entries = fs::read_dir(self.inside()).map_err(|error| failed(&error))?;
+        let made = both(&inside, &again).map_err(|error| failed(&error))?;
+        record(below(INSIDE, &made))?;
+        record(below(AGAIN, &made))?;
+        self.remove(&below(AGAIN, &made));
+        let entries = fs::read_dir(&inside).map_err(|error| failed(&error))?;
         let mut found = entries.flatten().map(|entry| entry.path());
         let new = found.find(|path| is_folder(path));
         let new = new.ok_or_else(|| failed(&"no application in the archive"))?;
-        record(all(&new, self.name()).map_err(|error| failed(&error))?)?;
+        // The same under the name that it gets now.
+        let name = new.file_name().unwrap_or_default();
+        let moved = made.iter().filter_map(|one| {
+            Some(Made {
+                path: self.name().join(one.path.strip_prefix(name).ok()?),
+                is: one.is.clone(),
+            })
+        });
+        let moved: Vec<_> = moved.collect();
+        record(below("", &moved))?;
         flush(&new)
             .and_then(|()| fs::remove_file(self.download()))
             .and_then(|()| fs::rename(new, self.aside()))
             .map_err(|error| failed(&error))?;
-        let _ = fs::remove_dir(self.inside());
+        let _ = fs::remove_dir(inside);
         Ok(())
     }
 
@@ -323,19 +394,24 @@ impl Attempt {
         }
     }
 
+    /// False if one of them is still there and still ours.
+    fn remove(&self, made: &[Made]) -> bool {
+        // What lies in a folder goes before it.
+        let mut made: Vec<_> = made.iter().collect();
+        made.sort_by_key(|one| std::cmp::Reverse(one.path.components().count()));
+        // Each is tried, also after one that stays.
+        made.iter().filter(|one| !one.remove(&self.folder)).count() == 0
+    }
+
     /// Remove what is recorded and still the same, and then the folder, if nothing
     /// else is in it. Whether it is done: Windows keeps the file of a program until
     /// that has ended.
     pub(super) fn clean(&self, made: &[Made], tries: usize) -> bool {
-        // What lies in a folder goes before it.
-        let mut made: Vec<_> = made.iter().collect();
-        made.sort_by_key(|one| std::cmp::Reverse(one.path.components().count()));
         (0..tries).any(|tried| {
             if tried > 0 {
                 thread::sleep(Duration::from_millis(250));
             }
-            // Each is tried, also after one that stays.
-            if made.iter().filter(|one| !one.remove(&self.folder)).count() > 0 {
+            if !self.remove(made) {
                 return false;
             }
             match fs::remove_dir(&self.folder) {

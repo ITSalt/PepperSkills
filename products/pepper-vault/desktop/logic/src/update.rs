@@ -464,14 +464,17 @@ impl Updates {
     fn fetch(&self, source: &Source, new: &Manifest, attempt: &Attempt) -> Result<()> {
         let file = new.file().ok_or(Code::UpdateRejected)?;
         self.record(vec![Attempt::whole(&file.sha256)])?;
-        let to = attempt.download();
-        // This fails if anything has the name already.
-        let open = fs::File::create_new(&to);
-        let open = open.map_err(|error| Failure::new(Code::UpdatePlace, error))?;
-        if let Err(failure) = source.load(new, open, &to) {
-            let _ = self.record(attempt.part());
+        let disk = |error| Failure::new(Code::UpdatePlace, error);
+        let open = attempt.create().map_err(disk)?;
+        // What this writes is known by this handle, whatever has the name later.
+        let own = open.try_clone().map_err(disk)?;
+        if let Err(failure) = source.load(new, open, &attempt.download()) {
+            if let Ok(Some(part)) = attempt.part(own) {
+                let _ = self.record(vec![part]);
+            }
             return Err(failure);
         }
+        drop(own);
         attempt.unpack(|made| self.record(made))
     }
 
