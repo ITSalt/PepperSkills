@@ -34,7 +34,10 @@ async function walkUpdate(after, mark) {
       await until('the entry from before', () => at('open') && get('#entries li')?.textContent.includes('Mail'));
       press('#update-open');
       press('#update-check');
-      await until('no newer version', () => get('#update-said') && !get('#update-start') && get('#failure').textContent === '');
+      // The first words say only that it asks.
+      const asking = get('#update-said').textContent;
+      await until('no newer version', () => ![undefined, asking].includes(get('#update-said')?.textContent));
+      if (get('#update-start')) throw new Error('it finds a newer version than itself');
       report.failed = null;
       return report;
     }

@@ -36,6 +36,18 @@ unset PEPPER_VAULT_UPDATE_KEY
 "$python" -m http.server $port --bind 127.0.0.1 --directory "$trial/site" 2> "$trial/requests" &
 server=$!
 trap 'kill $server' EXIT
+# The program asks once at its start. The server looks up the name of the computer
+# before it listens, and that can take longer than the program needs to start.
+SECONDS=0
+until curl -q --silent --fail --max-time 5 --output /dev/null "http://127.0.0.1:$port/tags?ready"; do
+    kill -0 $server
+    if ((SECONDS > 180)); then
+        echo 'The server of the trial does not answer'
+        exit 1
+    fi
+    sleep 1
+done
+echo "The server answers after $SECONDS seconds"
 code=0
 "$program" --probe-update "$folder" || code=$?
 # The new version writes the report. The old one does only if it fails.
@@ -44,6 +56,9 @@ for ((i = 0; i < 240; i++)); do
     sleep 1
 done
 cat "$trial/requests" "$trial/folder/report.json"
+# What the program has noted of its question, and what is on the disk.
+cat "$trial/folder/data/updates.json" || true
+find "$trial/installed" -mindepth 1 -maxdepth 2
 cp "$trial/folder/report.json" target/bundle/update-report.json
 "$python" - "$trial/folder/report.json" <<'PYTHON'
 import json, sys
