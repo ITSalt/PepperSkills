@@ -1,6 +1,6 @@
 //! The registry cannot be written. This needs the connection, so it cannot be outside.
 use super::*;
-use crate::{Delivery, Environment, Field, Fingerprint, Program};
+use crate::{ApiCall, Delivery, Environment, Field, Fingerprint, Operation, Program};
 use pepper_vault_codec::{Secret, Uuid};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::AtomicUsize;
@@ -31,6 +31,10 @@ impl Executor for Neighbours {
     fn run(&self, _: &Program, _: Vec<Input>) -> Outcome {
         self.0.fetch_add(1, Ordering::SeqCst);
         Outcome::Succeeded
+    }
+    fn call(&self, _: &ApiCall, _: Secret) -> Reply {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Reply::Accepted
     }
 }
 
@@ -70,14 +74,16 @@ impl Setup {
             address: address(),
             base: "work".into(),
             entry: Uuid([1; 16]),
-            fields: vec![Field {
-                name: "Password".into(),
-                to: Delivery::Stdin,
-            }],
-            program: Program {
-                path: "/opt/example/check".into(),
-                fingerprint: Fingerprint([1; 32]),
-                arguments: vec![],
+            action: Action::Run {
+                fields: vec![Field {
+                    name: "Password".into(),
+                    to: Delivery::Stdin,
+                }],
+                program: Program {
+                    path: "/opt/example/check".into(),
+                    fingerprint: Fingerprint([1; 32]),
+                    arguments: vec![],
+                },
             },
             rule: Rule::Ask,
         };
@@ -108,6 +114,7 @@ impl Setup {
             id: id.into(),
             task: "T".into(),
             attempt: "A".into(),
+            operation: Operation::Run,
             address: address(),
         }))
     }
@@ -199,6 +206,7 @@ fn claim(setup: &Setup, caller: &Caller, number: usize, attempt: &str) -> Result
         id: format!("{number:08x}-ab20-4191-9694-a2c7d7a11ede"),
         task: "T".into(),
         attempt: attempt.into(),
+        operation: Operation::Run,
         address: address(),
     };
     match setup.controller.answer(caller, &Call::Request(request))? {

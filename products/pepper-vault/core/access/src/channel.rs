@@ -489,14 +489,14 @@ mod tests {
     #[test]
     fn only_a_whole_line_tells_the_version() {
         let greeted = |text: &str| greet(&mut text.as_bytes());
-        assert_eq!(greeted("Welcome\npepper-vault relay 1\n"), Some(true));
-        assert_eq!(greeted("pepper-vault relay 2\n"), Some(false));
+        assert_eq!(greeted("Welcome\npepper-vault relay 2\n"), Some(true));
+        assert_eq!(greeted("pepper-vault relay 1\n"), Some(false));
         // The connection was lost here. That passes.
         for text in [
             "",
             "Welcome\n",
             "pepper-vault relay ",
-            "pepper-vault relay 1",
+            "pepper-vault relay 2",
         ] {
             assert_eq!(greeted(text), None, "{text}");
         }

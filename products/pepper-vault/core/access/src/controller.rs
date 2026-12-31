@@ -1,9 +1,9 @@
 //! Decides about requests and spends approvals. The window of the owner calls
 //! it directly, an agent only through the socket.
-use crate::profile::{Address, Profile, Rule};
+use crate::profile::{Action, Address, Profile, Rule};
 use crate::quiet::{self, quietly};
 use crate::registry::{self, Error, Event, Filter, Given, Record};
-use crate::traits::{Caller, Executor, Input, Outcome, Source, Subject, Values};
+use crate::traits::{Caller, Executor, Input, Outcome, Reply, Source, Subject, Values};
 use crate::wire::{Answer, Call, Code, Request, State};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::collections::HashSet;
@@ -86,8 +86,9 @@ pub struct Asked {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Waiting {
     pub asked: Asked,
-    /// The program with its arguments, the entry and the fields it gets. A
-    /// change of the profile revokes the request, so this cannot be out of date.
+    /// The program with its arguments or the call of an API, the entry and the
+    /// fields it gets. A change of the profile revokes the request, so this
+    /// cannot be out of date.
     pub profile: Profile,
     pub seconds_left: u64,
 }
@@ -254,7 +255,9 @@ impl Controller {
             if !caller.actions.contains(&request.address) {
                 return Err(Code::NotFound);
             }
+            // There is no such action of the other kind.
             let found = registry::profile(tx, &request.address)?;
+            let found = found.filter(|(one, _)| one.operation() == request.operation);
             found.map(Ok).ok_or(Code::NotFound)
         };
         let (profile, number) = match self.within(|tx, _| look(tx))? {
@@ -293,6 +296,7 @@ impl Controller {
                 account: caller.account.clone(),
                 attempt: request.attempt.clone(),
                 task: request.task.clone(),
+                operation: request.operation,
                 address: request.address.clone(),
                 state,
                 profile: number,
@@ -393,7 +397,7 @@ impl Controller {
                 let given = Given {
                     base: profile.base.clone(),
                     entry: profile.entry,
-                    fields: names(&profile),
+                    fields: profile.fields(),
                 };
                 let reason = "the action begins";
                 registry::change(tx, &record, State::Executing, reason, Some(given), now)?;
@@ -419,7 +423,7 @@ impl Controller {
     }
 
     fn execute(&self, profile: &Profile, revision: &str) -> (State, &'static str) {
-        let fields = names(profile);
+        let fields = profile.fields();
         let values = self
             .parts
             .values
@@ -428,8 +432,21 @@ impl Controller {
         let Some(values) = values else {
             return (State::Failed, "the database gave no values");
         };
-        let inputs = profile
-            .fields
+        let (fields, program) = match &profile.action {
+            Action::Run { fields, program } => (fields, program),
+            Action::Call { call } => {
+                let Some(key) = values.into_iter().next() else {
+                    return (State::Failed, "the database gave no values");
+                };
+                return match self.parts.executor.call(call, key) {
+                    Reply::Accepted => (State::Succeeded, "the server accepted the request"),
+                    Reply::Rejected => (State::Failed, "the server refused the request"),
+                    Reply::NotSent => (State::Failed, "the key was not sent"),
+                    Reply::NoAnswer => (State::Unknown, "no answer from the server"),
+                };
+            }
+        };
+        let inputs = fields
             .iter()
             .zip(values)
             .map(|(field, value)| Input {
@@ -437,7 +454,7 @@ impl Controller {
                 value,
             })
             .collect();
-        match self.parts.executor.run(&profile.program, inputs) {
+        match self.parts.executor.run(program, inputs) {
             Outcome::Succeeded => (State::Succeeded, "succeeded"),
             Outcome::Failed => (State::Failed, "the program failed or did not start"),
             Outcome::Unknown => (State::Unknown, "the result is not known"),
@@ -572,11 +589,6 @@ impl Controller {
     }
 }
 
-fn names(profile: &Profile) -> Vec<String> {
-    let names = profile.fields.iter().map(|field| field.name.clone());
-    names.collect()
-}
-
 fn revoke(
     tx: &Transaction,
     reason: &str,
@@ -629,9 +641,9 @@ fn repeated(tx: &Transaction, caller: &Caller, request: &Request) -> Result<Opti
         return Ok(None);
     }
     let known = own(tx, caller, &request.id)?;
-    if (&known.task, &known.attempt, &known.address)
-        != (&request.task, &request.attempt, &request.address)
-    {
+    let same = (&known.task, &known.attempt, &known.address)
+        == (&request.task, &request.attempt, &request.address);
+    if !same || known.operation != request.operation {
         return Err(Code::Conflict);
     }
     Ok(Some(known.state))

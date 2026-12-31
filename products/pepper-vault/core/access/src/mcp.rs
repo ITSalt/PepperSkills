@@ -1,5 +1,5 @@
 //! The same four calls as tools of the Model Context Protocol, over stdio.
-use crate::wire::{self, Answer, Code, Method};
+use crate::wire::{self, Answer, Code, Method, Operation};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -126,10 +126,12 @@ fn tool(method: Method) -> Value {
     let (description, properties) = match method {
         Method::Capabilities => ("What Pepper Vault can do for this session.", json!({})),
         Method::Request => (
-            "Ask the owner to run the action vault://project/environment/profile. The owner \
-             decides in a window of the application, so the first answer is usually pending: ask \
-             vault_status until the state is final. Values of secrets are never returned. Make a \
-             new UUIDv4 for request_id, and repeat a call with the same one.",
+            "Ask the owner for the action vault://project/environment/profile. run.profile runs a \
+             program, and api.call sends one GET with a key, for stage only: each action takes \
+             one of them. The owner decides in a window of the application, so the first answer \
+             is usually pending: ask vault_status until the state is final. Values of secrets \
+             and what a server answers are never returned. Make a new UUIDv4 for request_id, and \
+             repeat a call with the same one.",
             json!({
                 "version": version,
                 "task_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$"},
@@ -137,7 +139,7 @@ fn tool(method: Method) -> Value {
                 "request_id": uuid,
                 "project": alias,
                 "environment": {"type": "string", "enum": ["dev", "stage"]},
-                "operation": {"type": "string", "enum": ["run.profile"]},
+                "operation": {"type": "string", "enum": Operation::ALL.map(Operation::name)},
                 "profile": alias,
             }),
         ),

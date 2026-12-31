@@ -1,4 +1,5 @@
 //! What the owner has registered: an address and the action behind it.
+use crate::wire::Operation;
 use pepper_vault_codec::Uuid;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -114,6 +115,46 @@ pub struct Field {
     pub to: Delivery,
 }
 
+/// How the key reaches the server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Authorization {
+    /// `Authorization: Bearer KEY`
+    Bearer,
+    /// The key alone in the header of this name.
+    Header(String),
+    /// The key is the password of this user.
+    Basic(String),
+}
+
+/// One GET to a pinned address. Whoever registers it asks the executor whether it is
+/// fit: the rules for the parts are there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiCall {
+    pub url: String,
+    pub authorization: Authorization,
+    /// The statuses that count as success. None named: every 2xx.
+    pub accepted: Vec<u16>,
+    /// The name may lead to an address that is private, local or reserved.
+    pub private: bool,
+    /// The name of the field with the key.
+    pub field: String,
+}
+
+/// What is done after a yes. In the registry a program looks as it did before there
+/// were calls, so profiles of an earlier version open.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Action {
+    Run {
+        fields: Vec<Field>,
+        program: Program,
+    },
+    Call {
+        call: ApiCall,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Rule {
@@ -129,43 +170,59 @@ pub struct Profile {
     pub base: String,
     #[serde(with = "entry")]
     pub entry: Uuid,
-    pub fields: Vec<Field>,
-    pub program: Program,
+    #[serde(flatten)]
+    pub action: Action,
     pub rule: Rule,
 }
 
 impl Profile {
+    /// The only operation that a request for this profile can name.
+    pub fn operation(&self) -> Operation {
+        match self.action {
+            Action::Run { .. } => Operation::Run,
+            Action::Call { .. } => Operation::Call,
+        }
+    }
+
+    /// The names of the fields whose values the action gets, in its order.
+    pub fn fields(&self) -> Vec<String> {
+        match &self.action {
+            Action::Run { fields, .. } => fields.iter().map(|field| field.name.clone()).collect(),
+            Action::Call { call } => vec![call.field.clone()],
+        }
+    }
+
     pub(crate) fn check(&self) -> Result<(), &'static str> {
         if !alias(&self.address.project) || !alias(&self.address.name) {
             return Err("the address is not valid");
         }
-        if self.base.is_empty() || self.fields.is_empty() {
+        if self.base.is_empty() || self.fields().is_empty() {
             return Err("the database or the fields are missing");
         }
-        let path = &self.program.path;
+        let (fields, program) = match &self.action {
+            Action::Run { fields, program } => (fields, program),
+            Action::Call { .. } if self.address.environment != Environment::Stage => {
+                return Err("a call of an API is for stage only");
+            }
+            Action::Call { .. } => return Ok(()),
+        };
+        let path = &program.path;
         if !path.is_absolute() {
             return Err("the path of the program is not absolute");
         }
         // It is stored as text, and the system ends a text at a zero.
         if path.to_str().is_none_or(|path| path.contains('\0'))
-            || self
-                .program
-                .arguments
-                .iter()
-                .any(|text| text.contains('\0'))
+            || program.arguments.iter().any(|text| text.contains('\0'))
         {
             return Err("the program cannot be started like this");
         }
-        for (index, field) in self.fields.iter().enumerate() {
+        for (index, field) in fields.iter().enumerate() {
             if let Delivery::Variable(name) = &field.to
                 && !variable(name)
             {
                 return Err("the name of a variable is not allowed");
             }
-            if self.fields[..index]
-                .iter()
-                .any(|other| other.to == field.to)
-            {
+            if fields[..index].iter().any(|other| other.to == field.to) {
                 return Err("two fields go to one place");
             }
         }

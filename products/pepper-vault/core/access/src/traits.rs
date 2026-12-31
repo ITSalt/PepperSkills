@@ -1,6 +1,6 @@
 //! What the controller needs from its neighbours. It calls none of them while
 //! it holds its own lock, so they may call it back.
-use crate::profile::{Address, Delivery, Program};
+use crate::profile::{Address, ApiCall, Delivery, Program};
 use pepper_vault_codec::{Secret, Uuid};
 
 /// Where a request comes from.
@@ -85,10 +85,25 @@ pub enum Outcome {
     Unknown,
 }
 
-/// Runs a program once.
+/// How a call of an API ended. Neither the status nor anything else of the answer is here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reply {
+    Accepted,
+    /// The server has answered, and not with a status that counts as success.
+    Rejected,
+    /// Proven: the key has not left this computer.
+    NotSent,
+    /// The connection broke after that, or the time was over.
+    NoAnswer,
+}
+
+/// Runs a program or calls an API, once.
 pub trait Executor: Send + Sync {
     /// Compare the fingerprint, run, wait within a limit of time. Never repeat.
     /// A panic counts as `Unknown`, and nothing of its text is printed. A thread
     /// of the executor that holds values needs [`crate::quietly`] for this.
     fn run(&self, program: &Program, inputs: Vec<Input>) -> Outcome;
+
+    /// Send one GET with this key and wait within a limit of time. The same holds.
+    fn call(&self, call: &ApiCall, key: Secret) -> Reply;
 }

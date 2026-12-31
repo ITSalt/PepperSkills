@@ -44,6 +44,7 @@ pub fn request(number: u32) -> Request {
         id: id(number),
         task: "WP-APP-01".into(),
         attempt: ATTEMPT.into(),
+        operation: Operation::Run,
         address: address("vault://demo/stage/smoke"),
     }
 }
@@ -53,16 +54,34 @@ pub fn profile(text: &str) -> Profile {
         address: address(text),
         base: "work".into(),
         entry: Uuid([7; 16]),
-        fields: vec![Field {
-            name: "Password".into(),
-            to: Delivery::Variable("DEMO_PASSWORD".into()),
-        }],
-        program: Program {
-            path: "/opt/example/check".into(),
-            fingerprint: Fingerprint([9; 32]),
-            arguments: vec!["--quick".into()],
+        action: Action::Run {
+            fields: vec![Field {
+                name: "Password".into(),
+                to: Delivery::Variable("DEMO_PASSWORD".into()),
+            }],
+            program: Program {
+                path: "/opt/example/check".into(),
+                fingerprint: Fingerprint([9; 32]),
+                arguments: vec!["--quick".into()],
+            },
         },
         rule: Rule::Ask,
+    }
+}
+
+/// The same address and entry, with a call of an API.
+pub fn api(text: &str) -> Profile {
+    Profile {
+        action: Action::Call {
+            call: ApiCall {
+                url: "https://api.example.com/health".into(),
+                authorization: Authorization::Header("X-Key".into()),
+                accepted: vec![200],
+                private: false,
+                field: "Password".into(),
+            },
+        },
+        ..profile(text)
     }
 }
 
@@ -73,6 +92,8 @@ pub struct Around {
     pub revision: Mutex<Option<String>>,
     pub gives: AtomicBool,
     pub outcome: Mutex<Outcome>,
+    pub reply: Mutex<Reply>,
+    pub called: Mutex<Vec<ApiCall>>,
     pub runs: AtomicUsize,
     pub received: Mutex<Vec<Vec<u8>>>,
     /// While it is closed, the executor waits.
@@ -92,6 +113,8 @@ impl Around {
             revision: Mutex::new(Some("1".into())),
             gives: AtomicBool::new(true),
             outcome: Mutex::new(Outcome::Succeeded),
+            reply: Mutex::new(Reply::Accepted),
+            called: Mutex::default(),
             runs: AtomicUsize::new(0),
             received: Mutex::default(),
             gate: (Mutex::new(true), Condvar::new()),
@@ -166,6 +189,13 @@ impl Executor for Around {
         let gate = self.gate.0.lock().unwrap();
         drop(self.gate.1.wait_while(gate, |open| !*open).unwrap());
         *self.outcome.lock().unwrap()
+    }
+
+    fn call(&self, call: &ApiCall, key: Secret) -> Reply {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        self.called.lock().unwrap().push(call.clone());
+        self.received.lock().unwrap().push(key.expose().to_vec());
+        *self.reply.lock().unwrap()
     }
 }
 
