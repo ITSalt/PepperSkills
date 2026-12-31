@@ -8,12 +8,17 @@ publish = false
 [dependencies]
 ed25519-dalek = { version = "2.2", default-features = false, features = ["zeroize"] }
 getrandom = "0.4"
+pepper-vault-access = { path = "../../core/access" }
 pepper-vault-codec = { path = "../../core/codec", features = ["kdbx"] }
 pepper-vault-import = { path = "../../core/import" }
 pepper-vault-store = { path = "../../core/store" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+# It has nothing for Windows.
+[target.'cfg(unix)'.dependencies]
+pepper-vault-launcher = { path = "../../launcher" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

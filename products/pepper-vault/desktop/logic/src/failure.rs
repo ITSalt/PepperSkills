@@ -82,6 +82,17 @@ codes! {
     UpdateFailed = "update_failed",
     UpdateRestart = "update_restart",
     UpdateStranded = "update_stranded",
+    // The actions of agents.
+    AgentsUnusable = "agents_unusable",
+    AgentsGone = "agents_gone",
+    AgentsEntry = "agents_entry",
+    AgentsProgram = "agents_program",
+    AgentsChanged = "agents_changed",
+    AgentsAddress = "agents_address",
+    AgentsTaken = "agents_taken",
+    AgentsFields = "agents_fields",
+    AgentsServer = "agents_server",
+    AgentsNoFile = "agents_no_file",
     // The rest.
     VersionGone = "version_gone",
     TooManyVersions = "too_many_versions",

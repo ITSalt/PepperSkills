@@ -2330,6 +2330,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pepper-vault-access"
+version = "0.0.0"
+dependencies = [
+ "pepper-vault-codec",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "pepper-vault-codec"
 version = "0.0.0"
 dependencies = [
@@ -2361,6 +2372,7 @@ dependencies = [
 name = "pepper-vault-desktop-dev"
 version = "0.0.0"
 dependencies = [
+ "pepper-vault-access",
  "pepper-vault-codec",
  "pepper-vault-desktop-logic",
  "serde_json",
@@ -2374,8 +2386,10 @@ dependencies = [
  "getrandom 0.4.4",
  "libc",
  "openvireo-kdbx",
+ "pepper-vault-access",
  "pepper-vault-codec",
  "pepper-vault-import",
+ "pepper-vault-launcher",
  "pepper-vault-store",
  "serde",
  "serde_json",
@@ -2402,6 +2416,15 @@ dependencies = [
  "miniz_oxide 0.9.1",
  "sha2 0.10.9",
  "zeroize",
+]
+
+[[package]]
+name = "pepper-vault-launcher"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "sha2 0.10.9",
 ]
 
 [[package]]
