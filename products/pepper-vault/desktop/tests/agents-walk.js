@@ -41,17 +41,14 @@ async function walkAgents(account, api, seen) {
     get('#action-entry').dispatchEvent(new Event('change'));
     await until('the fields', () => get('[data-field=Notes]'));
   };
-  /** The next request: what its card says, and how it ends after a yes. */
-  const allow = async () => {
-    await until('the request of the agent', () => get('#asked-yes'), 90);
+  /** Say yes to the request for this action. The card is what it has shown. The next request
+   *  can come before the page says how this one has ended, so that is for the end. */
+  const allow = async (name) => {
+    await until(`the request for ${name}`, () => get('#asked-yes') && get('#asked .address').textContent.endsWith(`/${name}`), 90);
     const asked = get('#asked').textContent;
     await until('the pause before an answer', () => !get('#asked-yes').matches('[data-waiting]'));
     press('#asked-yes');
     await until('the running action', () => get('#asked').textContent !== '' && !get('#asked-no') && !get('#asked [data-ended]'));
-    await until('its end', () => get('#asked [data-ended]'));
-    const { ended } = get('#asked [data-ended]').dataset;
-    if (ended !== 'succeeded') throw new Error(`the action has ended as ${ended}: ${get('#asked').textContent}`);
-    press('#ended-close');
     return asked;
   };
   const at = (session) => screen.className === session && !document.body.classList.contains('working');
@@ -101,8 +98,12 @@ async function walkAgents(account, api, seen) {
 
     // The request comes over another screen.
     press('#agents-back');
-    report.asked = [await allow()];
-    if (api) report.asked.push(await allow());
+    report.asked = [await allow('smoke')];
+    if (api) report.asked.push(await allow('health'));
+    const ends = () => [...document.querySelectorAll('#asked [data-ended]')].map((one) => one.dataset.ended);
+    await until('the end of each', () => ends().length === report.asked.length);
+    report.ended = ends();
+    if (report.ended.some((state) => state !== 'succeeded')) throw new Error(`the actions have ended as ${report.ended}: ${get('#asked').textContent}`);
     press('#agents-open');
     await until('the journal', () => get('#journal li'));
     report.journal = [...document.querySelectorAll('#journal li')].map((line) => line.textContent);
