@@ -1,8 +1,33 @@
 #!/usr/bin/env bash
+# All checks, or one stage of them: ci/macos [STAGE]
+# GitHub keeps the times of the steps even if a runner is lost with its log. So
+# with one step for each stage, it can be seen where that was.
 set -euo pipefail
 python=${PYTHON:-python3}
 # The names of the tests come at once, not in large pieces.
 export PYTHONUNBUFFERED=1
-# It takes 11 to 15 minutes. With the report, a hang ends within 25.
-"$python" -B ci/watch.py 1200 bash ../scripts/check.sh core
-"$python" -B ci/test_watch.py
+
+watch() {
+    "$python" -B ci/watch.py "$@"
+}
+
+# The stages do what ../scripts/check.sh does for `core`.
+tests() {
+    # shellcheck disable=SC2016
+    watch 540 bash -o pipefail -c 'cargo test --locked --all-features "$@" | "$0" ../scripts/test_results.py' "$python" "$@"
+}
+
+case ${1:-} in
+    '')
+        # It takes 11 to 15 minutes. With the report, a hang ends within 25.
+        watch 1200 bash ../scripts/check.sh core
+        "$python" -B ci/test_watch.py ;;
+    dependencies) watch 540 "$python" ../scripts/dependencies.py --all-features ;;
+    fmt) cargo fmt --all -- --check ;;
+    clippy) watch 540 cargo clippy --locked --workspace --all-features --all-targets -- -D warnings ;;
+    access|codec|store) tests --package "pepper-vault-$1" ;;
+    # Whatever has no stage of its own, so that no new crate is forgotten.
+    others) tests --workspace --exclude pepper-vault-access --exclude pepper-vault-codec --exclude pepper-vault-store ;;
+    watch) "$python" -B ci/test_watch.py ;;
+    *) echo 'usage: ci/macos [dependencies|fmt|clippy|access|codec|store|others|watch]' >&2; exit 2 ;;
+esac

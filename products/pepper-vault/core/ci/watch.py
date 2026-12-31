@@ -11,21 +11,29 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 EVERY = 60
-# The report may take this long, whatever hangs. Then everything is ended.
+# The report may take this long. Then everything is ended.
 REPORT = 90
+# And this long after the limit it is over, even if the report itself hangs.
+LAST = 180
 TARGET = str(Path(__file__).resolve().parents[1] / "target") + "/"
 
 
 def output(*command, limit=20):
-    """What a program prints. Next to a process that hangs in the system, it can hang too."""
+    """What a program prints. Next to a process that hangs in the system, it can
+    hang there too, and then nothing ends it. So nobody waits for it: `run` would."""
     try:
-        done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, timeout=limit)
-        return done.stdout.decode(errors="replace").strip()
-    except (OSError, subprocess.TimeoutExpired) as error:
+        program = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT)
+    except OSError as error:
+        return f"({error})"
+    try:
+        return program.communicate(timeout=limit)[0].decode(errors="replace").strip()
+    except subprocess.TimeoutExpired as error:
+        program.kill()
         return f"({error})"
 
 
@@ -89,8 +97,16 @@ def end(mine):
         output("sudo", "-n", "kill", "-KILL", *others)
 
 
+def give_up():
+    os.write(1, b"\n::error::The check hangs, and so does the report about it.\n")
+    os._exit(1)
+
+
 def watch(limit, command):
     begin = time.monotonic()
+    last = threading.Timer(limit + LAST, give_up)
+    last.daemon = True
+    last.start()
     check = subprocess.Popen(command)
     while True:
         left = limit - (time.monotonic() - begin)

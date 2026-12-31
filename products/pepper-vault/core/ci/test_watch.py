@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import watch
 
@@ -28,6 +29,23 @@ class Watch(unittest.TestCase):
     def test_the_code_of_a_check_is_passed_on(self):
         for code in (0, 3):
             self.assertEqual(self.run_watch(30, "bash", "-c", f"exit {code}")[0], code)
+
+    def test_nobody_waits_for_a_program_that_cannot_be_ended(self):
+        begin = time.monotonic()
+        with mock.patch.object(subprocess.Popen, "kill") as kill:
+            self.assertIn("timed out", watch.output("sleep", "15", limit=1))
+        kill.assert_called_once()
+        self.assertLess(time.monotonic() - begin, 10)
+
+    def test_a_report_that_hangs_is_ended(self):
+        # Nothing answers, and nothing is ended.
+        code = ("import time, watch; watch.LAST = 1; watch.processes = lambda: time.sleep(20); "
+                "watch.watch(1, ['sleep', '20'])")
+        begin = time.monotonic()
+        done = subprocess.run([sys.executable, "-B", "-c", code], cwd=Path(watch.__file__).parent,
+                              stdout=subprocess.DEVNULL, timeout=60)
+        self.assertEqual(done.returncode, 1)
+        self.assertLess(time.monotonic() - begin, 15)
 
     def test_a_hang_is_named_and_ended(self):
         Path(watch.TARGET).mkdir(exist_ok=True)
