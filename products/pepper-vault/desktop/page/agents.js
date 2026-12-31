@@ -56,6 +56,7 @@ async function take(next) {
     next.actions = known?.actions ?? [];
   }
   known = next;
+  recall();
   if (complete) follow();
   if (open && next.servers && journal?.last !== next.last) {
     const events = await request('agents_journal', { project }).catch(() => null);
@@ -63,6 +64,14 @@ async function take(next) {
     if (events) journal = { ...events, last: next.last };
   }
   draw();
+}
+
+/** A later delivery there takes the way back from an earlier one, also from one whose end
+ *  is still on the screen. */
+function recall() {
+  for (const one of ended) {
+    if (one.target && known.latest?.find(({ request: id }) => id === one.id)?.target === null) one.target = null;
+  }
 }
 
 /** What has waited or run and does neither now has ended, and the owner is told how. */
