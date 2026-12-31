@@ -7,6 +7,7 @@ use std::fs;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::AtomicU32;
@@ -69,6 +70,10 @@ impl Door {
             .stdin(input)
             .stdout(OwnedFd::from(stream))
             .stderr(Stdio::null())
+            // On GitHub the test shares its process group with the runner and its
+            // agent. Whatever sudo and sshd do as root to their own group must not
+            // reach these.
+            .process_group(0)
             .spawn()
             .unwrap();
         self.last.store(child.id(), Ordering::SeqCst);

@@ -25,7 +25,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       jobs: ${{ steps.plan.outputs.jobs }}
-      core: ${{ steps.plan.outputs.core }}
+      core: ${{ steps.core.outputs.others }}
+      core_macos: ${{ steps.core.outputs.macos }}
       desktop: ${{ steps.plan.outputs.desktop }}
       launcher: ${{ steps.plan.outputs.launcher }}
     steps:
@@ -36,12 +37,21 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
         with:
           python-version: '3.12'
-      - run: python -m pip install jsonschema==4.25.1
+      - run: python -m pip install jsonschema==4.25.1 PyYAML==6.0.3
       - run: python docs/pepper-vault/examples/check_contracts.py
       - id: plan
         run: python products/pepper-vault/scripts/ci.py plan
+      # On macOS the core has jobs of its own: see core-macos.
+      - id: core
+        env:
+          CORE: ${{ steps.plan.outputs.core }}
+        run: |
+          echo "others=$(jq -c 'map(select(.platform != "macos"))' <<< "$CORE")" >> "$GITHUB_OUTPUT"
+          echo "macos=$(jq 'any(.[]; .platform == "macos")' <<< "$CORE")" >> "$GITHUB_OUTPUT"
       - if: steps.plan.outputs.jobs != '[]' || steps.plan.outputs.core != '[]' || steps.plan.outputs.desktop != '[]' || steps.plan.outputs.launcher != '[]'
-        run: python -m unittest discover -s products/pepper-vault/scripts -p 'test_*.py'
+        run: |
+          python -m unittest discover -s products/pepper-vault/scripts -p 'test_*.py'
+          python -m unittest discover -s products/pepper-vault/core/ci -p 'test_*.py'
 
   prototype:
     needs: contracts
@@ -84,6 +94,60 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  # GitHub loses some of these runners, and the log with them. A job that ends
+  # soon costs less then, and its steps still show the stage. The tests of access
+  # start sshd as root, so they are apart. A limit is about twice the usual time.
+  core-macos:
+    name: core (macos, ${{ matrix.part }})
+    needs: contracts
+    if: needs.contracts.outputs.core_macos == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: access, minutes: 6 }
+          - { part: store, minutes: 16 }
+          - { part: rest, minutes: 12 }
+    runs-on: macos-latest
+    timeout-minutes: ${{ matrix.minutes }}
+    env:
+      PYTHON: python
+    outputs:
+      access: ${{ steps.done.outputs.access }}
+      store: ${{ steps.done.outputs.store }}
+      rest: ${{ steps.done.outputs.rest }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: products/pepper-vault/core
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.12'
+      # In each of the jobs: nothing is compiled before the audit has passed.
+      - run: bash ci/macos dependencies
+      - if: matrix.part != 'rest'
+        run: bash ci/macos ${{ matrix.part }} build
+      - if: matrix.part != 'rest'
+        run: bash ci/macos ${{ matrix.part }}
+      - if: matrix.part == 'rest'
+        run: bash ci/macos fmt
+      - if: matrix.part == 'rest'
+        run: bash ci/macos clippy
+      - if: matrix.part == 'rest'
+        run: bash ci/macos codec build
+      - if: matrix.part == 'rest'
+        run: bash ci/macos codec
+      - if: matrix.part == 'rest'
+        run: bash ci/macos others build
+      - if: matrix.part == 'rest'
+        run: bash ci/macos others
+      - id: done
+        run: echo "${{ matrix.part }}=passed" >> "$GITHUB_OUTPUT"
+
   core:
     needs: contracts
     if: needs.contracts.outputs.core != '[]'
@@ -94,7 +158,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     outputs:
       core_linux: ${{ steps.done.outputs.core_linux }}
-      core_macos: ${{ steps.done.outputs.core_macos }}
       core_windows: ${{ steps.done.outputs.core_windows }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -209,7 +272,7 @@ jobs:
 
   vault:
     if: always()
-    needs: [contracts, prototype, core, desktop, launcher]
+    needs: [contracts, prototype, core, core-macos, desktop, launcher]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -222,10 +285,16 @@ jobs:
           OUTPUTS: ${{ toJSON(needs.prototype.outputs) }}
           CORE_RESULT: ${{ needs.core.result }}
           CORE_OUTPUTS: ${{ toJSON(needs.core.outputs) }}
+          MACOS_RESULT: ${{ needs.core-macos.result }}
+          MACOS_OUTPUTS: ${{ toJSON(needs.core-macos.outputs) }}
           DESKTOP_RESULT: ${{ needs.desktop.result }}
           DESKTOP_OUTPUTS: ${{ toJSON(needs.desktop.outputs) }}
           LAUNCHER_RESULT: ${{ needs.launcher.result }}
           LAUNCHER_OUTPUTS: ${{ toJSON(needs.launcher.outputs) }}
         run: |
           test "$CONTRACTS" = success
+          # The core has passed on macOS if each of its jobs there has.
+          CORE_OUTPUTS=$(jq -c --arg result "$MACOS_RESULT" --argjson parts "$MACOS_OUTPUTS" '
+            .core_macos = if $result == "success" and ($parts | [.access, .store, .rest] | all(. == "passed"))
+              then "passed" else "" end' <<< "$CORE_OUTPUTS")
           python3 products/pepper-vault/scripts/ci.py verify

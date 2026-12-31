@@ -1,3 +1,41 @@
 #!/usr/bin/env bash
+# All checks, or one stage of them: ci/macos [STAGE [build]]
+# The jobs of the workflow run the stages one by one. GitHub keeps the times of
+# the steps even if it loses a runner with its log, so they show the stage.
 set -euo pipefail
-bash ../scripts/check.sh core
+python=${PYTHON:-python3}
+
+# The stages do together what ../scripts/check.sh does for `core`. With `build`,
+# the tests of a stage are only compiled.
+tests() {
+    if [[ $build == build ]]; then
+        cargo test --locked --all-features "$@" --no-run
+    else
+        cargo test --locked --all-features "$@" | "$python" ../scripts/test_results.py
+    fi
+}
+
+# As in check.sh: every stage runs in a shell of its own, so each one makes sure
+# that it uses the Rust of the workspace.
+if [[ -n ${1:-} ]]; then
+    version=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+    if [[ $(rustc +stable --version 2>/dev/null || true) == "rustc $version "* ]]; then
+        export RUSTUP_TOOLCHAIN=stable
+    fi
+    [[ $(rustc --version) == "rustc $version "* ]] || {
+        echo "Rust $version required" >&2
+        exit 1
+    }
+fi
+
+build=${2:-}
+case ${1:-} in
+    '') bash ../scripts/check.sh core ;;
+    dependencies) "$python" ../scripts/dependencies.py --all-features ;;
+    fmt) cargo fmt --all -- --check ;;
+    clippy) cargo clippy --locked --workspace --all-features --all-targets -- -D warnings ;;
+    access|codec|store) tests --package "pepper-vault-$1" ;;
+    # Whatever has no stage of its own, so that no new crate is forgotten.
+    others) tests --workspace --exclude pepper-vault-access --exclude pepper-vault-codec --exclude pepper-vault-store ;;
+    *) echo 'usage: ci/macos [dependencies|fmt|clippy|access|codec|store|others [build]]' >&2; exit 2 ;;
+esac
