@@ -581,10 +581,16 @@ fn a_lost_connection_and_a_killed_worker_leave_a_whole_file() {
     root(&["install", "-d", "-m", "777", FAULTS]);
     // As soon as the service gets the directory of the state, root is done there.
     let install = || demo.installed(&given("RECEIVER_FAULTS"));
+    let mut planted = false;
     let sender = paused("state-given", install, || {
         let journal = "/var/lib/pepper-vault-receiver/cut/state/journal";
-        fails(&["-u", &demo.user, "ln", "-sT", "/etc", journal]);
+        let link = Command::new("sudo")
+            .args(["-n", "-u", &demo.user, "ln", "-sT", ROOT, journal])
+            .status()
+            .unwrap();
+        planted = link.success();
     });
+    assert!(!planted, "the service could put a link there");
     let mut before = BEFORE.to_owned();
     for step in [
         "frame-read",
