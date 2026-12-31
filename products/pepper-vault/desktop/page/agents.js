@@ -2,7 +2,7 @@
 // program decides, and this shows. What is asked lies over every screen.
 import { reasonText, t } from './texts.js';
 import {
-  answerButton, button, byId, call, clearFailure, fieldName, h, PLAIN, say, screen, showFailure, state, strip,
+  answerButton, button, byId, call, clearFailure, fieldName, h, FIELDS, PLAIN, say, screen, showFailure, state, strip,
 } from './app.js';
 
 /** What the program said last. Null if it was dropped since. */
@@ -301,11 +301,26 @@ function about(action) {
   const row = (label, ...content) => h('div', { class: 'row' }, h('dt', {}, label), h('dd', {}, ...content));
   const { program, arguments: words, fields } = action;
   return [
-    row(t('action_program'), h('code', {}, program)),
-    words.length ? row(t('action_arguments'), h('ul', {}, words.map((word) => h('li', {}, h('code', {}, word))))) : null,
-    row(t('action_entry'), entryText(action)),
-    row(t('action_fields'), h('ul', {}, fields.map(({ name, variable }) => h('li', {},
-      variable === null ? t('field_input', { field: fieldName(name) }) : t('field_variable', { field: fieldName(name), variable }))))),
+    row(t('action_program'), exact(program)),
+    words.length ? row(t('action_arguments'), h('ul', { 'data-arguments': '' }, words.map((word) => h('li', {}, exact(word),
+      word ? null : h('span', { class: 'muted' }, ` ${t('argument_empty')}`))))) : null,
+    row(t('action_entry'), h('span', { class: 'spaces' }, marked(entryText(action)))),
+    row(t('action_fields'), h('ul', {}, fields.map(({ name, variable }) => {
+      const field = FIELDS.includes(name) ? fieldName(name) : exact(fieldName(name));
+      return h('li', {}, variable === null ? filled('field_input', { field }) : filled('field_variable', { field, variable: exact(variable) }));
+    }))),
+const SIGNS = { '\n': '\\n', '\r': '\\r', '\t': '\\t' };
+
+/** What cannot be seen in a text, or looks like a space and is none, gets a sign. */
+const marked = (text) => text.split(/((?! )[\p{C}\p{Z}\p{Default_Ignorable_Code_Point}\u2800])/u).map((piece, at) => (at % 2
+  ? h('span', { class: 'sign' }, SIGNS[piece] ?? `U+${piece.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}`) : piece));
+
+/** A text as it is, with every space and with its beginning and its end. */
+const exact = (text) => h('code', { class: 'exact' }, marked(text));
+
+/** A text of the page with elements in its places. */
+const filled = (key, places) => t(key, Object.fromEntries(Object.keys(places).map((name) => [name, `{${name}}`]))).split(/\{(\w+)\}/).map((piece, at) => (at % 2 ? places[piece] : piece));
+
   ].filter(Boolean);
 }
 
@@ -394,7 +409,7 @@ function drawFields() {
 function drawProgram() {
   const { program, fingerprint } = form.program ?? form.action ?? {};
   byId('action-program').replaceChildren(...(program
-    ? [h('p', {}, h('code', {}, program)), h('p', { class: 'muted' }, t('fingerprint'), ' ', h('code', {}, fingerprint))]
+    ? [h('p', {}, exact(program)), h('p', { class: 'muted' }, t('fingerprint'), ' ', h('code', {}, fingerprint))]
     : [h('p', { class: 'muted' }, t('program_none'))]));
 }
 
@@ -413,12 +428,16 @@ function actionForm() {
     const fields = form.fields.map((name, index) => ({ name, index })).filter(({ index }) => byId(`field-${index}`).checked)
       .map(({ name, index }) => ({ name, variable: value(`how-${index}`) === 'variable' ? value(`variable-${index}`).trim() : null }));
     run(async () => {
+/** One argument in a line, also an empty one. The end of the last line is none. */
+const words = (text) => text.replace(/\n$/, '').split('\n').slice(text ? 0 : 1);
+const lines = (all) => all.join('\n') + (all.at(-1) === '' ? '\n' : '');
+
       const own = era;
       const next = await request('agents_action_save', {
         former: action?.address ?? null,
         project: value('action-project').trim(), environment: value('action-environment'), name: value('action-name').trim(),
         entry: form.entry ?? '', fields, program: form.program?.number ?? null,
-        arguments: value('action-arguments').split('\n').filter((line) => line.trim()),
+        arguments: words(value('action-arguments')),
         servers: known.servers.map(({ name }) => name).filter((name) => form.servers.has(name)),
       });
       form = null;
@@ -440,7 +459,7 @@ function actionForm() {
     h('div', { class: 'field' }, h('strong', {}, t('action_program')), h('div', { id: 'action-program' }),
       h('div', { class: 'actions' }, button(t('program_choose'), choose, { id: 'action-choose' })),
       h('p', { class: 'muted' }, t('program_about'))),
-    input('action-arguments', t('action_arguments_form'), { rows: 3, value: (action?.arguments ?? []).join('\n') }, 'textarea'),
+    input('action-arguments', t('action_arguments_form'), { rows: 3, value: lines(action?.arguments ?? []) }, 'textarea'),
     h('p', { class: 'muted' }, t('arguments_about')),
     h('fieldset', {}, h('legend', {}, t('action_servers')),
       known.servers.length ? known.servers.map(({ name }) => h('label', { class: 'check' },
