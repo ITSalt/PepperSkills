@@ -1489,7 +1489,7 @@ function become(next) {
 
 export {
   act, adrift, answerButton, become, button, byId, call, change, changed, clearFailure, compare, conceal, drawGroups, field, fieldName, focus, forget,
-  goesOn, h, hold, isSetting, settingName, loadList, lock, long, poll, render, saved, say, screen, settled, showFailure, state, strip, view, warn, FIELDS, PLAIN, Refused,
+  goesOn, h, hold, settingName, loadList, lock, long, poll, render, saved, say, screen, settled, showFailure, state, strip, view, warn, FIELDS, PLAIN, Refused,
 };
 
 async function start() {

@@ -24,6 +24,16 @@ pub(super) fn setting(name: &str) -> bool {
     name.starts_with(first) && name.bytes().all(known)
 }
 
+/// The names of what a delivery of this entry sends, for the delivery and for the window.
+pub(super) fn settings(entry: &EntryInfo) -> Vec<String> {
+    // Every entry has the address, mostly an empty one. It counts if there is one.
+    let there = |name: &str| name != "URL" || !entry.url.expose().is_empty();
+    let names = entry.fields.iter().map(|field| field.name.clone());
+    let mut names: Vec<_> = names.filter(|one| setting(one) && there(one)).collect();
+    names.sort();
+    names
+}
+
 /// The title, the user name and the address stand for the entry in the window, also if
 /// another program has protected them.
 fn key(field: &FieldInfo) -> bool {
@@ -76,14 +86,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 .filter(|field| key(field))
                 .map(|field| field.name.clone())
                 .collect(),
-            settings: {
-                // Every entry has the address, mostly an empty one. It counts if there is one.
-                let there = |name: &str| name != "URL" || !entry.url.expose().is_empty();
-                let names = entry.fields.iter().map(|field| field.name.clone());
-                let mut names: Vec<_> = names.filter(|one| setting(one) && there(one)).collect();
-                names.sort();
-                names
-            },
+            settings: settings(entry),
         })
     }
 

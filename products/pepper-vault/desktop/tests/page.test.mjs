@@ -3946,6 +3946,26 @@ test('only the delivery that a restore would undo names the command, while the c
   }
 });
 
+test('the form of an action names exactly the settings that are sent (RB-268)', async () => {
+  for (const [url, names] of [['', 'TOKEN'], ['https://example.com', 'TOKEN, URL']]) {
+    const { page, close } = await openAgents('en', browser);
+    try {
+      // Another program has protected the address, so the page does not get its value.
+      await page.foreign([['Title', 'App settings', false], ['TOKEN', `${MARKER}-token`, true], ['URL', url, true]]);
+      await page.press('#agents-open');
+      await page.press('#action-add');
+      await page.until(`document.querySelector('#action-entry option') !== null`);
+      await page.run(`{ const entry = document.querySelector('#action-entry'); entry.selectedIndex = 0; entry.dispatchEvent(new Event('change')); }`);
+      await page.until(`document.querySelector('#deploy-settings').textContent !== ''`);
+      assert.equal(await page.run(`document.querySelector('#deploy-settings').textContent`), `These settings are sent: ${names}`);
+      assert.equal(await page.run(`document.querySelector('#deploy-url').hidden`), url === '');
+      assert.deepEqual(page.messages, []);
+    } finally {
+      await close();
+    }
+  }
+});
+
 test('a setting that another program had in the open is hidden once it is replaced here (F-1)', async () => {
   const page = await open('en', []);
   try {

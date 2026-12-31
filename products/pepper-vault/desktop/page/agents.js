@@ -2,7 +2,7 @@
 // program decides, and this shows. What is asked lies over every screen.
 import { reasonText, t } from './texts.js';
 import {
-  answerButton, button, byId, call, clearFailure, fieldName, h, isSetting, settingName, FIELDS, PLAIN, say, screen, showFailure, state, strip,
+  answerButton, button, byId, call, clearFailure, fieldName, h, settingName, FIELDS, PLAIN, say, screen, showFailure, state, strip,
 } from './app.js';
 
 /** What the program said last. Null if it was dropped since. */
@@ -566,7 +566,7 @@ async function chooseEntry(id) {
   own.fields = entry.fields.map(({ name }) => name);
   // The program refuses any other field: it would show the key in the open.
   own.keys = entry.fields.filter(({ name, secret }) => secret && !['Title', 'UserName', 'URL'].includes(name)).map(({ name }) => name);
-  own.settings = entry.fields.filter(({ name, value, secret }) => isSetting(name) || (name === 'URL' && (secret || value))).map(({ name }) => name).sort();
+  own.settings = entry.settings;
   drawFields();
 }
 
