@@ -29,7 +29,8 @@ class Pipeline(unittest.TestCase):
         window = product + "desktop/page/app.js"
         for paths, expected in [
                 ([storage], {"storage"}), ([storage, docs], {"storage"}),
-                ([window], {"desktop"}), ([product + "launcher/src/peer.rs"], {"launcher"}),
+                ([window], {"desktop"}),
+                ([product + "launcher/src/peer.rs"], {"desktop", "launcher"}),
                 ([core], {"core", "desktop"}), ([core, docs], {"core", "desktop"}),
                 ([core, storage], {"core", "desktop", "storage"}),
                 ([product + "prototypes/.gitignore"], prototypes),
@@ -75,7 +76,7 @@ class Pipeline(unittest.TestCase):
                 ("scripts/ci.py", dict(jobs=prototypes, core=core, desktop=desktop, launcher=launcher)),
                 ("core/Cargo.toml", dict(jobs=[], core=core, desktop=desktop, launcher=[])),
                 ("desktop/Cargo.toml", dict(jobs=[], core=[], desktop=desktop, launcher=[])),
-                ("launcher/Cargo.toml", dict(jobs=[], core=[], desktop=[], launcher=launcher)),
+                ("launcher/Cargo.toml", dict(jobs=[], core=[], desktop=desktop, launcher=launcher)),
                 ("prototypes/.gitignore", dict(jobs=prototypes, core=[], desktop=[], launcher=[]))]:
             with self.subTest(path=path):
                 self.assertEqual(self.run_script("plan", ["products/pepper-vault/" + path]), expected)
@@ -83,8 +84,8 @@ class Pipeline(unittest.TestCase):
     def test_core_result(self):
         def check(paths, core, outputs, prototypes="skipped", others=(), desktop=None,
                   launcher="skipped", launched=()):
-            # The window is planned with every change of the core.
-            planned = any(p.startswith("core/") for p in paths)
+            # The window is planned with every change of the core and of the launcher.
+            planned = any(p.startswith(("core/", "launcher/")) for p in paths)
             window = desktop if desktop is not None else window_passed if planned else {}
             self.run_script("verify", ["products/pepper-vault/" + p for p in paths], draft=False,
                             RESULT=prototypes, OUTPUTS=json.dumps(dict.fromkeys(others, "passed")),
