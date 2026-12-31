@@ -2,8 +2,8 @@
 //! sudo and the sshd of the system. `ci/installed` starts these tests on GitHub
 //! and nowhere else, one after the other.
 #![cfg(target_os = "linux")]
-use pepper_vault_receiver::sender::{End, Reason, Report, Sender};
-use pepper_vault_receiver::{Plan, Values, target::Target};
+use pepper_vault_receiver::sender::{End, Planned, Reason, Report, Sender};
+use pepper_vault_receiver::{Values, target::Target};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -82,18 +82,19 @@ fn after(token: &str) -> String {
     format!("KEEP=same\nTOKEN={token}\n")
 }
 
-fn applied() -> Report {
-    Report {
-        end: End::Applied,
-        reason: None,
-    }
+/// What a report says, without the number of the delivery.
+type Said = (End, Option<Reason>);
+
+fn said(report: Report) -> Said {
+    (report.end, report.reason)
 }
 
-fn ended(end: End, reason: Reason) -> Report {
-    Report {
-        end,
-        reason: Some(reason),
-    }
+fn applied() -> Said {
+    (End::Applied, None)
+}
+
+fn ended(end: End, reason: Reason) -> Said {
+    (end, Some(reason))
 }
 
 /// A service with a file, and the key of an owner for it.
@@ -223,12 +224,16 @@ fn given(name: &str) -> String {
     std::env::var(name).unwrap()
 }
 
-fn plan(sender: &Sender) -> Plan {
+fn plan(sender: &Sender) -> Planned {
     sender.plan(&["TOKEN", "KEEP"]).unwrap()
 }
 
-fn deliver(sender: &Sender, token: &str) -> Report {
-    sender.deliver(&plan(sender), &values(token))
+fn deliver(sender: &Sender, token: &str) -> Said {
+    said(sender.deliver(&plan(sender), &values(token)))
+}
+
+fn check(sender: &Sender) -> Said {
+    said(sender.check().unwrap().unwrap())
 }
 
 /// Whatever there is of the receiver on this machine.
@@ -419,11 +424,11 @@ fn an_owner_installs_delivers_restores_and_removes() {
     assert!(!done && told.contains("remove app first"), "{told}");
 
     let first = plan(&sender);
-    assert_eq!(first.names.added, ["TOKEN"]);
-    assert_eq!(first.names.overwritten, ["KEEP"]);
-    assert_eq!(first.names.removed, ["OLD"]);
+    assert_eq!(first.names().added, ["TOKEN"]);
+    assert_eq!(first.names().overwritten, ["KEEP"]);
+    assert_eq!(first.names().removed, ["OLD"]);
     let token = format!("{MARKER}_1");
-    assert_eq!(sender.deliver(&first, &values(&token)), applied());
+    assert_eq!(said(sender.deliver(&first, &values(&token))), applied());
     assert_eq!(demo.read(), after(&token));
 
     // The service of the owner, with its own account, reads the new values.
@@ -517,7 +522,7 @@ fn an_owner_installs_delivers_restores_and_removes() {
     demo.remove();
     assert_eq!((demo.read(), demo.slots()), (after(&token), vec![]));
     assert_eq!(traces("app").len(), 3, "{:?}", traces("app"));
-    assert_eq!(sender.plan(&["TOKEN"]), Err(Reason::Refused));
+    assert_eq!(sender.plan(&["TOKEN"]).unwrap_err(), Reason::Refused);
     assert_eq!(deliver(&other, &token), applied());
     second.remove();
     assert_eq!(second.read(), after(&token));
@@ -527,8 +532,13 @@ fn an_owner_installs_delivers_restores_and_removes() {
 }
 
 /// Stop the worker at `step` of a delivery, and do something then.
-fn at(sender: &Sender, step: &str, token: &str, act: impl FnOnce()) -> Report {
+fn at(sender: &Sender, step: &str, token: &str, act: impl FnOnce()) -> Said {
     let plan = plan(sender);
+    paused(step, || said(sender.deliver(&plan, &values(token))), act)
+}
+
+/// Stop the program with faults at `step` of `run`, and do something then.
+fn paused<T: Send>(step: &str, run: impl FnOnce() -> T + Send, act: impl FnOnce()) -> T {
     let file = |name: &str| Path::new(FAULTS).join(name);
     let _ = feed(
         &mut sudo(&["rm", "-f", file("paused").to_str().unwrap()]),
@@ -536,13 +546,13 @@ fn at(sender: &Sender, step: &str, token: &str, act: impl FnOnce()) -> Report {
     );
     fs::write(file("pause"), step).unwrap();
     thread::scope(|scope| {
-        let delivery = scope.spawn(|| sender.deliver(&plan, &values(token)));
+        let run = scope.spawn(run);
         until(step, || {
             fs::read_to_string(file("paused")).is_ok_and(|text| text == step)
         });
         act();
         fs::remove_file(file("pause")).unwrap();
-        delivery.join().unwrap()
+        run.join().unwrap()
     })
 }
 
@@ -572,6 +582,7 @@ fn a_lost_connection_and_a_killed_worker_leave_a_whole_file() {
     let sender = demo.installed(&given("RECEIVER_FAULTS"));
     let mut before = BEFORE.to_owned();
     for step in [
+        "frame-read",
         "prepared",
         "file-created",
         "file-written",
@@ -600,17 +611,12 @@ fn a_lost_connection_and_a_killed_worker_leave_a_whole_file() {
             );
         });
         assert_eq!(report, ended(End::Unknown, Reason::Lost), "{step}");
-        let mut found = None;
         until("the end of the delivery", || {
-            found = sender.check();
-            found
-                .as_ref()
-                .is_some_and(|report| report.end != End::Unknown)
+            check(&sender).0 != End::Unknown
         });
-        assert_eq!(found, Some(applied()), "{step}");
         assert_eq!(demo.read(), after(&token), "{step}");
         let inode = demo.inode();
-        assert_eq!(sender.check(), None);
+        assert_eq!(check(&sender), applied(), "{step}");
         assert_eq!(demo.inode(), inode);
         before = after(&token);
 
@@ -626,16 +632,26 @@ fn a_lost_connection_and_a_killed_worker_leave_a_whole_file() {
         });
         assert_eq!(report, ended(End::Unknown, Reason::Lost), "{step}");
         let (now, inode) = (demo.read(), demo.inode());
-        let end = sender.check().unwrap();
-        if step == "receipt" {
+        let end = check(&sender);
+        if step == "frame-read" {
+            // The server had the values, and nothing there tells of them.
+            assert_eq!(end, ended(End::Unknown, Reason::NoTraceYet));
+            assert_eq!(now, before);
+            let journal = sender.directory.join("journal");
+            let mut memory: serde_json::Value =
+                serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+            memory["since"] = (memory["since"].as_u64().unwrap() - 420).into();
+            fs::write(&journal, memory.to_string()).unwrap();
+            assert_eq!(check(&sender), ended(End::Unknown, Reason::NoTrace));
+        } else if step == "receipt" {
             assert_eq!((end, &now), (applied(), &after(&token)));
         } else {
             assert_eq!(end, ended(End::Unknown, Reason::Interrupted), "{step}");
             assert!([&before, &after(&token)].contains(&&now), "{step}");
-            assert_eq!(sender.plan(&["TOKEN"]), Err(Reason::Unsettled));
+            assert_eq!(sender.plan(&["TOKEN"]).unwrap_err(), Reason::Unsettled);
             let (done, told) = console(PROGRAM, &["accept", "cut"], "yes\n");
             assert!(done && told.contains("interrupted"), "{told}");
-            assert_eq!(sender.check(), Some(ended(End::Unknown, Reason::Closed)));
+            assert_eq!(check(&sender), ended(End::Unknown, Reason::Closed));
         }
         assert_eq!((demo.read(), demo.inode()), (now.clone(), inode), "{step}");
         before = now;
@@ -668,7 +684,7 @@ fn a_full_or_closed_disk_leaves_the_file_as_it_was() {
     let accepted = || {
         let (done, told) = console(PROGRAM, &["accept", "full"], "yes\n");
         assert!(done, "{told}");
-        assert_eq!(sender.check(), Some(ended(End::Unknown, Reason::Closed)));
+        assert_eq!(check(&sender), ended(End::Unknown, Reason::Closed));
     };
     for close in [
         &["dd", "if=/dev/zero", &filler, "bs=4k"][..],

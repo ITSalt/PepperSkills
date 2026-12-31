@@ -91,6 +91,7 @@ fn dispatch(target: &Target, receiver: &Receiver, operation: &str) -> Result<()>
             io::stdout().write_all(b"ready\n")?;
             io::stdout().flush()?;
             let frame = Frame::read(io::stdin().lock())?;
+            crate::journal::checkpoint("frame-read");
             check(&frame.ticket.target_id)?;
             reply(receiver.apply_file(SENDER, frame)?)
         }

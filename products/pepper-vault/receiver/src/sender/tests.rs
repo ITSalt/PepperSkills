@@ -124,7 +124,7 @@ impl Server {
         calls.lines().map(own).collect()
     }
 
-    fn plan(&self) -> Plan {
+    fn plan(&self) -> Planned {
         self.sender.plan(&["TOKEN", "KEEP"]).unwrap()
     }
 
@@ -160,6 +160,17 @@ impl Drop for Server {
     }
 }
 
+/// What a report says, without the number of the delivery.
+fn said(report: Report) -> (End, Option<Reason>) {
+    (report.end, report.reason)
+}
+
+fn ended(end: End, reason: Reason) -> (End, Option<Reason>) {
+    (end, Some(reason))
+}
+
+const DONE: (End, Option<Reason>) = (End::Applied, None);
+
 fn values() -> Values {
     let values = [("TOKEN", MARKER), ("KEEP", "same")];
     BTreeMap::from(values.map(|(name, value)| (name.into(), value.into())))
@@ -168,20 +179,20 @@ fn values() -> Values {
 #[test]
 fn a_delivery_goes_out_once_and_its_end_is_confirmed_after_it_is_written_down() {
     let server = Server::new();
+    assert_eq!(server.sender.check(), Ok(None));
     let plan = server.plan();
-    assert_eq!(plan.names.removed, ["OLD"]);
+    assert_eq!(plan.names().removed, ["OLD"]);
     assert!(!server.got("plan").contains(MARKER));
     server.answer("apply", APPLIED);
     let report = server.sender.deliver(&plan, &values());
-    assert_eq!((report.end, report.reason), (End::Applied, None));
+    assert_eq!(report.request_id, plan.request_id());
+    assert_eq!(said(report), DONE);
     assert_eq!(server.calls(), ["plan", "apply", "ack"]);
 
     let sent: Value = serde_json::from_str(&server.got("apply")).unwrap();
     assert_eq!(sent["values"], json!(values()));
     assert_eq!(sent["expected_revision"], 7);
-    assert_eq!(server.got("ack"), json!(plan.ticket).to_string());
-    assert_eq!(server.sender.check(), None);
-    assert!(server.calls().is_empty());
+    assert_eq!(server.got("ack"), json!(plan.plan.ticket).to_string());
     for entry in fs::read_dir(&server.sender.directory).unwrap() {
         let text = fs::read_to_string(entry.unwrap().path()).unwrap();
         assert!(!text.contains(MARKER));
@@ -189,17 +200,102 @@ fn a_delivery_goes_out_once_and_its_end_is_confirmed_after_it_is_written_down() 
 }
 
 #[test]
-fn nothing_leaves_for_a_server_that_is_not_the_one_of_the_target() {
+fn an_end_is_told_again_until_the_next_delivery_begins() {
     let server = Server::new();
+    // Everything that ends a delivery, and whether the server gets a word.
+    for (answer, end) in [
+        (APPLIED, DONE),
+        (
+            r#"{"outcome":"Rejected","revision":7}"#,
+            ended(End::Rejected, Reason::Changed),
+        ),
+        (r#"{"error":"Busy"}"#, ended(End::Rejected, Reason::Busy)),
+    ] {
+        let plan = server.plan();
+        server.answer("apply", answer);
+        let report = server.sender.deliver(&plan, &values());
+        assert_eq!(said(report.clone()), end);
+        server.calls();
+        // The application has stopped before it could note the report. Another
+        // process asks, more than once, and nobody has to ask the server.
+        let restarted = server.sender.clone();
+        for _ in 0..2 {
+            assert_eq!(restarted.check(), Ok(Some(report.clone())));
+        }
+        assert!(server.calls().is_empty());
+        // A plan is not a delivery yet, and neither is one that is refused here.
+        let next = server.plan();
+        assert_eq!(restarted.check(), Ok(Some(report.clone())));
+        let refused = server.sender.deliver(&next, &Values::new());
+        assert_eq!(refused.request_id, next.request_id());
+        assert_eq!(said(refused), ended(End::NotSent, Reason::Names));
+        assert_eq!(restarted.check(), Ok(Some(report)));
+        server.calls();
+    }
+}
+
+#[test]
+fn a_plan_is_good_for_one_delivery_to_the_target_that_made_it() {
+    let (server, other) = (Server::new(), Server::new());
+    for one in [&server, &other] {
+        one.answer("apply", APPLIED);
+    }
+    // The same names on both. The third one has even the same registration, as
+    // two copies of one machine have.
+    let copy = Sender {
+        port: other.sender.port,
+        ..server.sender.clone()
+    };
     let plan = server.plan();
     server.calls();
-    let not = |sender: &Sender, reason: Reason| {
-        let expected = report(End::NotSent, reason);
-        assert_eq!(sender.deliver(&plan, &values()), expected);
-        // It is known that nothing was sent, so nothing is left to find out.
-        assert_eq!(sender.check(), None);
+    for wrong in [&other.sender, &copy] {
+        let report = wrong.deliver(&plan, &values());
+        assert_eq!(said(report), ended(End::NotSent, Reason::ForeignPlan));
+    }
+    assert!(server.calls().is_empty() && other.calls().is_empty());
+    // It was not used up by that.
+    assert_eq!(said(server.sender.deliver(&plan, &values())), DONE);
+
+    let next = server.plan();
+    assert_eq!(said(server.sender.deliver(&next, &values())), DONE);
+    server.calls();
+    // The server would repeat the end of the first delivery for any values.
+    for used in [&plan, &next] {
+        let report = server.sender.deliver(used, &values());
+        assert_eq!(said(report), ended(End::NotSent, Reason::UsedPlan));
+    }
+    assert!(server.calls().is_empty());
+
+    // What the directory remembers belongs to one target as well.
+    let mixed = Sender {
+        directory: server.sender.directory.clone(),
+        ..other.sender.clone()
     };
+    let plan = other.plan();
+    other.calls();
+    assert_eq!(mixed.check(), Err(Reason::ForeignMemory));
+    assert_eq!(mixed.plan(&["A"]).unwrap_err(), Reason::ForeignMemory);
+    let report = mixed.deliver(&plan, &values());
+    assert_eq!(said(report), ended(End::NotSent, Reason::ForeignMemory));
+    assert!(other.calls().is_empty());
+}
+
+#[test]
+fn nothing_leaves_for_a_server_that_is_not_the_one_of_the_target() {
+    let server = Server::new();
     let path = |name: &str| server.directory.join(name);
+    // The plan is from the time when the way was still right.
+    let not = |sender: &Sender, reason: Reason| {
+        let plan = Planned {
+            destination: sender.destination(),
+            ..server.plan()
+        };
+        server.calls();
+        let report = sender.deliver(&plan, &values());
+        assert_eq!(said(report.clone()), ended(End::NotSent, reason));
+        assert_eq!(sender.check(), Ok(Some(report)));
+        fs::remove_file(sender.directory.join("journal")).unwrap();
+    };
     let mut other = server.sender.clone();
     let host_key = fs::read_to_string(path("other.pub")).unwrap();
     other.target.host_key = crate::target::key(&host_key).unwrap();
@@ -223,8 +319,11 @@ fn nothing_leaves_for_a_server_that_is_not_the_one_of_the_target() {
     not(&elsewhere("-oProxyCommand=true", port), Reason::Invalid);
     assert!(server.calls().is_empty());
 
+    let plan = server.plan();
+    server.calls();
     fs::write(path("refuse"), "").unwrap();
-    not(&server.sender, Reason::OtherTarget);
+    let report = server.sender.deliver(&plan, &values());
+    assert_eq!(said(report), ended(End::NotSent, Reason::OtherTarget));
     assert_eq!(server.calls(), ["apply"]);
     assert!(!path("got-apply").exists());
 }
@@ -236,13 +335,13 @@ fn values_are_checked_before_anything_is_started() {
     server.calls();
     let mut bad = values();
     bad.insert("TOKEN".into(), "two words".into());
-    let report_of = |values: &Values| server.sender.deliver(&plan, values);
+    let report_of = |values: &Values| said(server.sender.deliver(&plan, values));
     let value = Reason::Value("TOKEN".into());
-    assert_eq!(report_of(&bad), report(End::NotSent, value));
+    assert_eq!(report_of(&bad), ended(End::NotSent, value));
     bad.remove("TOKEN");
-    assert_eq!(report_of(&bad), report(End::NotSent, Reason::Names));
+    assert_eq!(report_of(&bad), ended(End::NotSent, Reason::Names));
     for names in [&["token"][..], &["A", "A"], &["A B"]] {
-        assert_eq!(server.sender.plan(names), Err(Reason::Names));
+        assert_eq!(server.sender.plan(names).unwrap_err(), Reason::Names);
     }
     assert!(server.calls().is_empty());
 }
@@ -269,9 +368,8 @@ fn a_refusal_of_the_server_says_that_the_file_is_as_it_was() {
         server.calls();
         server.answer("apply", answer);
         let end = server.sender.deliver(&plan, &values());
-        assert_eq!(end, report(End::Rejected, reason));
+        assert_eq!(said(end), ended(End::Rejected, reason));
         assert_eq!(server.calls().len(), 1 + usize::from(acknowledged));
-        assert_eq!(server.sender.check(), None);
     }
 }
 
@@ -281,56 +379,64 @@ fn a_lost_answer_is_unknown_until_the_server_tells_and_nothing_is_sent_twice() {
     let lose = |after: &str, expected: Reason| {
         let plan = server.plan();
         server.answer("apply", after);
-        let end = server.sender.deliver(&plan, &values());
-        assert_eq!(end, report(End::Unknown, expected));
+        let end = said(server.sender.deliver(&plan, &values()));
+        assert_eq!(end, ended(End::Unknown, expected));
         // Neither a new plan nor the same one can hide it.
-        assert_eq!(server.sender.plan(&["TOKEN"]), Err(Reason::Unsettled));
-        let again = server.sender.deliver(&plan, &values());
-        assert_eq!(again, report(End::NotSent, Reason::Unsettled));
+        let plan_now = server.sender.plan(&["TOKEN"]);
+        assert_eq!(plan_now.unwrap_err(), Reason::Unsettled);
+        let again = said(server.sender.deliver(&plan, &values()));
+        assert_eq!(again, ended(End::NotSent, Reason::Unsettled));
         server.calls();
     };
     let check = |answer: &str| {
         server.answer("receipt", answer);
-        let end = server.sender.check();
+        let end = said(server.sender.check().unwrap().unwrap());
         (end, server.calls())
     };
 
     lose("", Reason::Lost);
     let missing = r#"{"error":"NotFound"}"#;
-    let early = Some(report(End::Unknown, Reason::NoTraceYet));
-    assert_eq!(check(missing), (early, vec!["receipt".into()]));
-    let applied = Report {
-        end: End::Applied,
-        reason: None,
-    };
+    let asked = vec!["receipt".to_owned()];
+    let early = ended(End::Unknown, Reason::NoTraceYet);
+    assert_eq!(check(missing), (early, asked.clone()));
     let both = vec!["receipt".to_owned(), "ack".into()];
-    assert_eq!(check(APPLIED), (Some(applied.clone()), both.clone()));
+    assert_eq!(check(APPLIED), (DONE, both.clone()));
+
+    // The server had all the values and stopped before it wrote anything down.
+    // Nobody can say that they were not sent, but the way is free again.
+    lose("", Reason::Lost);
+    assert!(server.got("apply").contains(MARKER));
+    server.age(PLAN_ENDS);
+    let late = ended(End::Unknown, Reason::NoTrace);
+    assert_eq!(check(missing), (late.clone(), asked));
+    assert_eq!(check(missing), (late, vec![]));
 
     lose(r#"{"outcome":"App"#, Reason::Lost);
-    server.age(PLAN_ENDS);
-    let late = Some(report(End::NotSent, Reason::NoTrace));
-    assert_eq!(check(missing), (late, vec!["receipt".into()]));
+    assert_eq!(check(APPLIED), (DONE, both.clone()));
 
     lose(r#"{"error":"Unknown"}"#, Reason::Interrupted);
     server.age(PLAN_ENDS);
-    let interrupted = Some(report(End::Unknown, Reason::Interrupted));
-    let (end, _) = check(r#"{"error":"Unknown"}"#);
-    assert_eq!(end, interrupted);
-    let closed = Some(report(End::Unknown, Reason::Closed));
-    let (end, calls) = check(r#"{"outcome":"OwnerClosedUnknown","revision":9}"#);
-    assert_eq!((end, calls), (closed, both));
+    let interrupted = ended(End::Unknown, Reason::Interrupted);
+    assert_eq!(check(r#"{"error":"Unknown"}"#).0, interrupted);
+    let closed = ended(End::Unknown, Reason::Closed);
+    let answer = r#"{"outcome":"OwnerClosedUnknown","revision":9}"#;
+    assert_eq!(check(answer), (closed, both));
 
     // The end is known, but the server did not get the word. The next plan
     // brings it, and so does a check.
     server.answer("ack", r#"{"error":"Unavailable"}"#);
     server.answer("apply", APPLIED);
-    let plan = server.plan();
-    assert_eq!(server.sender.deliver(&plan, &values()), applied);
-    assert_eq!(server.sender.plan(&["TOKEN"]), Err(Reason::Receiver));
-    assert_eq!(server.sender.check(), Some(applied));
+    let (plan, spare) = (server.plan(), server.plan());
+    assert_eq!(said(server.sender.deliver(&plan, &values())), DONE);
+    let next = server.sender.plan(&["TOKEN"]);
+    assert_eq!(next.unwrap_err(), Reason::Receiver);
+    let early = said(server.sender.deliver(&spare, &values()));
+    assert_eq!(early, ended(End::NotSent, Reason::Unsettled));
+    server.calls();
+    assert_eq!(check(""), (DONE, vec!["ack".into()]));
     server.answer("ack", r#""acknowledged""#);
     server.calls();
     server.plan();
     assert_eq!(server.calls(), ["ack", "plan"]);
-    assert_eq!(server.sender.check(), None);
+    assert_eq!(check(""), (DONE, vec![]));
 }

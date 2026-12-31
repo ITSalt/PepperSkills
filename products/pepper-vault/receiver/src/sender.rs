@@ -8,24 +8,26 @@
 //!
 //! ```rust,ignore
 //! let sender = Sender { target: Target::parse(line)?, address, port: None, key, directory };
-//! let plan = sender.plan(&names)?;            // show plan.names, ask the owner
-//! let report = sender.deliver(&plan, values); // once
-//! let report = sender.check();                // after `End::Unknown`, also after a restart
+//! let plan = sender.plan(&names)?;            // show plan.names(), ask the owner
+//! let report = sender.deliver(&plan, &values); // once
+//! let last = sender.check()?;                 // the last delivery, also after a restart
 //! ```
 //!
-//! `directory` remembers the last delivery to this one target, without values.
-//! It is private to the owner, and every line of a receiver needs its own. As long as
-//! an end is unknown, the next plan is refused. Nothing is ever sent again.
+//! `directory` remembers the last delivery to this one target and how it ended,
+//! without values, until the next delivery begins. It is private to the owner, and
+//! every line of a receiver needs its own. As long as the server can still tell an
+//! end that is not known here, the next plan is refused. Nothing is ever sent again.
 use crate::frame::{self, MAX_FRAME, Values};
 use crate::journal::Journal;
 use crate::target::{Target, valid_account};
-use crate::{Error, Outcome, Plan, Receipt, Ticket, dialect};
+use crate::{Changes, Error, Outcome, Plan, Receipt, Ticket, dialect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -72,27 +74,49 @@ pub struct Sender {
     pub directory: PathBuf,
 }
 
+/// What a delivery would do, as the owner has seen it. It is good for one delivery
+/// to the server that has made it, so it can be neither copied nor stored.
+#[derive(Debug)]
+pub struct Planned {
+    plan: Plan,
+    /// The registration and the way to the server.
+    destination: (String, String, Option<u16>),
+    used: AtomicBool,
+}
+
+impl Planned {
+    pub fn names(&self) -> &Changes {
+        &self.plan.names
+    }
+    /// The same as in the report about this delivery.
+    pub fn request_id(&self) -> &str {
+        &self.plan.ticket.request_id
+    }
+}
+
 /// How a delivery ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum End {
     /// The file has the new values.
     Applied,
     /// The server has refused, and the file is as it was.
     Rejected,
-    /// The values have not reached the server, and will not.
+    /// The values have not left this computer.
     NotSent,
     /// The file is whole, with the former or the new values.
     Unknown,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
+    /// Which delivery this is about: see `Planned::request_id`.
+    pub request_id: String,
     pub end: End,
     /// Always there, except for `Applied`.
     pub reason: Option<Reason>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reason {
     /// The address, or a path that SSH would not take as it is.
     Invalid,
@@ -101,6 +125,12 @@ pub enum Reason {
     /// The value of this name has a character that the format does not allow.
     Value(String),
     TooLarge,
+    /// The plan was made for another target or server.
+    ForeignPlan,
+    /// The plan was carried out before.
+    UsedPlan,
+    /// The directory remembers the deliveries to another target.
+    ForeignMemory,
     /// The directory of the sender cannot be read or written.
     Memory,
     /// The end of the last delivery is unknown: `check` first.
@@ -126,7 +156,8 @@ pub enum Reason {
     Interrupted,
     /// There is no trace of the delivery yet, and it can still arrive.
     NoTraceYet,
-    /// There is no trace of the delivery, and it cannot arrive any more.
+    /// The values have left, but the server has not recorded the delivery, and it
+    /// cannot arrive any more. The next delivery is possible.
     NoTrace,
     /// The owner has accepted the file on the server as it was.
     Closed,
@@ -141,6 +172,9 @@ impl fmt::Display for Reason {
                 return write!(f, "the value of {name} has a character that is not allowed");
             }
             Self::TooLarge => "the settings are too large",
+            Self::ForeignPlan => "the plan was made for another target",
+            Self::UsedPlan => "the plan was already carried out. Make a new one",
+            Self::ForeignMemory => "the directory of the sender belongs to another target",
             Self::Memory => "the last delivery cannot be read or written down on this computer",
             Self::Unsettled => "it is not known yet how the last delivery ended",
             Self::NoClient => "this computer has no SSH client",
@@ -162,7 +196,10 @@ impl fmt::Display for Reason {
                 "the server has no trace of the delivery, but it can still arrive. \
                  Check again in a few minutes"
             }
-            Self::NoTrace => "the delivery has not reached the server",
+            Self::NoTrace => {
+                "the server has not recorded this delivery. The file is most likely \
+                 as it was. Look at it with list there"
+            }
             Self::Closed => "the owner has accepted the file on the server as it was",
         })
     }
@@ -170,22 +207,38 @@ impl fmt::Display for Reason {
 
 impl std::error::Error for Reason {}
 
-/// The last delivery, as the directory remembers it.
+/// The last delivery, as the directory remembers it. It is written down before
+/// anything leaves this computer, and stays until the next one begins.
 #[derive(Serialize, Deserialize)]
 struct Attempt {
+    /// The digest of the registration it went to.
+    target: String,
     ticket: Ticket,
     /// When it was made, in seconds since 1970.
     since: u64,
-    state: State,
+    /// None as long as the server can still tell more.
+    report: Option<Report>,
+    /// The server waits for the word that the report is written down.
+    owed: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum State {
-    /// Written down before anything leaves this computer.
-    Pending,
-    /// The server waits for the word that this is written down.
-    Ended(Receipt),
-    Done,
+impl Attempt {
+    fn told(&self, end: End, reason: impl Into<Option<Reason>>) -> Report {
+        Report {
+            request_id: self.ticket.request_id.clone(),
+            end,
+            reason: reason.into(),
+        }
+    }
+
+    /// Nothing more will be known about it, and the server waits for nothing.
+    fn close(&mut self, journal: &Journal<'_>, end: End, reason: Reason) -> Report {
+        let report = self.told(end, reason);
+        self.report = Some(report.clone());
+        // Otherwise the next `check` asks once more, and that does no harm.
+        let _ = journal.commit(self, "closed");
+        report
+    }
 }
 
 /// Why there is no answer. `sent` tells whether a part of the call has left.
@@ -203,13 +256,6 @@ impl Failure {
     }
 }
 
-fn report(end: End, reason: Reason) -> Report {
-    Report {
-        end,
-        reason: Some(reason),
-    }
-}
-
 fn now() -> u64 {
     let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     since.map_or(0, |since| since.as_secs())
@@ -218,17 +264,18 @@ fn now() -> u64 {
 impl Sender {
     /// Ask the server what a delivery of these names would do. No value is
     /// needed for this, and nothing changes. The plan holds for five minutes.
-    pub fn plan(&self, names: &[&str]) -> Result<Plan, Reason> {
+    pub fn plan(&self, names: &[&str]) -> Result<Planned, Reason> {
         let all: std::collections::BTreeSet<_> = names.iter().collect();
         if all.len() != names.len() || !names.iter().all(|name| frame::valid_name(name)) {
             return Err(Reason::Names);
         }
         let journal = self.memory()?;
         if let Some(mut last) = self.last(&journal)? {
-            match last.state {
-                State::Pending => return Err(Reason::Unsettled),
-                State::Ended(_) => self.confirm(&journal, &mut last)?,
-                State::Done => (),
+            if last.report.is_none() {
+                return Err(Reason::Unsettled);
+            }
+            if last.owed {
+                self.confirm(&journal, &mut last)?;
             }
         }
         let request = frame::new_request().map_err(|_| Reason::Memory)?;
@@ -242,16 +289,42 @@ impl Sender {
         let plan: Plan = serde_json::from_value(answer).map_err(|_| Reason::Receiver)?;
         let own =
             plan.ticket.request_id == request && plan.ticket.target_id == self.target.target_id;
-        own.then_some(plan).ok_or(Reason::Receiver)
+        if !own {
+            return Err(Reason::Receiver);
+        }
+        Ok(Planned {
+            plan,
+            destination: self.destination(),
+            used: AtomicBool::new(false),
+        })
+    }
+
+    fn destination(&self) -> (String, String, Option<u16>) {
+        (self.target.digest(), self.address.clone(), self.port)
     }
 
     /// Carry the plan out, once. The values are needed only now.
-    pub fn deliver(&self, plan: &Plan, values: &Values) -> Report {
-        let not = |reason| report(End::NotSent, reason);
-        let mut planned: Vec<&String> = plan.names.added.iter().collect();
-        planned.extend(&plan.names.overwritten);
-        planned.sort();
-        if !planned.into_iter().eq(values.keys()) {
+    pub fn deliver(&self, planned: &Planned, values: &Values) -> Report {
+        let plan = &planned.plan;
+        let mut attempt = Attempt {
+            target: self.target.digest(),
+            ticket: plan.ticket.clone(),
+            since: now(),
+            report: None,
+            owed: false,
+        };
+        let not = |reason| Report {
+            request_id: plan.ticket.request_id.clone(),
+            end: End::NotSent,
+            reason: Some(reason),
+        };
+        if planned.destination != self.destination() {
+            return not(Reason::ForeignPlan);
+        }
+        let mut names: Vec<&String> = plan.names.added.iter().collect();
+        names.extend(&plan.names.overwritten);
+        names.sort();
+        if !names.into_iter().eq(values.keys()) {
             return not(Reason::Names);
         }
         if let Err(Error::InvalidValue(name)) = dialect::validate(values) {
@@ -275,47 +348,40 @@ impl Sender {
             Err(reason) => return not(reason),
         };
         match self.last(&journal) {
-            Ok(Some(last)) if last.state != State::Done => return not(Reason::Unsettled),
+            Ok(Some(last)) if last.report.is_none() || last.owed => {
+                return not(Reason::Unsettled);
+            }
             Err(reason) => return not(reason),
             Ok(_) => (),
         }
-        let mut attempt = Attempt {
-            ticket: ticket.clone(),
-            since: now(),
-            state: State::Pending,
-        };
+        // The server would answer a second time with the end of the first one,
+        // whatever the values are now.
+        if planned.used.swap(true, Ordering::SeqCst) {
+            return not(Reason::UsedPlan);
+        }
         if journal.commit(&attempt, "pending").is_err() {
             return not(Reason::Memory);
         }
         match self.call("apply", frame) {
             Ok(answer) => self.settle(&journal, &mut attempt, &answer),
-            Err(Failure { sent: true, reason }) => report(End::Unknown, reason),
-            Err(Failure { reason, .. }) => {
-                self.done(&journal, &mut attempt);
-                not(reason)
-            }
+            Err(Failure { sent: true, reason }) => attempt.told(End::Unknown, reason),
+            Err(Failure { reason, .. }) => attempt.close(&journal, End::NotSent, reason),
         }
     }
 
-    /// Find out how the last delivery ended. Values are neither needed nor sent.
-    /// None if there is nothing to find out.
-    pub fn check(&self) -> Option<Report> {
-        let unknown = |reason| Some(report(End::Unknown, reason));
-        let journal = match self.memory() {
-            Ok(journal) => journal,
-            Err(reason) => return unknown(reason),
+    /// Tell how the last delivery ended, and ask the server if that is not known
+    /// yet. Values are neither needed nor sent. The answer is the same until the
+    /// next delivery begins. None if there was no delivery.
+    pub fn check(&self) -> Result<Option<Report>, Reason> {
+        let journal = self.memory()?;
+        let Some(mut last) = self.last(&journal)? else {
+            return Ok(None);
         };
-        let mut last = match self.last(&journal) {
-            Ok(last) => last?,
-            Err(reason) => return unknown(reason),
-        };
-        match last.state {
-            State::Done => return None,
-            State::Ended(receipt) => {
+        if let Some(report) = last.report.clone() {
+            if last.owed {
                 let _ = self.confirm(&journal, &mut last);
-                return Some(told(receipt));
             }
-            State::Pending => (),
+            return Ok(Some(report));
         }
         // Before the call: the age has to be there when the server answers.
         let late = now()
@@ -323,39 +389,43 @@ impl Sender {
             .is_some_and(|age| age >= PLAN_ENDS);
         let answer = match self.call("receipt", ticket(&last.ticket)) {
             Ok(answer) => answer,
-            Err(failure) => return unknown(failure.reason),
+            Err(failure) => return Ok(Some(last.told(End::Unknown, failure.reason))),
         };
-        if answer == json!({"error": "NotFound"}) {
-            if !late {
-                return unknown(Reason::NoTraceYet);
+        Ok(Some(if answer == json!({"error": "NotFound"}) {
+            // The values have left this computer, so this proves nothing about
+            // them. It only shows that nothing holds up the next delivery.
+            match late {
+                true => last.close(&journal, End::Unknown, Reason::NoTrace),
+                false => last.told(End::Unknown, Reason::NoTraceYet),
             }
-            self.done(&journal, &mut last);
-            return Some(report(End::NotSent, Reason::NoTrace));
-        }
-        if let Some(reason) = refusal(&answer) {
-            return unknown(reason);
-        }
-        Some(self.settle(&journal, &mut last, &answer))
+        } else if let Some(reason) = refusal(&answer) {
+            last.told(End::Unknown, reason)
+        } else {
+            self.settle(&journal, &mut last, &answer)
+        }))
     }
 
     /// The server has answered to a delivery or to the question about it.
     fn settle(&self, journal: &Journal<'_>, attempt: &mut Attempt, answer: &Value) -> Report {
         if let Ok(receipt) = Receipt::deserialize(answer) {
-            attempt.state = State::Ended(receipt);
+            let report = match receipt.outcome {
+                Outcome::Applied => attempt.told(End::Applied, None),
+                Outcome::Rejected => attempt.told(End::Rejected, Reason::Changed),
+                Outcome::OwnerClosedUnknown => attempt.told(End::Unknown, Reason::Closed),
+            };
+            attempt.report = Some(report.clone());
+            attempt.owed = true;
             // Without this the server gets no word, and `check` can ask again.
             if journal.commit(attempt, "recorded").is_ok() {
                 let _ = self.confirm(journal, attempt);
             }
-            return told(receipt);
+            return report;
         }
         match refusal(answer) {
-            Some(Reason::Interrupted) => report(End::Unknown, Reason::Interrupted),
+            Some(Reason::Interrupted) => attempt.told(End::Unknown, Reason::Interrupted),
             // Every other refusal comes before the server has begun.
-            Some(reason) => {
-                self.done(journal, attempt);
-                report(End::Rejected, reason)
-            }
-            None => report(End::Unknown, Reason::Lost),
+            Some(reason) => attempt.close(journal, End::Rejected, reason),
+            None => attempt.told(End::Unknown, Reason::Lost),
         }
     }
 
@@ -366,16 +436,12 @@ impl Sender {
         let answer = answer.map_err(|failure| failure.reason)?;
         match refusal(&answer) {
             // It has forgotten the delivery, so nothing waits for this word.
-            None | Some(Reason::OtherTarget) => self.done(journal, attempt),
+            None | Some(Reason::OtherTarget) => attempt.owed = false,
             Some(reason) => return Err(reason),
         }
+        // The report stays: whoever has asked may not have got it yet.
+        let _ = journal.commit(attempt, "confirmed");
         Ok(())
-    }
-
-    fn done(&self, journal: &Journal<'_>, attempt: &mut Attempt) {
-        attempt.state = State::Done;
-        // Otherwise the next `check` asks once more, and that does no harm.
-        let _ = journal.commit(attempt, "done");
     }
 
     fn memory(&self) -> Result<Journal<'_>, Reason> {
@@ -383,11 +449,13 @@ impl Sender {
     }
 
     fn last(&self, journal: &Journal<'_>) -> Result<Option<Attempt>, Reason> {
-        match journal.load() {
-            Ok(attempt) => Ok(Some(attempt)),
-            Err(Error::MissingJournal) => Ok(None),
-            Err(_) => Err(Reason::Memory),
-        }
+        let attempt: Attempt = match journal.load() {
+            Ok(attempt) => attempt,
+            Err(Error::MissingJournal) => return Ok(None),
+            Err(_) => return Err(Reason::Memory),
+        };
+        let own = attempt.target == self.target.digest();
+        own.then_some(Some(attempt)).ok_or(Reason::ForeignMemory)
     }
 
     fn ssh(&self, operation: &str) -> Result<Command, Reason> {
@@ -462,17 +530,6 @@ impl Sender {
 
 fn ticket(ticket: &Ticket) -> Vec<u8> {
     json!(ticket).to_string().into_bytes()
-}
-
-fn told(receipt: Receipt) -> Report {
-    match receipt.outcome {
-        Outcome::Applied => Report {
-            end: End::Applied,
-            reason: None,
-        },
-        Outcome::Rejected => report(End::Rejected, Reason::Changed),
-        Outcome::OwnerClosedUnknown => report(End::Unknown, Reason::Closed),
-    }
 }
 
 /// The reason in an answer that is not a result.
