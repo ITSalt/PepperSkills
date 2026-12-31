@@ -10,4 +10,5 @@ cp README.ru.md ../LICENSE "$out/"
 rm -rf target/tried
 ditto -x -k "$out/Pepper-Vault-macos-arm64.zip" target/tried
 bash ci/probe "target/tried/Pepper Vault.app/Contents/MacOS/pepper-vault-desktop"
+bash ci/agents "$PWD/target/tried/Pepper Vault.app/Contents/MacOS/pepper-vault-desktop"
 bash ci/update

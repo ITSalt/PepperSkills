@@ -8,14 +8,18 @@ mod probe;
 mod system;
 
 use arboard::Clipboard as System;
+use pepper_vault_desktop_logic::agents::{self, Agents, Setup};
 use pepper_vault_desktop_logic::update::{self, Program, Source, Updates};
 use pepper_vault_desktop_logic::{Clipboard, Desk, Host, Kdbx, Language, Moment, Pick};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Manager, RunEvent, State, UserAttentionType, WebviewUrl, WebviewWindowBuilder,
+    WindowEvent,
+};
 
 struct Desktop {
     app: AppHandle,
@@ -24,7 +28,8 @@ struct Desktop {
 }
 
 struct Shared {
-    desk: Desk<Kdbx, Desktop>,
+    desk: Arc<Desk<Kdbx, Desktop>>,
+    agents: Agents,
     start: Instant,
 }
 
@@ -67,24 +72,27 @@ impl Host for Desktop {
             return Some(match what {
                 Pick::Import => probe::old(folder),
                 Pick::New | Pick::Database => probe::file(folder),
+                Pick::Program => probe::program(folder),
             });
         }
         let window = self.app.get_webview_window("main")?;
         let (send, receive) = mpsc::channel();
         // macOS shows dialogs on the main thread only.
         let shown = self.app.run_on_main_thread(move || {
-            let (title, kind, name, import) = match language {
+            let (title, kind, name, import, program) = match language {
                 Language::Ru => (
                     "База Pepper Vault",
                     "База KDBX",
                     "Моя база.kdbx",
                     "Файл с паролями: TXT или dotenv",
+                    "Программа для действия агента",
                 ),
                 Language::En => (
                     "Pepper Vault database",
                     "KDBX database",
                     "My vault.kdbx",
                     "File with passwords: TXT or dotenv",
+                    "Program for the action of an agent",
                 ),
             };
             let dialog = rfd::FileDialog::new().set_parent(&window);
@@ -97,6 +105,7 @@ impl Host for Desktop {
                 Pick::Database => database(dialog).pick_file(),
                 // Such a file can have any name, also one like `.env`.
                 Pick::Import => dialog.set_title(import).pick_file(),
+                Pick::Program => dialog.set_title(program).pick_file(),
             };
             let _ = send.send(picked);
         });
@@ -114,12 +123,22 @@ fn call(
     updates: State<'_, Updates>,
     request: Value,
 ) -> Value {
+    if agents::concerns(&request) {
+        return shared.agents.call(request);
+    }
     if update::concerns(&request) {
-        return updates.call(request, &shared.desk, shared.now());
+        // An update ends this program, and nobody would know how the action ended.
+        if request["op"] == "update_install" && shared.agents.busy() {
+            return json!({ "failure": { "code": "busy", "saved": "no", "detail": "" } });
+        }
+        let answer = updates.call(request, &shared.desk, shared.now());
+        shared.agents.notice();
+        return answer;
     }
     // To ask for the language waits for a save. Only this request changes it.
     let renamed = request["op"] == "language";
     let answer = shared.desk.call(request, shared.now());
+    shared.agents.notice();
     if renamed {
         menu(&app, shared.desk.language());
     }
@@ -136,9 +155,20 @@ fn source() -> Option<Source> {
     }
 }
 
+/// What the page installs on a server: see build.rs. A build without it says so.
+fn setup(trial: Option<&probe::Asked>) -> Setup {
+    let file: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/server"));
+    let digest = include_str!(concat!(env!("OUT_DIR"), "/server.sha256"));
+    Setup {
+        command: (!file.is_empty()).then(|| (file.to_vec(), digest.to_owned())),
+        ssh: trial.and_then(probe::Asked::ssh),
+        ..Setup::default()
+    }
+}
+
 /// Opens the new version, and then this one ends.
 fn updates(app: &AppHandle, trial: Option<&probe::Asked>, data: &Path) -> Updates {
-    let source = source().filter(|_| trial.is_none_or(|trial| trial.update));
+    let source = source().filter(|_| trial.is_none_or(probe::Asked::updates));
     let arguments = trial.map(probe::Asked::arguments).unwrap_or_default();
     let version = app.package_info().version.to_string();
     let app = app.clone();
@@ -159,8 +189,20 @@ fn updates(app: &AppHandle, trial: Option<&probe::Asked>, data: &Path) -> Update
 /// The computer goes to sleep, its screen is locked or another user takes over.
 /// A save that is under way ends first, but the page does not wait for it.
 fn lock_now(app: &AppHandle) {
-    app.state::<Shared>().desk.lock_now();
+    let shared = app.state::<Shared>();
+    shared.desk.lock_now();
+    shared.agents.notice();
     secure(app);
+}
+
+/// An agent asks. The page shows it, and the system says that this window wants
+/// something. The keys stay with the program that the owner types in.
+fn ask(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.request_user_attention(Some(UserAttentionType::Critical));
+        let _ = window.eval("window.pepperVaultAsked?.()");
+    }
 }
 
 /// The page drops what it shows at once and does not ask first: it may not run
@@ -243,8 +285,14 @@ fn main() {
             let start = Instant::now();
             let data = data.join("data");
             let desk = Desk::new(Kdbx, desktop, data.clone(), Moment::now(start))?;
+            let desk = Arc::new(desk);
             menu(app.handle(), desk.language());
-            app.manage(Shared { desk, start });
+            let agents = Agents::new(desk.clone(), &data, setup(asked.as_ref()));
+            app.manage(Shared {
+                desk,
+                agents,
+                start,
+            });
             app.manage(updates(app.handle(), asked.as_ref(), &data));
             let handle = app.handle().clone();
             std::thread::spawn(move || handle.state::<Updates>().clean());
@@ -280,6 +328,9 @@ fn main() {
                     if shared.desk.tick(shared.now()) {
                         secure(&app);
                     }
+                    if shared.agents.tick() {
+                        ask(&app);
+                    }
                 }
             });
             Ok(())
@@ -292,18 +343,21 @@ fn main() {
             }
         })
         .on_window_event(|window, event| {
-            // A save is under way: the page says so.
-            if let WindowEvent::CloseRequested { api, .. } = event
-                && window.state::<Shared>().desk.working()
-            {
-                api.prevent_close();
+            // A save is under way or a program runs: the page says so.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let shared = window.state::<Shared>();
+                if shared.desk.working() || shared.agents.busy() {
+                    api.prevent_close();
+                }
             }
         })
         .build(tauri::generate_context!());
     match built {
         Ok(app) => app.run(|app, event| {
             if let RunEvent::Exit = event {
-                app.state::<Shared>().desk.close();
+                let shared = app.state::<Shared>();
+                shared.agents.close();
+                shared.desk.close();
             }
         }),
         Err(error) => {

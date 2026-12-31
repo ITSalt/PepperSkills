@@ -4,6 +4,9 @@
 //!
 //! `--probe-update FOLDER` tries the update in the same way: this version replaces
 //! itself with a newer one, which starts with the same words and writes the report.
+//!
+//! `--probe-agents FOLDER` tries the action of an agent over the sshd of this
+//! computer: see ../../ci/agents.
 #[path = "../../tests/another.rs"]
 mod another;
 
@@ -19,18 +22,42 @@ use tauri::{AppHandle, State, WebviewWindow};
 /// The folder of the trial, if this is one.
 pub struct Trial(pub Option<Asked>);
 
+/// What is tried.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum What {
+    Owner,
+    Update,
+    Agents,
+}
+
 #[derive(Clone)]
 pub struct Asked {
     pub folder: PathBuf,
-    /// The update is tried, and not the path of the owner.
-    pub update: bool,
+    what: What,
 }
+
+const WORDS: [(&str, What); 3] = [
+    ("--probe", What::Owner),
+    ("--probe-update", What::Update),
+    ("--probe-agents", What::Agents),
+];
 
 impl Asked {
     /// The words that ask for the same.
     pub fn arguments(&self) -> Vec<OsString> {
-        let name = if self.update { UPDATE } else { "--probe" };
+        let own = WORDS.iter().find(|(_, what)| *what == self.what);
+        let name = own.map(|(name, _)| *name).unwrap_or_default();
         vec![name.into(), self.folder.clone().into()]
+    }
+
+    /// Only this trial has a server for updates.
+    pub fn updates(&self) -> bool {
+        self.what == What::Update
+    }
+
+    /// The settings of SSH in place of those of the owner.
+    pub fn ssh(&self) -> Option<PathBuf> {
+        (self.what == What::Agents).then(|| self.folder.join("ssh.conf"))
     }
 
     /// The database as it was before the update.
@@ -38,8 +65,6 @@ impl Asked {
         self.folder.join("before.kdbx")
     }
 }
-
-const UPDATE: &str = "--probe-update";
 
 /// Whether the events of the system reach this program.
 pub struct Watched(pub Result<(), String>);
@@ -49,11 +74,8 @@ const OLD: &[u8] = include_bytes!("../../tests/import.txt");
 
 pub fn requested() -> Option<Asked> {
     let mut arguments = std::env::args_os().skip(1);
-    let update = match arguments.next()? {
-        first if first == "--probe" => false,
-        first if first == UPDATE => true,
-        _ => return None,
-    };
+    let first = arguments.next()?;
+    let (_, what) = *WORDS.iter().find(|(word, _)| first == *word)?;
     let folder = PathBuf::from(arguments.next()?);
     // Without it the walk says that it cannot read the file.
     let old = old(&folder);
@@ -64,7 +86,12 @@ pub fn requested() -> Option<Asked> {
         std::thread::sleep(Duration::from_secs(300));
         finish(&late, &json!({ "failed": "no report after 300 seconds" }));
     });
-    Some(Asked { folder, update })
+    Some(Asked { folder, what })
+}
+
+/// The program of the action.
+pub fn program(folder: &Path) -> PathBuf {
+    folder.join("stand")
 }
 
 pub fn file(folder: &Path) -> PathBuf {
@@ -77,7 +104,17 @@ pub fn old(folder: &Path) -> PathBuf {
 }
 
 pub fn start(window: &WebviewWindow, trial: &Asked) {
-    if trial.update {
+    if trial.what == What::Agents {
+        let walk = include_str!("../../tests/agents-walk.js");
+        let account = json!(std::env::var("USER").unwrap_or_default());
+        let _ = window.eval(format!(
+            "{walk}\n{{ const {{ invoke }} = window.__TAURI__.core;
+            walkAgents({account}, () => invoke('probe_event', {{ name: 'agent' }}))
+                .then((report) => invoke('probe', {{ report }})); }}"
+        ));
+        return;
+    }
+    if trial.what == What::Update {
         let walk = include_str!("../../tests/update-walk.js");
         let _ = window.eval(format!(
             "{walk}\n{{ const {{ invoke }} = window.__TAURI__.core;
@@ -114,6 +151,11 @@ pub fn probe_event(
         let kept = std::fs::copy(file(folder), asked.before());
         return kept.map(drop).map_err(|error| error.to_string());
     }
+    // ci/agents says so when the agent has seen the result.
+    if name == "agent" {
+        let seen = folder.join("seen").exists();
+        return seen.then_some(()).ok_or("not yet".into());
+    }
     let aside = folder.join("old");
     let acted = other.0.act(&Kdbx, name, &file(folder), &aside);
     acted.unwrap_or_else(|| system::imitate(name))
@@ -126,11 +168,14 @@ pub fn probe(
     watched: State<'_, Watched>,
     mut report: Value,
 ) {
-    if let Some(Asked { folder, update }) = &trial.0 {
+    if let Some(Asked { folder, what }) = &trial.0 {
         report["system"] = json!(std::env::consts::OS);
         report["webview"] = json!(tauri::webview_version().unwrap_or_default());
         report["version"] = json!(app.package_info().version.to_string());
-        if *update {
+        if *what == What::Agents {
+            finish(folder, &report);
+        }
+        if *what == What::Update {
             let same =
                 std::fs::read(file(folder)).ok() == std::fs::read(folder.join("before.kdbx")).ok();
             if !same && report["failed"].is_null() {

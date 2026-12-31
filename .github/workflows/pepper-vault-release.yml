@@ -48,8 +48,27 @@ jobs:
           PEPPER_VAULT_UPDATE_KEY: ${{ secrets.PEPPER_VAULT_UPDATE_KEY }}
         run: bash ci/ready
 
-  build:
+  # The command for the server of the owner: the application on macOS carries it.
+  server:
     needs: ready
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: mkdir target && bash ../core/access/static.sh target
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pepper-vault-server
+          path: products/pepper-vault/desktop/target/pepper-vault-linux-x86_64*
+          if-no-files-found: error
+          retention-days: 3
+
+  build:
+    needs: [ready, server]
+    permissions:
+      actions: read
+      contents: read
     strategy:
       matrix:
         include:
@@ -63,6 +82,12 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
         with:
           python-version: '3.12'
+      - if: matrix.platform == 'macos'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name pepper-vault-server --dir "$RUNNER_TEMP/server"
+          echo "PEPPER_VAULT_SERVER=$RUNNER_TEMP/server/pepper-vault-linux-x86_64" >> "$GITHUB_ENV"
       # All checks of the application, then the build with the open key.
       - env:
           PEPPER_VAULT_UPDATE_PUBLIC: ${{ needs.ready.outputs.public }}

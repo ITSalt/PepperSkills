@@ -22,8 +22,8 @@ def plan(paths, ready, root=ROOT):
         path = path.removeprefix(PRODUCT)
         owners = [name for name, folder in WORKSPACES.items() if path.startswith(folder)]
         # Files next to the prototypes are shared by them, everything else by all.
-        if "core" in owners:
-            owners.append("desktop")  # The window is built on it.
+        if "core" in owners or "launcher" in owners:
+            owners.append("desktop")  # The window is built on both.
         affected.update(owners or (STREAMS if path.startswith("prototypes/") else WORKSPACES))
     jobs = []
     for stream in sorted(affected):

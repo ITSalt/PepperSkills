@@ -110,9 +110,30 @@ jobs:
           PYTHON=python bash ci/${{ matrix.platform }}
           echo "core_${{ matrix.platform }}=passed" >> "$GITHUB_OUTPUT"
 
-  desktop:
+  # The command for the server of the owner: the application on macOS carries it.
+  server:
     needs: contracts
     if: needs.contracts.outputs.desktop != '[]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: mkdir target && bash ../core/access/static.sh target
+        working-directory: products/pepper-vault/desktop
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pepper-vault-server
+          path: products/pepper-vault/desktop/target/pepper-vault-linux-x86_64*
+          if-no-files-found: error
+          retention-days: 3
+
+  desktop:
+    needs: [contracts, server]
+    if: needs.contracts.outputs.desktop != '[]'
+    permissions:
+      actions: read
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -129,6 +150,12 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
         with:
           python-version: '3.12'
+      - if: matrix.platform == 'macos'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name pepper-vault-server --dir "$RUNNER_TEMP/server"
+          echo "PEPPER_VAULT_SERVER=$RUNNER_TEMP/server/pepper-vault-linux-x86_64" >> "$GITHUB_ENV"
       - id: done
         shell: bash
         working-directory: products/pepper-vault/desktop

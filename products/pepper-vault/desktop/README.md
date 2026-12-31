@@ -6,7 +6,7 @@ only, not signed.** Instructions for trying a build are in
 
 | Directory | Content |
 | --- | --- |
-| [logic](./logic/src/desk.rs) | Everything the window does, without a window: the session, the list, saving through the [store](../core/store/README.md) with the [KDBX codec](../core/codec/README.md), the clipboard, the locking, the earlier versions, the password generator, the import through its [parser](../core/import/README.md). Tested on all three systems |
+| [logic](./logic/src/desk.rs) | Everything the window does, without a window: the session, the list, saving through the [store](../core/store/README.md) with the [KDBX codec](../core/codec/README.md), the clipboard, the locking, the earlier versions, the password generator, the import through its [parser](../core/import/README.md), the actions of agents. Tested on all three systems |
 | [page](./page/app.js) | The page: HTML, CSS and JavaScript without a build step. Every text is in [texts.js](./page/texts.js), in Russian and English |
 | [shell](./shell/src/main.rs) | The window in Tauri 2: the dialog, the clipboard and the menu of the system, and [its events](./shell/src/system). macOS and Windows only |
 | [dev](./dev/src/main.rs) | A server that shows the page in a browser over the same logic. Not part of a build |
@@ -65,7 +65,7 @@ only, not signed.** Instructions for trying a build are in
   still there. Otherwise the owner chooses. No entry is moved into the bin and no
   group is made in it. The window renames neither the bin nor the root group.
 - The answer to a question needs a gesture of its own: the button ignores the rest of a
-  multiple click and everything in the first 0.7 seconds, and a held key presses a
+  multiple click and every press that began in the first 0.7 seconds, and a held key presses a
   button only once. This holds for deleting, moving, returning and going back to an
   earlier version, wherever the button comes to lie.
 - An import only reads its file, up to 1 MB, and leaves it where it is. The bytes and
@@ -177,6 +177,41 @@ The logic is in [update.rs](./logic/src/update.rs), the panel in [update.js](./p
   Windows between the two renames, which leaves the program in the folder of the update. A
   new version that starts and does not work: the former one is removed by then.
 
+## The actions of agents
+
+The rules, the journal and the connection are in [access](../core/access/README.md), and the
+start of a program in the [launcher](../launcher/README.md). [agents.rs](./logic/src/agents.rs)
+connects them to the open database, and [agents.js](./page/agents.js) shows them. macOS only:
+on Windows the section says that actions are off, and nothing of it runs.
+
+- The page gets addresses, names of entries and fields, the program and its arguments. It never
+  gets a value for an action, and none is in the journal or in the lists of this program.
+- The owner chooses the program in the dialog of the system, and this program computes its
+  SHA-256. It is compared when a request is allowed and by the launcher right before the start.
+- A request shows the action as it is saved, and exactly that is carried out. A change of the
+  action, of the database or of its file revokes what waits. A database that was locked and
+  opened again is another one for this, also if its file is the same.
+- Locking in any way, Stop and the end of the program revoke all that waits. The page says
+  why each request has ended. An action that has begun goes on: the window does not close and no
+  update is installed until its end, a minute at most.
+- One request is shown at a time, over every screen and without taking the focus. Allow ignores
+  the rest of a multiple click and every press that began in the first 0.7 seconds, like every
+  answer here, and the Enter key at all times. Escape refuses, but only from inside the request.
+- The owner can put a request aside. That is no answer: it waits, the line at the top shows the
+  time left and brings it back. The next request has a card of its own.
+- The path, each argument and the name of each variable are shown with every space and in a frame,
+  and an empty argument is named. A tab, a line break and a character that cannot be seen have a sign.
+- After each start of the program nothing is accepted before the owner turns it on. Connections
+  to servers exist only while it is on. A check of a server connects once.
+- Requests wait five minutes, and so does an idle database. A request does not keep it open.
+- A server without a session of the launcher proves its name and the account. The task and the
+  attempt are only what the agent claims, and the window says so.
+- The command for a server is built by [static.sh](../core/access/static.sh) on Linux and put into
+  the application by [build.rs](./shell/build.rs) from `PEPPER_VAULT_SERVER`. A build without it
+  says that it has none.
+- **Not covered:** an agent on this Mac. An action that calls an API. A program that needs the
+  network, other files or more than a minute.
+
 ## After a crash
 
 | System | Turned off | Not covered |
@@ -190,9 +225,8 @@ crashes the application.
 
 ## Checks
 
-Run `bash ../scripts/check.sh desktop`, then `cargo build --package
-pepper-vault-desktop-dev` and `node --test tests/page.test.mjs` (Node 20.11 or
-later, `CHROME` names the browser). On Linux the shell is audited and not compiled.
+Run `bash ci/linux`: the checks of the workspace, then the tests of the page (Node 20.11
+or later, `CHROME` names the browser). On Linux the shell is audited and not compiled.
 To look at the page, start the dev server with an empty directory and open the
 address that it prints. With `standin` as its second argument the server uses a
 codec for tests, which is fast and encrypts nothing. The application does not
@@ -216,6 +250,15 @@ computer, with a key made for this run, and by one press of the button it is rep
 opens with the new number ([update-walk.js](./tests/update-walk.js)). `update-report.json`
 says what the new version saw. **Not tested:** real sleep, a really locked screen and a real
 switch of the user. The owner tries them by [README.ru.md](./README.ru.md).
+
+The page tests run the real command of an agent and the real relay on Linux, with a script in place
+of `ssh` and nothing in place of the launcher: the development server only notes what a program
+would get. CI on macOS tries the whole way with `--probe-agents FOLDER` ([ci/agents](./ci/agents)):
+a request comes through a real sshd into the finished application, [a script](./tests/agents-walk.js)
+allows it in the window, the launcher starts the program, and the agent sees the result.
+`agents-report.json` has what the window showed. That server is the same Mac, so the command is a
+build for macOS that is put there beforehand. **Not tested:** the installation from the finished
+application on a Linux server. The page tests install through the same window on Linux.
 
 ## Licenses
 

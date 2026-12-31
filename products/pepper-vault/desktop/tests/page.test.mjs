@@ -1,9 +1,9 @@
 // The page in Chromium over the development server. Needs only Node and a
 // Chromium or Chrome: set CHROME to its path.
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -53,9 +53,21 @@ function connect(profile) {
   return { process, send, listeners };
 }
 
+function start() {
+  const profile = mkdtempSync(join(tmpdir(), 'pepper-vault-chrome-'));
+  return { ...connect(profile), profile };
+}
+
+async function stop(chromium) {
+  const ended = new Promise((resolve) => chromium.process.once('exit', resolve));
+  await chromium.send('Browser.close').catch(() => {});
+  await ended;
+  rmSync(chromium.profile, { recursive: true, force: true, maxRetries: 5 });
+}
+
 /** A server with an empty folder, and the page on it. The stand-in codec is
     fast, and a test can change its file like another program. */
-async function open(language = 'ru', codec = ['standin'], env = {}) {
+async function open(language = 'ru', codec = ['standin'], env = {}, chromium = browser) {
   const folder = mkdtempSync(join(tmpdir(), 'pepper-vault-page-'));
   const binary = process.env.DEV_SERVER ?? join(here, '../target/debug/pepper-vault-desktop-dev');
   const server = spawn(binary, [folder, ...codec], { stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, ...env } });
@@ -65,11 +77,11 @@ async function open(language = 'ru', codec = ['standin'], env = {}) {
   });
   const ask = async (path, body) => (await fetch(address + path, { method: 'POST', body: JSON.stringify(body ?? null) })).json();
   await ask('/call', { op: 'language', language });
-  const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank' });
-  const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
-  const send = (method, params) => browser.send(method, params, sessionId);
+  const { targetId } = await chromium.send('Target.createTarget', { url: 'about:blank' });
+  const { sessionId } = await chromium.send('Target.attachToTarget', { targetId, flatten: true });
+  const send = (method, params) => chromium.send(method, params, sessionId);
   const page = { folder, address, ask, send, requests: [], messages: [], heap: '' };
-  browser.listeners.push((message) => {
+  chromium.listeners.push((message) => {
     if (message.sessionId !== sessionId) return;
     if (message.method === 'Network.requestWillBeSent') page.requests.push(message.params.request.url);
     if (message.method === 'Runtime.consoleAPICalled' || message.method === 'Runtime.exceptionThrown'
@@ -174,7 +186,7 @@ async function open(language = 'ru', codec = ['standin'], env = {}) {
     await page.until(`document.querySelector('#import-counts') !== null`);
   };
   page.close = async () => {
-    await browser.send('Target.closeTarget', { targetId });
+    await chromium.send('Target.closeTarget', { targetId });
     server.kill();
     rmSync(folder, { recursive: true, force: true });
   };
@@ -189,16 +201,10 @@ async function open(language = 'ru', codec = ['standin'], env = {}) {
 describe('the page', { concurrency: true }, () => {
 before(() => {
   assert.ok(chrome, 'no Chromium found: set CHROME');
-  const profile = mkdtempSync(join(tmpdir(), 'pepper-vault-chrome-'));
-  browser = { ...connect(profile), profile };
+  browser = start();
 });
 
-after(async () => {
-  const ended = new Promise((resolve) => browser.process.once('exit', resolve));
-  await browser.send('Browser.close').catch(() => {});
-  await ended;
-  rmSync(browser.profile, { recursive: true, force: true, maxRetries: 5 });
-});
+after(() => stop(browser));
 
 test('the whole path of the owner, without a request to anywhere else', async () => {
   // With the codec of the application, on a real file.
@@ -2766,11 +2772,628 @@ test('a build without a key says that it does not update itself', async () => {
   }
 });
 
+const ACTION = 'vault://demo/stage/smoke';
+const id = (number) => `${String(number).padStart(8, '0')}-ab20-4191-9694-a2c7d7a11ede`;
+
+/** The page with a server that is only a folder: in place of `ssh` a script runs the
+    command there. The relay, the channel and the command of the agent are real. */
+async function openAgents(language, chromium) {
+  const room = mkdtempSync(join(tmpdir(), 'pepper-vault-server-'));
+  const home = join(room, 'home');
+  mkdirSync(home);
+  mkdirSync(join(room, 'bin'));
+  writeFileSync(join(room, 'bin/ssh'), `#!/bin/sh\nfor word; do command=$word; done\nHOME='${home}' exec sh -c "$command"\n`, { mode: 0o755 });
+  const command = join(room, 'pepper-vault');
+  copyFileSync(process.env.AGENT_COMMAND ?? join(here, '../target/agent/debug/pepper-vault'), command);
+  writeFileSync(`${command}.sha256`, `${createHash('sha256').update(readFileSync(command)).digest('hex')}  pepper-vault\n`);
+  const page = await open(language, ['standin'], { PATH: `${join(room, 'bin')}:${process.env.PATH}`, AGENT_COMMAND: command }, chromium);
+  /** What the agent on the server gets. */
+  const agent = (method, input) => new Promise((resolve, reject) => {
+    const child = execFile(join(home, '.local/bin/pepper-vault'), [method, '--json'], { env: { HOME: home, PATH: '/usr/bin:/bin' } },
+      (error, stdout) => (stdout ? resolve(JSON.parse(stdout)) : reject(error)));
+    child.stdin.end(JSON.stringify(input));
+  });
+  const ask = (number) => agent('request', {
+    version: '1', task_id: 'WP-CLAIMED', attempt_id: 'f83e37d8-66d4-4fd7-8cb4-aab4dac13b98', request_id: id(number),
+    project: 'demo', environment: 'stage', operation: 'run.profile', profile: 'smoke',
+  }).then((answer) => answer.state ?? answer.error);
+  const status = (number) => agent('status', { version: '1', request_id: id(number) }).then((answer) => answer.state ?? answer.error);
+  const cancel = (number) => agent('cancel', { version: '1', request_id: id(number) });
+  const until = async (number, state) => {
+    let last;
+    for (let count = 0; count < 400; count += 1) {
+      last = await status(number);
+      if (last === state) return;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.fail(`${number} is ${last}, not ${state}`);
+  };
+  /** A request, and its window. */
+  const appears = async (number) => {
+    assert.equal(await ask(number), 'pending');
+    await page.until(`document.querySelector('#asked-no') !== null`);
+  };
+  const ran = () => page.ask('/test/ran');
+  const ends = async (state) => {
+    await page.until(`document.querySelector('#asked [data-ended]') !== null`);
+    assert.equal(await page.run(`document.querySelector('#asked [data-ended]').dataset.ended`), state);
+    return page.text('#asked');
+  };
+  const connected = () => page.until(`document.querySelector('[data-link=connected]') !== null`);
+  const close = async () => {
+    await page.close();
+    rmSync(room, { recursive: true, force: true });
+  };
+  return { page, home, ask, status, cancel, until, appears, ran, ends, connected, close };
+}
+
+/** By its own buttons: a server with the command on it, an action, and requests are taken. */
+async function prepared(language = 'en', chromium = browser) {
+  const all = await openAgents(language, chromium);
+  const { page, connected } = all;
+  try {
+    await page.create();
+    await page.add('Stage server');
+    await page.press('#agents-open');
+    await page.press('#server-add');
+    await page.type('#server-name', 'Test stand');
+    await page.type('#server-address', 'stand.example');
+    await page.type('#server-account', 'deployer');
+    await page.press('#server-save');
+    await page.until(`document.querySelector('[data-install]')?.disabled === false`);
+    await page.press('[data-install]');
+    await page.until(`document.querySelector('[data-install]') === null && document.querySelector('[data-check]').disabled === false`);
+    await page.press('#action-add');
+    await page.until(`document.querySelector('#action-entry option') !== null`);
+    await page.type('#action-project', 'demo');
+    await page.run(`{ document.querySelector('#action-environment').value = 'stage';
+      const entry = document.querySelector('#action-entry'); entry.selectedIndex = 0; entry.dispatchEvent(new Event('change')); }`);
+    await page.type('#action-name', 'smoke');
+    await page.until(`document.querySelector('[data-field=Password]') !== null`);
+    await page.press('[data-field=Password] input[type=checkbox]');
+    await page.run(`document.querySelector('[data-field=Password] input:not([type])').value = 'TOKEN'`);
+    await page.press('[data-field=UserName] input[type=checkbox]');
+    await page.run(`document.querySelector('[data-field=UserName] select').value = 'input'`);
+    await page.press('#action-choose');
+    await page.until(`document.querySelector('#action-program code') !== null`);
+    await page.type('#action-arguments', '--quick\ntwo words');
+    await page.press('#action-save');
+    await page.until(`document.querySelector('[data-action]') !== null`);
+    await page.press('#agents-switch');
+    await connected();
+    return all;
+  } catch (error) {
+    await all.close();
+    throw error;
+  }
+}
+
+test('the owner sees what an agent asks for and allows it once, and no value leaves', async () => {
+  const { page, home, ask, until, appears, ran, close } = await prepared('ru');
+  try {
+    // The request comes over any screen.
+    await page.press('#agents-back');
+    await appears(1);
+    const text = await page.text('#asked');
+    for (const part of [ACTION, '/env', '--quick', 'two words', 'Stage server', `${MARKER}-user`, 'Пароль → переменная TOKEN',
+      'Имя пользователя → стандартный ввод', 'Test stand', 'deployer', 'WP-CLAIMED', 'Не проверено', 'Осталось']) assert.ok(text.includes(part), `${part}: ${text}`);
+    assert.ok(!text.includes(`${MARKER}-password`));
+    await page.ask('/test/outcome', 'hold');
+    await page.press('#asked-yes');
+    await page.until(`document.querySelector('#asked').textContent.includes('Выполняется')`);
+    assert.equal(await ask(1), 'executing');
+    await page.ask('/test/outcome', 'succeeded');
+    await until(1, 'succeeded');
+    await page.until(`document.querySelector('#asked [data-ended=succeeded]') !== null`);
+    // The same request again is the same answer, and not a second start.
+    assert.equal(await ask(1), 'succeeded');
+    const [one, ...more] = await ran();
+    assert.deepEqual(more, []);
+    assert.ok(text.includes(one.program), one.program);
+    assert.deepEqual(one.arguments, ['--quick', 'two words']);
+    assert.deepEqual(one.given, [['', `${MARKER}-user`], ['TOKEN', `${MARKER}-password`]]);
+
+    await page.press('#ended-close');
+    await page.press('#agents-open');
+    await page.until(`document.querySelector('#journal li') !== null`);
+    assert.match(await page.text('#journal'), /Выполнено/);
+    page.heap = '';
+    await page.send('HeapProfiler.collectGarbage');
+    await page.send('HeapProfiler.takeHeapSnapshot', { reportProgress: false });
+    // The journal and the lists of the application, and all that the server has.
+    const base = readFileSync(join(page.folder, 'base/demo.kdbx'), 'utf8');
+    assert.ok(base.includes(`${MARKER}-password`), 'this check finds a value that is there');
+    const own = files(join(page.folder, 'data')).filter((file) => /access|servers|settings/.test(file.slice(page.folder.length)));
+    assert.ok(own.length > 1, String(own));
+    for (const file of [...own, ...files(home)]) assert.ok(!readFileSync(file).includes(`${MARKER}-password`), file);
+    assert.ok(!(await page.run('document.documentElement.outerHTML')).includes(`${MARKER}-password`));
+    assert.deepEqual(page.messages, []);
+    for (const url of page.requests) assert.ok(url.startsWith(`${page.address}/`), url);
+  } finally {
+    await close();
+  }
+});
+
+test('a refusal, the end of the time, a lock and Stop start nothing, and the window says why', async () => {
+  const { page, ask, status, appears, ran, ends, connected, close } = await prepared();
+  try {
+    await appears(1);
+    await page.press('#asked-no');
+    await page.until(`document.querySelector('#asked').textContent === ''`);
+    assert.equal(await page.text('#status'), 'Refused');
+    assert.equal(await status(1), 'denied');
+
+    await appears(2);
+    // The owner works meanwhile, or the idle minutes would lock the database first.
+    await page.ask('/test/later', 200);
+    await page.ask('/call', { op: 'list', group: null, query: '' });
+    await page.until(`document.querySelector('#asked-time').textContent.includes(' 1:') || document.querySelector('#asked-time').textContent.startsWith('1:')`);
+    await page.ask('/test/later', 101);
+    assert.match(await ends('expired'), /No answer for five minutes/);
+    assert.equal(await status(2), 'expired');
+    await page.press('#ended-close');
+
+    const unlock = async () => {
+      await page.type('#phrase', PHRASE);
+      await page.press('form [type=submit]');
+      await page.at('open');
+    };
+    await appears(3);
+    await page.press('#agents-back');
+    await page.press('#lock');
+    await page.at('locked');
+    assert.match(await ends('revoked'), /nothing was started.*The database was locked or changed/);
+    assert.equal(await ask(4), 'LOCKED');
+    await page.press('#ended-close');
+    await unlock();
+
+    await appears(5);
+    await page.press('#agents-open');
+    await page.press('#agents-switch');
+    assert.match(await ends('revoked'), /Requests were stopped/);
+    await page.press('#ended-close');
+    // The agent cannot reach the application any more.
+    assert.equal(await ask(6), 'UNAVAILABLE');
+    await page.press('#agents-switch');
+    await connected();
+    assert.equal(await status(5), 'revoked');
+    assert.deepEqual(await ran(), []);
+  } finally {
+    await close();
+  }
+});
+
+test('a change of the action revokes its request, and the next one shows the change', async () => {
+  const { page, status, appears, ran, ends, connected, until, close } = await prepared();
+  try {
+    await appears(1);
+    assert.ok((await page.text('#asked')).includes('--quick'));
+    await page.press(`[data-edit]`);
+    await page.until(`document.querySelector('[data-field=Password] input:checked') !== null`);
+    // The form shows the action as it is.
+    assert.equal(await page.value('#action-arguments'), '--quick\ntwo words');
+    assert.equal(await page.run(`document.querySelector('[data-field=UserName] select').value`), 'input');
+    await page.press('[data-field=UserName] input[type=checkbox]');
+    await page.type('#action-arguments', '--slow');
+    await page.press('#action-save');
+    assert.match(await ends('revoked'), /The action was changed/);
+    await page.press('#ended-close');
+    await connected();
+    assert.equal(await status(1), 'revoked');
+    assert.deepEqual(await ran(), []);
+
+    await appears(2);
+    const text = await page.text('#asked');
+    assert.ok(text.includes('--slow') && !text.includes('--quick') && !text.includes('standard input'), text);
+    await page.press('#asked-yes');
+    await until(2, 'succeeded');
+    const [one, ...more] = await ran();
+    assert.deepEqual(more, []);
+    assert.deepEqual([one.arguments, one.given], [['--slow'], [['TOKEN', `${MARKER}-password`]]]);
+  } finally {
+    await close();
+  }
+});
+
+test('keys and a click at the moment a request appears allow nothing', async () => {
+  const { page, status, appears, ran, close } = await prepared();
+  const press = async (key) => {
+    const params = { key, code: key === ' ' ? 'Space' : key, windowsVirtualKeyCode: key === ' ' ? 32 : 13, text: key === ' ' ? ' ' : '\r' };
+    for (const type of ['keyDown', 'keyUp']) await page.send('Input.dispatchKeyEvent', { type, ...params });
+  };
+  try {
+    await page.press('#agents-back');
+    await page.press('#add');
+    await page.run(`document.querySelector('#Notes').focus()`);
+    await appears(1);
+    // Whoever types goes on typing, and the keys go where they went before.
+    for (const key of ['Enter', ' ', 'Enter', ' ']) await press(key);
+    assert.equal(await page.run('document.activeElement.id'), 'Notes');
+    assert.equal(await page.value('#Notes'), '\n \n ');
+    assert.equal(await status(1), 'pending');
+    await page.press('#asked-no');
+    await page.until(`document.querySelector('#asked').textContent === ''`);
+
+    // Even on the button itself: nothing in the first moment, and Enter never.
+    await page.run(`void (window.early = new Promise((resolve) => new MutationObserver(() => {
+      const button = document.querySelector('#asked-yes');
+      if (!button) return;
+      button.focus();
+      resolve(button.matches('[data-waiting]'));
+    }).observe(document.getElementById('asked'), { childList: true })))`);
+    await appears(2);
+    assert.equal(await page.run('window.early'), true);
+    if (await page.run(`document.querySelector('#asked-yes').matches('[data-waiting]')`)) {
+      await page.run(`document.querySelector('#asked-yes').click()`);
+    }
+    await press('Enter');
+    await page.until(`!document.querySelector('#asked-yes').matches('[data-waiting]')`);
+    assert.equal(await page.run('document.activeElement.id'), 'asked-yes');
+    for (let count = 0; count < 3; count += 1) await press('Enter');
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(await status(2), 'pending');
+    assert.deepEqual(await ran(), []);
+    // The second click of a double one, for something that lay here before.
+    await page.click(await middle(page, '#asked-yes'), 2);
+    assert.equal(await status(2), 'pending');
+    await page.key('Escape', 'Escape');
+    await page.until(`document.querySelector('#asked').textContent === ''`);
+    assert.equal(await status(2), 'denied');
+    assert.deepEqual(await ran(), []);
+  } finally {
+    await close();
+  }
+});
+
+test('an unknown result waits for the owner, and the journal is there by project', async () => {
+  const { page, ask, status, appears, ran, ends, until, close } = await prepared();
+  try {
+    await page.ask('/test/outcome', 'unknown');
+    await appears(1);
+    await page.press('#asked-yes');
+    assert.match(await ends('unknown'), /Result not known/);
+    await page.press('#ended-close');
+    await page.until(`document.querySelector('#unsettled li') !== null`);
+    // Nothing repeats it before the owner has said how it ended.
+    assert.equal(await ask(2), 'BUSY');
+    await page.until(`!document.querySelector('[data-settle=not]').matches('[data-waiting]')`);
+    await page.press('[data-settle=not]');
+    await page.until(`document.querySelector('#unsettled') === null`);
+    assert.equal(await status(1), 'failed');
+    await page.ask('/test/outcome', 'succeeded');
+    await appears(3);
+    await page.press('#asked-yes');
+    await until(3, 'succeeded');
+    assert.equal((await ran()).length, 2);
+
+    await page.until(`document.querySelector('#journal')?.textContent.includes('By your answer')`);
+    assert.deepEqual(await page.run(`[...document.querySelectorAll('#journal-project option')].map((one) => one.value)`), ['', 'demo']);
+    await page.run(`{ const project = document.querySelector('#journal-project'); project.value = 'demo'; project.dispatchEvent(new Event('change')); }`);
+    await page.until(`document.querySelector('#journal-project')?.value === 'demo' && document.querySelector('#journal li') !== null`);
+    // Locked, the page keeps no name of an entry.
+    await page.press('#agents-back');
+    await page.press('#lock');
+    await page.at('locked');
+    await page.press('#agents-open');
+    await page.until(`document.querySelector('[data-action]') !== null`);
+    assert.doesNotMatch(await page.text('#agents'), /Stage server|synthetic/);
+    assert.equal(await page.run(`document.querySelector('#action-add').disabled`), true);
+  } finally {
+    await close();
+  }
+});
+
+test('a press that spans the change of the card allows nothing (WP-APP-19 F-1)', async () => {
+  const { page, ask, status, cancel, until, appears, ran, close } = await prepared();
+  const space = (type) => page.send('Input.dispatchKeyEvent', { type, key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: type === 'keyDown' ? ' ' : undefined });
+  const mouse = (type, { x, y }) => page.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
+  const waits = (yes) => page.until(`document.querySelector('#asked-yes').matches('[data-waiting]') === ${yes}`);
+  const nothing = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(await status(2), 'pending');
+    assert.deepEqual(await ran(), []);
+  };
+  try {
+    await page.press('#agents-back');
+    await appears(1);
+    assert.equal(await ask(2), 'pending');
+    await page.until(`document.querySelector('#asked-more').textContent === 'More waiting: 1'`);
+    await waits(false);
+    await page.run(`document.querySelector('#asked-yes').focus()`);
+    await cancel(1);
+    await waits(true);
+    assert.equal(await page.run(`document.querySelector('#asked').contains(document.activeElement)`), false);
+    await space('keyDown');
+    await waits(false);
+    await space('keyUp');
+    await nothing();
+    // Each return of the card is a first moment too. With the focus on the button.
+    const again = async () => {
+      await page.press('#asked-aside');
+      await page.press('#asked-back');
+      await page.run(`document.querySelector('#asked-yes').focus()`);
+    };
+    await again();
+    await space('keyDown');
+    assert.equal(await page.run(`document.querySelector('#asked-yes').matches('[data-waiting]')`), true);
+    await waits(false);
+    await space('keyUp');
+    await nothing();
+    await again();
+    const place = await middle(page, '#asked-yes');
+    await mouse('mousePressed', place);
+    assert.equal(await page.run(`document.querySelector('#asked-yes').matches('[data-waiting]')`), true);
+    await waits(false);
+    await mouse('mouseReleased', place);
+    await nothing();
+    // A press of its own does allow.
+    await space('keyDown');
+    await space('keyUp');
+    await until(2, 'succeeded');
+    assert.equal((await ran()).length, 1);
+    assert.equal(await status(1), 'revoked');
+  } finally {
+    await close();
+  }
+});
+
+const space = (page, type, more = {}) => page.send('Input.dispatchKeyEvent', { type, key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: type === 'keyDown' ? ' ' : undefined, ...more });
+const early = (page, yes) => page.until(`document.querySelector('#asked-yes').matches('[data-waiting]') === ${yes}`);
+/** The card of a request anew, in its first moment. */
+async function anew(page) {
+  await page.press('#asked-aside');
+  await page.press('#asked-back');
+  assert.equal(await page.run(`document.querySelector('#asked-yes').matches('[data-waiting]')`), true);
+}
+
+test('an early press allows nothing after the focus was lost and came back (WP-APP-19 F-4)', async () => {
+  // Its own browser: a page of another test would take the focus as well.
+  const alone = start();
+  const { page, ask, status, cancel, appears, ran, close } = await prepared('en', alone).catch(async (error) => { await stop(alone); throw error; });
+  const mouse = (type, { x, y }) => page.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
+  const nothing = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(await status(2), 'pending');
+    assert.deepEqual(await ran(), []);
+  };
+  try {
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 1080, height: 720, deviceScaleFactor: 1, mobile: false });
+    // Only what reaches the button counts.
+    await page.run(`window.blurs = 0; window.on = { pointerdown: 0, click: 0 };
+      window.addEventListener('blur', () => { window.blurs += 1; });
+      for (const name of Object.keys(window.on)) window.addEventListener(name, (event) => { if (event.target.id === 'asked-yes') window.on[name] += 1; }, true)`);
+    await page.press('#agents-back');
+    await appears(1);
+    assert.equal(await ask(2), 'pending');
+    await page.until(`document.querySelector('#asked-more').textContent === 'More waiting: 1'`);
+    await early(page, false);
+    await cancel(1);
+    await early(page, true);
+    // The press begins in the first moment, and another page takes the focus before it ends:
+    // without a screen a second window of Chromium does not take it.
+    await page.run(`document.querySelector('#asked-yes').scrollIntoView()`);
+    await mouse('mousePressed', await middle(page, '#asked-yes'));
+    assert.equal(await page.run(`document.querySelector('#asked-yes').matches('[data-waiting]')`), true);
+    assert.deepEqual(await page.run('window.on'), { pointerdown: 1, click: 0 });
+    assert.equal(await page.run('window.blurs'), 0);
+    await page.send('Emulation.setFocusEmulationEnabled', { enabled: false });
+    await alone.send('Target.activateTarget', await alone.send('Target.createTarget', { url: 'about:blank' }));
+    await page.until('window.blurs > 0');
+    await page.send('Page.bringToFront');
+    await page.send('Emulation.setFocusEmulationEnabled', { enabled: true });
+    await early(page, false);
+    await mouse('mouseReleased', await middle(page, '#asked-yes'));
+    assert.deepEqual(await page.run('window.on'), { pointerdown: 1, click: 1 });
+    await nothing();
+
+    // A key that was down before the button had the focus.
+    await anew(page);
+    await page.run('document.activeElement.blur()');
+    await space(page, 'keyDown');
+    await early(page, false);
+    await page.run(`document.querySelector('#asked-yes').focus()`);
+    await space(page, 'keyDown', { autoRepeat: true });
+    await space(page, 'keyUp');
+    await nothing();
+  } finally {
+    await close();
+    await stop(alone);
+  }
+});
+
+test('after a release that never came the next click or key answers at once (WP-APP-19 S-10)', async () => {
+  const { page, until, appears, ran, close } = await prepared();
+  try {
+    await page.press('#agents-back');
+    await appears(1);
+    await anew(page);
+    await page.run(`document.querySelector('#asked-yes').focus()`);
+    await space(page, 'keyDown');
+    await early(page, false);
+    await page.run(`document.querySelector('#asked-yes').blur()`);
+    await page.click(await middle(page, '#asked-yes'), 1);
+    await until(1, 'succeeded');
+    assert.equal((await ran()).length, 1);
+
+    // The same with a pointer, and one press of the space bar.
+    await page.until(`document.querySelector('#ended-close') !== null`);
+    await page.press('#ended-close');
+    await appears(2);
+    await anew(page);
+    await page.run(`document.querySelector('#asked-yes').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 77 }))`);
+    await early(page, false);
+    await page.run(`document.querySelector('#asked-yes').focus()`);
+    await space(page, 'keyDown');
+    await space(page, 'keyUp');
+    await until(2, 'succeeded');
+    assert.equal((await ran()).length, 2);
+  } finally {
+    await close();
+  }
+});
+
+test('the card and the list show every character that the program gets (WP-APP-19 F-2)', async () => {
+  const { page, until, appears, ran, connected, close } = await prepared();
+  const given = ['  two  words  ', 'two words', '', ' ', 'tab\there', 'zero\u200bwidth', 'no\u00a0break', '\u202eback'];
+  // As it is seen: what cannot be seen has a sign, and the rest is there with every space.
+  const seen = (text) => text.replace(/\t/g, '\\t').replace(/[\u200b\u00a0\u202e]/g, (sign) => `U+${sign.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}`);
+  const shown = (place) => page.run(`[...document.querySelectorAll('${place} [data-arguments] .exact')].map((one) => one.innerText)`);
+  try {
+    await page.press('[data-edit]');
+    await page.until(`document.querySelector('[data-field=Password] input:checked') !== null`);
+    await page.type('#action-arguments', given.join('\n'));
+    await page.press('#action-save');
+    await page.until(`document.querySelector('[data-action]') !== null`);
+    assert.deepEqual(await shown('[data-action]'), given.map(seen));
+    // The form gives back the same.
+    await page.press('[data-edit]');
+    await page.until(`document.querySelector('[data-field=Password] input:checked') !== null`);
+    await page.press('#action-save');
+    await page.until(`document.querySelector('[data-action]') !== null`);
+    await connected();
+    await appears(1);
+    const card = await shown('#asked');
+    const boxes = await page.run(`[...document.querySelectorAll('#asked [data-arguments] .exact')].map((one) => {
+      const style = getComputedStyle(one); return [one.getBoundingClientRect().width, style.borderLeftWidth, style.borderRightWidth]; })`);
+    assert.ok(boxes.every(([width, ...sides]) => width > 2 && sides.every((side) => side === '1px')), JSON.stringify(boxes));
+    assert.ok(boxes[0][0] > boxes[1][0] && boxes[3][0] > boxes[2][0], JSON.stringify(boxes));
+    assert.match(await page.run(`document.querySelectorAll('#asked [data-arguments] li')[2].innerText`), /empty/);
+    assert.ok(await page.run(`[...document.querySelectorAll('#asked .exact')].some((one) => one.innerText === 'TOKEN')`));
+    await page.press('#asked-yes');
+    await until(1, 'succeeded');
+    const [one] = await ran();
+    assert.deepEqual(one.arguments, given);
+    assert.deepEqual(card, one.arguments.map(seen));
+
+    // No such path can be made here, so the answer of the program is changed.
+    await page.run(`{ const invoke = window.__TAURI__.core.invoke; window.__TAURI__.core.invoke = async (command, values) => {
+      const answer = await invoke(command, values);
+      if (values.request.op === 'agents_state') for (const one of [...answer.ok.actions, ...answer.ok.waiting]) one.program = '/opt/a  b \\n';
+      return answer; }; }`);
+    await appears(2);
+    for (const place of ['#asked', '[data-action]']) {
+      await page.until(`document.querySelector('${place} .exact').innerText.startsWith('/opt')`);
+      assert.equal(await page.run(`document.querySelector('${place} .exact').innerText`), '/opt/a  b \\n');
+    }
+  } finally {
+    await close();
+  }
+});
+
+test('a late answer about an entry does not touch the form (WP-APP-19 F-3)', async () => {
+  const { page, close } = await prepared();
+  const choose = (title) => page.run(`{ const entry = document.querySelector('#action-entry');
+    entry.selectedIndex = [...entry.options].findIndex((one) => one.text.startsWith('${title}')); entry.dispatchEvent(new Event('change')); }`);
+  const disabled = () => page.run(`document.querySelector('#action-save').disabled`);
+  try {
+    await page.press('#agents-back');
+    await page.add('Other');
+    await page.press('#agents-open');
+    await page.press('[data-edit]');
+    await page.until(`document.querySelectorAll('#action-entry option').length === 2 && document.querySelector('[data-field=Password] input:checked') !== null`);
+    await between(page);
+    await page.run(`window.stop = { after: 'entry' }`);
+    await choose('Other');
+    await page.until('window.held.length === 1');
+    assert.equal(await disabled(), true);
+    assert.equal(await page.run(`document.querySelectorAll('#action-chosen li').length`), 0);
+    await page.run('window.stop = {}');
+    await choose('Stage server');
+    await page.until(`document.querySelector('[data-field=Password] input:checked') !== null`);
+    assert.equal(await disabled(), false);
+    await page.press('[data-field=URL] input[type=checkbox]');
+    await page.run('window.held.splice(0).forEach((go) => go())');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(await page.run(`document.querySelector('[data-field=URL] input').checked`), true);
+    await page.press('#action-save');
+    await page.until(`document.querySelector('[data-action]') !== null`);
+    const [action] = (await page.ask('/call', { op: 'agents_state' })).ok.actions;
+    assert.equal(action.entry.title, 'Stage server');
+    assert.deepEqual(action.fields.map(({ name }) => name).sort(), ['Password', 'URL', 'UserName']);
+  } finally {
+    await close();
+  }
+});
+
+test('a request that is put aside goes on waiting and comes back (WP-APP-19 S-1)', async () => {
+  const { page, ask, status, until, appears, ran, close } = await prepared();
+  const reached = (selector) => page.run(`(() => { const one = document.querySelector('${selector}'); const { x, y, width, height } = one.getBoundingClientRect();
+    return one.contains(document.elementFromPoint(x + width / 2, y + height / 2)); })()`);
+  try {
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 1080, height: 720, deviceScaleFactor: 1, mobile: false });
+    await page.press('#agents-back');
+    await page.press('#edit');
+    await page.type('#Title', 'Stage server, changed');
+    await appears(1);
+    const top = () => page.run(`document.querySelector('#screen').getBoundingClientRect().top`);
+    const before = await top();
+    await page.click(await middle(page, '#asked-aside'), 1);
+    await page.until(`document.querySelector('#asked').textContent === ''`);
+    assert.equal(await top(), before);
+    for (const button of ['#save', '#cancel']) {
+      await page.run(`document.querySelector('${button}').scrollIntoView()`);
+      assert.equal(await reached(button), true, button);
+    }
+    assert.match(await page.text('#asked-back'), /^A request waits, 4:5\d left$/);
+    const time = await page.text('#asked-back');
+    await page.until(`document.querySelector('#asked-back').textContent !== '${time}'`);
+    assert.equal(await page.value('#Title'), 'Stage server, changed');
+    assert.equal(await status(1), 'pending');
+    // Another request has a card of its own, and the first one stays aside after it.
+    assert.equal(await ask(2), 'pending');
+    await page.until(`document.querySelector('#asked-no') !== null`);
+    await page.press('#asked-no');
+    await page.until(`document.querySelector('#asked').textContent === ''`);
+    assert.deepEqual([await status(1), await status(2)], ['pending', 'denied']);
+    await page.press('#asked-back');
+    assert.equal(await page.run(`document.querySelector('#asked-back')`), null);
+    await page.press('#asked-yes');
+    await until(1, 'succeeded');
+    assert.equal((await ran()).length, 1);
+  } finally {
+    await close();
+  }
+});
+
+test('a lock over the section leads to the phrase and says why the request ended (WP-APP-19 S-4)', async () => {
+  const { page, appears, ran, ends, close } = await prepared();
+  try {
+    await appears(1);
+    assert.equal(await page.run(`document.querySelector('#agents').hidden`), false);
+    assert.equal(await page.ask('/test/event'), true);
+    // At once, before the page has asked anything.
+    assert.deepEqual(await page.run(`window.pepperVaultSecured(); [document.querySelector('#agents').hidden, document.querySelector('#screen').hidden]`), [true, false]);
+    await page.at('locked');
+    assert.equal(await page.run(`document.activeElement.id`), 'phrase');
+    assert.match(await ends('revoked'), /The database was locked or changed/);
+    assert.equal(await page.run(`document.querySelector('#phrase').checkVisibility()`), true);
+    assert.deepEqual(await ran(), []);
+  } finally {
+    await close();
+  }
+});
+
+test('where actions are off, the section says so and offers nothing', async () => {
+  const page = await open('ru');
+  try {
+    await page.run(`{ const invoke = window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke = async (command, values) => (values.request.op.startsWith('agents_') ? { ok: { here: false } } : invoke(command, values)); }`);
+    await page.press('#agents-open');
+    await page.until(`document.querySelector('#agents-not-here') !== null`);
+    assert.match(await page.text('#agents'), /На Windows действия агентов выключены/);
+    assert.equal(await page.run(`document.querySelectorAll('#agents button').length`), 1);
+    await page.press('#agents-back');
+    await page.create();
+  } finally {
+    await page.close();
+  }
+});
+
 test('every text is there in both languages, and every failure has one', () => {
   // A second text of the same name would take the place of the first in silence.
   const names = [...read('../page/texts.js').matchAll(/^( {2,4}\w+): \[/gm)].map((match) => match[1]);
   assert.deepEqual(names.filter((name, at) => names.indexOf(name) !== at), []);
-  const { failure, ...texts } = all;
+  const { failure, reason, ...texts } = all;
   const holes = (text) => [...new Set(text.match(/\{\w+\}/g))].sort();
   for (const [key, pair] of [...Object.entries(texts), ...Object.entries(failure)]) {
     assert.equal(pair.length, 2, key);
@@ -2780,7 +3403,17 @@ test('every text is there in both languages, and every failure has one', () => {
   const codes = [...read('../logic/src/failure.rs').matchAll(/^ {4}\w+ = "(\w+)",$/gm)].map((match) => match[1]);
   assert.ok(codes.length > 25);
   assert.deepEqual(Object.keys(failure).filter((code) => code !== 'lost').sort(), codes.sort());
-  for (const name of ['app.js', 'choose.js', 'import.js', 'update.js']) {
+  // The reasons are those that the journal can hold.
+  const source = read('../../core/access/src/controller.rs') + read('../../core/access/src/registry.rs');
+  for (const [text, pair] of Object.entries(reason)) {
+    assert.ok(source.includes(`"${text}"`), text);
+    assert.equal(pair.filter(Boolean).length % 2, 0, text);
+  }
+  const words = (name) => [...read('../logic/src/agents/works.rs').split(`fn ${name}(`)[1].split('\n}\n')[0].matchAll(/"(\w+)"/g)].map((match) => match[1]);
+  for (const word of words('trouble')) assert.ok(`trouble_${word}` in texts, word);
+  for (const word of [...words('link'), 'off', 'reached']) assert.ok(`link_${word}` in texts, word);
+  for (const [, word] of read('../../core/access/src/wire.rs').split('impl State')[1].matchAll(/=> "(\w+)"/g)) assert.ok(`state_${word}` in texts, word);
+  for (const name of ['agents.js', 'app.js', 'choose.js', 'import.js', 'update.js']) {
     const keys = [...read(`../page/${name}`).matchAll(/\bt\('(\w+)'/g)];
     assert.ok(keys.length > 20, name);
     for (const [, key] of keys) assert.ok(key in texts, key);
@@ -2792,8 +3425,8 @@ test('every text is there in both languages, and every failure has one', () => {
 });
 
 test('the page has no way to the network, to files or to markup', () => {
-  assert.deepEqual(readdirSync(join(here, '../page')).sort(), ['app.js', 'choose.js', 'import.js', 'index.html', 'style.css', 'texts.js', 'update.js']);
-  for (const name of ['app.js', 'choose.js', 'import.js', 'texts.js', 'update.js', 'index.html', 'style.css']) {
+  assert.deepEqual(readdirSync(join(here, '../page')).sort(), ['agents.js', 'app.js', 'choose.js', 'import.js', 'index.html', 'style.css', 'texts.js', 'update.js']);
+  for (const name of ['agents.js', 'app.js', 'choose.js', 'import.js', 'texts.js', 'update.js', 'index.html', 'style.css']) {
     const text = read(`../page/${name}`);
     assert.doesNotMatch(text, /https?:|fetch\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|url\(|import\(/, name);
     assert.doesNotMatch(text, /innerHTML|insertAdjacentHTML|document\.write|\beval\b|localStorage|sessionStorage|indexedDB|console\./, name);

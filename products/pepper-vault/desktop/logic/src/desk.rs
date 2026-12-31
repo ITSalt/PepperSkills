@@ -72,6 +72,8 @@ pub enum Pick {
     Database,
     /// A file with old passwords, of any name. It is only read.
     Import,
+    /// A program for an action of an agent.
+    Program,
 }
 
 /// What the application needs from the system.
@@ -277,6 +279,10 @@ enum Session<E: Engine> {
     },
     Open {
         file: PathBuf,
+        /// What the actions of agents call this database: its full path.
+        base: String,
+        /// Each opening has a number of its own.
+        opening: u64,
         open: Box<Open<E>>,
     },
     Blocked {
@@ -310,6 +316,7 @@ pub struct Desk<E: Engine, H> {
     /// How often the system has wanted that. A request that opens a database
     /// can be on its way at that moment: by this number it is known.
     locks: AtomicU64,
+    openings: AtomicU64,
 }
 
 /// A request that takes long. Other requests are refused while it lives.
@@ -335,7 +342,7 @@ pub(crate) fn hex(id: Uuid) -> String {
     id.0.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn uuid(text: &str) -> Result<Uuid> {
+pub(crate) fn uuid(text: &str) -> Result<Uuid> {
     let mut id = [0; 16];
     if text.len() != 32 || !text.bytes().all(|digit| digit.is_ascii_hexdigit()) {
         return Err(Code::Internal.into());
@@ -367,7 +374,7 @@ pub(crate) fn random() -> Result<Uuid> {
     Ok(Uuid(id))
 }
 
-fn name(file: &Path) -> String {
+pub(crate) fn name(file: &Path) -> String {
     let name = file.file_stem().unwrap_or_default();
     name.to_string_lossy().into_owned()
 }
@@ -487,6 +494,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
             choosing: AtomicBool::new(false),
             due: AtomicBool::new(false),
             locks: AtomicU64::new(0),
+            openings: AtomicU64::new(0),
         })
     }
 
@@ -1023,7 +1031,13 @@ impl<E: Engine, H: Host> Desk<E, H> {
         }
         inner.settings.remember(&file);
         self.keep_settings(inner);
-        inner.session = Session::Open { file, open };
+        let base = fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+        inner.session = Session::Open {
+            base: base.to_string_lossy().into_owned(),
+            opening: self.openings.fetch_add(1, Ordering::SeqCst),
+            file,
+            open,
+        };
     }
 
     /// Next to the state directory, which belongs to the store alone.
@@ -1285,7 +1299,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
     }
 
     fn note_current(&self, inner: &Inner<E>, now: Moment) {
-        if let Session::Open { file, open } = &inner.session {
+        if let Session::Open { file, open, .. } = &inner.session {
             self.note(file, &open.accepted.id, now);
         }
     }
@@ -1335,7 +1349,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
             }
             return Err(Error::Blocked(status.blocks).into());
         }
-        let Session::Open { file, open } = &inner.session else {
+        let Session::Open { file, open, .. } = &inner.session else {
             return Err(Code::NotOpen.into());
         };
         let current = open.accepted.id;
@@ -1403,7 +1417,7 @@ fn lock<E: Engine>(session: &mut Session<E>) {
 /// The file is not the version that is open: the owner decides.
 fn block<E: Engine>(inner: &mut Inner<E>) {
     inner.session = match std::mem::replace(&mut inner.session, Session::Start) {
-        Session::Open { file, open } => {
+        Session::Open { file, open, .. } => {
             let blocked = Box::new(Blocked {
                 vault: open.vault,
                 key: open.key,
@@ -1544,7 +1558,10 @@ fn list<E: Engine>(open: &Open<E>, group: Option<String>, query: &str) -> Result
     Ok(json!({ "total": found.len(), "rows": rows }))
 }
 
+mod actions;
 mod versions;
+
+pub(crate) use actions::Known;
 
 #[cfg(test)]
 mod tests;

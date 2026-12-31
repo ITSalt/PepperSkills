@@ -27,6 +27,7 @@
   }
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html, body { height: 100%; }
 body { margin: 0; display: flex; flex-direction: column; background: var(--ground); color: var(--ink); }
 h1, h2, h3, p, ul, dl, dd { margin: 0; padding: 0; }
@@ -62,7 +63,7 @@ label { font-weight: 600; }
 
 #top { display: flex; flex-wrap: wrap; align-items: center; gap: 0 1rem; padding: .2rem 1.25rem; background: var(--note); color: var(--on-note); }
 #preview { margin-right: auto; }
-#version button { padding: .2rem .5rem; color: inherit; text-decoration: underline; }
+#version button, #agents-line button { padding: .2rem .5rem; color: inherit; text-decoration: underline; }
 #update:not(:empty) { display: grid; gap: .5rem; padding: .8rem 1.25rem; background: var(--raised); border-bottom: 1px solid var(--line); }
 #update-notes { white-space: pre-wrap; overflow-wrap: anywhere; }
 #failure:not(:empty) {
@@ -74,7 +75,7 @@ label { font-weight: 600; }
 #failure code { overflow-wrap: anywhere; user-select: text; }
 #status { min-height: 2.1rem; padding: .35rem 1.25rem; border-top: 1px solid var(--line); color: var(--soft); }
 .working #status { color: var(--ink); font-weight: 600; }
-.working #screen, .working #update, #screen [inert] { opacity: .55; }
+.working #screen, .working #update, .working #agents, #screen [inert] { opacity: .55; }
 .note { padding: .5rem .8rem; border-radius: 7px; background: var(--note); color: var(--on-note); }
 
 #screen { flex: 1; min-height: 0; overflow: auto; }
@@ -151,6 +152,39 @@ textarea#Password { overflow-wrap: anywhere; }
 .password { display: grid; grid-template-columns: 1fr auto; gap: .6rem; align-items: end; }
 .generator { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; margin: 0; border: 1px solid var(--line); border-radius: 7px; }
 .generator input[type=number] { width: 5rem; }
+
+#agents { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 1.4rem; width: min(56rem, 100%); margin: 0 auto; padding: 1.5rem 1.25rem; }
+#agents > * { flex: none; }
+#agents > header { display: flex; align-items: center; gap: 1rem; }
+#agents h1 { margin-right: auto; }
+#agents > section { display: grid; gap: .7rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+#agents > section:empty { display: none; }
+#agents > section > ul > li { display: grid; gap: .4rem; padding: .7rem 0; border-top: 1px solid var(--line); }
+#agents form { max-width: 34rem; }
+#agents fieldset { display: grid; gap: .5rem; min-width: 0; margin: 0; border: 1px solid var(--line); border-radius: 7px; }
+#agents .actions p { flex-basis: 100%; }
+#action-chosen li { display: grid; grid-template-columns: 1fr auto 1fr; gap: .5rem; align-items: center; padding: .2rem 0; }
+#action-entry { width: 100%; }
+code { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; overflow-wrap: anywhere; user-select: text; }
+.exact {
+  display: inline-block; max-width: 100%; min-width: .3em; min-height: 1.4em; padding: 0 .1rem; vertical-align: top;
+  border: 1px solid var(--soft); border-radius: 3px; unicode-bidi: isolate-override; direction: ltr;
+}
+.exact, .spaces { white-space: break-spaces; overflow-wrap: anywhere; }
+.sign { padding: 0 .2em; border-radius: 3px; background: var(--ink); color: var(--raised); font-size: .85em; }
+/* Over everything, and apart from it: nothing below moves. The buttons come after all
+   that is asked, so whoever allows a long request has scrolled past the whole of it. */
+#asked:not(:empty) {
+  position: fixed; right: 1rem; bottom: 2.8rem; z-index: 1; display: grid; gap: .5rem;
+  width: min(38rem, calc(100% - 2rem)); max-height: calc(100% - 6rem); overflow: auto; padding: 1rem 1.2rem;
+  border: 3px solid var(--accent); border-radius: 9px; background: var(--raised); box-shadow: 0 .4rem 1.6rem rgb(0 0 0 / .35);
+}
+#asked header { display: flex; align-items: center; gap: 1rem; }
+#asked h2 { margin-right: auto; }
+#asked .address { font-size: 1.1rem; font-weight: 650; }
+#asked .row { padding: .35rem 0; }
+#asked dt, #asked dd { padding-top: 0; }
+#asked-more:empty { display: none; }
 @media (max-width: 900px) { .row { grid-template-columns: 1fr auto; } dt { grid-column: 1 / -1; padding: 0; } }
 @media (max-width: 600px) { .difference .row { grid-template-columns: 1fr auto; } .difference .row dt { grid-column: 1 / -1; } }
 @media (prefers-reduced-motion: no-preference) { #screen { transition: opacity .15s; } }

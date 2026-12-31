@@ -3,4 +3,7 @@ set -euo pipefail
 bash ../scripts/check.sh desktop
 export PATH="$PATH:$HOME/.cargo/bin"
 cargo build --locked --package pepper-vault-desktop-dev
+# The command of an agent on a server.
+cargo build --locked --manifest-path ../core/Cargo.toml --package pepper-vault-access \
+    --bin pepper-vault --no-default-features --target-dir target/agent
 node --test tests/page.test.mjs

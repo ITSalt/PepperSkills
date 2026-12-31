@@ -1,0 +1,510 @@
+//! The decision without a server: an agent asks the controller as a session would.
+//! The way over SSH is in tests/page.test.mjs.
+use super::*;
+use crate::desk::{Moment, Pick};
+use crate::{Clipboard, Language, Standin};
+use pepper_vault_access::wire::{Call, Request as Ask};
+
+const PHRASE: &str = "invented phrase 7319";
+const MARKER: &str = "synthetic-marker-7319";
+const ATTEMPT: &str = "f83e37d8-66d4-4fd7-8cb4-aab4dac13b98";
+const ADDRESS: &str = "vault://demo/stage/smoke";
+
+struct Fake(PathBuf);
+
+impl Clipboard for Fake {
+    fn set(&self, _text: &str) -> std::result::Result<(), String> {
+        Ok(())
+    }
+
+    fn get(&self) -> std::result::Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn clear(&self) -> std::result::Result<(), String> {
+        Ok(())
+    }
+}
+
+impl System for Fake {
+    fn pick(&self, what: Pick, _language: Language) -> Option<PathBuf> {
+        Some(match what {
+            Pick::Program => "/usr/bin/env".into(),
+            _ => self.0.join("base/demo.kdbx"),
+        })
+    }
+}
+
+/// A session that runs as long as the test.
+struct Everybody;
+
+impl Subject for Everybody {
+    fn identify(&self, _peer: &UnixStream) -> Option<Caller> {
+        None
+    }
+
+    fn active(&self, _account: &str, _attempt: &str) -> bool {
+        true
+    }
+}
+
+type Run = (Program, Vec<(Delivery, String)>);
+
+/// Writes down what it was given.
+#[derive(Default)]
+struct Recorder(Mutex<Vec<Run>>);
+
+impl Executor for Recorder {
+    fn run(&self, program: &Program, inputs: Vec<Input>) -> Outcome {
+        let text = |value: &Secret| String::from_utf8(value.expose().to_vec()).unwrap();
+        let inputs = inputs.iter().map(|one| (one.to.clone(), text(&one.value)));
+        lock(&self.0).push((program.clone(), inputs.collect()));
+        Outcome::Succeeded
+    }
+}
+
+struct Trial {
+    folder: PathBuf,
+    desk: Arc<Desk<Standin, Fake>>,
+    agents: Agents,
+    recorder: Arc<Recorder>,
+    later: Arc<AtomicU64>,
+    entry: String,
+    answers: Mutex<String>,
+}
+
+impl Drop for Trial {
+    fn drop(&mut self) {
+        self.agents.close();
+        let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
+fn now() -> Moment {
+    Moment::new(Duration::ZERO, Duration::from_secs(1_800_000_000))
+}
+
+fn agents(
+    desk: &Arc<Desk<Standin, Fake>>,
+    folder: &Path,
+    recorder: &Arc<Recorder>,
+    later: &Arc<AtomicU64>,
+) -> Agents {
+    let later = later.clone();
+    let clock = move || {
+        let after = Duration::from_secs(later.load(Ordering::SeqCst));
+        let wall = Duration::from_secs(1_800_000_000);
+        pepper_vault_access::Moment::new(after, wall + after)
+    };
+    let setup = Setup {
+        executor: Some(recorder.clone()),
+        clock: Some(Box::new(clock)),
+        ..Setup::default()
+    };
+    Agents::with(
+        desk.clone(),
+        &folder.join("data"),
+        setup,
+        Arc::new(Everybody),
+    )
+}
+
+impl Trial {
+    /// An open database with one entry, one action for it, and requests are accepted.
+    fn new() -> Self {
+        static NUMBER: AtomicUsize = AtomicUsize::new(0);
+        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+        let folder = format!("pepper-vault-agents-{}-{number}", std::process::id());
+        let folder = std::env::temp_dir().join(folder);
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(folder.join("base")).unwrap();
+        let desk = Desk::new(Standin, Fake(folder.clone()), folder.join("data"), now());
+        let desk = Arc::new(desk.unwrap());
+        let (recorder, later) = (Arc::default(), Arc::default());
+        let mut trial = Self {
+            agents: agents(&desk, &folder, &recorder, &later),
+            folder,
+            desk,
+            recorder,
+            later,
+            entry: String::new(),
+            answers: Mutex::default(),
+        };
+        trial.desk(json!({ "op": "pick", "new": true }));
+        let state = trial.desk(json!({ "op": "create", "phrase": PHRASE, "locks": 0 }));
+        let entry = trial.desk(json!({
+            "op": "add", "group": state["root"], "title": "Stage server", "username": "deployer",
+            "password": MARKER, "url": "", "notes": "",
+        }));
+        trial.entry = entry.as_str().unwrap().into();
+        trial.save(json!({}));
+        trial.ok(json!({ "op": "agents_start" }));
+        trial
+    }
+
+    /// As the application does it: every request is followed by a look.
+    #[track_caller]
+    fn desk(&self, request: Value) -> Value {
+        let mut answer = self.desk.call(request, now());
+        self.agents.notice();
+        assert!(answer.get("failure").is_none(), "{answer}");
+        answer["ok"].take()
+    }
+
+    fn call(&self, request: Value) -> Value {
+        let answer = self.agents.call(request);
+        *lock(&self.answers) += &answer.to_string();
+        answer
+    }
+
+    #[track_caller]
+    fn ok(&self, request: Value) -> Value {
+        let mut answer = self.call(request);
+        assert!(answer.get("failure").is_none(), "{answer}");
+        answer["ok"].take()
+    }
+
+    #[track_caller]
+    fn refused(&self, request: Value, code: &str) {
+        let answer = self.call(request);
+        assert_eq!(answer["failure"]["code"], code, "{answer}");
+    }
+
+    fn wanted(&self, other: Value) -> Value {
+        let picked = self.ok(json!({ "op": "agents_program" }));
+        let mut wanted = json!({
+            "op": "agents_action_save", "former": null, "project": "demo", "environment": "stage",
+            "name": "smoke", "entry": self.entry, "arguments": ["--quick", "two words"],
+            "fields": [{ "name": "Password", "variable": "TOKEN" }, { "name": "UserName", "variable": null }],
+            "program": picked["number"], "servers": [],
+        });
+        for (name, value) in other.as_object().unwrap() {
+            wanted[name] = value.clone();
+        }
+        wanted
+    }
+
+    #[track_caller]
+    fn save(&self, other: Value) {
+        self.ok(self.wanted(other));
+    }
+
+    fn state(&self) -> Value {
+        self.ok(json!({ "op": "agents_state" }))
+    }
+
+    /// An agent asks. The state, or why it was refused.
+    fn ask(&self, number: u32) -> String {
+        let address: Address = ADDRESS.parse().unwrap();
+        let caller = Caller {
+            source: Source::Session,
+            account: "agent".into(),
+            attempt: ATTEMPT.into(),
+            task: "WP-DEMO-01".into(),
+            actions: vec![address.clone()],
+        };
+        let call = Call::Request(Ask {
+            id: id(number),
+            task: "WP-DEMO-01".into(),
+            attempt: ATTEMPT.into(),
+            address,
+        });
+        let controller = &self.agents.0.as_ref().unwrap().controller;
+        let answer = controller.answer(&caller, &call);
+        let answer = pepper_vault_access::wire::encode(&answer);
+        let text = answer.get("state").or(answer.get("error")).unwrap();
+        text.as_str().unwrap().into()
+    }
+
+    fn runs(&self) -> usize {
+        lock(&self.recorder.0).len()
+    }
+
+    /// Nothing waits, nothing has run, and the window can say why.
+    #[track_caller]
+    fn ended(&self, number: u32, state: &str, reason: &str) {
+        let now = self.state();
+        assert_eq!(now["waiting"], json!([]));
+        let latest = now["latest"].as_array().unwrap();
+        let last = latest.iter().find(|one| one["request"] == id(number));
+        let last = last.unwrap();
+        assert_eq!(
+            (&last["state"], &last["reason"]),
+            (&json!(state), &json!(reason))
+        );
+        self.refused(
+            json!({ "op": "agents_approve", "request": id(number) }),
+            "agents_gone",
+        );
+        assert_eq!(self.runs(), 0);
+    }
+}
+
+fn id(number: u32) -> String {
+    format!("{number:08x}-ab20-4191-9694-a2c7d7a11ede")
+}
+
+fn contents(folder: &Path) -> Vec<u8> {
+    let mut all = Vec::new();
+    for entry in fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        match path.is_dir() {
+            true => all.extend(contents(&path)),
+            false => all.extend(fs::read(&path).unwrap()),
+        }
+    }
+    all
+}
+
+#[test]
+fn an_approved_action_runs_once_exactly_as_it_was_shown_and_leaves_no_value() {
+    let trial = Trial::new();
+    assert_eq!(trial.ask(1), "pending");
+    let shown = trial.state()["waiting"][0].clone();
+    assert_eq!(shown["address"], ADDRESS);
+    assert_eq!(shown["entry"]["title"], "Stage server");
+    assert_eq!(shown["entry"]["username"], "deployer");
+    assert_eq!(
+        (&shown["base"], &shown["task"]),
+        (&json!("demo"), &json!("WP-DEMO-01"))
+    );
+    assert_eq!(shown["seconds"], 300);
+
+    trial.ok(json!({ "op": "agents_approve", "request": id(1) }));
+    let start = Instant::now();
+    while trial.ask(1) != "succeeded" {
+        assert!(start.elapsed().as_secs() < 20, "{}", trial.ask(1));
+        thread::sleep(Duration::from_millis(5));
+    }
+    trial.refused(
+        json!({ "op": "agents_approve", "request": id(1) }),
+        "agents_gone",
+    );
+    let runs = lock(&trial.recorder.0).clone();
+    let [(program, inputs)] = &runs[..] else {
+        panic!("{runs:?}")
+    };
+    assert_eq!(shown["program"], json!(program.path));
+    assert_eq!(
+        shown["fingerprint"],
+        json!(String::from(program.fingerprint))
+    );
+    assert_eq!(shown["arguments"], json!(program.arguments));
+    let names = shown["fields"].as_array().unwrap();
+    assert_eq!(names[0], json!({ "name": "Password", "variable": "TOKEN" }));
+    assert_eq!(names[1], json!({ "name": "UserName", "variable": null }));
+    let token = Delivery::Variable("TOKEN".into());
+    let given = [(token, MARKER.into()), (Delivery::Stdin, "deployer".into())];
+    assert_eq!(inputs[..], given);
+
+    // The value is in the database, which the stand-in does not encrypt, and nowhere else.
+    trial.ok(json!({ "op": "agents_journal", "project": "demo" }));
+    let find = |bytes: &[u8]| {
+        let mut parts = bytes.windows(MARKER.len());
+        parts.any(|part| part == MARKER.as_bytes())
+    };
+    assert!(find(&contents(&trial.folder.join("base"))));
+    assert!(!find(&contents(&trial.folder.join("data/access"))));
+    assert!(!find(lock(&trial.answers).as_bytes()));
+}
+
+#[test]
+fn nothing_runs_after_a_refusal_the_end_of_the_time_a_lock_or_a_stop() {
+    let trial = Trial::new();
+    trial.ask(1);
+    trial.ok(json!({ "op": "agents_deny", "request": id(1) }));
+    trial.ended(1, "denied", "denied");
+
+    trial.ask(2);
+    trial.later.fetch_add(300, Ordering::SeqCst);
+    trial.ended(2, "expired", "out of time");
+
+    trial.ask(3);
+    trial.desk(json!({ "op": "lock" }));
+    trial.ended(3, "revoked", "the database was closed or changed");
+    assert_eq!(trial.ask(4), "LOCKED");
+    let locks = trial.desk(json!({ "op": "state" }))["locks"].clone();
+    trial.desk(json!({ "op": "unlock", "phrase": PHRASE, "locks": locks }));
+
+    // An event of the system locks without a request of the page.
+    trial.ask(5);
+    assert!(trial.desk.lock_now());
+    assert!(!trial.agents.tick());
+    trial.ended(5, "revoked", "the database was closed or changed");
+    let locks = trial.desk(json!({ "op": "state" }))["locks"].clone();
+    trial.desk(json!({ "op": "unlock", "phrase": PHRASE, "locks": locks }));
+
+    trial.ask(6);
+    trial.ok(json!({ "op": "agents_stop" }));
+    trial.ended(6, "revoked", "everything was stopped");
+    assert_eq!(trial.ask(7), "UNAVAILABLE");
+    trial.ok(json!({ "op": "agents_start" }));
+    assert_eq!(trial.ask(8), "pending");
+}
+
+#[test]
+fn a_database_that_was_closed_and_opened_again_gives_nothing_to_an_older_request() {
+    let trial = Trial::new();
+    trial.ask(1);
+    let (base, revision) = trial.desk.held().unwrap();
+    // Nobody looks in between, and the file is the same.
+    trial.desk.lock_now();
+    let unlock = json!({ "op": "unlock", "phrase": PHRASE, "locks": 1 });
+    assert_eq!(trial.desk.call(unlock, now())["ok"]["session"], "open");
+    let entry = uuid(&trial.entry).unwrap();
+    let fields = ["Password".to_owned()];
+    assert!(trial.desk.take(&base, &revision, entry, &fields).is_none());
+    let (_, revision) = trial.desk.held().unwrap();
+    assert!(trial.desk.take(&base, &revision, entry, &fields).is_some());
+    assert!(
+        trial
+            .desk
+            .take("other", &revision, entry, &fields)
+            .is_none()
+    );
+    trial.agents.notice();
+    trial.ended(1, "revoked", "the database was closed or changed");
+}
+
+#[test]
+fn a_change_of_the_action_or_of_the_database_revokes_the_request() {
+    let trial = Trial::new();
+    trial.ask(1);
+    trial.save(json!({ "former": ADDRESS, "arguments": ["--other"] }));
+    trial.ended(1, "revoked", "the profile was changed");
+
+    trial.ask(2);
+    let fields = json!([{ "name": "Password", "value": "another" }]);
+    trial.desk(json!({ "op": "change", "id": trial.entry, "fields": fields }));
+    trial.ended(2, "revoked", "the database was closed or changed");
+
+    // An entry in the recycle bin gives nothing.
+    trial.desk(json!({ "op": "remove", "id": trial.entry }));
+    assert_eq!(trial.ask(3), "pending");
+    assert_eq!(trial.state()["waiting"][0]["entry"], Value::Null);
+    trial.refused(
+        json!({ "op": "agents_approve", "request": id(3) }),
+        "agents_entry",
+    );
+
+    trial.ok(json!({ "op": "agents_action_remove", "address": ADDRESS }));
+    trial.ended(3, "revoked", "the profile was removed");
+    assert_eq!(trial.ask(4), "NOT_FOUND");
+}
+
+#[test]
+fn an_action_that_does_not_fit_is_refused() {
+    let trial = Trial::new();
+    let refused = |other: Value, code: &str| trial.refused(trial.wanted(other), code);
+    refused(json!({}), "agents_taken");
+    for (name, value) in [("project", "Demo"), ("name", ""), ("environment", "prod")] {
+        refused(json!({ name: value }), "agents_address");
+    }
+    refused(json!({ "name": "new", "entry": "00" }), "agents_entry");
+    refused(json!({ "name": "new", "program": 99 }), "agents_program");
+    refused(json!({ "name": "new", "program": null }), "agents_program");
+    let field = |name: &str, variable: Option<&str>| json!({ "name": name, "variable": variable });
+    for fields in [
+        json!([]),
+        json!([field("Missing", None)]),
+        json!([field("Password", Some("lower"))]),
+        json!([field("Password", Some("_HIDDEN"))]),
+        json!([field("Password", Some("LD_PRELOAD"))]),
+        json!([field("Password", None), field("UserName", None)]),
+    ] {
+        refused(json!({ "name": "new", "fields": fields }), "agents_fields");
+    }
+
+    // Another name is the same action, and it keeps its program.
+    trial.save(json!({ "former": ADDRESS, "name": "other", "program": null }));
+    let actions = trial.state()["actions"].clone();
+    assert_eq!(actions.as_array().unwrap().len(), 1);
+    assert_eq!(actions[0]["address"], "vault://demo/stage/other");
+    trial.desk(json!({ "op": "lock" }));
+    refused(json!({ "name": "new" }), "not_open");
+    assert_eq!(trial.state()["actions"][0]["entry"], Value::Null);
+}
+
+#[test]
+fn servers_stay_and_the_reception_does_not() {
+    let mut trial = Trial::new();
+    let add = |name: &str, address: &str| {
+        json!({
+            "op": "agents_server_add", "name": name, "address": address, "port": 1, "account": "agent",
+        })
+    };
+    // Nobody listens there, and nothing is asked of a name service.
+    trial.ok(add("Build", "127.0.0.1"));
+    trial.refused(add(" Build ", "127.0.0.1"), "agents_taken");
+    for (name, address) in [
+        ("", "host"),
+        ("Two", "-oProxyCommand=x"),
+        ("Two", "a b"),
+        ("Two", "u@h"),
+    ] {
+        trial.refused(add(name, address), "agents_server");
+    }
+    trial.save(json!({ "former": ADDRESS, "servers": ["Build"] }));
+    assert_eq!(trial.state()["servers"][0]["actions"], json!([ADDRESS]));
+    trial.refused(
+        json!({ "op": "agents_server_install", "name": "Build" }),
+        "agents_no_file",
+    );
+    trial.ask(1);
+
+    // The program starts again.
+    trial.agents.close();
+    trial.agents = Agents(Err("closed".into()));
+    let start = Instant::now();
+    loop {
+        trial.agents = agents(&trial.desk, &trial.folder, &trial.recorder, &trial.later);
+        if trial.agents.0.is_ok() {
+            break;
+        }
+        // The check of the server still holds the former one.
+        assert!(start.elapsed().as_secs() < 30, "{}", trial.state());
+        thread::sleep(Duration::from_millis(50));
+    }
+    let state = trial.state();
+    assert_eq!(
+        (&state["accepting"], &state["waiting"]),
+        (&json!(false), &json!([]))
+    );
+    assert_eq!(state["servers"][0]["actions"], json!([ADDRESS]));
+    assert_eq!(trial.ask(2), "UNAVAILABLE");
+    trial.save(json!({ "former": ADDRESS, "servers": [] }));
+    assert_eq!(trial.state()["servers"][0]["actions"], json!([]));
+    trial.ok(json!({ "op": "agents_server_remove", "name": "Build" }));
+    assert_eq!(trial.state()["servers"], json!([]));
+}
+
+#[test]
+fn a_list_of_servers_that_cannot_be_read_is_not_written_over() {
+    let trial = Trial::new();
+    let folder = trial.folder.join("other");
+    fs::create_dir_all(folder.join("data")).unwrap();
+    fs::write(folder.join("data/servers.json"), "[{").unwrap();
+    let agents = agents(&trial.desk, &folder, &trial.recorder, &trial.later);
+    let state = agents.call(json!({ "op": "agents_state" }));
+    assert!(state["ok"]["broken"].is_string(), "{state}");
+    let start = agents.call(json!({ "op": "agents_start" }));
+    assert_eq!(start["failure"]["code"], "agents_unusable");
+    assert_eq!(fs::read(folder.join("data/servers.json")).unwrap(), b"[{");
+}
+
+#[test]
+fn only_the_chosen_program_is_started() {
+    let path = fs::canonicalize("/usr/bin/env").unwrap();
+    let mut program = Program {
+        fingerprint: Fingerprint(launcher::digest(&path).unwrap()),
+        path,
+        arguments: Vec::new(),
+    };
+    assert!(pinned(&program).is_ok());
+    program.fingerprint.0[0] ^= 1;
+    assert_eq!(pinned(&program).unwrap_err().code, Code::AgentsChanged);
+    assert_eq!(Launcher.run(&program, Vec::new()), Outcome::Failed);
+    program.path = "/usr/bin/there-is-no-such-program".into();
+    assert_eq!(pinned(&program).unwrap_err().code, Code::AgentsProgram);
+    assert_eq!(Launcher.run(&program, Vec::new()), Outcome::Failed);
+}

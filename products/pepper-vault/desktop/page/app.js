@@ -4,6 +4,7 @@ import { speak, t, failureText } from './texts.js';
 import { choiceScreen, copiesNote, startChoice } from './choose.js';
 import { importScreen, openImport, startImport } from './import.js';
 import { drawUpdate, startUpdates } from './update.js';
+import { drawAgents, dropAgents, escapeAgents, startAgents } from './agents.js';
 
 const FIELDS = ['Title', 'UserName', 'Password', 'URL', 'Notes'];
 const byId = (id) => document.getElementById(id);
@@ -83,18 +84,18 @@ async function act(action, keepFailure = false, lasting = false) {
   }
 }
 
+const HELD = ['screen', 'update', 'agents'];
+
 /** From here on the page takes no input, until the answer to this is called.
  *  No answer if something works already. */
 function hold() {
   if (working) return null;
   working = true;
-  screen.inert = true;
-  byId('update').inert = true;
+  for (const part of HELD) byId(part).inert = true;
   document.body.classList.add('working');
   return () => {
     working = false;
-    screen.inert = false;
-    byId('update').inert = false;
+    for (const part of HELD) byId(part).inert = false;
     if (aim?.isConnected) aim.focus();
     aim = null;
     document.body.classList.remove('working');
@@ -175,13 +176,25 @@ const PAUSE = 700;
 const pauses = new Set();
 
 /** The answer to a question. It needs a gesture of its own, wherever it comes to
- *  lie: not the rest of a multiple click, and nothing right after the question
- *  has appeared. It can have the focus meanwhile. */
+ *  lie: not the rest of a multiple click, and nothing that began before the first
+ *  moment of the question was over. It can have the focus meanwhile. */
 function answerButton(text, action, attributes) {
   const from = performance.now() + PAUSE;
+  /** When the last press on this button began. A click without one, as a screen
+   *  reader makes it, counts by its own moment. */
+  let began = null;
   const answer = button(text, (event) => {
-    if (event.detail <= 1 && event.timeStamp >= from) action();
+    if (event.detail <= 1 && Math.min(began ?? Infinity, event.timeStamp) >= from) action();
   }, { class: 'primary', 'data-waiting': 'yes', ...attributes });
+  // Next to a handler of the caller, and a lock ends these too.
+  const { signal } = actions;
+  answer.addEventListener('pointerdown', (event) => { began = event.timeStamp; }, { signal });
+  answer.addEventListener('keydown', (event) => {
+    if (![' ', 'Enter'].includes(event.key)) return;
+    // A key that was down before it came here is older than anybody knows.
+    if (!event.repeat) began = event.timeStamp;
+    else began ??= 0;
+  }, { signal });
   const pause = setTimeout(() => {
     pauses.delete(pause);
     answer.removeAttribute('data-waiting');
@@ -257,6 +270,7 @@ async function edit(op, values) {
 function render() {
   byId('preview').replaceChildren(h('strong', {}, t('preview')));
   drawUpdate();
+  drawAgents();
   const screens = {
     start: startScreen,
     new: phraseScreen,
@@ -1199,13 +1213,17 @@ function historyScreen() {
 function dismantle() {
   actions.abort();
   actions = new AbortController();
-  for (const element of screen.querySelectorAll('*')) {
+  strip(screen);
+}
+
+function strip(root) {
+  for (const element of root.querySelectorAll('*')) {
     if (element.matches('input, textarea')) element.value = '';
     element.replaceChildren();
     // A label for a screen reader can name an entry.
     for (const name of element.getAttributeNames()) element.removeAttribute(name);
   }
-  screen.replaceChildren();
+  root.replaceChildren();
 }
 
 /** Forget everything from the database before anything else happens. */
@@ -1216,6 +1234,7 @@ function forget() {
   for (const pause of pauses) clearTimeout(pause);
   pauses.clear();
   dismantle();
+  dropAgents();
   clearFailure();
   // It can name a group or a field. That something works stays there: its end
   // says what became of it.
@@ -1290,10 +1309,13 @@ window.addEventListener('blur', concealAll);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
 
 window.addEventListener('keydown', (event) => {
-  if (working || !['open', 'blocked'].includes(state.session)) return;
+  if (working) return;
   const command = (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey;
+  const locks = command && event.code === 'KeyL';
+  if (event.key === 'Escape' ? escapeAgents() : !locks && screen.hidden) return;
+  if (!['open', 'blocked'].includes(state.session)) return;
   // By the place of the key, so that it works in the Russian layout too.
-  if (command && event.code === 'KeyL') {
+  if (locks) {
     event.preventDefault();
     lock();
   } else if (state.session === 'blocked') {
@@ -1322,7 +1344,7 @@ function become(next) {
 
 export {
   act, answerButton, become, button, byId, call, change, changed, clearFailure, compare, conceal, drawGroups, fieldName, focus, forget,
-  h, hold, loadList, lock, long, poll, render, saved, say, screen, settled, showFailure, state, view, warn, PLAIN, Refused,
+  h, hold, loadList, lock, long, poll, render, saved, say, screen, settled, showFailure, state, strip, view, warn, FIELDS, PLAIN, Refused,
 };
 
 async function start() {
@@ -1334,6 +1356,7 @@ async function start() {
   enter();
   pollAlways();
   startUpdates();
+  startAgents();
 }
 
 start();

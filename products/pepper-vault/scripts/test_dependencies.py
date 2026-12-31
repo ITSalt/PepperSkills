@@ -78,7 +78,8 @@ class DependencyPolicy(unittest.TestCase):
                             dependencies.check(self.metadata)
         self.metadata["workspace_root"] = str(dependencies.PRODUCT / "desktop")
         self.package.update(source=None, license="GPL-3.0-only")
-        for folder, passes in (("core/codec", True), ("prototypes/storage", False), ("../x", False)):
+        for folder, passes in (("core/codec", True), ("launcher", True),
+                               ("prototypes/storage", False), ("../x", False)):
             self.package["manifest_path"] = str(dependencies.PRODUCT / folder / "Cargo.toml")
             with self.subTest(folder=folder):
                 if passes:

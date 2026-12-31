@@ -3,6 +3,7 @@
 //!
 //! The page never names a path and never gets a protected value unless the
 //! owner asked to see that one. Nothing here writes a log.
+pub mod agents;
 mod choosing;
 mod clip;
 mod dates;
