@@ -68,12 +68,34 @@ pub fn prepare<C: Codec>(
     edits: &[Edit],
     now: i64,
 ) -> Result<Prepared<C::Snapshot>, Failure> {
-    let at = |step| move |refusal| Failure { step, refusal };
-    let opened = codec.open(base, key).map_err(at(Step::Open))?;
-    if let Some(cause) = codec.read_only(&opened) {
-        return Err(at(Step::Open)(cause.into()));
-    }
+    let opened = writable(codec, key, base)?;
     let snapshot = codec.edit(&opened, edits, now).map_err(at(Step::Edit))?;
+    encrypted(codec, key, snapshot)
+}
+
+fn at(step: Step) -> impl Fn(Refusal) -> Failure {
+    move |refusal| Failure { step, refusal }
+}
+
+/// Open a database that may be saved.
+pub(crate) fn writable<C: Codec>(
+    codec: &C,
+    key: &Key,
+    base: &[u8],
+) -> Result<C::Snapshot, Failure> {
+    let opened = codec.open(base, key).map_err(at(Step::Open))?;
+    match codec.read_only(&opened) {
+        Some(cause) => Err(at(Step::Open)(cause.into())),
+        None => Ok(opened),
+    }
+}
+
+/// The checked bytes of `snapshot` that `key` opens.
+pub(crate) fn encrypted<C: Codec>(
+    codec: &C,
+    key: &Key,
+    snapshot: C::Snapshot,
+) -> Result<Prepared<C::Snapshot>, Failure> {
     let file = codec.encode(&snapshot, key).map_err(at(Step::Encode))?;
     codec
         .check(&file, key, &snapshot)

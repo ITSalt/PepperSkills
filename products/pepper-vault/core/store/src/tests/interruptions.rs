@@ -4,6 +4,8 @@ use super::*;
 test_each! { killed_anywhere:
     set_up "set up",
     save "save",
+    change_key "change key",
+    back_up "back up",
     take_theirs "take theirs",
     take_theirs_of_a_conflict "take theirs of a conflict",
     put_ours_of_a_conflict "put ours of a conflict",
@@ -36,6 +38,12 @@ fn killed_anywhere(mode: &str) {
         running.kill();
         let at = format!("{mode}, killed at {round} {request}");
         let blocks = before.assert_kept(mode, &scratch, &at);
+        if mode == "change key" {
+            backups::assert_one_phrase(&scratch, &at);
+        }
+        if mode == "back up" {
+            backups::assert_whole_or_nothing(&scratch, &at);
+        }
         if mode == "recover" {
             // Every version of the interrupted race, each time.
             for version in [first(), second(), foreign()] {
@@ -48,6 +56,7 @@ fn killed_anywhere(mode: &str) {
             None => "missing",
             Some(live) if live == first() => "first",
             Some(live) if live == second() => "second",
+            Some(live) if live == rekeyed() => "new phrase",
             Some(live) if live == foreign() => "foreign",
             Some(_) => panic!("{at}: torn"),
         };

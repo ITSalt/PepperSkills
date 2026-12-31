@@ -13,8 +13,8 @@ mod vault;
 
 pub use files::{Conflict, Digest, Error as FileError, LIMIT, Resting};
 pub use prepare::{Failure, Prepared, Step, prepare};
-pub use registry::{Accepted, Error as RegistryError};
+pub use registry::{Accepted, Backup, Error as RegistryError};
 pub use vault::{
-    Block, Choice, Compared, Comparison, Decision, Disk, Error, Opened, Place, Side, Status, Vault,
-    Verified, WAITING, Waiting, WaitingCopy,
+    BackedUp, Block, Choice, Compared, Comparison, Decision, Disk, Error, KeyError, Opened, Phrase,
+    Place, Side, Status, Vault, Verified, WAITING, Waiting, WaitingCopy,
 };

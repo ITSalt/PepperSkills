@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use system::{Reply, Request, hooked};
 
+mod backups;
 mod claims;
 mod cleanup;
 mod decisions;
@@ -35,8 +36,21 @@ fn key() -> Key {
     standin::key("synthetic passphrase")
 }
 
+fn new_key() -> Key {
+    standin::key("another synthetic passphrase")
+}
+
 fn database(title: &str) -> Vec<u8> {
-    base(&key(), "", &[("Title", title), ("Password", "one")])
+    locked(&key(), title)
+}
+
+fn locked(key: &Key, title: &str) -> Vec<u8> {
+    base(key, "", &[("Title", title), ("Password", "one")])
+}
+
+/// The first version after a change of the phrase.
+fn rekeyed() -> Vec<u8> {
+    locked(&new_key(), "first")
 }
 
 fn first() -> Vec<u8> {
@@ -152,6 +166,26 @@ impl Scratch {
         }
     }
 
+    /// Where the backups go. A backup that was killed leaves its files there.
+    fn backups(&self) -> PathBuf {
+        self.root.join("backups")
+    }
+
+    /// The one of the two keys that opens the file now.
+    fn phrase(&self) -> Option<Phrase> {
+        let live = self.live()?;
+        let fits = |key: &Key| Toy::default().open(&live, key).is_ok();
+        let new = fits(&new_key()).then_some(Phrase::New);
+        new.or(fits(&key()).then_some(Phrase::Former))
+    }
+
+    fn key(&self) -> Key {
+        match self.phrase() {
+            Some(Phrase::New) => new_key(),
+            _ => key(),
+        }
+    }
+
     fn set_up(&self) -> Outcome {
         Vault::set_up(self.place(), Toy::default(), &key()).map(|(_, opened)| opened.accepted)
     }
@@ -178,9 +212,10 @@ impl Scratch {
 
     fn save(&self, password: &str) -> Outcome {
         let mut vault = self.try_open()?;
-        let base = vault.read(&key())?.accepted;
+        let key = self.key();
+        let base = vault.read(&key)?.accepted;
         let edits = [set(ENTRY, password.into())];
-        Ok(vault.save(&key(), &base, &edits, NOW)?.accepted)
+        Ok(vault.save(&key, &base, &edits, NOW)?.accepted)
     }
 
     /// The owner looks at the conflicts and decides about all of them.
@@ -191,7 +226,7 @@ impl Scratch {
             conflicts: self.conflicts(),
             ..decision.clone()
         };
-        Ok(vault.decide(&key(), &decision)?.accepted)
+        Ok(vault.decide(&self.key(), &decision)?.accepted)
     }
 
     /// The recorded conflicts, read without the store.
@@ -251,7 +286,9 @@ impl Scratch {
     }
 
     fn assert_clean(&self, at: &str) {
-        for (path, _) in self.everything() {
+        let mut all = self.everything();
+        all.retain(|(path, _)| !path.starts_with(self.backups()));
+        for (path, _) in all {
             let name = path.file_name().unwrap().to_str().unwrap();
             assert!(
                 ![".pv-", "save-", "rest-"]
@@ -294,9 +331,10 @@ impl Scratch {
         let after = self.live().unwrap();
         assert_eq!(saved.id, id(&after), "{at}");
         assert!(self.has(&before) && self.has(&after), "{at}");
-        let found = self.open().verify(&key());
+        let found = self.open().verify(&self.key());
         let found = found.unwrap_or_else(|e| panic!("{at}: {e}"));
         assert!(found.good.len() >= 2, "{at}");
+        assert!(found.good.contains(&id(&before)), "{at}");
         // The operation that begins with a damaged copy.
         assert!(found.damaged.is_empty() || at.starts_with("mend the copy"));
         self.assert_clean(at);
@@ -425,7 +463,8 @@ fn prepared(mode: &str) -> Scratch {
     }
     let scratch = Scratch::adopted();
     match mode {
-        "save" => (),
+        "save" | "change key" => (),
+        "back up" => backups::prepare(&scratch),
         "take theirs" | "undo theirs" | "compare" => scratch.deliver(&foreign()),
         "take theirs of a conflict" => overtaken(&scratch),
         "put ours of a conflict" => {
@@ -465,6 +504,7 @@ fn prepared(mode: &str) -> Scratch {
 fn wanted(mode: &str) -> Vec<u8> {
     match mode {
         "save" | "put ours of a conflict" => second(),
+        "change key" => rekeyed(),
         "take theirs" | "take theirs of a conflict" => foreign(),
         _ => first(),
     }
@@ -492,6 +532,18 @@ fn attempt(mode: &str, scratch: &Scratch) -> (Option<Vault<Toy>>, Result<bool, E
             let edits = [set(ENTRY, "two".into())];
             let saved = vault.save(&key, &accepted(1, &first()), &edits, NOW);
             return (Some(vault), saved.map(|opened| opened.unfinished.is_some()));
+        }
+        "change key" => {
+            let changed = vault.change_key(&key, &new_key());
+            let changed = changed.map(|opened| opened.unfinished.is_some());
+            return (
+                Some(vault),
+                changed.map_err(|error| checked(error, scratch)),
+            );
+        }
+        "back up" => {
+            let backed_up = vault.back_up(&key, &scratch.backups(), NOW);
+            return (Some(vault), backed_up.map(|done| done.unrecorded.is_some()));
         }
         "compare" => {
             let side = |choice| Side { choice, key: &key };
@@ -522,6 +574,24 @@ fn attempt(mode: &str, scratch: &Scratch) -> (Option<Vault<Toy>>, Result<bool, E
         Some(vault),
         decided.map(|opened| opened.unfinished.is_some()),
     )
+}
+
+/// The answer of a failed change names the phrase that opens the file, or that
+/// opens it again once it can be read. Only where nobody has seen the file at
+/// all, or the exchange itself failed and nobody could look, there is none.
+/// `the_exchange_is_not_forgotten` holds the second case to that request.
+fn checked(error: KeyError, scratch: &Scratch) -> Error {
+    let KeyError::Failed { opens, cause } = error else {
+        panic!("{error}");
+    };
+    let nobody_knows = matches!(
+        *cause,
+        Error::Blocked(_) | Error::File(FileError::Unconfirmed(_))
+    );
+    if opens.is_some() || !nobody_knows {
+        assert_eq!(opens, scratch.phrase(), "{cause}");
+    }
+    *cause
 }
 
 /// The requests of a whole operation, in order.

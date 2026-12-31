@@ -24,6 +24,7 @@ fn raced(mode: &str, scratch: &Scratch, index: usize, edit: Edit) -> Result<bool
 
 test_each! { raced_anywhere:
     save "save",
+    change_key "change key",
     take_theirs "take theirs",
     take_theirs_of_a_conflict "take theirs of a conflict",
     put_ours_of_a_conflict "put ours of a conflict",
@@ -162,6 +163,7 @@ impl Old {
 
 test_each! { written_late_anywhere:
     late_save "save",
+    late_change_key "change key",
     late_take_theirs "take theirs",
     late_take_theirs_of_a_conflict "take theirs of a conflict",
     late_put_ours_of_a_conflict "put ours of a conflict",

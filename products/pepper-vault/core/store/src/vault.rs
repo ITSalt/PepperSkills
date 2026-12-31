@@ -4,15 +4,15 @@
 //! registry. It refuses to go on when the file, the registry and the copy of
 //! the accepted revision do not tell one story.
 use crate::files::{
-    Check, Conflict, Digest, Error as FileError, Files, Resting, Version, existing,
+    Check, Conflict, Digest, Error as FileError, Files, Resting, Version, existing, write_backup,
 };
 use crate::os;
-use crate::prepare::{Failure, Step, prepare};
-use crate::registry::{Accepted, Error as RegistryError, Registry};
+use crate::prepare::{Failure, Prepared, Step, encrypted, prepare, writable};
+use crate::registry::{Accepted, Backup, Error as RegistryError, Registry};
 use pepper_vault_codec::{Codec, Difference, Edit, Key, Refusal};
 use std::fmt;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// How many foreign versions may wait for the owner's decision at a time.
 /// Each takes up to `LIMIT` bytes of the state directory.
@@ -288,6 +288,49 @@ impl From<RegistryError> for Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
+/// One of the two phrases of a change, each with its key file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phrase {
+    Former,
+    New,
+}
+
+/// Why a change of the phrase did not go through.
+#[derive(Debug)]
+pub enum KeyError {
+    /// The new phrase, with its key file, opens the database already. Nothing
+    /// was done.
+    SamePhrase,
+    Failed {
+        /// The phrase of the version that the file holds. If it cannot be read
+        /// now, of the one that was last read from it or put there.
+        ///
+        /// `None` if neither of the two opens it, as after a wrong former phrase
+        /// or when another writer was faster, or if nobody knows what it holds:
+        /// it was never read, or the exchange itself failed and nobody could
+        /// look.
+        opens: Option<Phrase>,
+        cause: Box<Error>,
+    },
+}
+
+impl fmt::Display for KeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (opens, cause) = match self {
+            Self::SamePhrase => return f.write_str("the new phrase is the present one"),
+            Self::Failed { opens, cause } => (opens, cause),
+        };
+        let opens = match opens {
+            Some(Phrase::Former) => "the former phrase opens the file",
+            Some(Phrase::New) => "the new phrase opens the file",
+            None => "it is not known that one of the phrases opens the file",
+        };
+        write!(f, "{cause}; {opens}")
+    }
+}
+
+impl std::error::Error for KeyError {}
+
 /// The owner's decision. It names every version that it touches by its whole
 /// fingerprint: the one that becomes the database and, when that is not the
 /// file itself, what the file held when the owner looked. It closes the
@@ -320,12 +363,32 @@ pub struct Opened<S> {
     /// Temporary files that are still there, and why. The next operation
     /// looks at them again.
     pub unfinished: Option<FileError>,
+    /// The key does not open the revision that was accepted before, or that one
+    /// could not be read. **The whole database is under another phrase now.**
+    /// After a decision for a version from another device this can be the phrase
+    /// from before a change: `change_key` brings the new one back.
+    pub phrase_changed: bool,
+}
+
+/// A backup that was reread from its directory and opened.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BackedUp {
+    /// The new file in the directory that the owner chose.
+    pub name: String,
+    pub backup: Backup,
+    /// The backup is good, and the registry could not remember it.
+    pub unrecorded: Option<RegistryError>,
 }
 
 /// The kept copies, after each was read.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Verified {
+    /// Sound, and the key opens them.
     pub good: Vec<Digest>,
+    /// Sound: each still is the version that it is named after. The key does not
+    /// open them. `Reason::Authentication` means another phrase or key file, as
+    /// for every copy from before a change of the phrase.
+    pub refused: Vec<(Digest, Refusal)>,
     pub damaged: Vec<Digest>,
     /// Accepted once, and no copy is there.
     pub missing: Vec<Digest>,
@@ -362,6 +425,9 @@ pub struct Status {
     /// Displaced files that are still next to the database. They do not block.
     /// `discard` drops one that no program is known to have open.
     pub resting: Vec<Resting>,
+    /// The last verified backup, `None` if there was none yet. An error means
+    /// that nobody can tell. It is no block by itself.
+    pub backup: std::result::Result<Option<Backup>, RegistryError>,
 }
 
 /// One version to compare.
@@ -418,6 +484,7 @@ struct Assessment {
     live: Option<Version>,
     conflicts: Vec<Conflict>,
     resting: Vec<Resting>,
+    backup: std::result::Result<Option<Backup>, RegistryError>,
     blocks: Vec<Block>,
 }
 
@@ -438,6 +505,24 @@ fn after<E: Into<Error>>(accepted: Accepted) -> impl Fn(E) -> Error {
         accepted,
         cause: Box::new(cause.into()),
     }
+}
+
+/// The date and time of the Unix time `now`, fit for a file name on every
+/// system.
+fn utc(now: i64) -> String {
+    let (days, second) = (now.div_euclid(86400), now.rem_euclid(86400));
+    // Years from March, so that a leap day is the last one. 400 of them have
+    // 146097 days, and day 0 is 719468 days after the first of March of year 0.
+    let days = days + 719_468;
+    let (era, day) = (days.div_euclid(146_097), days.rem_euclid(146_097));
+    let year = (day - day / 1460 + day / 36524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let date = day - (153 * month + 2) / 5 + 1;
+    let month = if month < 10 { month + 3 } else { month - 9 };
+    let year = year + era * 400 + i64::from(month <= 2);
+    let (hour, minute, second) = (second / 3600, second / 60 % 60, second % 60);
+    format!("{year:04}-{month:02}-{date:02} {hour:02}-{minute:02}-{second:02} UTC")
 }
 
 fn state(error: impl fmt::Display) -> Block {
@@ -479,12 +564,13 @@ impl<C: Codec> Vault<C> {
             return Err(Error::AlreadySetUp);
         }
         let check = |bytes: &[u8]| vault.codec.check(bytes, key, &snapshot);
-        let accepted = vault.accept(None, None, &read, &check)?;
+        let accepted = vault.accept(None, None, &read, &check, false)?;
         vault.last_look(accepted)?;
         let opened = Opened {
             accepted,
             snapshot,
             unfinished: None,
+            phrase_changed: false,
         };
         Ok((vault, opened))
     }
@@ -539,6 +625,10 @@ impl<C: Codec> Vault<C> {
             Err(RegistryError::Missing) => blocks.push(Block::RegistryMissing),
             Err(error) => blocks.push(Block::Registry(error.clone())),
         }
+        let backup = match &registry {
+            Ok(registry) => registry.backup(),
+            Err(error) => Err(error.clone()),
+        };
         let mut registry = registry.ok();
         if let Some(accepted) = &accepted {
             // Without its copy there is no way back to the accepted revision
@@ -591,6 +681,7 @@ impl<C: Codec> Vault<C> {
             live,
             conflicts,
             resting,
+            backup,
             blocks,
         }
     }
@@ -636,6 +727,7 @@ impl<C: Codec> Vault<C> {
             },
         });
         Status {
+            backup: found.backup,
             accepted: found.accepted,
             file: (found.live.is_some() || !unreadable).then(|| Disk::of(&found.live)),
             copies,
@@ -653,6 +745,7 @@ impl<C: Codec> Vault<C> {
             accepted: state.accepted,
             snapshot: snapshot.map_err(refused(Step::Open))?,
             unfinished: None,
+            phrase_changed: false,
         })
     }
 
@@ -672,6 +765,78 @@ impl<C: Codec> Vault<C> {
         }
         let prepared =
             prepare(&self.codec, key, &state.live.bytes, edits, now).map_err(Error::Refused)?;
+        self.put(key, state, prepared, false)
+    }
+
+    /// Encrypt the accepted revision with another key and accept the result as
+    /// the next one. The content stays the same. `former` has to open it, and
+    /// `new` must not: a success means that the former phrase opens it no more.
+    ///
+    /// Copies and versions on other devices keep the former key: see `verify`
+    /// and `compare`.
+    pub fn change_key(
+        &mut self,
+        former: &Key,
+        new: &Key,
+    ) -> std::result::Result<Opened<C::Snapshot>, KeyError> {
+        let mut known = Vec::new();
+        match self.rekey(former, new, &mut known) {
+            Ok(Some(opened)) => Ok(opened),
+            Ok(None) => Err(KeyError::SamePhrase),
+            Err(cause) => Err(KeyError::Failed {
+                opens: self.opens(former, new, &known),
+                cause: Box::new(cause),
+            }),
+        }
+    }
+
+    /// `None` if both keys open the accepted revision. Notes in `known` which
+    /// phrase opens which version.
+    fn rekey(
+        &self,
+        former: &Key,
+        new: &Key,
+        known: &mut Vec<(Digest, Phrase)>,
+    ) -> Result<Option<Opened<C::Snapshot>>> {
+        let state = self.ready()?;
+        let live = &state.live;
+        let snapshot = writable(&self.codec, former, &live.bytes).map_err(Error::Refused)?;
+        known.push((live.id, Phrase::Former));
+        // Only the codec can tell: two key files may hold one key.
+        if self.codec.open(&live.bytes, new).is_ok() {
+            return Ok(None);
+        }
+        let prepared = encrypted(&self.codec, new, snapshot).map_err(Error::Refused)?;
+        known.push((Digest::of(prepared.file()), Phrase::New));
+        self.put(new, state, prepared, true).map(Some)
+    }
+
+    /// Which phrase opens the file after a change that failed.
+    fn opens(&self, former: &Key, new: &Key, known: &[(Digest, Phrase)]) -> Option<Phrase> {
+        let live = self.files.live().ok().flatten();
+        // What the last look or the exchange has shown is not forgotten when the
+        // file cannot be read any more.
+        let id = self.files.last_known()?;
+        let known = known.iter().find(|(version, _)| *version == id);
+        if let Some((_, phrase)) = known {
+            return Some(*phrase);
+        }
+        // Another writer's.
+        let fits = |key| self.codec.open(&live.as_ref()?.bytes, key).ok();
+        if fits(new).is_some() {
+            return Some(Phrase::New);
+        }
+        fits(former).map(|_| Phrase::Former)
+    }
+
+    /// Put a new version in the place of the accepted one and accept it.
+    fn put(
+        &self,
+        key: &Key,
+        state: Ready,
+        prepared: Prepared<C::Snapshot>,
+        phrase_changed: bool,
+    ) -> Result<Opened<C::Snapshot>> {
         let check = |bytes: &[u8]| self.codec.check(bytes, key, prepared.snapshot());
         let live = Some(&state.live);
         let written = self.files.replace(live, prepared.file(), &[], &check)?;
@@ -680,12 +845,14 @@ impl<C: Codec> Vault<C> {
             Some(state.accepted),
             &written.version,
             &check,
+            phrase_changed,
         )?;
         self.last_look(accepted)?;
         Ok(Opened {
             accepted,
             snapshot: prepared.into_snapshot(),
             unfinished: written.unfinished,
+            phrase_changed,
         })
     }
 
@@ -702,6 +869,7 @@ impl<C: Codec> Vault<C> {
         current: Option<Accepted>,
         version: &Version,
         check: Check,
+        phrase_changed: bool,
     ) -> Result<Accepted> {
         let written = version.id;
         // The accepted version may be in place again.
@@ -739,7 +907,7 @@ impl<C: Codec> Vault<C> {
                 Registry::create(&self.place.registry()).map_err(|error| failed(error.into()))?
             }
         };
-        self.record(registry, current, written)
+        self.record(registry, current, written, phrase_changed)
     }
 
     /// Record the next revision. An error of the registry does not tell
@@ -749,8 +917,9 @@ impl<C: Codec> Vault<C> {
         mut registry: Registry,
         current: Option<Accepted>,
         written: Digest,
+        phrase_changed: bool,
     ) -> Result<Accepted> {
-        let cause = match registry.accept(current.as_ref(), written) {
+        let cause = match registry.accept(current.as_ref(), written, phrase_changed) {
             Ok(accepted) => return Ok(accepted),
             Err(cause) => cause,
         };
@@ -787,9 +956,57 @@ impl<C: Codec> Vault<C> {
         }
     }
 
+    /// Write the accepted revision into a directory that the owner chose, as a
+    /// new file named after the database and `now`, in Unix seconds. `Ok` means
+    /// that it was flushed, reread from there and opened with `key`, and that it
+    /// holds what the database holds.
+    pub fn back_up(&mut self, key: &Key, directory: &Path, now: i64) -> Result<BackedUp> {
+        let mut state = self.ready()?;
+        let snapshot = self.codec.open(&state.live.bytes, key);
+        let snapshot = snapshot.map_err(refused(Step::Open))?;
+        let directory = os::absolute(directory).map_err(|error| match error.kind() {
+            ErrorKind::NotFound => FileError::NoDirectory,
+            _ => FileError::Io(error),
+        })?;
+        if self.place.file.parent() == Some(&*directory) || directory.starts_with(&self.place.state)
+        {
+            return Err(FileError::BackupNotApart.into());
+        }
+        let stem = self.place.file.file_stem().unwrap_or_default();
+        let name = format!("{} {}.kdbx", stem.to_string_lossy(), utc(now));
+        let check = |bytes: &[u8]| self.codec.check(bytes, key, &snapshot);
+        write_backup(&directory, &name, &state.live.bytes, &check)?;
+        let backup = Backup {
+            time: now,
+            id: state.accepted.id,
+            phrase_changed: false,
+        };
+        Ok(BackedUp {
+            name,
+            backup,
+            unrecorded: state.registry.backed_up(&backup).err(),
+        })
+    }
+
+    /// Whether `file_key` opens this backup, and how it differs from the
+    /// accepted revision, which comes first. The file is only read. Works while
+    /// blocked, as long as the accepted revision or its copy is there. After a
+    /// change of the phrase the two keys may differ.
+    pub fn check_backup(
+        &mut self,
+        key: &Key,
+        file: &Path,
+        file_key: &Key,
+    ) -> Result<Comparison<C::Snapshot>> {
+        let found = self.assess();
+        let accepted = self.choose(&found, &Choice::Accepted)?;
+        let backup = existing(file)?.ok_or(FileError::from(ErrorKind::NotFound))?;
+        Ok(self.compared([&accepted, &backup], [key, file_key]))
+    }
+
     /// Check the file, the registry and every kept copy against each other.
     /// A lost or damaged copy of an earlier version is no block: it is named
-    /// here.
+    /// here. Opening every copy takes one derivation of the key for each.
     pub fn verify(&mut self, key: &Key) -> Result<Verified> {
         let state = self.ready()?;
         self.codec
@@ -807,7 +1024,10 @@ impl<C: Codec> Vault<C> {
         for id in copies {
             // Compares the fingerprint of the content with the name.
             match self.files.copies.get(&id) {
-                Ok(Some(_)) => found.good.push(id),
+                Ok(Some(version)) => match self.codec.open(&version.bytes, key) {
+                    Ok(_) => found.good.push(id),
+                    Err(refusal) => found.refused.push((id, refusal)),
+                },
                 Ok(None) | Err(FileError::Damaged(_)) => found.damaged.push(id),
                 Err(error) => return Err(error.into()),
             }
@@ -888,21 +1108,27 @@ impl<C: Codec> Vault<C> {
         for version in new {
             self.files.waiting.keep(version)?;
         }
-        let [before, after] = [(&versions[0], first.key), (&versions[1], second.key)]
-            .map(|(version, key)| self.codec.open(&version.bytes, key));
+        let [before, after] = &versions;
+        Ok(self.compared([before, after], [first.key, second.key]))
+    }
+
+    /// Open two versions, each with its key, and compare them.
+    fn compared(&self, versions: [&Version; 2], keys: [&Key; 2]) -> Comparison<C::Snapshot> {
+        let open = |side: usize| self.codec.open(&versions[side].bytes, keys[side]);
+        let (before, after) = (open(0), open(1));
         let compared = |version: &Version, opened: &std::result::Result<_, Refusal>| Compared {
             id: version.id,
             refusal: opened.as_ref().err().copied(),
         };
-        Ok(Comparison {
-            first: compared(&versions[0], &before),
-            second: compared(&versions[1], &after),
+        Comparison {
+            first: compared(versions[0], &before),
+            second: compared(versions[1], &after),
             differences: match (&before, &after) {
                 (Ok(before), Ok(after)) => self.codec.compare(before, after),
                 (Err(refusal), _) | (_, Err(refusal)) => Err(*refusal),
             },
             snapshots: [before.ok(), after.ok()],
-        })
+        }
     }
 
     /// Drop a foreign version that waits. This reaches no copy of a version
@@ -969,6 +1195,13 @@ impl<C: Codec> Vault<C> {
         let chosen = self.choose(&found, &Choice::Known(decision.accept))?;
         let snapshot = self.codec.open(&chosen.bytes, key);
         let snapshot = snapshot.map_err(refused(Step::Open))?;
+        // Another version may come with another phrase, and then the whole
+        // database gets it.
+        let former = found.accepted.filter(|row| row.id != decision.accept);
+        let phrase_changed = former.is_some_and(|former| {
+            let copy = self.files.copies.get(&former.id).ok().flatten();
+            copy.is_none_or(|copy| self.codec.open(&copy.bytes, key).is_err())
+        });
         let accept = Disk::Version(decision.accept);
         let check = |bytes: &[u8]| self.codec.check(bytes, key, &snapshot);
         let mut unfinished = None;
@@ -988,7 +1221,13 @@ impl<C: Codec> Vault<C> {
                 Err(error) => return Err(error.into()),
             }
         }
-        let accepted = self.accept(found.registry, found.accepted, &chosen, &check)?;
+        let accepted = self.accept(
+            found.registry,
+            found.accepted,
+            &chosen,
+            &check,
+            phrase_changed,
+        )?;
         // Only now is the decision carried out. An interruption before this
         // leaves the conflict open, so the state never looks settled. All of
         // them are named in the decision.
@@ -1005,6 +1244,7 @@ impl<C: Codec> Vault<C> {
             accepted,
             snapshot,
             unfinished,
+            phrase_changed,
         })
     }
 }
