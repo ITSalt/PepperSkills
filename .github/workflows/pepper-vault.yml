@@ -103,9 +103,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { part: access, minutes: 8 }
-          - { part: store, minutes: 18 }
-          - { part: rest, minutes: 18 }
+          - { part: access, minutes: 6 }
+          - { part: store, minutes: 16 }
+          - { part: rest, minutes: 12 }
     runs-on: macos-latest
     timeout-minutes: ${{ matrix.minutes }}
     env:
