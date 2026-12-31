@@ -325,6 +325,8 @@ fn a_server_without_an_end_holds_up_nothing() {
     thread::scope(|scope| {
         scope.spawn(|| timed("/silent", here));
         scope.spawn(|| timed("/endless", here));
+        // A status that is refused does not change it.
+        scope.spawn(|| timed("/stall/401", here));
         scope.spawn(|| timed("/200", never));
     });
     // The server has sent far more than that.

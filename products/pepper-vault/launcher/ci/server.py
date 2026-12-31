@@ -40,6 +40,10 @@ def serve(raw):
         elif path.startswith("/cut/"):
             # More is promised than comes.
             client.sendall(head(path[5:], "Content-Length: 100") + b"a part")
+        elif path.startswith("/stall/"):
+            # The rest never comes, and the connection stays open.
+            client.sendall(head(path[7:], "Content-Length: 100") + b"a")
+            time.sleep(60)
         elif path.startswith("/early/"):
             # Not the answer yet, and there is none.
             client.sendall(f"HTTP/1.1 {path[7:]} X\r\n\r\n".encode())

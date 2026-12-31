@@ -41,10 +41,10 @@ pub enum Authorization {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
     Accepted(u16),
-    /// Any other status, also if the rest of the answer did not come. A redirect is one, and
-    /// nobody follows it.
+    /// Any other status, also if the connection broke during the rest of the answer. A redirect
+    /// is one, and nobody follows it.
     Rejected(u16),
-    /// The answer was not over in time. The server may have the key.
+    /// The answer was not over in time, whatever its status. The server may have the key.
     TimedOut,
     /// The key has not left this computer: no such name, no connection, or a certificate that
     /// is not valid.
@@ -303,9 +303,10 @@ fn call_with(
     // An answer that only announces another one has a status below 200.
     let status = status.parse().ok().filter(|status| *status >= 200);
     Ok(match (ended.code(), status) {
+        // Before any status: an answer that was not over in time proves nothing.
+        (Some(28), _) => Answer::TimedOut,
         (Some(0), Some(status)) if request.accepts(status) => Answer::Accepted(status),
         (_, Some(status)) if !request.accepts(status) => Answer::Rejected(status),
-        (Some(28), _) => Answer::TimedOut,
         // No connection, no agreement on TLS, a certificate that is not valid, and no
         // certificates to compare it with. curl gives these up before it writes a request.
         (Some(7 | 35 | 51 | 60 | 77), None) => Answer::NotSent,

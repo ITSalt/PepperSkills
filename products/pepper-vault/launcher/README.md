@@ -73,10 +73,10 @@ body are thrown away.
 | `Answer` | Meaning |
 | --- | --- |
 | `Accepted` | The server took the request. Not that anything happened there |
-| `Rejected` | Another status, also if the rest of the answer did not come |
+| `Rejected` | Another status, also if the connection broke during the rest of the answer |
 | `NotSent` | The key has not left this computer: no such name, no connection, or a certificate that is not valid |
 | `Broken` | The connection broke later, so the server may have the key |
-| `TimedOut` | The time was over, wherever that was. The server may have the key |
+| `TimedOut` | The time was over, wherever that was and whatever the status. The server may have the key |
 
 - The name is looked up once. If one of its addresses is not public and `private` is off, nothing
   is sent. The request goes only to the addresses that were checked.
