@@ -40,11 +40,14 @@ And the three outcomes to know before real passwords are stored:
    then saves by itself. Switch it off on each computer before the database is
    opened there for the first time. See "Quick unlock" (source, not run).
 
-Eight more losses do not occur in the references, but in databases that have
+Nine more losses do not occur in the references, but in databases that have
 the trait: protection of a field or an attachment that changes, a value of
 another program under a name that KeePassXC uses for itself, empty booleans,
-characters, tags, the content of an unnamed attachment and data of KDBX 4.1.
-All are listed under "What KeePassXC loses".
+booleans in other spellings, characters, tags, the content of an unnamed
+attachment and data of KDBX 4.1. All are listed under "What KeePassXC loses".
+
+A merge can delete custom data of the database that receives it: see "Do not
+merge into a database that has data of its own".
 
 Per system
 ----------
@@ -170,6 +173,17 @@ foreign-custom-data   KeePassXC uses some names in custom data for itself and
 empty-boolean         An empty boolean is read as False and written so. The
                       file did not say False, so it is a loss.
                       format/KdbxXmlReader.cpp readBool
+unknown-boolean       A boolean that is not an element with its text alone,
+                      one of True, False, true, false (null where there are
+                      three values): another case or spelling, an attribute,
+                      a child. How Qt compares strings is not modelled, so
+                      what KeePassXC makes of such a value is not promised.
+                      Observed: another case comes back in the usual one.
+                      It reads more than ASCII case: U+017F stands for s. An
+                      unsure QualityCheck is never taken to agree with
+                      KnownBad.
+                      format/KdbxXmlReader.cpp readBool
+merge-removed-data    Only in a merge, see below.
 version-lowered-data  See version-lowered. The times of the custom data of the
                       database, QualityCheck and PreviousParentGroup of old
                       states, and a PreviousParentGroup that names no group of
@@ -204,9 +218,9 @@ protection-added      A standard field that was absent and that KeePassXC adds
 legacy-quality-check  KnownBad true or false in the custom data of an entry,
                       from before KDBX 4.1, becomes QualityCheck.
                       format/KdbxXmlReader.cpp parseEntry
-boolean-case          Booleans are read in any case. EnableAutoType and
-                      EnableSearching are written in lower case, all others
-                      as True or False.
+boolean-case          True, False, true and false are read alike.
+                      EnableAutoType and EnableSearching are written in lower
+                      case, all others as True or False.
                       format/KdbxXmlReader.cpp readBool, parseGroup,
                       format/KdbxXmlWriter.cpp writeBool, writeTriState
 default-dropped       QualityCheck True and empty group tags are left out.
@@ -228,8 +242,11 @@ Everything else is a loss or stops the trial. In doubt it is a loss.
 _LAST_MODIFIED    A time in the one form that KeePassXC writes, such as
                   "Tue Dec 1 09:02:26 2026 GMT": English names, one space, the
                   day without a zero, a date that exists on that weekday, not
-                  before 1970 and not in the future. No time of its own on
-                  the item. Not the only item of its container, because
+                  before 1970 and at most five minutes ahead of the clock
+                  that reads (the allowance for a slow clock, CLOCK_SKEW in
+                  client.py). Further ahead it is foreign. The same holds
+                  for the time of an item. No time of its own on
+                  _LAST_MODIFIED. Not the only item of its container, because
                   KeePassXC removes it there. A time in the language of
                   another system would count as foreign.
 KPXC_RANDOM_SLUG  64 to 511 bytes as lower case hex: an even number of 128 to
@@ -239,11 +256,12 @@ KnownBad          true or false in lower case. The reader compares with
                   "true" exactly, any other text means false to it. It must
                   not contradict QualityCheck. The later of the two elements
                   wins, and the loss is counted in either order.
-Booleans          True and False in any case, and null for the two settings
-                  of a group. No spaces: KeePassXC refuses the file. Empty is
-                  a loss. This holds for RecycleBinEnabled, the five of
-                  MemoryProtection, IsExpanded, Expires, Enabled and
-                  QualityCheck.
+Booleans          Exactly True, False, true or false, and null for the two
+                  settings of a group, in an element with nothing but this
+                  text. Everything else is the loss unknown-boolean, or
+                  empty-boolean for an empty one. This holds for
+                  RecycleBinEnabled, the five of MemoryProtection,
+                  IsExpanded, Expires, Enabled and QualityCheck.
 Entry tags        No spaces around a tag, no empty one, no duplicate, already
                   in the order of UTF-16 code units. Only the separator may
                   differ.
@@ -253,8 +271,12 @@ Defaults          QualityCheck True and empty group tags are dropped. Other
 Version 4.1       Lowered only if nothing is left that needs it. What is lost
                   with it has the name version-lowered-data.
 
-Two elements of the same name where the format has one are refused by our
-readers. No rule covers two custom data items of the same name.
+Our two readers do not refuse two elements of the same name where the format
+has one: they keep the second as Name[1], and a second custom data item with
+the same key as Item[key]#1. The comparison after KeePassXC has saved shows
+what is then missing. The guard decides separately: a file with two
+QualityCheck elements in one entry is "read-only loss", one with a repeated
+custom data key is writable. No rule covers either.
 
 An edit itself adds the old state to the history and sets
 LastModificationTime and LastAccessTime, as ours does.
@@ -297,16 +319,24 @@ v41 with one thing changed, edited once by KeePassXC:
   KnownBad with QualityCheck: 8
     spellings, both values and
     both orders, 32 entries
-      agreeing                   legacy-quality-check      writable
-      contradicting              foreign-custom-data       writable
-  booleans in other case         boolean-case              writable
+      True, true, False, false
+        agreeing                 legacy-quality-check      writable
+        contradicting            foreign-custom-data       writable
+      TRUE, TruE, FALSE, FalsE   foreign-custom-data,      writable
+                                 unknown-boolean
+  booleans in other case, no     unknown-boolean,          writable
+    value changes                boolean-case
+  MemoryProtection of user names unknown-boolean,          writable
+    changes from False to tRUE   protection-changed: the
+                                 user name and its old
+                                 states become protected
   an empty boolean               empty-boolean             writable
   4.1 only in old states         version-lowered, -data    writable
     and an unknown previous group version-lowered, -data   writable
 
-Before the edit the guard answers "read-only loss" to the three databases with
-unusual booleans (32 entries, other case, empty), and "read-only
-xml-extension" to the one with the unknown element. All others were writable.
+Before the edit the guard answers "read-only loss" to the four databases with
+unusual booleans (32 entries, other case, protection setting, empty), and
+"read-only xml-extension" to the one with the unknown element. All others were writable.
 
 The guard says nothing about these losses afterwards: the file is writable.
 Only the comparison before the decision shows them.
@@ -332,11 +362,35 @@ gui/DatabaseOpenWidget.cpp and core/Database.cpp publicUuid.
 
 A refused file is not touched, and KeePassXC still opens it. So the step "open
 a default database of KeePassXC, change it and save it with our command" ends
-at the opening. A way in exists: keepassxc-cli merge of such a database into a
-file of our profile. The merged file is writable, the entry was edited by our
-command and read again by KeePassXC. The comparison showed the new entry and
-the own data of KeePassXC and nothing else, as predicted from the entry in the
-source database.
+at the opening.
+
+Do not merge into a database that has data of its own
+-----------------------------------------------------
+
+keepassxc-cli merge of a default database into a file of our profile gives a
+file that our command writes, and it is not a safe way in. In the trial the
+merge of db-create into keepassxc DELETED marker-meta-key and
+marker-meta-second-key, the custom data of the target database. KeePassXC
+names each removal in its output, exits successfully and leaves the file
+writable. This loss is called merge-removed-data.
+
+Why: each database is stamped with the time when it is read, and custom data
+of the database follows the newer stamp (core/Merger.cpp mergeMetadata).
+KeePassXC reads the target first and the source after it, so the order of the
+two names decides who loses:
+
+  the source is read in a later   keys that only the target has are deleted,
+  second (the trial makes sure    values of the source replace those of the
+  of it with a pause before the   target. _CREATED_, KPXC_BROWSER_,
+  second password; typing it by   FDO_SECRETS_EXPOSED_GROUP and
+  hand does the same)             KPXC_REMOTE_SYNC_SETTINGS stay
+  both are read within one        nothing of the custom data of the source
+  second (source, not run)        arrives, the target keeps its own
+
+Swapping the two names moves the loss to the other database. So merge only into
+a new database of our profile that has no custom data of the database yet, and
+keep both sources unchanged. Then compare before the result is used. Where the
+target has data of its own, do not merge: move entries by hand.
 
 Quick unlock
 ------------
@@ -439,12 +493,17 @@ Controls that must be found, and are:
 * Each of the six edits of the exchange, three of ours and three in KeePassXC,
   is left out once while the program reports success. The trial stops at that
   step. The same for the three edits of the merge.
-* For each of the 23 rules, damage next to what the rule allows, in the
+* A merge whose source is newer: the two removals are expected by name.
+* For each of the 24 rules, damage next to what the rule allows, in the
   snapshot that KeePassXC saved: exactly that place is reported.
-* 41 old values under the three names of KeePassXC, at and next to each limit,
+* 44 old values under the three names of KeePassXC, at and next to each limit,
   and the 32 pairs of QualityCheck and KnownBad: each is judged as listed
   under "Old values that count as harmless".
 * A wrong period for the times, and a file that changes between two steps.
+
+test_client.py checks without KeePassXC, with a clock that it sets: a writer
+ahead by up to five minutes, a distant future, the booleans above and what a
+merge removes.
 
 To repeat it on Linux from the storage directory, with the libraries that
 README.txt names:
