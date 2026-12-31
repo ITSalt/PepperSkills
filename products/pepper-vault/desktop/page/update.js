@@ -1,7 +1,7 @@
 // The version of the program and its update. Nothing in here comes from a
 // database, so it stays on the screen when one is locked.
 import { t } from './texts.js';
-import { answerButton, button, byId, changed, clearFailure, forget, h, poll, say, showFailure, state, view } from './app.js';
+import { answerButton, button, byId, changed, clearFailure, forget, h, hold, poll, say, showFailure, state, view } from './app.js';
 
 /** What the program says of itself and of a newer version. */
 let known = null;
@@ -34,6 +34,7 @@ async function run(action) {
   busy = true;
   said = null;
   clearFailure();
+  drawUpdate();
   try {
     await action();
   } catch (failure) {
@@ -76,21 +77,32 @@ const start = () => run(async () => {
     progress();
     await request('update_load');
   }
-  if (unsaved()) asking = true;
-  else await install(false);
+  await install(false);
 });
 
+/** What is typed after the last look would be gone without a question. So nothing
+ *  can be typed from here until the program ends or has refused. */
 async function install(drops) {
-  await request('update_install', { drops });
-  asking = false;
+  const release = hold();
+  if (!release) throw { code: 'busy', saved: 'no', detail: '' };
+  try {
+    asking = !drops && unsaved();
+    if (asking) return release();
+    await request('update_install', { drops });
+  } catch (failure) {
+    release();
+    throw failure;
+  }
   forget();
   say(t('update_installed'), true);
+  // Only the words about the end are left in here.
+  byId('update').inert = false;
 }
 
 function automatic() {
   return h('label', { class: 'check' },
     h('input', {
-      type: 'checkbox', id: 'update-automatic', checked: known.automatic,
+      type: 'checkbox', id: 'update-automatic', checked: known.automatic, disabled: busy,
       onchange: (event) => run(() => request('update_automatic', { on: event.target.checked })),
     }), t('update_automatic'));
 }

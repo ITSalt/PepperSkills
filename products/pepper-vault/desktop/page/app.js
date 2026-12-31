@@ -83,23 +83,33 @@ async function act(action, keepFailure = false, lasting = false) {
   }
 }
 
-/** An action that takes seconds. Nothing else can be started meanwhile. */
-async function long(text, action, keepFailure = false) {
-  if (working) return;
+/** From here on the page takes no input, until the answer to this is called.
+ *  No answer if something works already. */
+function hold() {
+  if (working) return null;
   working = true;
   screen.inert = true;
   byId('update').inert = true;
   document.body.classList.add('working');
-  say(t(text), true);
-  try {
-    await act(action, keepFailure, true);
-  } finally {
+  return () => {
     working = false;
     screen.inert = false;
     byId('update').inert = false;
     if (aim?.isConnected) aim.focus();
     aim = null;
     document.body.classList.remove('working');
+  };
+}
+
+/** An action that takes seconds. Nothing else can be started meanwhile. */
+async function long(text, action, keepFailure = false) {
+  const release = hold();
+  if (!release) return;
+  say(t(text), true);
+  try {
+    await act(action, keepFailure, true);
+  } finally {
+    release();
     if (byId('status').dataset.lasting) say('');
   }
   if (state.session === 'blocked' && !view.versions) await compare();
@@ -1311,7 +1321,7 @@ function become(next) {
 
 export {
   act, answerButton, become, button, byId, call, change, changed, clearFailure, compare, conceal, drawGroups, fieldName, focus, forget,
-  h, loadList, lock, long, poll, render, saved, say, screen, settled, showFailure, state, view, warn, PLAIN, Refused,
+  h, hold, loadList, lock, long, poll, render, saved, say, screen, settled, showFailure, state, view, warn, PLAIN, Refused,
 };
 
 async function start() {

@@ -2578,6 +2578,87 @@ test('a change that is not saved goes with the update only after a yes', async (
   }
 });
 
+test('nothing can be typed between the last look for changes and the end of the update (F-1)', async () => {
+  const { page, program, close } = await openUpdate('en');
+  /** What a keyboard types: nothing in an inert form takes the focus for it. */
+  const tries = async () => {
+    await page.run(`document.querySelector('#Notes').focus()`);
+    await page.send('Input.insertText', { text: 'typed' });
+  };
+  const goOn = () => page.run(`{ window.stop = {}; window.held.splice(0).forEach((go) => go()); }`);
+  const waits = () => page.until('window.held.length > 0');
+  try {
+    await page.until(`document.querySelector('#update-start') !== null`);
+    await between(page);
+    // Lets a test refuse the update before the program hears of it.
+    await page.run(`{ const invoke = window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke = async (command, values) => {
+        if (values.request.op !== 'update_install' || !window.stop.refuse) return invoke(command, values);
+        await new Promise((go) => window.held.push(go));
+        return { failure: { code: 'update_busy', saved: 'no', detail: '' } };
+      }; }`);
+    await page.create();
+    await page.add('Mail');
+    await page.press('#edit');
+    const notes = await page.value('#Notes');
+    // Refused, without and with a change: the form takes keys again.
+    await page.run(`window.stop = { refuse: true }`);
+    await page.press('#update-start');
+    await waits();
+    await tries();
+    assert.equal(await page.value('#Notes'), notes);
+    await goOn();
+    await page.until(`document.getElementById('failure').textContent.includes('loaded already')`);
+    await tries();
+    assert.match(await page.value('#Notes'), /typed/);
+    await page.press('#update-start');
+    await page.until(`document.querySelector('#update-drop-yes:not([data-waiting])') !== null`);
+    await page.run(`window.stop = { refuse: true }`);
+    await page.press('#update-drop-yes');
+    await waits();
+    await goOn();
+    await page.until(`document.getElementById('failure').textContent.includes('loaded already')`);
+    assert.match(await page.value('#Notes'), /typed/);
+    await page.type('#Notes', notes);
+    // Accepted: before the program has the request, and before its answer is back.
+    await page.run(`window.stop = { before: 'update_install' }`);
+    await page.press('#update-start');
+    await waits();
+    await tries();
+    assert.equal(await page.value('#Notes'), notes);
+    await page.run(`{ window.stop = { after: 'update_install' }; window.held.splice(0).forEach((go) => go()); }`);
+    await waits();
+    await tries();
+    assert.equal(await page.value('#Notes'), notes);
+    assert.equal(program(), 'the new version');
+    await goOn();
+    await page.until(`document.querySelector('#update-title').textContent.startsWith('The update is installed')`);
+    assert.equal(await page.run('document.activeElement.id'), 'update-title');
+  } finally {
+    await close();
+  }
+});
+
+test('the switch of the checks cannot be changed while it would be ignored (F-4)', async () => {
+  const { page, close } = await openUpdate('en', 2);
+  try {
+    await page.until(`document.getElementById('failure').textContent.includes('signature does not fit')`);
+    await between(page);
+    await page.press('#update-open');
+    await page.run(`window.stop = { before: 'update_check' }`);
+    await page.press('#update-check');
+    await page.until('window.held.length > 0');
+    await page.press('#update-automatic');
+    assert.equal(await page.run(`document.querySelector('#update-automatic').checked`), true);
+    await page.run(`{ window.stop = {}; window.held.splice(0).forEach((go) => go()); }`);
+    await page.until(`document.querySelector('#update-said') === null`);
+    await page.press('#update-automatic');
+    await page.until(`!document.querySelector('#update-automatic').checked`);
+  } finally {
+    await close();
+  }
+});
+
 test('an update with another signature is refused in words, and checks can be turned off', async () => {
   const { page, asked, program, close } = await openUpdate('en', 2);
   const failure = () => page.until(`document.getElementById('failure').textContent.includes('signature does not fit')`);
@@ -2590,7 +2671,7 @@ test('an update with another signature is refused in words, and checks can be tu
     await failure();
     await page.until(`document.querySelector('#update-said') === null`);
     assert.equal(program(), 'the former version');
-    assert.equal(existsSync(join(page.folder, 'program/Pepper Vault.new')), false);
+    assert.deepEqual(readdirSync(join(page.folder, 'program')), ['Pepper Vault']);
     await page.press('#update-automatic');
     await page.until(`!document.querySelector('#update-automatic').checked`);
     // The database is open all the while.
