@@ -47,10 +47,10 @@ async function walk(event) {
     press('form [type=submit]');
   };
   try {
-    await until('the start screen', () => at('start') && get('.actions .primary'));
+    await until('the start screen', () => at('start') && get('#screen .actions .primary'));
     report.styled = getComputedStyle(document.body).display === 'flex';
     if (!report.styled) throw new Error('no styles');
-    press('.actions .primary');
+    press('#screen .actions .primary');
     await until('the form of a new database', () => at('new'));
     type('#phrase', PHRASE);
     type('#again', PHRASE);

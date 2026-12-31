@@ -3,6 +3,7 @@
 import { speak, t, failureText } from './texts.js';
 import { choiceScreen, copiesNote, startChoice } from './choose.js';
 import { importScreen, openImport, startImport } from './import.js';
+import { drawUpdate, startUpdates } from './update.js';
 
 const FIELDS = ['Title', 'UserName', 'Password', 'URL', 'Notes'];
 const byId = (id) => document.getElementById(id);
@@ -82,21 +83,33 @@ async function act(action, keepFailure = false, lasting = false) {
   }
 }
 
-/** An action that takes seconds. Nothing else can be started meanwhile. */
-async function long(text, action, keepFailure = false) {
-  if (working) return;
+/** From here on the page takes no input, until the answer to this is called.
+ *  No answer if something works already. */
+function hold() {
+  if (working) return null;
   working = true;
   screen.inert = true;
+  byId('update').inert = true;
   document.body.classList.add('working');
+  return () => {
+    working = false;
+    screen.inert = false;
+    byId('update').inert = false;
+    if (aim?.isConnected) aim.focus();
+    aim = null;
+    document.body.classList.remove('working');
+  };
+}
+
+/** An action that takes seconds. Nothing else can be started meanwhile. */
+async function long(text, action, keepFailure = false) {
+  const release = hold();
+  if (!release) return;
   say(t(text), true);
   try {
     await act(action, keepFailure, true);
   } finally {
-    working = false;
-    screen.inert = false;
-    if (aim?.isConnected) aim.focus();
-    aim = null;
-    document.body.classList.remove('working');
+    release();
     if (byId('status').dataset.lasting) say('');
   }
   if (state.session === 'blocked' && !view.versions) await compare();
@@ -243,6 +256,7 @@ async function edit(op, values) {
 
 function render() {
   byId('preview').replaceChildren(h('strong', {}, t('preview')));
+  drawUpdate();
   const screens = {
     start: startScreen,
     new: phraseScreen,
@@ -1218,11 +1232,12 @@ function lock() {
   });
 }
 
-/** The program has locked by itself, or something else has changed. */
-async function poll() {
-  if (working) return;
+/** The program has locked by itself, or something else has changed. `held`: who
+ *  asks holds the page, and lets it go only after the answer. */
+async function poll(held = false) {
+  if (working && !held) return;
   const next = await call('state').catch(() => null);
-  if (!next || working || next.session === 'working') return;
+  if (!next || (working && !held) || next.session === 'working') return;
   if (state.clipboard && !next.clipboard) say(t('cleared'));
   state.clipboard = next.clipboard;
   state.locks = next.locks;
@@ -1306,8 +1321,8 @@ function become(next) {
 }
 
 export {
-  act, answerButton, become, button, byId, call, change, compare, conceal, drawGroups, fieldName, focus, h, loadList, lock, long,
-  render, saved, say, screen, settled, state, view, warn, PLAIN, Refused,
+  act, answerButton, become, button, byId, call, change, changed, clearFailure, compare, conceal, drawGroups, fieldName, focus, forget,
+  h, hold, loadList, lock, long, poll, render, saved, say, screen, settled, showFailure, state, view, warn, PLAIN, Refused,
 };
 
 async function start() {
@@ -1318,6 +1333,7 @@ async function start() {
   if (!state.language) await call('language', { language }).catch(() => {});
   enter();
   pollAlways();
+  startUpdates();
 }
 
 start();

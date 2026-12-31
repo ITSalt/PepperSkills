@@ -1,20 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 bash ../scripts/check.sh desktop
-cargo build --locked --release --package pepper-vault-desktop
-out=target/bundle app="target/app/Pepper Vault.app"
-rm -rf "$out" target/app
-mkdir -p "$out" "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/pepper-vault-desktop "$app/Contents/MacOS/"
-cp shell/icons/icon.icns "$app/Contents/Resources/"
-cp shell/Info.plist "$app/Contents/"
-# An ad hoc signature: Apple silicon starts nothing without one. It does not
-# say who made the application.
-codesign --force --sign - "$app"
-codesign --verify --strict "$app"
-# The archive keeps the right to execute, which the upload alone would lose.
-ditto -c -k --keepParent "$app" "$out/Pepper Vault.zip"
+out=target/bundle
+rm -rf "$out"
+mkdir -p "$out"
+bash ci/package "${PEPPER_VAULT_VERSION:-0.0.0}" "$out"
 cp README.ru.md ../LICENSE "$out/"
 # Try what comes out of the archive, not what went in.
-ditto -x -k "$out/Pepper Vault.zip" target/tried
+rm -rf target/tried
+ditto -x -k "$out/Pepper-Vault-macos-arm64.zip" target/tried
 bash ci/probe "target/tried/Pepper Vault.app/Contents/MacOS/pepper-vault-desktop"
+bash ci/update

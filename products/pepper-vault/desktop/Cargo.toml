@@ -1,6 +1,6 @@
 [workspace]
-members = ["logic", "dev", "shell"]
-default-members = ["logic", "dev"]
+members = ["logic", "dev", "release", "shell"]
+default-members = ["logic", "dev", "release"]
 resolver = "3"
 
 # As in ../core: one key derivation takes seconds in unoptimized code.

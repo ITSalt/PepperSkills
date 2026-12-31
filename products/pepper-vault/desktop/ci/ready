@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Before a release: the branch, the number and the secret key are right. Prints
+# the open key as an output of the job. Nothing is built or published here.
+set -euo pipefail
+stop() { echo "::error::$*"; exit 1; }
+version=${PEPPER_VAULT_VERSION:-}
+[[ ${GITHUB_REF:-} == refs/heads/main ]] || stop 'Start the release from main / Запускайте выпуск из main'
+number='(0|[1-9][0-9]*)'
+[[ $version =~ ^$number\.$number\.$number$ ]] ||
+    stop "The version is not like 0.1.2 / Номер версии не вида 0.1.2: $version"
+last=$(git tag --list 'pepper-vault-v*' | sed 's/^pepper-vault-v//' | sort -V | tail -n 1)
+newest=$(printf '%s\n' "${last:-0.0.0}" "$version" | sort -V | tail -n 1)
+[[ $version != "${last:-0.0.0}" && $newest == "$version" ]] ||
+    stop "The version has to be higher than ${last:-0.0.0} / Нужен номер больше, чем ${last:-0.0.0}"
+[[ -n ${NOTES_RU// /} && -n ${NOTES_EN// /} ]] ||
+    stop 'Say what is new in both languages / Напишите, что нового, на двух языках'
+# Dependencies are compiled without the secret in their environment.
+env -u PEPPER_VAULT_UPDATE_KEY cargo build --quiet --locked --package pepper-vault-release
+public=$(target/debug/pepper-vault-release public 2>&1) || stop "$public"
+echo "public=$public" >> "$GITHUB_OUTPUT"

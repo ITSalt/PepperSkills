@@ -59,7 +59,7 @@ impl Moment {
         self.running >= until.running || self.wall >= until.wall
     }
 
-    fn unix(self) -> i64 {
+    pub(crate) fn unix(self) -> i64 {
         i64::try_from(self.wall.as_secs()).unwrap_or(i64::MAX)
     }
 }
@@ -321,6 +321,16 @@ impl Drop for Work<'_> {
     }
 }
 
+/// The database is closed, and no request opens one while this lives.
+pub(crate) struct Retired<'a>(Work<'a>);
+
+impl Retired<'_> {
+    /// The program is about to end.
+    pub fn for_good(self) {
+        std::mem::forget(self.0);
+    }
+}
+
 pub(crate) fn hex(id: Uuid) -> String {
     id.0.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -526,6 +536,24 @@ impl<E: Engine, H: Host> Desk<E, H> {
     fn lock(&self, inner: &mut Inner<E>) {
         lock(&mut inner.session);
         self.clip().clear(&self.host);
+    }
+
+    /// Close the database before the program itself is replaced. `drops`: the
+    /// owner knows that an import which is not saved goes with it. A save that is
+    /// under way refuses this.
+    pub(crate) fn retire(&self, drops: bool) -> Result<Retired<'_>> {
+        let work = self.work()?;
+        let mut inner = self.inner();
+        let importing = match &inner.session {
+            Session::Open { open, .. } => open.importing.is_some(),
+            Session::Blocked { blocked, .. } => blocked.importing.is_some(),
+            _ => false,
+        };
+        if importing && !drops {
+            return Err(Code::UpdateUnsaved.into());
+        }
+        self.lock(&mut inner);
+        Ok(Retired(work))
     }
 
     /// The application ends: forget everything.

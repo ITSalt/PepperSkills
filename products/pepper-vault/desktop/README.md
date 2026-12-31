@@ -10,6 +10,7 @@ only, not signed.** Instructions for trying a build are in
 | [page](./page/app.js) | The page: HTML, CSS and JavaScript without a build step. Every text is in [texts.js](./page/texts.js), in Russian and English |
 | [shell](./shell/src/main.rs) | The window in Tauri 2: the dialog, the clipboard and the menu of the system, and [its events](./shell/src/system). macOS and Windows only |
 | [dev](./dev/src/main.rs) | A server that shows the page in a browser over the same logic. Not part of a build |
+| [release](./release/src/main.rs) | Signs a release. Not part of a build. How the owner makes one is in [RELEASE.ru.md](./RELEASE.ru.md) (in Russian) |
 | [tests](./tests/page.test.mjs) | The page in Chromium, and [the path of the owner](./tests/walk.js) that a finished build walks too |
 
 ## Boundaries
@@ -120,7 +121,8 @@ in [versions.rs](./logic/src/desk/versions.rs) and the screen in
   that one side has changed is proposed.
 - **Without a proof it is a question.** So these are open: an entry that the other program
   has saved twice, deleted for good or moved outside the recycle bin, a group that it has
-  renamed, and all that it has changed if it writes no earlier values. Open are also what
+  renamed, and all that it has changed if it writes no earlier values, or if the settings of
+  the database keep none or none as large as the entry. Open are also what
   both have changed, a deletion against a change, a value that this program has had before
   and that the other one has put back, and everything without a common version. Nothing is
   written before the owner has answered.
@@ -137,6 +139,43 @@ in [versions.rs](./logic/src/desk/versions.rs) and the screen in
 - The program never changes a copy next to the database. The store refuses to write as
   long as it is there. **Not covered:** a database that is opened here for the first time
   with a copy next to it. The copy has to be moved first and is not compared.
+
+## The update
+
+The logic is in [update.rs](./logic/src/update.rs), the panel in [update.js](./page/update.js).
+
+- The page still has no way to the network. The program asks through the `curl` of the
+  system, in a process of its own: only over HTTPS, without the settings of the user, and
+  with `pepper-vault` as the only word about itself. It reads the tags of the releases, then
+  `update.json` of the newest one if that is newer than itself.
+- `update.json` holds the number of the version, what is new, and the size and SHA-256 of
+  each file, under one Ed25519 signature. The open key is part of the build. The number is
+  read from under the signature, so an old release under a new name is refused.
+- The new version is loaded next to the program, into a folder that is made for this update
+  under a random name, flushed and checked before anything is closed. On macOS the two
+  versions change places in one step. On Windows the running file moves into that folder and
+  the new one takes its place.
+- If the new version cannot take the place, or the system refuses to open it, the former one
+  goes back, and the update can be tried again. If even that fails, the program says where
+  the former version is.
+- The folder is noted in `updates.json`. The next start removes what the update has put in
+  there and nothing else: a file of somebody else stays, and so does the folder then. A note
+  counts only for a folder of this program at this place. Without one nothing is removed,
+  even if something is left over.
+- The database is locked right before the replacement, and nothing opens one until the
+  program ends. A save that is under way refuses the update. The page asks about a change in
+  the form, an import and a choice between versions, and the program itself about an import.
+  From this last look on the page takes no input until the program ends, or has refused and
+  the page shows the state of the database after that.
+- A check at the start comes at most once a day, also if it fails, and can be turned off. It
+  fails in silence only if the network does.
+- A build gets the key from `PEPPER_VAULT_UPDATE_PUBLIC` when it is compiled. Without it, as
+  in the builds of CI, it asks nobody. Nothing at the start of the program changes the key
+  or the address.
+- **Not covered:** somebody who holds back new releases, since a version does not expire. A
+  stolen key: there is one, without a second one to revoke it. A crash of the system on
+  Windows between the two renames, which leaves the program in the folder of the update. A
+  new version that starts and does not work: the former one is removed by then.
 
 ## After a crash
 
@@ -172,7 +211,10 @@ field.
 The walk also makes each event happen. On macOS it posts the notification, which
 comes back only through the subscription. On Windows it puts the message into the
 queue of the window that listens, and the report says whether the system accepted
-the two subscriptions. **Not tested:** real sleep, a really locked screen and a real
+the two subscriptions. Then CI tries [the update](./ci/update): version 0.0.1 finds 0.0.2 on a server of the same
+computer, with a key made for this run, and by one press of the button it is replaced and
+opens with the new number ([update-walk.js](./tests/update-walk.js)). `update-report.json`
+says what the new version saw. **Not tested:** real sleep, a really locked screen and a real
 switch of the user. The owner tries them by [README.ru.md](./README.ru.md).
 
 ## Licenses

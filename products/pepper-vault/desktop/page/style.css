@@ -60,7 +60,11 @@ label { font-weight: 600; }
 .check { display: inline-flex; align-items: center; gap: .4rem; font-weight: 400; }
 .actions { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; }
 
-#preview { display: flex; flex-wrap: wrap; gap: 0 1rem; padding: .4rem 1.25rem; background: var(--note); color: var(--on-note); }
+#top { display: flex; flex-wrap: wrap; align-items: center; gap: 0 1rem; padding: .2rem 1.25rem; background: var(--note); color: var(--on-note); }
+#preview { margin-right: auto; }
+#version button { padding: .2rem .5rem; color: inherit; text-decoration: underline; }
+#update:not(:empty) { display: grid; gap: .5rem; padding: .8rem 1.25rem; background: var(--raised); border-bottom: 1px solid var(--line); }
+#update-notes { white-space: pre-wrap; overflow-wrap: anywhere; }
 #failure:not(:empty) {
   display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center; padding: .7rem 1.25rem;
   background: var(--raised); border-bottom: 3px solid var(--accent);
@@ -70,7 +74,7 @@ label { font-weight: 600; }
 #failure code { overflow-wrap: anywhere; user-select: text; }
 #status { min-height: 2.1rem; padding: .35rem 1.25rem; border-top: 1px solid var(--line); color: var(--soft); }
 .working #status { color: var(--ink); font-weight: 600; }
-.working #screen, #screen [inert] { opacity: .55; }
+.working #screen, .working #update, #screen [inert] { opacity: .55; }
 .note { padding: .5rem .8rem; border-radius: 7px; background: var(--note); color: var(--on-note); }
 
 #screen { flex: 1; min-height: 0; overflow: auto; }

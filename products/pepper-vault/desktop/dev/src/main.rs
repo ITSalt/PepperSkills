@@ -7,11 +7,15 @@
 //! `/test/import` names for an import. The clipboard is a variable, and
 //! `/test/…` moves the clock, reads the clipboard, locks as the system does and
 //! writes the database as another program would.
+//!
+//! With `UPDATE_KEY` and `UPDATE_PORT` the page finds updates on a server of this
+//! computer, and `program/Pepper Vault` in the folder is what they replace.
 #[path = "../../tests/another.rs"]
 mod another;
 
 use another::Another;
 use pepper_vault_codec::{Edit, Key, Uuid};
+use pepper_vault_desktop_logic::update::{self, Program, Source, Updates};
 use pepper_vault_desktop_logic::{
     Clipboard, Desk, Engine, Host, Kdbx, Language, Moment, Pick, Standin,
 };
@@ -61,6 +65,7 @@ impl Host for Browser {
 struct Server<E: Engine> {
     engine: E,
     desk: Desk<E, Browser>,
+    updates: Updates,
     start: Instant,
     /// Seconds that a test has added to the clock.
     later: AtomicU64,
@@ -122,7 +127,10 @@ impl<E: Engine> Server<E> {
             "/bridge.js" => Some(("text/javascript", BRIDGE.into())),
             "/call" => {
                 let request = serde_json::from_slice(body).ok()?;
-                json(self.desk.call(request, self.now()))
+                json(match update::concerns(&request) {
+                    true => self.updates.call(request, &self.desk, self.now()),
+                    false => self.desk.call(request, self.now()),
+                })
             }
             "/test/later" => {
                 let seconds: u64 = serde_json::from_slice(body).ok()?;
@@ -150,7 +158,9 @@ impl<E: Engine> Server<E> {
             _ => {
                 let kind = match path {
                     "/style.css" => "text/css",
-                    "/app.js" | "/choose.js" | "/import.js" | "/texts.js" => "text/javascript",
+                    "/app.js" | "/choose.js" | "/import.js" | "/texts.js" | "/update.js" => {
+                        "text/javascript"
+                    }
                     _ => return None,
                 };
                 Some((kind, std::fs::read(self.page.join(&path[1..])).ok()?))
@@ -217,9 +227,19 @@ fn run<E: Engine + Sync>(engine: E) -> Result<(), Box<dyn std::error::Error>> {
         old: Mutex::new(Some(folder.join("old/passwords.txt"))),
         clipboard: Mutex::default(),
     };
+    let program = folder.join("program").join("Pepper Vault");
+    std::fs::create_dir_all(folder.join("program"))?;
+    std::fs::write(&program, "the former version")?;
+    let wanted = |name| std::env::var(name).ok();
+    let port = wanted("UPDATE_PORT").and_then(|port| port.parse().ok());
+    let source = wanted("UPDATE_KEY").and_then(|key| Source::local(&key, port?));
+    // There is no window here that could open again.
+    let restart = |_: &Program| Ok(());
+    let (program, data) = (Ok(Program::at(program)), folder.join("data"));
     let server = Arc::new(Server {
         engine: engine.clone(),
-        desk: Desk::new(engine, browser, folder.join("data"), Moment::now(start))?,
+        updates: Updates::new("0.0.1", source, program, &data, restart),
+        desk: Desk::new(engine, browser, data, Moment::now(start))?,
         start,
         later: AtomicU64::new(0),
         another: Another::default(),

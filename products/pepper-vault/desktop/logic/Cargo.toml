@@ -6,6 +6,7 @@ license = "GPL-3.0-only"
 publish = false
 
 [dependencies]
+ed25519-dalek = { version = "2.2", default-features = false, features = ["zeroize"] }
 getrandom = "0.4"
 pepper-vault-codec = { path = "../../core/codec", features = ["kdbx"] }
 pepper-vault-import = { path = "../../core/import" }
@@ -14,6 +15,15 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+# For the tests only: they make files with settings that the codec never changes.
+[dev-dependencies]
+openvireo-kdbx = "=1.2.2"
+
 [features]
 # The stand-in codec for tests of the page. Never in the application.
 standin = []
+# To sign a release. Never in the application either.
+signing = []

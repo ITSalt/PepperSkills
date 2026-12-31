@@ -1,0 +1,114 @@
+name: Pepper Vault release
+# Builds, checks and signs one commit of main and leaves a draft. The owner
+# publishes it apart from this: see products/pepper-vault/desktop/RELEASE.ru.md.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version, like 0.1.2 / Номер версии'
+        required: true
+        type: string
+      notes_ru:
+        description: 'Что нового, по-русски'
+        required: true
+        type: string
+      notes_en:
+        description: 'What is new, in English'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pepper-vault-release
+
+env:
+  PEPPER_VAULT_VERSION: ${{ inputs.version }}
+  NOTES_RU: ${{ inputs.notes_ru }}
+  NOTES_EN: ${{ inputs.notes_en }}
+
+defaults:
+  run:
+    shell: bash
+    working-directory: products/pepper-vault/desktop
+
+jobs:
+  ready:
+    runs-on: ubuntu-latest
+    outputs:
+      public: ${{ steps.ready.outputs.public }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: ready
+        env:
+          PEPPER_VAULT_UPDATE_KEY: ${{ secrets.PEPPER_VAULT_UPDATE_KEY }}
+        run: bash ci/ready
+
+  build:
+    needs: ready
+    strategy:
+      matrix:
+        include:
+          - { platform: macos, runner: macos-latest }
+          - { platform: windows, runner: windows-latest }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
+        with:
+          python-version: '3.12'
+      # All checks of the application, then the build with the open key.
+      - env:
+          PEPPER_VAULT_UPDATE_PUBLIC: ${{ needs.ready.outputs.public }}
+        run: PYTHON=python bash ci/${{ matrix.platform }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-${{ matrix.platform }}
+          path: products/pepper-vault/desktop/target/bundle
+          if-no-files-found: error
+          retention-days: 3
+
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # A draft has no tag yet, so the first job cannot see it.
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          releases=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName')
+          if grep -qxF "pepper-vault-v$PEPPER_VAULT_VERSION" <<< "$releases"; then
+            echo "::error::There is a draft of $PEPPER_VAULT_VERSION already: delete it or take a higher number / Черновик $PEPPER_VAULT_VERSION уже есть: удалите его или возьмите номер больше"
+            exit 1
+          fi
+      # Without the secret: a dependency that is compiled could read it.
+      - run: cargo build --locked --package pepper-vault-release
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir target/built
+          mkdir target/release-files
+          cp target/built/*/Pepper-Vault-* README.ru.md ../LICENSE target/release-files/
+      - env:
+          PEPPER_VAULT_UPDATE_KEY: ${{ secrets.PEPPER_VAULT_UPDATE_KEY }}
+        run: target/debug/pepper-vault-release sign "$PEPPER_VAULT_VERSION" target/release-files macos-arm64 windows-x64
+      # A preliminary release never becomes the latest one of the repository.
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s\n\n%s\n' "$NOTES_RU" "$NOTES_EN" > target/notes.md
+          gh release create "pepper-vault-v$PEPPER_VAULT_VERSION" target/release-files/* \
+            --repo "$GITHUB_REPOSITORY" --draft --prerelease --target "$GITHUB_SHA" \
+            --title "Pepper Vault $PEPPER_VAULT_VERSION" --notes-file target/notes.md
