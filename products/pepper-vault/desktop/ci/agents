@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# ci/agents APPLICATION: two actions of an agent in the finished application, through a
+# ci/agents APPLICATION: the actions of an agent in the finished application, through a
 # real sshd on this computer. The agent asks with its own command, the window is
 # answered by tests/agents-walk.js, and the launcher starts the program, then calls an API
-# on this computer. Invented data.
+# on this computer. The settings go to tests/receiver.py: the receiver itself needs Linux,
+# and ci/delivery tries it. Invented data.
 #
 # The application trusts the certificates of the system only, so for this run the one of the
 # test server is among them. Only CI does that: the call is left out elsewhere.
@@ -13,7 +14,7 @@ export PATH="$PATH:$HOME/.cargo/bin"
 # next to the program.
 trial=$(mktemp -d "$HOME/pv-agents.XXXXXX")
 home=$trial/home
-mkdir -p "$home/.local/bin" "$trial/base"
+mkdir -p "$home/.local/bin" "$home/receiver" "$trial/base" "$trial/bin"
 fail() { echo "FAILED: $*" >&2; exit 1; }
 cargo build --quiet --locked --release --manifest-path ../core/Cargo.toml --package pepper-vault-access \
     --bin pepper-vault --no-default-features --target-dir target/agent
@@ -23,6 +24,15 @@ cargo build --quiet --locked --release --manifest-path ../launcher/Cargo.toml --
 cp target/agent/release/pepper-vault "$home/.local/bin/"
 cp target/stand/release/examples/stand "$trial/stand"
 secret=$("$trial/stand" secret)
+# Both settings of the walk have this value.
+setting=pv-synthetic-setting-7f3a
+printf 'KEEP=former\nOLD=former\n' > "$trial/app.env"
+cp tests/receiver.py "$trial/receiver"
+(cd "$trial" && shasum -a 256 receiver > receiver.sha256)
+# The owner becomes root there, and the server has the tools of Linux.
+printf '#!/bin/sh\nexec "$@"\n' > "$trial/bin/sudo"
+printf '#!/bin/sh\nexec shasum -a 256 "$@"\n' > "$trial/bin/sha256sum"
+chmod +x "$trial/bin/"*
 
 # It notes the key, so it is not in the folder that is searched for the key.
 api=$(mktemp -d "$HOME/pv-api.XXXXXX")
@@ -55,12 +65,13 @@ account=$(id -un) port=47319
 export USER=$account
 for key in host key; do ssh-keygen -q -t ed25519 -N '' -C '' -f "$trial/$key"; done
 cp "$trial/key.pub" "$trial/authorized"
+cp "$trial/host.pub" "$home/receiver/"
 echo "server $(cat "$trial/host.pub")" > "$trial/known"
 cat > "$trial/sshd.conf" <<END
 ListenAddress 127.0.0.1
 Port $port
 HostKey $trial/host
-AuthorizedKeysFile $trial/authorized
+AuthorizedKeysFile $trial/authorized $home/receiver/authorized
 StrictModes no
 UsePAM no
 PidFile $trial/sshd.pid
@@ -84,10 +95,11 @@ rights=()
 [[ $(uname) != Darwin ]] || rights=(sudo -n)
 : > "$trial/sshd.log"
 ${rights[@]+"${rights[@]}"} /usr/sbin/sshd -D -f "$trial/sshd.conf" -E "$trial/sshd.log" &
-counting=''
+counting='' owner=''
 finish() {
     local code=$?
     [[ -z $counting ]] || kill "$counting" 2>/dev/null || true
+    [[ -z $owner ]] || kill "$owner" 2>/dev/null || true
     [[ -z $serving ]] || kill "$serving" 2>/dev/null || true
     [[ -z $trusted ]] || sudo -n cp "$api/authorities" "$authorities" || true
     [[ ! -s $trial/sshd.pid ]] || ${rights[@]+"${rights[@]}"} kill "$(cat "$trial/sshd.pid")" || true
@@ -113,7 +125,7 @@ agent() {
 }
 request() {
     echo '{"version":"1","task_id":"WP-CLAIMED","attempt_id":"f83e37d8-66d4-4fd7-8cb4-aab4dac13b98",
-    "request_id":"'"$1"'","project":"demo","environment":"stage","operation":"'"$2"'","profile":"'"$3"'"}'
+    "request_id":"'"$1"'","project":"demo","environment":"'"${4:-stage}"'","operation":"'"$2"'","profile":"'"$3"'"}'
 }
 state() { sed -n 's/.*"state":"\([a-z]*\)".*/\1/p' <<< "$1"; }
 
@@ -125,6 +137,11 @@ while :; do
     sleep 0.2
 done > "$trial/processes" &
 counting=$!
+# The owner at the console of the server: runs what the window shows.
+while [[ ! -s $trial/command ]]; do sleep 0.2; done && sleep 0.5 &&
+    HOME=$home PATH="$trial/bin:$PATH" sh -c "$(cat "$trial/command")" <<< yes > "$trial/told" &&
+    mv "$trial/told" "$trial/printed" &
+owner=$!
 "$app" --probe-agents "$trial" &
 window=$!
 # Ask until this request has ended. Until the window accepts requests nobody answers.
@@ -146,6 +163,7 @@ asks() {
 }
 asks 3fbd1c08-ab20-4191-9694-a2c7d7a11ede run.profile smoke
 [[ -z $serving ]] || asks 4fbd1c08-ab20-4191-9694-a2c7d7a11ede api.call health
+asks 5fbd1c08-ab20-4191-9694-a2c7d7a11ede deploy.env settings prod
 sleep 1
 touch "$trial/seen"
 code=0
@@ -168,6 +186,19 @@ if [[ -n $serving ]]; then
     grep -qF -- 'curl -q --config -' "$trial/arguments" || fail "nobody has looked during the call"
     echo 'The API was called once'
 fi
+printf 'KEEP=%s\nTOKEN=%s\n' "$setting" "$setting" | cmp - "$trial/app.env" || fail "the server has other settings"
+[[ $(grep -c '^apply$' "$home/receiver/calls") == 1 ]] || fail "not exactly one delivery"
+echo 'The settings were delivered once'
+rm "$trial/app.env"
+key=$(find "$trial" -path '*/targets/*/key' -perm 600)
+[[ -f $key ]] || fail "no key for the target that only its owner can read"
+# Its first lines are the same in every key.
+private=$(sed -n 4p "$key")
+[[ -n $private ]] || fail "the key has another form"
+mv "$key" "$api/target"
+for value in "$setting" "$private"; do
+    if grep -rqF -- "$value" "$trial"; then fail "a value is in a file: $(grep -rlF -- "$value" "$trial")"; fi
+done
 # Both sides of the connection, the journal, the report and the command lines.
 if grep -rqF -- "$secret" "$trial"; then fail "a value is in a file: $(grep -rlF -- "$secret" "$trial")"; fi
 [[ ! -d target/bundle ]] || cp "$trial/report.json" target/bundle/agents-report.json

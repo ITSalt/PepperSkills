@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# ci/delivery COMMAND RECEIVER: the settings go from the request of an agent to a service of
+# systemd, with both files as the application carries them: the command of the agent, from
+# ../core/access/static.sh, and the receiver, from ../receiver/static.sh. The sshd is the one
+# of the system. For a disposable machine on GitHub only. Invented data.
+set -euo pipefail
+[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]] || {
+    echo 'only for a disposable machine on GitHub' >&2
+    exit 1
+}
+AGENT_COMMAND=$(realpath "$1") RECEIVER_PROGRAM=$(realpath "$2")
+export AGENT_COMMAND RECEIVER_PROGRAM
+for file in "$AGENT_COMMAND" "$RECEIVER_PROGRAM"; do
+    (cd "$(dirname "$file")" && sha256sum -c "$(basename "$file").sha256")
+done
+python=${PYTHON:-python3}
+"$python" ../scripts/dependencies.py
+sudo -n ssh-keygen -A
+sudo -n systemctl start ssh
+. /etc/os-release
+echo "$PRETTY_NAME; $(sudo --version | head -1); $(ssh -V 2>&1)"
+cargo test --locked --package pepper-vault-desktop-logic --lib \
+    the_request_of_an_agent_reaches_the_service_on_a_real_server -- --ignored --nocapture \
+    | "$python" ../scripts/test_results.py

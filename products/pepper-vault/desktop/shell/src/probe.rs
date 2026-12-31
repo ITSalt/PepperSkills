@@ -66,6 +66,15 @@ impl Asked {
         (self.what == What::Agents).then(|| self.folder.join("ssh.conf"))
     }
 
+    /// What ci/agents has put in place of the receiver, with its SHA-256.
+    pub fn receiver(&self) -> Option<(Vec<u8>, String)> {
+        let read = |name| std::fs::read(self.folder.join(name)).ok();
+        let agents = self.what == What::Agents;
+        let (file, sum) = agents.then(|| read("receiver").zip(read("receiver.sha256")))??;
+        let sum = String::from_utf8(sum).ok()?;
+        Some((file, sum.split_whitespace().next()?.to_owned()))
+    }
+
     /// The database as it was before the update.
     fn before(&self) -> PathBuf {
         self.folder.join("before.kdbx")
@@ -120,9 +129,12 @@ pub fn start(window: &WebviewWindow, trial: &Asked) {
         // The address of a test server for the call of an API, if there is one.
         let api = std::fs::read_to_string(trial.folder.join("api")).ok();
         let api = json!(api.as_deref().map(str::trim));
+        // The file of the settings.
+        let file = json!(trial.folder.join("app.env"));
         let _ = window.eval(format!(
             "{walk}\n{{ const {{ invoke }} = window.__TAURI__.core;
-            walkAgents({account}, {api}, () => invoke('probe_event', {{ name: 'agent' }}))
+            const event = (name) => invoke('probe_event', {{ name }});
+            walkAgents({account}, {api}, {file}, () => event('agent'), (command) => event(`owner ${{command}}`))
                 .then((report) => invoke('probe', {{ report }})); }}"
         ));
         return;
@@ -157,29 +169,39 @@ pub fn start(window: &WebviewWindow, trial: &Asked) {
 pub struct Other(Another);
 
 /// The walk asks for an event as the system would send it, or for a change by
-/// another program.
+/// another program. Only the command of the owner has an answer.
 #[tauri::command]
 pub fn probe_event(
     trial: State<'_, Trial>,
     other: State<'_, Other>,
     name: &str,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let Some(asked) = &trial.0 else {
         return Err("no trial".into());
     };
     let folder = &asked.folder;
     if name == "update" {
         let kept = std::fs::copy(file(folder), asked.before());
-        return kept.map(drop).map_err(|error| error.to_string());
+        let kept = kept.map(|_| String::new());
+        return kept.map_err(|error| error.to_string());
     }
     // ci/agents says so when the agent has seen the result.
     if name == "agent" {
         let seen = folder.join("seen").exists();
-        return seen.then_some(()).ok_or("not yet".into());
+        return seen.then(String::new).ok_or("not yet".into());
+    }
+    // ci/agents runs it as the owner does on the server, and this is what it prints.
+    if let Some(command) = name.strip_prefix("owner ") {
+        let file = folder.join("command");
+        if !file.exists() {
+            std::fs::write(file, command).map_err(|error| error.to_string())?;
+        }
+        return std::fs::read_to_string(folder.join("printed")).map_err(|_| "not yet".into());
     }
     let aside = folder.join("old");
     let acted = other.0.act(&Kdbx, name, &file(folder), &aside);
-    acted.unwrap_or_else(|| system::imitate(name))
+    let acted = acted.unwrap_or_else(|| system::imitate(name));
+    acted.map(|()| String::new())
 }
 
 #[tauri::command]

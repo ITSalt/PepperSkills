@@ -198,23 +198,46 @@ jobs:
           PYTHON=python bash ci/${{ matrix.platform }}
           echo "core_${{ matrix.platform }}=passed" >> "$GITHUB_OUTPUT"
 
-  # The command for the server of the owner: the application on macOS carries it.
+  # What the application on macOS carries for the server of the owner: the command of an
+  # agent and the receiver of settings.
   server:
     needs: contracts
-    if: needs.contracts.outputs.desktop != '[]'
+    if: needs.contracts.outputs.desktop != '[]' || contains(needs.contracts.outputs.jobs, '"receiver"')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - run: mkdir target && bash ../core/access/static.sh target
+      - run: mkdir target && bash ../core/access/static.sh target && bash ../receiver/static.sh target
         working-directory: products/pepper-vault/desktop
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: pepper-vault-server
-          path: products/pepper-vault/desktop/target/pepper-vault-linux-x86_64*
+          path: |
+            products/pepper-vault/desktop/target/pepper-vault-linux-x86_64*
+            products/pepper-vault/desktop/target/pepper-vault-receiver*
           if-no-files-found: error
           retention-days: 3
+
+  # From the request of an agent to a service with the new settings, with both of these
+  # files installed as an owner does it.
+  delivery:
+    needs: [contracts, server]
+    if: needs.contracts.outputs.desktop != '[]' || contains(needs.contracts.outputs.jobs, '"receiver"')
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name pepper-vault-server --dir "$RUNNER_TEMP/server"
+      - run: bash ci/delivery "$RUNNER_TEMP/server/pepper-vault-linux-x86_64" "$RUNNER_TEMP/server/pepper-vault-receiver"
+        working-directory: products/pepper-vault/desktop
 
   desktop:
     needs: [contracts, server]
@@ -244,6 +267,7 @@ jobs:
         run: |
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name pepper-vault-server --dir "$RUNNER_TEMP/server"
           echo "PEPPER_VAULT_SERVER=$RUNNER_TEMP/server/pepper-vault-linux-x86_64" >> "$GITHUB_ENV"
+          echo "PEPPER_VAULT_RECEIVER=$RUNNER_TEMP/server/pepper-vault-receiver" >> "$GITHUB_ENV"
       - id: done
         shell: bash
         working-directory: products/pepper-vault/desktop
@@ -297,7 +321,7 @@ jobs:
 
   vault:
     if: always()
-    needs: [contracts, prototype, receiver, core, core-macos, desktop, launcher]
+    needs: [contracts, prototype, receiver, core, core-macos, delivery, desktop, launcher]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -310,6 +334,8 @@ jobs:
           OUTPUTS: ${{ toJSON(needs.prototype.outputs) }}
           RECEIVER_RESULT: ${{ needs.receiver.result }}
           RECEIVER_PLANNED: ${{ contains(needs.contracts.outputs.jobs, '"receiver"') }}
+          DELIVERY_RESULT: ${{ needs.delivery.result }}
+          DELIVERY_PLANNED: ${{ needs.contracts.outputs.desktop != '[]' || contains(needs.contracts.outputs.jobs, '"receiver"') }}
           CORE_RESULT: ${{ needs.core.result }}
           CORE_OUTPUTS: ${{ toJSON(needs.core.outputs) }}
           MACOS_RESULT: ${{ needs.core-macos.result }}
@@ -322,6 +348,8 @@ jobs:
           test "$CONTRACTS" = success
           [[ $RECEIVER_PLANNED == true ]] && expected=success || expected=skipped
           test "$RECEIVER_RESULT" = "$expected"
+          [[ $DELIVERY_PLANNED == true ]] && expected=success || expected=skipped
+          test "$DELIVERY_RESULT" = "$expected"
           # The core has passed on macOS if each of its jobs there has.
           CORE_OUTPUTS=$(jq -c --arg result "$MACOS_RESULT" --argjson parts "$MACOS_OUTPUTS" '
             .core_macos = if $result == "success" and ($parts | [.access, .store, .rest] | all(. == "passed"))
