@@ -231,6 +231,10 @@ on Windows the section says that actions are off, and nothing of it runs. For th
 - An action runs a program or sends one GET to a pinned HTTPS address with the value of one field
   as the key. The launcher checks the address, the header and the statuses when the action is saved,
   with the same code as before the call. The request of an agent has to name the operation of that kind.
+- The key of a call comes only from a field that the window hides until Show, and never from the
+  title, the user name or the address. The form offers no other field, and saving refuses one. The
+  same is checked when the action is shown and when a request is allowed, since another program can
+  change the flag of a field: then the names of the entry are hidden and nothing is sent.
 - The card of a call shows the address, the header that carries the key, the statuses, whether the
   server may have a private address, the entry and the name of the field. What goes out besides are
   the headers `Host`, `Accept: */*` and `User-Agent: pepper-vault`.

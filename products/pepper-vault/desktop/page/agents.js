@@ -299,7 +299,8 @@ function serverForm() {
 
 // ---------------------------------------------------------------- actions
 
-function entryText({ entry, base }) {
+function entryText({ entry, base, exposed }) {
+  if (exposed) return t('entry_exposed');
   if (!entry) return t('entry_closed', { base });
   const title = entry.title === null ? t('title_hidden') : entry.title || t('untitled');
   const login = entry.username === null ? t('hidden') : entry.username;
@@ -416,11 +417,13 @@ async function find(query) {
  *  that is not chosen any more changes nothing. */
 async function chooseEntry(id) {
   const own = form;
-  Object.assign(own, { entry: id, fields: null });
+  Object.assign(own, { entry: id, fields: null, keys: null });
   drawFields();
   const entry = await asked('entry', { id });
   if (!entry || form !== own || own.entry !== id || own.fields) return;
   own.fields = entry.fields.map(({ name }) => name);
+  // The program refuses any other field: it would show the key in the open.
+  own.keys = entry.fields.filter(({ name, secret }) => secret && !['Title', 'UserName', 'URL'].includes(name)).map(({ name }) => name);
   drawFields();
 }
 
@@ -432,7 +435,8 @@ function drawFields() {
   const chosen = (same && form.action.fields) || [];
   byId('action-save').disabled = !form.fields;
   const key = (same && form.action.call?.field) || 'Password';
-  byId('call-field').replaceChildren(...(form.fields ?? []).map((name) => h('option', { value: name, selected: name === key }, fieldName(name))));
+  byId('call-no-field').hidden = !form.keys || form.keys.length > 0;
+  byId('call-field').replaceChildren(...(form.keys ?? []).map((name) => h('option', { value: name, selected: name === key }, fieldName(name))));
   byId('action-chosen').replaceChildren(...(form.fields ?? []).map((name, index) => {
     const former = chosen.find((one) => one.name === name);
     const variable = former?.variable ?? variableOf(name);
@@ -462,7 +466,11 @@ function drawKind() {
   byId('for-call').hidden = !call;
   byId('for-program').hidden = call;
   const environment = byId('action-environment');
-  if (call) environment.value = 'stage';
+  // The choice of the owner comes back with a program.
+  if (call && !environment.disabled) {
+    form.environment = environment.value;
+    environment.value = 'stage';
+  } else if (!call && environment.disabled) environment.value = form.environment;
   environment.disabled = call;
   const way = byId('call-way').value;
   byId('call-name').parentElement.hidden = way === 'bearer';
@@ -486,7 +494,8 @@ function callPart(call) {
   return h('fieldset', { id: 'for-call' }, h('legend', {}, t('kind_call')),
     input('call-url', t('call_url'), { value: call?.url ?? '' }),
     h('p', { class: 'muted' }, t('call_url_about')),
-    h('div', { class: 'field' }, h('label', { for: 'call-field' }, t('call_field')), h('select', { id: 'call-field' })),
+    h('div', { class: 'field' }, h('label', { for: 'call-field' }, t('call_field')), h('select', { id: 'call-field' }),
+      h('p', { id: 'call-no-field', hidden: true }, t('call_no_field'))),
     h('div', { class: 'field' }, h('label', { for: 'call-way' }, t('call_way')),
       h('select', { id: 'call-way', onchange: drawKind }, ['bearer', 'header', 'basic'].map(choice))),
     input('call-name', t('call_header'), { value: call?.authorization?.[way] ?? '' }),
@@ -636,7 +645,7 @@ function askedCard(one) {
     h('dl', {}, about(one),
       h('div', { class: 'row' }, h('dt', {}, t('asked_from')), h('dd', {}, from(one),
         one.verified ? null : h('p', { id: 'asked-unverified', class: 'note' }, t('asked_unverified', { task: one.task, attempt: one.attempt }))))),
-    h('p', { id: 'asked-note', class: 'muted' }, t(!one.entry ? 'asked_no_entry' : one.call ? 'asked_note_call' : 'asked_note')),
+    h('p', { id: 'asked-note', class: 'muted' }, t(one.exposed ? 'asked_exposed' : !one.entry ? 'asked_no_entry' : one.call ? 'asked_note_call' : 'asked_note')),
     h('p', { id: 'asked-time', 'aria-live': 'off' }),
     h('div', { class: 'actions' }, button(t('asked_deny'), deny, { id: 'asked-no' }), one.entry ? allow : null),
   ];

@@ -3703,6 +3703,75 @@ test('each way to pass a key is shown as it goes out, and each end has its words
   }
 });
 
+test('the key of a call comes only from a field that the window hides (WP-APP-21 F-1, S-2)', async () => {
+  const { page, status, appears, connected, close } = await prepared();
+  const edit = async () => {
+    await page.press('[data-edit]');
+    await page.until(`document.querySelector('[data-field=Password]') !== null`);
+  };
+  const kind = (name) => page.run(`{ const kind = document.querySelector('#action-kind'); kind.value = '${name}'; kind.dispatchEvent(new Event('change')); }`);
+  const environment = () => page.run(`[document.querySelector('#action-environment').value, document.querySelector('#action-environment').disabled]`);
+  const offered = () => page.run(`[...document.querySelectorAll('#call-field option')].map((one) => one.value)`);
+  try {
+    await edit();
+    // A look at the other kind of action changes nothing of this one.
+    await page.run(`document.querySelector('#action-environment').value = 'dev'`);
+    await kind('call');
+    assert.deepEqual(await environment(), ['stage', true]);
+    await kind('program');
+    assert.deepEqual(await environment(), ['dev', false]);
+
+    // The title, the user name, the address and the notes are in the open. A program may have them.
+    assert.deepEqual(await offered(), ['Password']);
+    assert.deepEqual(await page.run(`[...document.querySelectorAll('#action-chosen [data-field]')].map((one) => one.dataset.field).sort()`), ['Notes', 'Password', 'Title', 'URL', 'UserName']);
+    assert.equal(await page.run(`document.querySelector('#call-no-field').hidden`), true);
+    await page.press('#action-cancel');
+
+    // Protected by another program: the notes can be a key then, a name of the entry still not.
+    await page.run(`{ const invoke = window.__TAURI__.core.invoke; window.lacks = ''; window.__TAURI__.core.invoke = async (command, values) => {
+      const answer = await invoke(command, values);
+      if (values.request.op === 'entry') {
+        for (const one of answer.ok.fields) one.secret ||= one.name !== 'URL';
+        answer.ok.fields = answer.ok.fields.filter((one) => !window.lacks.includes(one.name));
+      }
+      if (values.request.op === 'agents_state' && window.exposed) for (const one of [...answer.ok.actions, ...answer.ok.waiting]) Object.assign(one, { exposed: true, entry: null });
+      return answer; }; }`);
+    await edit();
+    assert.deepEqual((await offered()).sort(), ['Notes', 'Password']);
+    await page.press('#action-cancel');
+    await page.run(`window.lacks = 'Password Notes'`);
+    await page.press('[data-edit]');
+    await page.until(`document.querySelector('[data-field=Title]') !== null`);
+    await kind('call');
+    assert.deepEqual(await offered(), []);
+    assert.match(await page.run(`document.querySelector('#call-no-field').innerText`), /^This entry has no hidden field\. Put the key into its password\.$/);
+    await page.type('#call-url', 'https://api.example.com/');
+    await page.press('#action-save');
+    await page.until(`document.querySelector('#failure').textContent.includes('This field cannot hold the key')`);
+    await page.press('#action-cancel');
+
+    // An action that was written otherwise: the card says why, and there is nothing to allow.
+    await page.run(`window.lacks = ''`);
+    await edit();
+    await setCall(page, { url: 'https://api.example.com/' });
+    await page.press('#action-save');
+    await page.until(`document.querySelector('[data-action]') !== null`);
+    await connected();
+    await page.run('window.exposed = true');
+    await appears(1, 'api.call');
+    const text = await page.text('#asked');
+    assert.match(text, /The field with the key is shown in the open/);
+    assert.ok(!text.includes('Stage server') && !text.includes(`${MARKER}-user`), text);
+    assert.equal(await page.run(`document.querySelector('#asked-yes')`), null);
+    await page.press('#asked-no');
+    await page.until(`document.querySelector('#asked').textContent === ''`);
+    assert.equal(await status(1), 'denied');
+    assert.deepEqual(page.messages, []);
+  } finally {
+    await close();
+  }
+});
+
 test('where actions are off, the section says so and offers nothing', async () => {
   const page = await open('ru');
   try {

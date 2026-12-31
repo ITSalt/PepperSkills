@@ -10,7 +10,8 @@ the server has another version. Choose Install on the server.
 
 ## Make the action
 
-1. Put the key into an entry of the database, for example as its password.
+1. Put the key into the password of an entry or into another hidden field of it. The title, the user
+   name, the address and fields that are seen without Show cannot hold the key.
 2. Agents → New action → What it does: Call an API.
 3. Project `demo`, name `health`. The environment of an API call is always `stage`. Choose the entry.
 4. Fill in the rest:
@@ -18,7 +19,7 @@ the server has another version. Choose Install on the server.
    | Field | Content |
    | --- | --- |
    | Full address | `https://api.example.com/health`. HTTPS only, no parameters after "?" |
-   | Field with the key | The field of the entry that holds the key |
+   | Field with the key | The hidden field of the entry that holds the key |
    | How to pass the key | `Authorization: Bearer`, a header of your choice such as `X-Api-Key`, or user name and password (Basic) |
    | Accepted statuses | For example `200, 204`. Empty: any from 200 to 299 |
    | Allow a private address | Only for a server in your own network, in a VPN or on this Mac |
@@ -51,6 +52,11 @@ the server has another version. Choose Install on the server.
 | Rejected | `failed` | The server answered with another status: check the key and the address |
 | The key was not sent | `failed` | No such name or no connection, a certificate that is not valid, a private address that is not allowed, or a value that cannot be sent: empty, with a line break or with a space around it |
 | No answer | `unknown` | The connection broke or 10 seconds were over. The key may have arrived. Look on the side of the API and answer in the section Agents; until then the action does not run again |
+
+A server that does not answer at all, for example behind a VPN that is off, also ends as "No answer"
+after 10 seconds, although the key has most likely not left. Turn the VPN on or check the server. Then
+look on the side of the API whether there was a request, and choose It was done or It was not done in
+the section Agents. After that the agent can ask again with a new `request_id`.
 
 If the agent gets `NOT_FOUND`, check that the server is selected in the action and that `operation`
 fits: `api.call` for an API, `run.profile` for a program.

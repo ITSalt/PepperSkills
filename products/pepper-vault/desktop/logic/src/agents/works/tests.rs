@@ -601,7 +601,10 @@ fn a_call_that_the_launcher_would_not_take_is_refused_when_it_is_saved() {
         "agents_header",
     );
     refused(json!({ "accepted": [302] }), "agents_statuses");
-    refused(json!({ "field": "Missing" }), "agents_fields");
+    // AC-6, F-1. The window shows these, or can show them, in the open.
+    for field in ["UserName", "Title", "URL", "Notes", "Missing"] {
+        refused(json!({ "field": field }), "agents_key");
+    }
     let dev = json!({ "name": "new", "environment": "dev", "call": api(json!({})) });
     trial.refused(trial.wanted(dev), "agents_fields");
     assert_eq!(trial.state()["actions"].as_array().unwrap().len(), 1);
@@ -660,4 +663,52 @@ fn an_action_of_the_former_version_is_there_after_the_update() {
     let field = json!({ "name": "Password", "variable": "DEMO_PASSWORD" });
     assert_eq!(action["fields"], json!([field]));
     assert_eq!(state["servers"][0]["actions"], json!([ADDRESS]));
+}
+
+/// F-1. An action that this program would not save, in the registry all the same: the
+/// flag of a field can also change later. The names of the entry are the key here, so the
+/// window does not get them, and nothing is sent.
+#[test]
+fn a_key_that_the_window_shows_is_neither_shown_as_a_name_nor_sent() {
+    const KEY: &str = "synthetic-key-in-a-name";
+    let trial = Trial::new();
+    let (base, _) = trial.desk.held().unwrap();
+    for (number, field) in ["Title", "UserName"].into_iter().enumerate() {
+        let number = number as u32 + 1;
+        let fields = json!([{ "name": field, "value": KEY }]);
+        trial.desk(json!({ "op": "change", "id": trial.entry, "fields": fields }));
+        let call = serde_json::from_value(api(json!({ "field": field }))).unwrap();
+        let profile = Profile {
+            address: ADDRESS.parse().unwrap(),
+            base: base.clone(),
+            entry: uuid(&trial.entry).unwrap(),
+            action: Action::Call { call },
+            rule: Rule::Ask,
+        };
+        let controller = &trial.agents.0.as_ref().unwrap().controller;
+        controller.save_profile(&profile).unwrap();
+        assert_eq!(trial.ask_for(number, Operation::Call), "pending");
+        let state = trial.state();
+        assert!(!state.to_string().contains(KEY), "{field}");
+        for place in ["waiting", "actions"] {
+            let shown = &state[place][0];
+            assert_eq!(shown["exposed"], true, "{place} {field}");
+            assert_eq!(shown["entry"], Value::Null, "{place} {field}");
+        }
+        let approve = json!({ "op": "agents_approve", "request": id(number) });
+        trial.refused(approve, "agents_key");
+        trial.ok(json!({ "op": "agents_deny", "request": id(number) }));
+        // The name of the other field is no key any more.
+        let fields = json!([{ "name": field, "value": "plain" }]);
+        trial.desk(json!({ "op": "change", "id": trial.entry, "fields": fields }));
+    }
+    assert!(lock(&trial.recorder.1).is_empty());
+    // A program gets any field, and its card shows the entry as before.
+    trial.save(json!({ "former": ADDRESS }));
+    assert_eq!(trial.ask(9), "pending");
+    let shown = trial.state()["waiting"][0].clone();
+    assert_eq!(
+        (&shown["exposed"], &shown["entry"]["title"]),
+        (&json!(false), &json!("plain"))
+    );
 }

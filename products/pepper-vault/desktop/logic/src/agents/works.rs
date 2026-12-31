@@ -258,6 +258,12 @@ pub fn reply(ended: &std::result::Result<launcher::Answer, launcher::Declined>) 
     }
 }
 
+/// The window shows the field of the key in the open, or the entry does not have it.
+/// Such a call is neither saved nor allowed, and the names of its entry stay hidden.
+fn exposed(call: &ApiCall, known: &Known) -> bool {
+    !known.keys.contains(&call.field)
+}
+
 /// The launcher would take this call.
 fn fit(call: &ApiCall) -> Result<()> {
     asks(call).check().map_err(|declined| {
@@ -617,7 +623,13 @@ impl Inside {
             name: own,
         } = &profile.address;
         let known = self.owner.known(&profile.base, profile.entry);
-        let entry = known.map(|known| {
+        // Something else than this program can have written the action or the flag of
+        // the field. The names of the entry could be the key then.
+        let open = match (&profile.action, &known) {
+            (Action::Call { call }, Some(known)) => exposed(call, known),
+            _ => false,
+        };
+        let entry = known.filter(|_| !open).map(|known| {
             json!({
                 "title": known.title,
                 "username": known.username,
@@ -632,6 +644,7 @@ impl Inside {
             "base": name(Path::new(&profile.base)),
             "id": hex(profile.entry),
             "entry": entry,
+            "exposed": open,
         });
         match &profile.action {
             Action::Call { call } => row["call"] = json!(call),
@@ -698,10 +711,10 @@ impl Inside {
             return Err(Code::AgentsEntry.into());
         }
         // Another executor is a trial: it starts nothing.
-        if let Action::Run { program, .. } = &profile.action
-            && self.setup.executor.is_none()
-        {
-            pinned(program)?;
+        match &profile.action {
+            Action::Call { call } if exposed(call, &known) => return Err(Code::AgentsKey.into()),
+            Action::Run { program, .. } if self.setup.executor.is_none() => pinned(program)?,
+            _ => (),
         }
         let grant = self.controller.approve(request)?;
         self.running.fetch_add(1, Ordering::SeqCst);
@@ -803,8 +816,8 @@ impl Inside {
         let action = match wanted.call {
             Some(call) => {
                 fit(&call)?;
-                if !known.fields.contains(&call.field) {
-                    return Err(Code::AgentsFields.into());
+                if exposed(&call, &known) {
+                    return Err(Code::AgentsKey.into());
                 }
                 Action::Call { call }
             }
