@@ -519,7 +519,8 @@ const texts = {
   program_about: ['Подходит один исполняемый файл, не скрипт. Ему закрыты сеть и другие файлы, на работу есть минута. Если файл изменится, выберите его заново.',
     'It has to be one executable file, not a script. It has no network and no other files, and a minute to run. If the file changes, choose it again.'],
   fingerprint: ['Отпечаток SHA-256:', 'SHA-256:'],
-  arguments_about: ['Аргументы видны всем на этом компьютере. Не пишите сюда пароли.', 'Everybody on this computer can see arguments. Put no password here.'],
+  argument_empty: ['пустой', 'empty'],
+  arguments_about: ['Каждый пробел важен, пустая строка тоже аргумент. Аргументы видны всем на этом компьютере. Не пишите сюда пароли.', 'Every space counts, and an empty line is an argument too. Everybody on this computer can see arguments. Put no password here.'],
 
   asked: ['Агент просит действие', 'An agent asks for an action'],
   asked_more: ['Ждут ещё: {count}', 'More waiting: {count}'],
@@ -527,6 +528,8 @@ const texts = {
   asked_server: ['Сервер «{server}», учётная запись {account}', 'Server “{server}”, account {account}'],
   asked_task: ['Задача {task}', 'Task {task}'],
   asked_unverified: ['Не проверено, какой агент просит. Он сам назвал задачу {task} и попытку {attempt}.', 'Not verified which agent asks. The task {task} and the attempt {attempt} are its own words.'],
+  asked_aside: ['Отложить', 'Put aside'],
+  asked_back: ['Заявка ждёт, осталось {time}', 'A request waits, {time} left'],
   asked_note: ['После «Разрешить» программа сразу получит значения, отозвать их нельзя. Клавиша Enter здесь ничего не разрешает.', 'After Allow the program gets the values at once, and they cannot be called back. The Enter key allows nothing here.'],
   asked_no_entry: ['Записи нет в открытой базе, поэтому разрешить нельзя.', 'The entry is not in the open database, so this cannot be allowed.'],
   asked_time: ['Осталось {time}', '{time} left'],

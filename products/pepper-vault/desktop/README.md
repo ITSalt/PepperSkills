@@ -65,7 +65,7 @@ only, not signed.** Instructions for trying a build are in
   still there. Otherwise the owner chooses. No entry is moved into the bin and no
   group is made in it. The window renames neither the bin nor the root group.
 - The answer to a question needs a gesture of its own: the button ignores the rest of a
-  multiple click and everything in the first 0.7 seconds, and a held key presses a
+  multiple click and every press that began in the first 0.7 seconds, and a held key presses a
   button only once. This holds for deleting, moving, returning and going back to an
   earlier version, wherever the button comes to lie.
 - An import only reads its file, up to 1 MB, and leaves it where it is. The bytes and
@@ -195,8 +195,12 @@ on Windows the section says that actions are off, and nothing of it runs.
   why each request has ended. An action that has begun goes on: the window does not close and no
   update is installed until its end, a minute at most.
 - One request is shown at a time, over every screen and without taking the focus. Allow ignores
-  the first 0.7 seconds and the rest of a multiple click, like every answer here, and the Enter
-  key at all times. Escape refuses, but only from inside the request.
+  the rest of a multiple click and every press that began in the first 0.7 seconds, like every
+  answer here, and the Enter key at all times. Escape refuses, but only from inside the request.
+- The owner can put a request aside. That is no answer: it waits, the line at the top shows the
+  time left and brings it back. The next request has a card of its own.
+- The path, each argument and the name of each variable are shown with every space and in a frame,
+  and an empty argument is named. A tab, a line break and a character that cannot be seen have a sign.
 - After each start of the program nothing is accepted before the owner turns it on. Connections
   to servers exist only while it is on. A check of a server connects once.
 - Requests wait five minutes, and so does an idle database. A request does not keep it open.

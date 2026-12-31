@@ -19,6 +19,8 @@ let project = null;
 /** The requests that the owner has seen, until it is told how they ended. */
 const followed = new Map();
 let ended = [];
+/** The requests whose card the owner has put aside. They go on waiting. */
+const aside = new Set();
 /** What each part was drawn from. A part that is the same stays as it is. */
 const drawn = new Map();
 /** What works now: something of the screen, and the answer to a request. One does not
@@ -68,6 +70,7 @@ function follow() {
     now.add(id);
     followed.set(id, address);
   }
+  for (const id of aside) if (!known.waiting.some((one) => one.request === id)) aside.delete(id);
   for (const [id, address] of followed) {
     const last = known.latest.find((one) => one.request === id);
     // It has begun after the first of these lists was made.
@@ -119,9 +122,16 @@ function part(id, from, build) {
 function draw() {
   if (!known) return;
   const { here, accepting, waiting = [] } = known;
-  part('agents-line', [open, accepting, waiting.length], () => [
-    button(waiting.length ? t('agents_ask', { count: waiting.length }) : t(accepting ? 'agents_on' : 'agents_off'), toggle,
+  const put = waiting.filter((one) => aside.has(one.request)).map((one) => one.seconds);
+  part('agents-line', [open, accepting, waiting.length, put.length > 0], () => [
+    put.length ? button('', () => {
+      aside.clear();
+      draw();
+    }, { id: 'asked-back' }) : null,
+    // Short next to the other one, so that the line does not grow and move the page.
+    button(put.length ? t('agents') : waiting.length ? t('agents_ask', { count: waiting.length }) : t(accepting ? 'agents_on' : 'agents_off'), toggle,
       { id: 'agents-open', class: 'quiet', 'aria-expanded': open ? 'true' : 'false' })]);
+  if (put.length) byId('asked-back').textContent = t('asked_back', { time: clock(Math.min(...put)) });
   drawAsked();
   byId('agents').hidden = !open;
   screen.hidden = open;
@@ -296,6 +306,18 @@ function entryText({ entry, base }) {
   return [...entry.groups, title].join(' / ') + (login ? ` (${login})` : '') + `. ${t('entry_base', { base })}`;
 }
 
+const SIGNS = { '\n': '\\n', '\r': '\\r', '\t': '\\t' };
+
+/** What cannot be seen in a text, or looks like a space and is none, gets a sign. */
+const marked = (text) => text.split(/((?! )[\p{C}\p{Z}\p{Default_Ignorable_Code_Point}\u2800])/u).map((piece, at) => (at % 2
+  ? h('span', { class: 'sign' }, SIGNS[piece] ?? `U+${piece.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}`) : piece));
+
+/** A text as it is, with every space and with its beginning and its end. */
+const exact = (text) => h('code', { class: 'exact' }, marked(text));
+
+/** A text of the page with elements in its places. */
+const filled = (key, places) => t(key, Object.fromEntries(Object.keys(places).map((name) => [name, `{${name}}`]))).split(/\{(\w+)\}/).map((piece, at) => (at % 2 ? places[piece] : piece));
+
 /** Everything that an action does, in the list and in a request alike. */
 function about(action) {
   const row = (label, ...content) => h('div', { class: 'row' }, h('dt', {}, label), h('dd', {}, ...content));
@@ -309,18 +331,6 @@ function about(action) {
       const field = FIELDS.includes(name) ? fieldName(name) : exact(fieldName(name));
       return h('li', {}, variable === null ? filled('field_input', { field }) : filled('field_variable', { field, variable: exact(variable) }));
     }))),
-const SIGNS = { '\n': '\\n', '\r': '\\r', '\t': '\\t' };
-
-/** What cannot be seen in a text, or looks like a space and is none, gets a sign. */
-const marked = (text) => text.split(/((?! )[\p{C}\p{Z}\p{Default_Ignorable_Code_Point}\u2800])/u).map((piece, at) => (at % 2
-  ? h('span', { class: 'sign' }, SIGNS[piece] ?? `U+${piece.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}`) : piece));
-
-/** A text as it is, with every space and with its beginning and its end. */
-const exact = (text) => h('code', { class: 'exact' }, marked(text));
-
-/** A text of the page with elements in its places. */
-const filled = (key, places) => t(key, Object.fromEntries(Object.keys(places).map((name) => [name, `{${name}}`]))).split(/\{(\w+)\}/).map((piece, at) => (at % 2 ? places[piece] : piece));
-
   ].filter(Boolean);
 }
 
@@ -381,7 +391,12 @@ async function find(query) {
     (title === null ? t('title_hidden') : title || t('untitled')) + (username ? ` (${username})` : ''))));
 }
 
+/** The form has no fields until those of this entry are there. An answer about an entry
+ *  that is not chosen any more changes nothing. */
 async function chooseEntry(id) {
+  const own = form;
+  Object.assign(own, { entry: id, fields: null });
+  drawFields();
   const entry = await asked('entry', { id });
   if (!entry || form !== own || own.entry !== id || own.fields) return;
   own.fields = entry.fields.map(({ name }) => name);
@@ -393,9 +408,6 @@ const variableOf = (name) => name.toUpperCase().replace(/[^A-Z0-9]+/g, '_').repl
 
 function drawFields() {
   const chosen = form.action?.id === form.entry ? form.action.fields : [];
-  const own = form;
-  Object.assign(own, { entry: id, fields: null });
-  drawFields();
   byId('action-save').disabled = !form.fields;
   byId('action-chosen').replaceChildren(...(form.fields ?? []).map((name, index) => {
     const former = chosen.find((one) => one.name === name);
@@ -415,6 +427,10 @@ function drawProgram() {
     ? [h('p', {}, exact(program)), h('p', { class: 'muted' }, t('fingerprint'), ' ', h('code', {}, fingerprint))]
     : [h('p', { class: 'muted' }, t('program_none'))]));
 }
+
+/** One argument in a line, also an empty one. The end of the last line is none. */
+const words = (text) => text.replace(/\n$/, '').split('\n').slice(text ? 0 : 1);
+const lines = (all) => all.join('\n') + (all.at(-1) === '' ? '\n' : '');
 
 function actionForm() {
   const own = form;
@@ -510,7 +526,7 @@ const clock = (seconds) => `${Math.floor(seconds / 60)}:${String(seconds % 60).p
  *  focus: whoever types goes on typing. */
 function drawAsked() {
   const { waiting = [], running = [] } = known;
-  const [first] = waiting;
+  const first = waiting.find((one) => !aside.has(one.request));
   part('asked', first ? first.request : running.length ? running.map((one) => one.request) : ended, () => {
     if (first) return askedCard(first);
     if (running.length) {
@@ -537,8 +553,13 @@ function askedCard(one) {
     // Return is pressed too easily. The space bar and the pointer allow.
     onkeydown: (event) => { if (event.key === 'Enter') event.preventDefault(); },
   });
+  const putAside = () => {
+    aside.add(id);
+    draw();
+    byId('asked-back')?.focus();
+  };
   return [
-    h('h2', {}, t('asked')), h('p', { id: 'asked-more', class: 'muted' }),
+    h('header', {}, h('h2', {}, t('asked')), button(t('asked_aside'), putAside, { id: 'asked-aside' })), h('p', { id: 'asked-more', class: 'muted' }),
     h('p', {}, h('code', { class: 'address' }, one.address)),
     h('dl', {}, about(one),
       h('div', { class: 'row' }, h('dt', {}, t('asked_from')), h('dd', {}, from(one),
@@ -568,10 +589,13 @@ export function drawAgents() {
   else look();
 }
 
-/** The database is locked: names of its entries go too. How a request has ended is
- *  told all the same. */
+/** The database is locked: names of its entries go too, and the owner sees the screen
+ *  for the passphrase. How a request has ended is told all the same. */
 export function dropAgents() {
   era += 1;
+  open = false;
+  byId('agents').hidden = true;
+  screen.hidden = false;
   known = null;
   form = null;
   removing = null;
