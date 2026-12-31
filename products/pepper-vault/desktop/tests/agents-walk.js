@@ -43,7 +43,7 @@ async function walkAgents(account, api, file, seen, owner) {
     type('#action-name', name);
     get('#action-entry').selectedIndex = 0;
     get('#action-entry').dispatchEvent(new Event('change'));
-    if (kind === 'program') await until('the fields', () => get('[data-field=Notes]'));
+    await until('the fields', () => get('[data-field=Notes]'));
   };
   /** Say yes to the request for this action. The card is what it has shown. The next request
    *  can come before the page says how this one has ended, so that is for the end. */
