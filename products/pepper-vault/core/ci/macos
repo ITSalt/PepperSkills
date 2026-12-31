@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export PYTHONUNBUFFERED=1 RUSTUP_TOOLCHAIN=stable
+export PYTHONUNBUFFERED=1
 python=${PYTHON:-python3}
 # An experiment: the code of another pull request, as the ordinary job runs it.
 git fetch --quiet --depth=1 origin 744fce496ec69aa546af093f2a1a9c4305aaeb50
