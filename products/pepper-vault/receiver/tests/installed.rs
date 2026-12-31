@@ -813,6 +813,8 @@ fn what_somebody_else_has_put_there_stays_as_it_is() {
         let (foreign, state) = foreign.unwrap();
         assert_eq!(foreign.state(), state);
         assert!(!done && told.contains("Taking back"), "{told}");
+        let reason = told.contains("File exists") || told.contains("has just come");
+        assert!(reason, "{told}");
         clear(path);
     }
 

@@ -487,7 +487,7 @@ fn allow(place: &Place, target: &Target, made: &mut Made) -> Done {
             }
         }
         fs::remove_file(&new).during(new.display())?;
-        if there(&place.rule()) {
+        if result.is_ok() {
             break;
         }
     }
