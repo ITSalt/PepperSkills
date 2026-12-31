@@ -2,21 +2,41 @@
 //! agent learns only how it ended. See ../README.md.
 #![forbid(unsafe_code)]
 
+#[cfg(all(unix, feature = "controller"))]
+mod channel;
 pub mod client;
+#[cfg(feature = "controller")]
 mod controller;
+#[cfg(unix)]
+mod frame;
 pub mod mcp;
+#[cfg_attr(not(feature = "controller"), allow(dead_code))]
 mod profile;
+#[cfg(feature = "controller")]
 mod quiet;
+#[cfg(feature = "controller")]
 mod registry;
 #[cfg(unix)]
+pub mod relay;
+#[cfg(all(unix, feature = "controller"))]
 mod server;
+#[cfg(unix)]
+mod socket;
+#[cfg(feature = "controller")]
 mod traits;
 pub mod wire;
 
+#[cfg(all(unix, feature = "controller"))]
+pub use channel::{Channel, Host, Link, Trouble, install};
+#[cfg(feature = "controller")]
 pub use controller::{Asked, Controller, Grant, Moment, Parts, Waiting};
 pub use profile::{Address, Delivery, Environment, Field, Fingerprint, Profile, Program, Rule};
+#[cfg(feature = "controller")]
 pub use quiet::quietly;
-pub use registry::{Error, Event, Filter, Given, State};
-#[cfg(unix)]
+#[cfg(feature = "controller")]
+pub use registry::{Error, Event, Filter, Given};
+#[cfg(all(unix, feature = "controller"))]
 pub use server::Server;
-pub use traits::{Caller, Executor, Input, Outcome, Subject, Values};
+#[cfg(feature = "controller")]
+pub use traits::{Caller, Executor, Input, Outcome, Source, Subject, Values};
+pub use wire::State;

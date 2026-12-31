@@ -1,5 +1,7 @@
 //! Stand-ins for the neighbours, and a directory that goes away.
 #![allow(dead_code)]
+pub mod remote;
+
 use pepper_vault_access::wire::{Answer, Call, Code, Request};
 use pepper_vault_access::*;
 use pepper_vault_codec::{Secret, Uuid};
@@ -24,6 +26,7 @@ pub fn address(text: &str) -> Address {
 
 pub fn caller() -> Caller {
     Caller {
+        source: Source::Session,
         account: "agent".into(),
         attempt: ATTEMPT.into(),
         task: "WP-APP-01".into(),

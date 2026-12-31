@@ -2,13 +2,13 @@
 //! it directly, an agent only through the socket.
 use crate::profile::{Address, Profile, Rule};
 use crate::quiet::{self, quietly};
-use crate::registry::{self, Error, Event, Filter, Given, Record, State};
-use crate::traits::{Caller, Executor, Input, Outcome, Subject, Values};
-use crate::wire::{Answer, Call, Code, Request};
+use crate::registry::{self, Error, Event, Filter, Given, Record};
+use crate::traits::{Caller, Executor, Input, Outcome, Source, Subject, Values};
+use crate::wire::{Answer, Call, Code, Request, State};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,7 +16,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const WAIT: u64 = 5 * 60;
 /// How long an approval can be spent, in seconds.
 const SPEND: u64 = 60;
-/// How many requests of one attempt can wait at once.
+/// How many requests of one attempt, or of one account on a server, can wait at
+/// once.
 const WAITING: usize = 16;
 
 /// A time on two clocks. One stands still while the computer sleeps, and the
@@ -71,8 +72,10 @@ pub struct Parts {
 pub struct Asked {
     pub request: String,
     pub address: Address,
-    /// The verified account.
+    pub source: Source,
+    /// The verified account, on the server if it comes from there.
     pub account: String,
+    /// Only claimed if the source is not verified, and so is the task.
     pub attempt: String,
     pub task: String,
     /// Unix seconds.
@@ -110,6 +113,9 @@ pub struct Controller {
     started: AtomicBool,
     /// Attempts whose session has ended. Their numbers are never used again.
     ended: Mutex<HashSet<String>>,
+    /// The connections to servers that hold, and the number of the last one.
+    connections: Mutex<HashSet<i64>>,
+    last_connection: AtomicI64,
 }
 
 const STOPPED: &str = "everything was stopped";
@@ -120,6 +126,7 @@ fn asked(record: Record) -> Asked {
     Asked {
         request: record.id,
         address: record.address,
+        source: record.source,
         account: record.account,
         attempt: record.attempt,
         task: record.task,
@@ -160,6 +167,7 @@ impl Controller {
             let reason = "the application ended during the action";
             registry::change(&tx, &record, State::Unknown, reason, None, now)?;
         }
+        let last = registry::last_connection(&tx)?;
         tx.commit()?;
         Ok(Self {
             registry: Mutex::new(connection),
@@ -167,6 +175,8 @@ impl Controller {
             clock: Box::new(clock),
             started: AtomicBool::new(false),
             ended: Mutex::default(),
+            connections: Mutex::default(),
+            last_connection: AtomicI64::new(last),
         })
     }
 
@@ -229,7 +239,8 @@ impl Controller {
     }
 
     fn request(&self, caller: &Caller, request: &Request) -> Result<State, Code> {
-        if request.attempt != caller.attempt || request.task != caller.task {
+        let same = request.attempt == caller.attempt && request.task == caller.task;
+        if caller.source.verified() && !same {
             return Err(Code::Forbidden);
         }
         // The profile, unless the request is known already.
@@ -258,7 +269,7 @@ impl Controller {
             }
         };
         // The session may have ended since the call came in.
-        let active = self.parts.subject.active(&caller.account, &caller.attempt);
+        let active = self.active(&caller.source, &caller.account, &caller.attempt);
         self.within(|tx, now| {
             // Another copy may have been faster, or the owner.
             match look(tx)? {
@@ -266,18 +277,19 @@ impl Controller {
                 Ok((_, current)) if current != number => return Err(Code::Stale),
                 Ok(_) => (),
             }
-            if !active || self.ended().contains(&caller.attempt) {
+            if !active || self.gone(&caller.source, &caller.attempt) {
                 return Err(Code::Forbidden);
             }
             if state == State::Pending {
                 let waiting = registry::all_in(tx, &[State::Pending])?;
-                let own = waiting.iter().filter(|one| one.attempt == caller.attempt);
+                let own = waiting.iter().filter(|one| belongs(one, caller));
                 if own.count() >= WAITING || engaged(tx, &request.address)? {
                     return Err(Code::Busy);
                 }
             }
             let new = Record {
                 id: request.id.clone(),
+                source: caller.source.clone(),
                 account: caller.account.clone(),
                 attempt: request.attempt.clone(),
                 task: request.task.clone(),
@@ -360,8 +372,7 @@ impl Controller {
     pub fn run(&self, grant: Grant) -> Result<State, Error> {
         let find = |tx: &Transaction| registry::find(tx, &grant.0)?.ok_or(Error::NotFound);
         let record = self.within(|tx, _| find(tx))?;
-        let subject = &self.parts.subject;
-        let active = subject.active(&record.account, &record.attempt);
+        let active = self.active(&record.source, &record.account, &record.attempt);
         let revision = self.parts.values.revision(&record.base);
         let begun = self.within(|tx, now| {
             let record = find(tx)?;
@@ -372,7 +383,7 @@ impl Controller {
                 .filter(|(_, number)| *number == record.profile);
             let obstacle = if !self.accepts() {
                 STOPPED
-            } else if !active {
+            } else if !active || self.gone(&record.source, &record.attempt) {
                 "the session has ended"
             } else if revision.as_ref() != Some(&record.revision) {
                 "the database was closed or changed"
@@ -433,11 +444,20 @@ impl Controller {
         }
     }
 
+    /// The actions that have begun and not ended.
+    pub fn running(&self) -> Result<Vec<Asked>, Error> {
+        self.asked_in(State::Executing)
+    }
+
     /// The actions without a known result. Each blocks its address.
     pub fn unsettled(&self) -> Result<Vec<Asked>, Error> {
+        self.asked_in(State::Unknown)
+    }
+
+    fn asked_in(&self, state: State) -> Result<Vec<Asked>, Error> {
         self.within(|tx, _| {
-            let unknown = registry::all_in(tx, &[State::Unknown])?;
-            Ok(unknown.into_iter().map(asked).collect())
+            let all = registry::all_in(tx, &[state])?;
+            Ok(all.into_iter().map(asked).collect())
         })
     }
 
@@ -505,6 +525,44 @@ impl Controller {
         self.ended.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    // For the channel to a server.
+
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn connection_began(&self) -> i64 {
+        let number = self.last_connection.fetch_add(1, Ordering::Relaxed) + 1;
+        self.connections().insert(number);
+        number
+    }
+
+    /// What waits is revoked. An action that has begun goes on, and the server
+    /// can ask for its result over the next connection.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn connection_ended(&self, number: i64) -> Result<(), Error> {
+        // First, so that a request on its way finds it.
+        self.connections().remove(&number);
+        self.revoke("the connection to the server was lost", |record| {
+            matches!(record.source, Source::Server { connection, .. } if connection == number)
+        })
+    }
+
+    fn connections(&self) -> MutexGuard<'_, HashSet<i64>> {
+        let connections = self.connections.lock();
+        connections.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Asks the neighbour, so not under the lock.
+    fn active(&self, source: &Source, account: &str, attempt: &str) -> bool {
+        !source.verified() || self.parts.subject.active(account, attempt)
+    }
+
+    /// What the controller knows itself. This can be asked under the lock.
+    fn gone(&self, source: &Source, attempt: &str) -> bool {
+        match source {
+            Source::Session => self.ended().contains(attempt),
+            Source::Server { connection, .. } => !self.connections().contains(connection),
+        }
+    }
+
     /// The latest entries first.
     pub fn journal(&self, filter: &Filter, limit: u32) -> Result<Vec<Event>, Error> {
         self.within(|tx, _| Ok(registry::journal(tx, filter, limit)?))
@@ -544,10 +602,21 @@ fn engaged(tx: &Transaction, address: &Address) -> rusqlite::Result<bool> {
     Ok(open.iter().any(|record| record.address == *address))
 }
 
+/// The agents of one account on a server cannot be told apart. They keep their
+/// requests over a new connection.
+fn belongs(record: &Record, caller: &Caller) -> bool {
+    let same = match (&record.source, &caller.source) {
+        (Source::Session, Source::Session) => record.attempt == caller.attempt,
+        (Source::Server { name, .. }, Source::Server { name: other, .. }) => name == other,
+        _ => false,
+    };
+    same && record.account == caller.account
+}
+
 /// A request of this caller. That of another one looks like a missing one.
 fn own(tx: &Transaction, caller: &Caller, id: &str) -> Result<Record, Code> {
     registry::find(tx, id)?
-        .filter(|record| record.account == caller.account && record.attempt == caller.attempt)
+        .filter(|record| belongs(record, caller))
         .ok_or(Code::NotFound)
 }
 
@@ -557,7 +626,9 @@ fn repeated(tx: &Transaction, caller: &Caller, request: &Request) -> Result<Opti
         return Ok(None);
     }
     let known = own(tx, caller, &request.id)?;
-    if known.task != request.task || known.address != request.address {
+    if (&known.task, &known.attempt, &known.address)
+        != (&request.task, &request.attempt, &request.address)
+    {
         return Err(Code::Conflict);
     }
     Ok(Some(known.state))

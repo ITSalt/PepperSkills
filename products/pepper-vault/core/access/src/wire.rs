@@ -1,7 +1,6 @@
 //! What an agent can say and what it gets back. The server reads every request
 //! with these functions, whatever the client has checked already.
 use crate::profile::{Address, Environment, alias};
-use crate::registry::State;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -89,6 +88,51 @@ impl Method {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Pending,
+    Approved,
+    Executing,
+    Succeeded,
+    Failed,
+    Denied,
+    Expired,
+    Revoked,
+    Unknown,
+}
+
+impl State {
+    const ALL: [Self; 9] = [
+        Self::Pending,
+        Self::Approved,
+        Self::Executing,
+        Self::Succeeded,
+        Self::Failed,
+        Self::Denied,
+        Self::Expired,
+        Self::Revoked,
+        Self::Unknown,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Executing => "executing",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Denied => "denied",
+            Self::Expired => "expired",
+            Self::Revoked => "revoked",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|state| state.name() == name)
+    }
+}
+
 /// A request to run a profile, the only operation there is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
@@ -129,6 +173,16 @@ struct Full {
     environment: String,
     operation: String,
     profile: String,
+}
+
+/// Read a whole call as it comes over a socket: the name of the method, a line
+/// feed and the input.
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn call(bytes: &[u8]) -> Result<Call, Code> {
+    let end = bytes.iter().position(|byte| *byte == b'\n');
+    let (name, input) = bytes.split_at(end.ok_or(Code::Invalid)?);
+    let method = std::str::from_utf8(name).ok().and_then(Method::parse);
+    parse(method.ok_or(Code::Invalid)?, &input[1..])
 }
 
 /// Read the input of one call. Repeated and unknown names, other types and
