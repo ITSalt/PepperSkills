@@ -348,14 +348,14 @@ function actionList() {
 }
 
 function startAction(action) {
-  const own = era;
   form = {
     of: 'action', action, entry: action?.entry ? action.id : null, fields: [], program: null,
     servers: new Set(known.servers.filter((server) => (action ? server.actions.includes(action.address) : known.servers.length === 1)).map(({ name }) => name)),
   };
   draw();
   byId('action-project').focus();
-  attempt(find('').then(() => (own === era && form?.entry ? chooseEntry(form.entry) : null)));
+  attempt(find(''));
+  if (form.entry) attempt(chooseEntry(form.entry));
 }
 
 /** A question that nobody waits for. */
@@ -383,9 +383,8 @@ async function find(query) {
 
 async function chooseEntry(id) {
   const entry = await asked('entry', { id });
-  if (!entry || !form) return;
-  form.entry = id;
-  form.fields = entry.fields.map(({ name }) => name);
+  if (!entry || form !== own || own.entry !== id || own.fields) return;
+  own.fields = entry.fields.map(({ name }) => name);
   drawFields();
 }
 
@@ -394,7 +393,11 @@ const variableOf = (name) => name.toUpperCase().replace(/[^A-Z0-9]+/g, '_').repl
 
 function drawFields() {
   const chosen = form.action?.id === form.entry ? form.action.fields : [];
-  byId('action-chosen').replaceChildren(...form.fields.map((name, index) => {
+  const own = form;
+  Object.assign(own, { entry: id, fields: null });
+  drawFields();
+  byId('action-save').disabled = !form.fields;
+  byId('action-chosen').replaceChildren(...(form.fields ?? []).map((name, index) => {
     const former = chosen.find((one) => one.name === name);
     const variable = former?.variable ?? variableOf(name);
     return h('li', { 'data-field': name },
@@ -414,10 +417,11 @@ function drawProgram() {
 }
 
 function actionForm() {
-  const { action } = form;
+  const own = form;
+  const { action } = own;
   const choose = () => run(async () => {
     const picked = await request('agents_program');
-    if (picked && form) {
+    if (picked && form === own) {
       form.program = picked;
       drawProgram();
     }
@@ -428,11 +432,7 @@ function actionForm() {
     const fields = form.fields.map((name, index) => ({ name, index })).filter(({ index }) => byId(`field-${index}`).checked)
       .map(({ name, index }) => ({ name, variable: value(`how-${index}`) === 'variable' ? value(`variable-${index}`).trim() : null }));
     run(async () => {
-/** One argument in a line, also an empty one. The end of the last line is none. */
-const words = (text) => text.replace(/\n$/, '').split('\n').slice(text ? 0 : 1);
-const lines = (all) => all.join('\n') + (all.at(-1) === '' ? '\n' : '');
-
-      const own = era;
+      const before = era;
       const next = await request('agents_action_save', {
         former: action?.address ?? null,
         project: value('action-project').trim(), environment: value('action-environment'), name: value('action-name').trim(),
@@ -440,8 +440,8 @@ const lines = (all) => all.join('\n') + (all.at(-1) === '' ? '\n' : '');
         arguments: words(value('action-arguments')),
         servers: known.servers.map(({ name }) => name).filter((name) => form.servers.has(name)),
       });
-      form = null;
-      if (own === era) await take(next);
+      if (form === own) form = null;
+      if (before === era) await take(next);
       byId('action-add')?.focus();
     }, 'action_saved');
   };
