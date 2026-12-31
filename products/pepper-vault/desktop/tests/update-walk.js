@@ -36,7 +36,11 @@ async function walkUpdate(after, mark) {
       press('#update-check');
       // The first words say only that it asks.
       const asking = get('#update-said').textContent;
-      await until('no newer version', () => ![undefined, asking].includes(get('#update-said')?.textContent));
+      await until('no newer version', () => {
+        // Until the former version has ended, the update is still busy with removing it.
+        if (/loaded already|уже проверяется/.test(get('#failure').textContent)) press('#update-check');
+        return ![undefined, asking].includes(get('#update-said')?.textContent);
+      });
       if (get('#update-start')) throw new Error('it finds a newer version than itself');
       report.failed = null;
       return report;
