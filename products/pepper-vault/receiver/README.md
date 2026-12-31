@@ -5,10 +5,10 @@ confirmed it in Pepper Vault. The rules come from the
 [contracts](../../../docs/pepper-vault/03-contracts.ru.md), section 4, `deploy.env`.
 Use synthetic data only. The page for the owner is [README.ru.md](./README.ru.md), in Russian.
 
-One static file for Linux x86_64 with systemd. For now it comes from GitHub Actions: the archive
-`pepper-vault-receiver-linux-x86_64-unsigned` of the job `receiver` in the workflow `Pepper Vault`
-has the program and its `.sha256`, and is kept for 14 days. Later the application will bring it.
-`bash static.sh DIRECTORY` builds the same here.
+One static file for Linux x86_64 with systemd. The application for macOS carries it, puts it on the
+server and gives the owner one command that checks and installs it: see
+[DELIVERY.md](../desktop/DELIVERY.md). `bash static.sh DIRECTORY` builds the file, with its SHA-256
+next to it.
 
 ```console
 $ sudo ./pepper-vault-receiver add app --user demo --file /srv/demo/env/app.env --key "ssh-ed25519 ..."
@@ -46,6 +46,8 @@ let report = sender.deliver(&plan, &values); // Applied, Rejected, NotSent or Un
 let last = sender.check()?;                  // the last delivery, also after a restart
 ```
 
+- `Target::fits` and `fit` say before a connection whether a name, an account, a path and the
+  settings can be used. `fit` names the setting that cannot.
 - Values go only through the standard input of `ssh`, after the server has shown that it means the
   same target. The settings, the agent and the known hosts of the owner are not used.
 - Nothing is sent twice. A plan is good for one delivery to the target that has made it.
@@ -67,6 +69,7 @@ and a killed worker in each phase, a full disk, removal.
 - One key and one directory for each target. Two targets never share a directory.
 - A server that was put back to an old snapshot is not noticed.
 - The key gives no login and runs no command, but settings can change how the service starts, and so
-  what it does. Remove the target at once if its key is lost.
+  what it does. If the key is lost, look at the file first, `restore` it if somebody has replaced it,
+  and then `remove` the target: that deletes the previous version too.
 - `docker run --env-file` reads the file itself: run it as root or as the account of the service.
 - After moving the settings to their own directory, delete the old copy.
