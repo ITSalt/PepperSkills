@@ -69,16 +69,18 @@ let channel = Channel::start(host, controller.clone()); // until it is dropped
 `actions` are the profiles that the owner allows this server. For a change, start a
 new channel. `bash access/static.sh DIRECTORY` builds the `file` on Linux x86_64 and
 writes its SHA-256 next to it. `install` puts it into `~/.local/bin` and needs no root.
+It replaces only a regular file. If a directory, a link or anything else is there, it
+refuses with `Command` and leaves nothing behind.
 
 | `Channel::link` | Meaning |
 | --- | --- |
 | `Connecting`, `Connected` | |
 | `Waiting` | Lost or not made. The next attempt comes by itself, after 1 to 30 seconds |
-| `Stopped` | The owner has to act: the host key is unknown or has changed, the login is refused, the command is missing or has another version. Then start a new channel |
+| `Stopped` | The owner has to act: the host key is unknown or has changed, the login is refused, the command is missing, or it is an earlier or another version (`OtherVersion`: install it again). Then start a new channel |
 
 - **The SSH settings of the owner apply, except where they are too careless.** The host
-  key has to be in `known_hosts` already. No agent, port or display is forwarded, and
-  nothing is asked: a key with a passphrase has to be in the SSH agent.
+  key has to be in `known_hosts` already. No agent, Kerberos ticket, port or display is
+  forwarded, and nothing is asked: a key with a passphrase has to be in the SSH agent.
 - **The agents of an account cannot be told apart.** `Asked::source` names the server and
   the connection. If `source.verified()` is false, the window has to say that task and
   attempt are only claimed. Any process of the account can ask for the state of its

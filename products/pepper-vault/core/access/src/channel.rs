@@ -16,13 +16,14 @@ use std::time::{Duration, Instant};
 
 /// These win over the settings of the owner. A host key has to be known, nobody
 /// is there to answer a question, and nothing but the command goes through.
-const OPTIONS: [&str; 15] = [
+const OPTIONS: [&str; 16] = [
     "StrictHostKeyChecking=yes",
     "VerifyHostKeyDNS=no",
     "UpdateHostKeys=no",
     "BatchMode=yes",
     "ForwardAgent=no",
     "ForwardX11=no",
+    "GSSAPIDelegateCredentials=no",
     "ClearAllForwardings=yes",
     "Tunnel=no",
     "PermitLocalCommand=no",
@@ -34,6 +35,13 @@ const OPTIONS: [&str; 15] = [
     "ServerAliveCountMax=3",
     // Its messages tell what is wrong.
     "LogLevel=ERROR",
+];
+/// These too, since OpenSSH 8.7. An older client stops at a name that it does not
+/// know. `IgnoreUnknown` is no way out: it would replace that of the owner.
+const NEWER: [&str; 3] = [
+    "StdinNull=no",
+    "ForkAfterAuthentication=no",
+    "SessionType=default",
 ];
 const RELAY: &str = r#"exec "$HOME/.local/bin/pepper-vault" relay"#;
 /// The relay gives up after five of these.
@@ -74,7 +82,8 @@ impl Host {
         if let Some(settings) = &self.settings {
             ssh.arg("-F").arg(settings);
         }
-        for option in OPTIONS {
+        let newer = if knows_newer() { &NEWER[..] } else { &[] };
+        for option in OPTIONS.iter().chain(newer) {
             ssh.args(["-o", option]);
         }
         if let Some(port) = self.port {
@@ -85,6 +94,19 @@ impl Host {
             .stderr(Stdio::piped());
         ssh
     }
+}
+
+/// Whether the SSH client takes the newer options. This connects to nothing.
+fn knows_newer() -> bool {
+    let mut ssh = Command::new("ssh");
+    ssh.args(["-G", "-F", "/dev/null"]);
+    for option in NEWER {
+        ssh.args(["-o", option]);
+    }
+    let ssh = ssh.arg("localhost").stdin(Stdio::null());
+    let status = ssh.stdout(Stdio::null()).stderr(Stdio::null()).status();
+    // Without a client, the attempt to connect says so.
+    status.map_or(true, |status| status.success())
 }
 
 /// Why there is no connection.
@@ -99,9 +121,11 @@ pub enum Trouble {
     /// The server does not let the owner in without a question.
     Refused,
     NotInstalled,
-    /// The command on the server speaks another version. Install it again.
+    /// The command on the server speaks another version or knows no relay yet.
+    /// Install it again.
     OtherVersion,
-    /// The command on the server has failed, or could not be installed.
+    /// The command on the server has failed, or could not be installed: something
+    /// that is not a regular file can be in its place.
     Command,
     /// The file for the server is not the expected one, or did not get there whole.
     Damaged,
@@ -283,6 +307,8 @@ fn collect(mut from: ChildStderr) -> Receiver<String> {
 /// SSH ends with 255 for reasons of its own, else with the code of the command.
 fn trouble(status: Option<ExitStatus>, errors: &Receiver<String>) -> Trouble {
     match status.and_then(|status| status.code()) {
+        // The command does not know what it was asked for: `Code::Invalid`.
+        Some(2) => Trouble::OtherVersion,
         Some(126 | 127) => Trouble::NotInstalled,
         Some(255) | None => {
             let text = errors.recv_timeout(Duration::from_secs(1));
@@ -346,7 +372,8 @@ fn keep(host: &Host, controller: &Controller, shared: &Shared) {
     }
 }
 
-/// Whether the relay speaks this version. `None` if there is no relay.
+/// Whether the relay speaks this version. `None` if there is no relay, or if the
+/// connection was lost before the line was whole.
 fn greet(output: &mut impl BufRead) -> Option<bool> {
     let mut output = output.take(PROLOGUE);
     let mut line = Vec::new();
@@ -356,6 +383,9 @@ fn greet(output: &mut impl BufRead) -> Option<bool> {
             return None;
         }
         if let Some(version) = line.strip_prefix(frame::HELLO.as_bytes()) {
+            if !version.ends_with(b"\n") {
+                return None;
+            }
             return Some(version.trim_ascii_end() == frame::VERSION.as_bytes());
         }
     }
@@ -417,17 +447,21 @@ fn serve(
 /// Put the command on a server, for its account only and without other rights:
 /// `file` is what `static.sh` has built, and `fingerprint` what the application
 /// knows about it. The file on the server is replaced only by a whole one that
-/// has this fingerprint and runs there.
+/// has this fingerprint and runs there. What is not a regular file is not replaced.
 pub fn install(host: &Host, file: &[u8], fingerprint: Fingerprint) -> Result<(), Trouble> {
     host.check()?;
-    // In one line and without a quote, since any shell may have to pass it on.
+    // In one line and without a quote or an exclamation mark, since any shell may
+    // have to pass it on. A directory can appear after the first look, and `mv`
+    // would put the file into it: only the last look at the path counts.
     let script = format!(
         "umask 077; cd \"$HOME\" && mkdir -p .local/bin || exit 1; \
-         f=.local/bin/.pepper-vault-$$; trap \"rm -f $f\" EXIT; cat > $f || exit 1; \
-         s=$(sha256sum $f 2>/dev/null || shasum -a 256 $f) || exit 1; \
-         [ \"${{s%% *}}\" = {} ] || exit 3; \
+         p=.local/bin/pepper-vault; n=.pepper-vault-$$; f=.local/bin/$n; \
+         [ -L $p ] && exit 1; [ -e $p ] && {{ [ -f $p ] || exit 1; }}; \
+         right() {{ s=$(sha256sum $1 2>/dev/null || shasum -a 256 $1) || exit 1; \
+         [ \"${{s%% *}}\" = {} ]; }}; \
+         trap \"rm -f $f $p/$n\" EXIT; cat > $f || exit 1; right $f || exit 3; \
          chmod 700 $f && ./$f mcp < /dev/null || exit 4; \
-         mv -f $f .local/bin/pepper-vault || exit 1",
+         mv -f $f $p && right $p || exit 1",
         String::from(fingerprint)
     );
     let mut ssh = host.ssh(&format!("exec sh -c '{script}'"));
@@ -445,5 +479,26 @@ pub fn install(host: &Host, file: &[u8], fingerprint: Fingerprint) -> Result<(),
         Some(status) if status.code() == Some(3) => Err(Trouble::Damaged),
         Some(status) if status.code() == Some(4) => Err(Trouble::Unsuitable),
         status => Err(trouble(status, &errors)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::greet;
+
+    #[test]
+    fn only_a_whole_line_tells_the_version() {
+        let greeted = |text: &str| greet(&mut text.as_bytes());
+        assert_eq!(greeted("Welcome\npepper-vault relay 1\n"), Some(true));
+        assert_eq!(greeted("pepper-vault relay 2\n"), Some(false));
+        // The connection was lost here. That passes.
+        for text in [
+            "",
+            "Welcome\n",
+            "pepper-vault relay ",
+            "pepper-vault relay 1",
+        ] {
+            assert_eq!(greeted(text), None, "{text}");
+        }
     }
 }

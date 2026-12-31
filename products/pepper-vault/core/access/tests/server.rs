@@ -250,6 +250,160 @@ fn a_connection_that_needs_the_owner_stops_and_says_why() {
 }
 
 #[test]
+fn a_command_to_install_again_is_not_started_twice() {
+    let (world, remote) = (World::new(), Remote::new());
+    let real = remote.path("real");
+    copy(std::path::Path::new(COMMAND), &real);
+    let starts = remote.path("starts");
+    let count = || fs::read_to_string(&starts).map_or(0, |text| text.lines().count());
+    let start = |then: &str| {
+        let _ = fs::remove_file(&starts);
+        remote.script(&format!("echo >> {}\n{then}", starts.display()));
+        Channel::start(remote.host.clone(), world.controller.clone())
+    };
+    // An earlier command answers `relay` as this one answers a word it does not know.
+    let earlier = format!("exec {} no-such-word", real.display());
+    for other in [&*earlier, "echo pepper-vault relay 2; cat"] {
+        let channel = start(other);
+        until("the reason", || matches!(channel.link(), Link::Stopped(_)));
+        assert_eq!(channel.link(), Link::Stopped(Trouble::OtherVersion));
+        // The first pause would be over.
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(count(), 1, "{other}");
+    }
+    // What can pass is tried again: a failure, and a connection lost in the hello.
+    for other in ["exit 4", "printf \"pepper-vault relay \"; kill -9 $PPID"] {
+        let channel = start(other);
+        until("another attempt", || count() > 1);
+        assert!(!matches!(channel.link(), Link::Stopped(_)), "{other}");
+    }
+    remote.install();
+    remote.connect(&world);
+}
+
+/// Runs the test of this name again in a process of its own, where `ssh` is this
+/// script. Returns the directory of the script there, and `None` here.
+fn with_client(test: &str, script: &str) -> Option<std::path::PathBuf> {
+    const PLACE: &str = "PEPPER_VAULT_TEST_CLIENT";
+    if let Some(place) = std::env::var_os(PLACE) {
+        return Some(place.into());
+    }
+    let directory = Directory::new();
+    let real = run("sh", &["-c", "command -v ssh"]);
+    let text = format!("#!/bin/sh\nreal={real}\n{script}\nexec $real \"$@\"\n");
+    let file = directory.0.join("script");
+    fs::write(&file, text).unwrap();
+    copy(&file, &directory.0.join("ssh"));
+    let path = std::env::var("PATH").unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env("PATH", format!("{}:{path}", directory.0.display()))
+        .env(PLACE, &directory.0)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    let passed = output.status.success() && said.contains("1 passed");
+    assert!(passed, "{said}{}", String::from_utf8_lossy(&output.stderr));
+    None
+}
+
+#[test]
+fn settings_that_would_break_the_connection_or_give_a_ticket_away_do_not_count() {
+    // Writes down what SSH makes of each command line and of the settings.
+    let script = r#"[ "$1" = -G ] || $real -G "$@" > "${0%/*}/effective" 2> /dev/null"#;
+    let test = "settings_that_would_break_the_connection_or_give_a_ticket_away_do_not_count";
+    let Some(place) = with_client(test, script) else {
+        return;
+    };
+    let (world, mut remote) = (World::new(), Remote::new());
+    let settings = remote.set(
+        "GSSAPIAuthentication yes\nGSSAPIDelegateCredentials yes\nStdinNull yes\n\
+         ForkAfterAuthentication yes\nSessionType none",
+    );
+    let names = [
+        ("gssapidelegatecredentials", "yes", "no"),
+        ("stdinnull", "yes", "no"),
+        ("forkafterauthentication", "yes", "no"),
+        ("sessiontype", "none", "default"),
+    ];
+    let has = |all: &str, name: &str, value: &str| {
+        let line = format!("{name} {value}");
+        assert!(all.lines().any(|one| one == line), "{line}: {all}");
+    };
+    let alone = run("ssh", &["-G", "-F", settings.to_str().unwrap(), "server"]);
+    let effective = || fs::read_to_string(place.join("effective")).unwrap();
+    remote.install();
+    let installing = effective();
+    fs::remove_file(place.join("effective")).unwrap();
+    let _channel = remote.connect(&world);
+    for (name, owner, ours) in names {
+        has(&alone, name, owner);
+        has(&installing, name, ours);
+        has(&effective(), name, ours);
+    }
+    assert_eq!(remote.ask(1), "pending");
+}
+
+#[test]
+fn an_older_client_still_connects() {
+    // OpenSSH before 8.7 says this. It does the same with the settings of the owner.
+    let script = r#"for one do case $one in StdinNull=*|ForkAfterAuthentication=*|SessionType=*)
+        echo "command-line: line 0: Bad configuration option: ${one%=*}" >&2; exit 255
+        esac; done"#;
+    if with_client("an_older_client_still_connects", script).is_none() {
+        return;
+    }
+    let (world, mut remote) = (World::new(), Remote::new());
+    // Usual for settings that are shared with a Mac.
+    remote.set("IgnoreUnknown InventedSetting\nInventedSetting yes");
+    remote.install();
+    let _channel = remote.connect(&world);
+    assert_eq!(remote.ask(1), "pending");
+}
+
+#[test]
+fn what_is_no_file_is_not_replaced() {
+    let remote = Remote::new();
+    let file = std::path::Path::new(COMMAND);
+    let bytes = fs::read(file).unwrap();
+    let bin = remote.path("home/.local/bin");
+    let place = bin.join("pepper-vault");
+    let text = place.to_str().unwrap();
+    let count = |directory: &std::path::Path| fs::read_dir(directory).unwrap().count();
+    fs::create_dir_all(&place).unwrap();
+    let refused = || {
+        let result = install(&remote.host, &bytes, fingerprint(file));
+        assert_eq!(result, Err(Trouble::Command));
+        assert_eq!(count(&bin), 1);
+    };
+    refused();
+    assert_eq!(count(&place), 0);
+    fs::remove_dir(&place).unwrap();
+    for target in [remote.path("nothing"), remote.path("home")] {
+        std::os::unix::fs::symlink(&target, &place).unwrap();
+        refused();
+        assert_eq!(fs::read_link(&place).unwrap(), target);
+        fs::remove_file(&place).unwrap();
+    }
+    assert_eq!(count(&remote.path("home")), 1);
+    run("mkfifo", &[text]);
+    refused();
+    fs::remove_file(&place).unwrap();
+
+    // A directory that appears only after the first look, when the file is tried.
+    let late = remote.path("late");
+    fs::write(&late, "#!/bin/sh\nmkdir .local/bin/pepper-vault\n").unwrap();
+    let result = install(&remote.host, &fs::read(&late).unwrap(), fingerprint(&late));
+    assert_eq!(result, Err(Trouble::Command));
+    assert_eq!((count(&bin), count(&place)), (1, 0));
+    fs::remove_dir(&place).unwrap();
+
+    remote.install();
+    assert!(fs::read(&place).unwrap() == bytes);
+    assert_eq!(count(&bin), 1);
+}
+
+#[test]
 fn only_the_expected_file_is_installed() {
     let remote = Remote::new();
     remote.script("exit 7");

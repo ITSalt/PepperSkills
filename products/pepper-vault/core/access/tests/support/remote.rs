@@ -184,6 +184,16 @@ impl Remote {
         fs::write(self.path("known"), format!("server {key}")).unwrap();
     }
 
+    /// More settings of the owner for this server. They are in a file of their own:
+    /// what is printed after a failure must not depend on them.
+    pub fn set(&mut self, more: &str) -> PathBuf {
+        let file = self.path("more.conf");
+        let settings = fs::read_to_string(self.path("ssh.conf")).unwrap();
+        fs::write(&file, format!("{settings}{more}\n")).unwrap();
+        self.host.settings = Some(file.clone());
+        file
+    }
+
     /// Whether the server can be reached from now on.
     pub fn up(&self, up: bool) {
         self.door.open.store(up, Ordering::SeqCst);
