@@ -2,8 +2,9 @@
 //! last, or a synchronization has put a copy next to it.
 use super::*;
 use crate::choosing::{Apart, Version, What, open, plausible};
-use pepper_vault_store::{Comparison, Conflict, Status};
-use std::collections::HashSet;
+use pepper_vault_codec::Refusal;
+use pepper_vault_store::{Conflict, Status};
+use std::collections::{HashMap, HashSet};
 
 /// So many earlier versions are looked through for the one that both come
 /// from. Each of them takes a key derivation.
@@ -20,6 +21,60 @@ struct Rival {
     name: Option<String>,
     /// The version that both come from, if the store knows it.
     common: Option<Digest>,
+}
+
+/// The phrases that the owner has entered since the versions differ. After a change
+/// of the phrase a version from another device still has the former one.
+pub(super) struct Keys {
+    keys: Vec<Key>,
+    /// Which of them opens which version, as far as that was tried.
+    fits: HashMap<Digest, usize>,
+}
+
+impl Keys {
+    pub fn new(key: Key) -> Self {
+        Self {
+            keys: vec![key],
+            fits: HashMap::new(),
+        }
+    }
+
+    pub fn add(&mut self, key: Key) {
+        self.keys.push(key);
+    }
+
+    fn at(&self, id: &Digest) -> usize {
+        self.fits.get(id).copied().unwrap_or(0)
+    }
+
+    fn of(&self, id: &Digest) -> &Key {
+        &self.keys[self.at(id)]
+    }
+
+    /// Two versions are known to have different phrases.
+    fn differ(&self, one: Option<Digest>, two: &Digest) -> bool {
+        let one = one.and_then(|one| self.fits.get(&one));
+        one.is_some_and(|one| self.fits.get(two).is_some_and(|two| one != two))
+    }
+
+    fn take(mut self, at: usize) -> Key {
+        self.keys.swap_remove(at)
+    }
+}
+
+/// A version that opens with none of the phrases, though it is not damaged.
+struct Closed {
+    choice: Choice,
+    /// `file`, `accepted`, `copy` or `other`.
+    kind: &'static str,
+    name: Option<String>,
+}
+
+/// What `pair` has found.
+struct Found<S> {
+    pair: Option<Pair<S>>,
+    problems: Vec<Value>,
+    closed: Vec<Closed>,
 }
 
 /// The two versions that the owner compares.
@@ -96,20 +151,58 @@ impl<E: Engine, H: Host> Desk<E, H> {
         ids
     }
 
-    /// Compare two versions. If the store has no room for another one, those
-    /// make room that the owner has decided about, the oldest decision first.
+    /// Compare two versions, each with the phrase that opens it.
     fn compared(
         &self,
         file: &Path,
-        vault: &mut Vault<E>,
-        key: &Key,
-        [first, second]: [Choice; 2],
+        blocked: &mut Blocked<E>,
+        choices: [Choice; 2],
     ) -> std::result::Result<Comparison<E::Snapshot>, Error> {
-        let side = |choice: &Choice| Side {
-            choice: choice.clone(),
-            key,
+        let Blocked { vault, keys, .. } = blocked;
+        let mut at = choices.each_ref().map(|choice| match choice {
+            Choice::Known(id) => keys.at(id),
+            _ => 0,
+        });
+        loop {
+            let tried = at.map(|at| &keys.keys[at]);
+            let found = self.compared_with(file, vault, &choices, tried)?;
+            let mut again = false;
+            for (side, one) in [&found.first, &found.second].into_iter().enumerate() {
+                match one.refusal {
+                    None => drop(keys.fits.insert(one.id, at[side])),
+                    Some(refusal)
+                        if refusal.reason == Reason::Authentication
+                            && at[side] + 1 < keys.keys.len() =>
+                    {
+                        at[side] += 1;
+                        again = true;
+                    }
+                    Some(_) => (),
+                }
+            }
+            if !again {
+                return Ok(found);
+            }
+        }
+    }
+
+    /// If the store has no room for another version, those make room that the
+    /// owner has decided about, the oldest decision first.
+    fn compared_with(
+        &self,
+        file: &Path,
+        vault: &mut Vault<E>,
+        [first, second]: &[Choice; 2],
+        keys: [&Key; 2],
+    ) -> std::result::Result<Comparison<E::Snapshot>, Error> {
+        let compare = |vault: &mut Vault<E>| {
+            let side = |choice: &Choice, key| Side {
+                choice: choice.clone(),
+                key,
+            };
+            vault.compare(side(first, keys[0]), side(second, keys[1]))
         };
-        let full = match vault.compare(side(&first), side(&second)) {
+        let full = match compare(vault) {
             Err(Error::WaitingFull(ids)) => ids,
             other => return other,
         };
@@ -121,7 +214,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
             return Err(Error::WaitingFull(full));
         };
         vault.forget(oldest)?;
-        vault.compare(side(&first), side(&second))
+        compare(vault)
     }
 
     /// What the owner can choose from. If nothing is left to decide, for
@@ -130,7 +223,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
         let Session::Blocked { file, blocked } = &mut inner.session else {
             return Err(Code::NotOpen.into());
         };
-        (blocked.seen, blocked.choosing) = (None, None);
+        (blocked.seen, blocked.choosing, blocked.asked) = (None, None, None);
         let status = blocked.vault.status();
         if let Some(block) = status.blocks.iter().find(|block| !choosable(block)) {
             return Err(Error::Blocked(vec![block.clone()]).into());
@@ -138,16 +231,17 @@ impl<E: Engine, H: Host> Desk<E, H> {
         let on_disk = status.file.ok_or(Code::FileUnreadable)?;
         let mut answer = json!({ "choice": null, "rows": [], "problems": [] });
         answer["copies"] = json!(copies(&status));
-        let mut choices = Vec::new();
+        let (mut choices, mut closed) = (Vec::new(), Vec::new());
         if let Disk::Version(id) = on_disk {
             let waiting = self.waiting(file, &status, &id);
             if status.blocks.is_empty() && waiting.is_empty() {
                 return self.resume(inner, now);
             }
             let rivals = rivals(file, &status, id, waiting);
-            let (pair, problems) = self.pair(file, blocked, &status, id, rivals)?;
-            answer["problems"] = json!(problems);
-            if let Some(pair) = pair {
+            let found = self.pair(file, blocked, &status, id, rivals)?;
+            answer["problems"] = json!(found.problems);
+            closed = found.closed;
+            if let Some(pair) = found.pair {
                 let rival = pair.sides[1].id;
                 let waits = pair.name.is_none() && self.undecided(file).contains(&rival);
                 let mut choice = self.pair_up(file, blocked, &status, pair)?;
@@ -164,7 +258,12 @@ impl<E: Engine, H: Host> Desk<E, H> {
             }
         }
         if choices.is_empty() {
-            let rows = self.rows(file, blocked, &status, on_disk, &mut choices)?;
+            let known = closed.iter().filter_map(|one| match one.choice {
+                Choice::Known(id) => Some(id),
+                _ => None,
+            });
+            let known = known.collect();
+            let rows = self.rows(file, blocked, &status, on_disk, known, &mut choices)?;
             // With a wrong phrase no version opens: ask for it again.
             if !rows.is_empty() && rows.iter().all(|row| row["opens"] == false) {
                 let file = file.clone();
@@ -172,9 +271,15 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 return Err(Code::WrongPhrase.into());
             }
             answer["rows"] = json!(rows);
+            // One after another: what opens is compared before the next question.
+            if let Some(one) = closed.into_iter().next() {
+                answer["asks"] = json!({ "kind": one.kind, "name": one.name });
+                blocked.asked = Some(one.choice);
+            }
         }
         blocked.seen = Some(Seen {
             file: on_disk,
+            accepted: status.accepted.map(|accepted| accepted.id),
             conflicts: conflicts(&status),
             new_registry: status.blocks.contains(&Block::RegistryMissing),
             choices,
@@ -186,7 +291,6 @@ impl<E: Engine, H: Host> Desk<E, H> {
     /// Every other one is kept by the store and waits its turn, so that a copy
     /// can be moved away before it was compared. A copy that cannot be
     /// compared is named with the reason.
-    #[allow(clippy::type_complexity)]
     fn pair(
         &self,
         file: &Path,
@@ -194,15 +298,19 @@ impl<E: Engine, H: Host> Desk<E, H> {
         status: &Status,
         id: Digest,
         rivals: Vec<Rival>,
-    ) -> Result<(Option<Pair<E::Snapshot>>, Vec<Value>)> {
+    ) -> Result<Found<E::Snapshot>> {
         let (mut pair, mut later, mut problems) = (None, Vec::new(), Vec::new());
+        let mut closed = Vec::new();
+        let locked = |refusal: Option<Refusal>| {
+            refusal.is_some_and(|refusal| refusal.reason == Reason::Authentication)
+        };
         for rival in rivals {
             if let (Some(_), Choice::Known(id)) = (&pair, &rival.choice) {
                 later.push(*id);
                 continue;
             }
             let sides = [Choice::Known(id), rival.choice];
-            let found = self.compared(file, &mut blocked.vault, &blocked.key, sides);
+            let found = self.compared(file, blocked, sides);
             let found = match (found, &rival.name) {
                 (Ok(found), _) => found,
                 (Err(error), Some(name)) => {
@@ -217,8 +325,41 @@ impl<E: Engine, H: Host> Desk<E, H> {
             let second = found.second.id;
             let (one, two) = match found.snapshots {
                 [Some(one), Some(two)] => (one, two),
-                [None, _] => return Ok((None, problems)),
+                [None, _] => {
+                    if locked(found.first.refusal) {
+                        closed.push(Closed {
+                            choice: Choice::Known(id),
+                            kind: "file",
+                            name: None,
+                        });
+                    }
+                    let pair = None;
+                    return Ok(Found {
+                        pair,
+                        problems,
+                        closed,
+                    });
+                }
                 [_, None] => {
+                    if locked(found.second.refusal) {
+                        let accepted = status.accepted.is_some_and(|one| one.id == second);
+                        closed.push(match &rival.name {
+                            Some(name) => Closed {
+                                choice: Choice::Other(file.with_file_name(name)),
+                                kind: "copy",
+                                name: Some(name.clone()),
+                            },
+                            None => Closed {
+                                choice: Choice::Known(second),
+                                kind: if accepted { "accepted" } else { "other" },
+                                name: None,
+                            },
+                        });
+                        // It waits until its phrase is there.
+                        if rival.name.is_none() {
+                            later.push(second);
+                        }
+                    }
                     if let Some(name) = rival.name {
                         let refusal = found.second.refusal.ok_or(Code::Internal)?;
                         let code = Failure::from(refusal).code;
@@ -261,7 +402,11 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 let _ = list.add(&later);
             }
         }
-        Ok((pair, problems))
+        Ok(Found {
+            pair,
+            problems,
+            closed,
+        })
     }
 
     /// The choice as the page shows it.
@@ -311,6 +456,16 @@ impl<E: Engine, H: Host> Desk<E, H> {
         }
         blocked.choosing = Some(choosing);
         look["common"] = json!(base);
+        // The database gets the phrase of the version that is taken, so offer the
+        // one that keeps the present phrase.
+        let keys = &blocked.keys;
+        if keys.at(&ids[0]) != keys.at(&ids[1]) {
+            look["phrases"] = json!(true);
+            let present = ids.iter().position(|id| accepted == Some(*id));
+            if let Some(side) = present.filter(|side| look["read_only"][*side] == false) {
+                look["foundation"] = json!(side);
+            }
+        }
         look["sides"] = json!([0, 1].map(|side| json!({
             "id": ids[side].to_string(),
             "kind": kinds[side],
@@ -444,7 +599,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
     ) -> Result<Vec<Version<E::Snapshot>>> {
         let [first, .., last] = [ids[0], ids[0], *ids.last().ok_or(Code::Internal)?];
         let sides = [Choice::Known(first), Choice::Known(last)];
-        let found = match self.compared(file, &mut blocked.vault, &blocked.key, sides) {
+        let found = match self.compared(file, blocked, sides) {
             Ok(found) => found,
             // One is lost: the other one may be good.
             Err(Error::UnknownVersion(_) | Error::DamagedCopy { .. }) => {
@@ -477,6 +632,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
         blocked: &mut Blocked<E>,
         status: &Status,
         on_disk: Disk,
+        closed: Vec<Digest>,
         choices: &mut Vec<Digest>,
     ) -> Result<Vec<Value>> {
         let accepted = status.accepted.map(|accepted| accepted.id);
@@ -489,6 +645,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
             ids.push(conflict.ours);
             ids.extend(&conflict.theirs);
         }
+        ids.extend(closed);
         let dated = self.dated(file, status.copies.clone());
         let mut rows = Vec::new();
         let look = |blocked: &mut Blocked<E>, id: Digest| -> Result<Option<Value>> {
@@ -496,7 +653,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
             // Without the accepted version there is nothing to compare with.
             for base in [accepted.unwrap_or(id), id] {
                 let sides = [Choice::Known(base), Choice::Known(id)];
-                match self.compared(file, &mut blocked.vault, &blocked.key, sides) {
+                match self.compared(file, blocked, sides) {
                     Ok(found) => {
                         compared = Some((base, found));
                         break;
@@ -586,7 +743,9 @@ impl<E: Engine, H: Host> Desk<E, H> {
             conflicts: seen.conflicts.clone(),
             new_registry: seen.new_registry,
         };
-        let opened = match blocked.vault.decide(&blocked.key, &decision) {
+        let at = blocked.keys.at(&accept);
+        let differs = blocked.keys.differ(seen.accepted, &accept);
+        let opened = match blocked.vault.decide(blocked.keys.of(&accept), &decision) {
             Ok(opened) => opened,
             Err(error) => {
                 // Unless nothing was tried, for example because a copy is still
@@ -594,14 +753,22 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 if !matches!(error, Error::Blocked(_)) {
                     (blocked.seen, blocked.choosing) = (None, None);
                 }
-                if let (true, Some(both)) = (confirmed(&error), &both) {
-                    self.unlisted(file, both);
+                if confirmed(&error) {
+                    if differs {
+                        self.moved(file, blocked, at);
+                    }
+                    if let Some(both) = &both {
+                        self.unlisted(file, both);
+                    }
                 }
                 return Err(error.into());
             }
         };
         let done = seen.choices.clone();
-        self.done(inner, &done, opened, now)
+        if opened.phrase_changed {
+            self.moved(file, blocked, at);
+        }
+        self.done(inner, &done, opened, at, now)
     }
 
     /// Write the new version that the owner has confirmed: accept its foundation
@@ -619,7 +786,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
         };
         let Blocked {
             vault,
-            key,
+            keys,
             seen: Some(seen),
             choosing: Some(choosing),
             ..
@@ -639,7 +806,11 @@ impl<E: Engine, H: Host> Desk<E, H> {
             new_registry: seen.new_registry,
         };
         let mut saving = false;
+        let (at, key) = (keys.at(&ids[foundation]), keys.of(&ids[foundation]));
+        let differs = keys.differ(seen.accepted, &ids[foundation]);
+        let mut moved = false;
         let written = vault.decide(key, &decision).and_then(|opened| {
+            moved = opened.phrase_changed;
             if edits.is_empty() {
                 return Ok(opened);
             }
@@ -647,7 +818,12 @@ impl<E: Engine, H: Host> Desk<E, H> {
             vault.save(key, &opened.accepted, edits, now.unix())
         });
         let error = match written {
-            Ok(opened) => return self.done(inner, &ids, opened, now),
+            Ok(opened) => {
+                if moved {
+                    self.moved(file, blocked, at);
+                }
+                return self.done(inner, &ids, opened, at, now);
+            }
             Err(error) => error,
         };
         // The new version is there, in the file or in the copies.
@@ -663,13 +839,25 @@ impl<E: Engine, H: Host> Desk<E, H> {
         let finished = matches!(error, Error::AfterAcceptance { .. });
         let accepted = confirmed(&error);
         let mut failure = Failure::from(error);
+        let again = finished.then(|| vault.read(key));
+        if moved || accepted && !saving && differs {
+            self.moved(file, blocked, at);
+        }
+        let Blocked {
+            vault,
+            seen: Some(seen),
+            ..
+        } = &mut **blocked
+        else {
+            return Err(failure);
+        };
         if made {
             // Otherwise the owner may have to choose again, from the new one too.
             if accepted {
                 let _ = list.settle(&ids);
             }
-            if finished && let Ok(opened) = vault.read(key) {
-                self.done(inner, &ids, opened, now)?;
+            if let Some(Ok(opened)) = again {
+                self.done(inner, &ids, opened, at, now)?;
                 return Err(failure);
             }
             if failure.code == Code::ChangedElsewhere {
@@ -697,18 +885,55 @@ impl<E: Engine, H: Host> Desk<E, H> {
         Err(failure)
     }
 
+    /// The database is under the phrase of the version that the owner has taken,
+    /// and the version from before had another one.
+    fn moved(&self, file: &Path, blocked: &Blocked<E>, at: usize) {
+        // The end of a change that the owner has asked for is no news.
+        let wanted = blocked.changing && at == 0;
+        // Without the note only this session would know. It is no failure of the
+        // decision.
+        let _ = self.note_returned(file, !wanted);
+    }
+
+    /// The owner has entered the phrase of the version that was asked for.
+    pub(super) fn other_phrase(
+        &self,
+        inner: &mut Inner<E>,
+        phrase: Secret,
+        now: Moment,
+    ) -> Result<Value> {
+        let Session::Blocked { blocked, .. } = &mut inner.session else {
+            return Err(Code::NotOpen.into());
+        };
+        let choice = blocked.asked.clone().ok_or(Code::Internal)?;
+        let key = phrased(phrase);
+        let side = || Side {
+            choice: choice.clone(),
+            key: &key,
+        };
+        let found = blocked.vault.compare(side(), side())?;
+        if let Some(refusal) = found.first.refusal {
+            return Err(refusal.into());
+        }
+        blocked.keys.add(key);
+        self.versions(inner, now)
+    }
+
     /// The owner has decided about these versions, and the store has carried it
-    /// out. The next one that waits comes up, or the database opens.
+    /// out. The next one that waits comes up, or the database opens. `at` is the
+    /// key that opens it now.
     fn done(
         &self,
         inner: &mut Inner<E>,
         ids: &[Digest],
         opened: Opened<E::Snapshot>,
+        at: usize,
         now: Moment,
     ) -> Result<()> {
         let Session::Blocked { file, blocked } = &mut inner.session else {
             return Err(Code::Internal.into());
         };
+        blocked.keys.fits.insert(opened.accepted.id, at);
         // What this program saved has its date. The others are new to it.
         for id in ids.iter().filter(|id| **id != opened.accepted.id) {
             self.note(file, id, now);
@@ -721,7 +946,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
             self.note(file, &opened.accepted.id, now);
             return Ok(());
         }
-        self.reopen(inner, opened, now)
+        self.reopen(inner, opened, at, now)
     }
 
     /// Nothing is left to decide.
@@ -729,7 +954,16 @@ impl<E: Engine, H: Host> Desk<E, H> {
         let Session::Blocked { file, blocked } = &mut inner.session else {
             return Err(Code::NotOpen.into());
         };
-        let opened = match blocked.vault.read(&blocked.key) {
+        let Blocked { vault, keys, .. } = &mut **blocked;
+        let (mut at, mut read) = (0, vault.read(&keys.keys[0]));
+        while let Err(Error::Refused(failure)) = &read
+            && failure.refusal.reason == Reason::Authentication
+            && at + 1 < keys.keys.len()
+        {
+            at += 1;
+            read = vault.read(&keys.keys[at]);
+        }
+        let opened = match read {
             Ok(opened) => opened,
             Err(error) => {
                 let failure = Failure::from(error);
@@ -740,22 +974,28 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 return Err(failure);
             }
         };
-        self.reopen(inner, opened, now)?;
+        self.reopen(inner, opened, at, now)?;
         Ok(self.state(inner))
     }
 
-    fn reopen(&self, inner: &mut Inner<E>, opened: Opened<E::Snapshot>, now: Moment) -> Result<()> {
+    fn reopen(
+        &self,
+        inner: &mut Inner<E>,
+        opened: Opened<E::Snapshot>,
+        at: usize,
+        now: Moment,
+    ) -> Result<()> {
         let session = std::mem::replace(&mut inner.session, Session::Start);
         let Session::Blocked { file, blocked } = session else {
             return Err(Code::Internal.into());
         };
         let Blocked {
             vault,
-            key,
+            keys,
             importing,
             ..
         } = *blocked;
-        let mut open = Box::new(Open::new(&self.engine, vault, key, opened)?);
+        let mut open = Box::new(Open::new(&self.engine, vault, keys.take(at), opened)?);
         open.importing = importing;
         // The chosen version can be the one with the import in it.
         if holds_import(&open) {

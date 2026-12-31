@@ -1,4 +1,4 @@
-//! The recent files and the language. Nothing from a database is kept here.
+//! The recent files, the folder for backups and the language. Nothing from a database is kept here.
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
@@ -18,6 +18,9 @@ pub struct Settings {
     pub language: Option<Language>,
     #[serde(default)]
     pub recent: Vec<PathBuf>,
+    /// The folder that the owner has chosen for backups.
+    #[serde(default)]
+    pub backups: Option<PathBuf>,
 }
 
 impl Settings {

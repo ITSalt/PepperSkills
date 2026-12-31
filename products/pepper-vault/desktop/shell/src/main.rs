@@ -73,19 +73,23 @@ impl Host for Desktop {
                 Pick::Import => probe::old(folder),
                 Pick::New | Pick::Database => probe::file(folder),
                 Pick::Program => probe::program(folder),
+                Pick::Backups => probe::copies(folder),
+                Pick::Backup => probe::copy(folder)?,
             });
         }
         let window = self.app.get_webview_window("main")?;
         let (send, receive) = mpsc::channel();
         // macOS shows dialogs on the main thread only.
         let shown = self.app.run_on_main_thread(move || {
-            let (title, kind, name, import, program) = match language {
+            let (title, kind, name, import, program, backups, backup) = match language {
                 Language::Ru => (
                     "База Pepper Vault",
                     "База KDBX",
                     "Моя база.kdbx",
                     "Файл с паролями: TXT или dotenv",
                     "Программа для действия агента",
+                    "Папка для резервных копий",
+                    "Файл резервной копии",
                 ),
                 Language::En => (
                     "Pepper Vault database",
@@ -93,6 +97,8 @@ impl Host for Desktop {
                     "My vault.kdbx",
                     "File with passwords: TXT or dotenv",
                     "Program for the action of an agent",
+                    "Folder for backups",
+                    "File of a backup",
                 ),
             };
             let dialog = rfd::FileDialog::new().set_parent(&window);
@@ -106,6 +112,8 @@ impl Host for Desktop {
                 // Such a file can have any name, also one like `.env`.
                 Pick::Import => dialog.set_title(import).pick_file(),
                 Pick::Program => dialog.set_title(program).pick_file(),
+                Pick::Backups => dialog.set_title(backups).pick_folder(),
+                Pick::Backup => database(dialog).set_title(backup).pick_file(),
             };
             let _ = send.send(picked);
         });

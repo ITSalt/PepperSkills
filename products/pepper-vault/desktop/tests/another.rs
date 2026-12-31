@@ -4,13 +4,24 @@
 //! application.
 use pepper_vault_codec::{Edit, Key};
 use pepper_vault_desktop_logic::Engine;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// The phrase of walk.js.
 const PHRASE: &str = "invented phrase 7319";
 /// The entry of tests/import.txt that it changes.
 const TITLE: &[u8] = b"Example shop";
+
+/// The folder for the backups of a walk.
+pub fn copies(folder: &Path) -> PathBuf {
+    folder.join("copies")
+}
+
+/// The last backup in there: the names begin alike and go on with the time.
+pub fn copy(folder: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(copies(folder)).ok()?;
+    entries.flatten().map(|entry| entry.path()).max()
+}
 
 /// The version that this program has seen last.
 #[derive(Default)]

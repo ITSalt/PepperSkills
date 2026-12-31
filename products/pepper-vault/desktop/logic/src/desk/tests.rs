@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicUsize;
 
 mod choosing;
 mod importing;
+mod safety;
 
 const PHRASE: &str = "invented phrase 7319";
 const MARKER: &str = "synthetic-marker-7319-Ж";

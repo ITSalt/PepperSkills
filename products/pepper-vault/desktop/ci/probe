@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Starts a finished application, lets it walk through its own page and keeps
-# the report next to the archive.
+# the report next to the archive. Then the last backup of that walk is the only
+# database in a clean folder, as on another computer.
 set -euo pipefail
 folder=$PWD/target/probe
 rm -rf "$folder"
@@ -9,4 +10,16 @@ code=0
 "$1" --probe "$folder" || code=$?
 cat "$folder/report.json"
 cp "$folder/report.json" target/bundle/probe-report.json
+[ "$code" = 0 ] || exit "$code"
+
+clean=$PWD/target/probe-copy
+rm -rf "$clean"
+mkdir -p "$clean/base"
+# The names begin alike and go on with the time.
+copies=("$folder"/copies/*.kdbx)
+cp "${copies[${#copies[@]} - 1]}" "$clean/base/probe.kdbx"
+cp "$folder/report.json" "$clean/expected.json"
+"$1" --probe-copy "$clean" || code=$?
+cat "$clean/report.json"
+cp "$clean/report.json" target/bundle/probe-copy-report.json
 exit "$code"

@@ -6,7 +6,7 @@ import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { all } from '../page/texts.js';
 
@@ -14,6 +14,7 @@ const here = import.meta.dirname;
 const read = (path) => readFileSync(join(here, path), 'utf8');
 const MARKER = 'synthetic-marker-7319';
 const PHRASE = 'invented phrase 7319';
+const NEXT = 'changed phrase 2846';
 let browser;
 
 const chrome = process.env.CHROME || ['google-chrome', 'chromium', 'chromium-browser'].find((name) => {
@@ -23,6 +24,9 @@ const chrome = process.env.CHROME || ['google-chrome', 'chromium', 'chromium-bro
     return false;
   }
 });
+
+const filesIn = (folder) => readdirSync(folder, { recursive: true, withFileTypes: true })
+  .filter((entry) => entry.isFile()).map((entry) => relative(folder, join(entry.parentPath, entry.name)));
 
 /** The commands of Chromium over its pipe: no port and no library. */
 function connect(profile) {
@@ -209,6 +213,7 @@ after(() => stop(browser));
 test('the whole path of the owner, without a request to anywhere else', async () => {
   // With the codec of the application, on a real file.
   const page = await open('ru', []);
+  const other = await open('ru', []);
   mkdirSync(join(page.folder, 'old'));
   writeFileSync(join(page.folder, 'old/passwords.txt'), MIXED);
   try {
@@ -223,12 +228,29 @@ test('the whole path of the owner, without a request to anywhere else', async ()
     assert.equal(file.subarray(0, 8).toString('hex'), '03d9a29a67fb4bb5');
     for (const text of ['demo-user', 'synthetic-first', 'second line', 'Synthetic bank', 'invented-import']) assert.ok(!file.includes(text), text);
     if (process.env.TIMES) console.log(report.milliseconds);
+    // No phrase and no value is in any file: the state, the settings, the backups.
+    for (const name of filesIn(page.folder)) {
+      if (name === join('old', 'passwords.txt')) continue;
+      const bytes = readFileSync(join(page.folder, name));
+      for (const text of [PHRASE, NEXT, 'invented-import']) assert.ok(!bytes.includes(text), `${name}: ${text}`);
+    }
+    // On another computer the last backup is the only file, under a name of its own.
+    const copies = readdirSync(join(page.folder, 'copies')).sort();
+    assert.equal(copies.length, 2);
+    assert.equal(report.backup, `Файл: ${copies[1]}`);
+    mkdirSync(join(other.folder, 'base'), { recursive: true });
+    copyFileSync(join(page.folder, 'copies', copies[1]), join(other.folder, 'base/demo.kdbx'));
+    const there = await other.run(`${read('walk.js')}\nwalk(null, ${JSON.stringify(report.records)})`);
+    assert.equal(there.failed, null, JSON.stringify(there));
+    assert.equal(there.records.length, 4);
+    assert.ok(JSON.stringify(there.records).includes('Password: invented-import-one'));
     for (const url of page.requests) assert.ok(url.startsWith(`${page.address}/`), url);
     // A refusal of the policy or an error of the script would be here.
     assert.deepEqual(page.messages, []);
     await page.run(`fetch('https://example.com/').catch(() => 0)`);
     assert.ok(page.messages.some((text) => text.includes('Content Security Policy')), 'the policy lets requests out');
   } finally {
+    await other.close();
     await page.close();
   }
 });
@@ -3513,6 +3535,235 @@ test('where actions are off, the section says so and offers nothing', async () =
   }
 });
 
+/** The screen of the backups and the phrase, by its own buttons. */
+const safety = (page) => {
+  const said = (selector) => page.until(`document.querySelector('${selector}') !== null && !document.body.classList.contains('working')`);
+  return {
+    said,
+    open: async () => {
+      await page.press('#safety');
+      await page.at('safety');
+    },
+    save: async (selector = '#backup-save') => {
+      await page.press(selector);
+      await said('#backup-made');
+    },
+    check: async (phrase) => {
+      await page.press('#check-pick');
+      await page.until(`document.querySelector('#check-form') !== null && document.querySelector('#check-found') === null`);
+      await page.type('#check-phrase', phrase);
+      await page.press('#check-form [type=submit]');
+      await said('#check-found');
+      return page.run(`document.querySelector('#check-found').dataset.found`);
+    },
+    change: async (former, phrase, again = phrase) => {
+      await page.type('#phrase-now', former);
+      await page.type('#phrase-next', phrase);
+      await page.type('#phrase-again', again);
+      await page.press('#change-form [type=submit]');
+    },
+    unlock: async (phrase) => {
+      await page.at('locked');
+      await page.type('#phrase', phrase);
+      await page.press('form [type=submit]');
+    },
+    failed: (text) => page.until(`document.getElementById('failure').textContent.includes(${JSON.stringify(text)}) && !document.body.classList.contains('working')`),
+  };
+};
+
+test('a copy is made and checked, and the new phrase brings a new copy', async () => {
+  const page = await open('en');
+  const { open: openScreen, save, check, change, unlock, failed, said } = safety(page);
+  /** Neither the page nor an input nor a file has a phrase. The stand-in codec keeps
+      its own in the open, so this looks at the files of the program only. */
+  const nowhere = async () => {
+    const seen = await page.run(`document.documentElement.outerHTML + [...document.querySelectorAll('input')].map((one) => one.value)`);
+    for (const phrase of [PHRASE, NEXT, 'not the phrase']) {
+      assert.ok(!seen.includes(phrase), phrase);
+      for (const name of filesIn(page.folder)) {
+        if (!name.includes('.kdbx')) assert.ok(!readFileSync(join(page.folder, name)).includes(phrase), name);
+      }
+    }
+  };
+  try {
+    await page.create();
+    await page.add('Mail');
+    assert.match(await page.text('#due'), /has no backup yet/);
+    // The reminder makes the copy at once.
+    await page.press('#due-save');
+    await said('#backup-made');
+    const [first] = readdirSync(join(page.folder, 'copies'));
+    const made = await page.text('#backup-made');
+    assert.match(made, /opened and checked/);
+    assert.ok(made.includes(`File: ${first}`) && made.includes('Time: '), made);
+    assert.equal(await page.run('document.activeElement.id'), 'backup-made');
+    assert.equal(await check(PHRASE), 'same');
+    assert.equal(await check('not the phrase'), 'wrong');
+    await nowhere();
+    await page.press('#back');
+    await page.at('open');
+    await page.until(`document.querySelector('#entries p') === null`);
+    assert.equal(await page.run(`document.querySelector('#reminders')`), null);
+    await page.add('Shop');
+    await openScreen();
+    assert.match(await page.text('#backup-last'), /has changed since/);
+    assert.equal(await check(PHRASE), 'differs');
+    assert.match(await page.text('#check-found'), /Only in the database: 1\. Only in the copy: 0\. Entries that differ: 0\./);
+
+    // What the owner has to know comes before the change.
+    const about = await page.text('#change-about');
+    for (const part of ['On the phone, enter the new phrase', 'only the former phrase opens them', 'Save a new copy']) assert.ok(about.includes(part), part);
+    await change(PHRASE, NEXT, `${NEXT}!`);
+    await page.until(`document.getElementById('status').textContent !== ''`);
+    await change('not the phrase', NEXT);
+    await failed('The present phrase is wrong. Nothing has changed, and the former phrase opens the database.');
+    await nowhere();
+    await change(PHRASE, PHRASE);
+    await failed('The new phrase is the present one');
+    await change(PHRASE, 'short');
+    await failed('8');
+    await change(PHRASE, NEXT);
+    await said('#changed');
+    assert.match(await page.text('#changed'), /Only the new one opens the database now\. Save a copy/);
+    assert.match(await page.text('#backup-due'), /no backup since the phrase was changed/);
+    await nowhere();
+    // The offer can wait, and the program reminds of it.
+    await page.press('#back');
+    await page.at('open');
+    assert.match(await page.text('#due'), /no backup since the phrase was changed/);
+    await openScreen();
+    await save();
+    assert.equal(readdirSync(join(page.folder, 'copies')).length, 2);
+    assert.equal(await check(NEXT), 'same');
+    await page.press('#lock');
+    await unlock(PHRASE);
+    await failed('phrase');
+    await page.at('locked');
+    await unlock(NEXT);
+    await page.at('open');
+    assert.equal(await page.run(`document.querySelector('#reminders')`), null);
+    // A week later it is time again.
+    await page.ask('/test/later', 8 * 24 * 3600);
+    await unlock(NEXT);
+    await page.at('open');
+    assert.match(await page.text('#due'), /more than a week old/);
+    await nowhere();
+  } finally {
+    await page.close();
+  }
+});
+
+test('a copy or a change of the phrase that fails is told as it is', async () => {
+  const page = await open('en');
+  const { open: openScreen, save, check, change, failed } = safety(page);
+  const copies = join(page.folder, 'copies');
+  /** The answer of the program to the next such request. */
+  const answers = (op, failure) => page.run(`{ const invoke = window.__TAURI__.core.invoke;
+    window.__TAURI__.core.invoke = async (command, values) => {
+      if (values.request.op !== '${op}') return invoke(command, values);
+      window.__TAURI__.core.invoke = invoke;
+      return { failure: ${JSON.stringify({ saved: 'no', detail: '', ...failure })} };
+    }; }`);
+  const failure = () => page.text('#failure');
+  try {
+    await page.create();
+    await page.add('Mail');
+    await openScreen();
+    await save();
+    // No word of the copy before stands next to the failure.
+    rmSync(copies, { recursive: true });
+    await page.press('#backup-save');
+    await failed('The folder for copies is not there, so no copy was made');
+    assert.equal(await page.run(`document.querySelector('#backup-made')`), null);
+    mkdirSync(copies);
+    await save();
+    await answers('back_up', { code: 'backup_left', left: 'demo left.kdbx' });
+    await page.press('#backup-save');
+    await failed('The file “demo left.kdbx” may be left in the folder. It was not checked and does not count as a copy');
+    assert.equal(await page.run(`document.querySelector('#backup-made')`), null);
+    assert.doesNotMatch(await failure(), /opened and checked/);
+
+    // A damaged copy, and one that is gone.
+    const [name] = readdirSync(copies);
+    writeFileSync(join(copies, name), readFileSync(join(copies, name)).subarray(0, 40));
+    assert.equal(await check(PHRASE), 'damaged');
+    assert.match(await page.text('#check-found'), /is no use as a copy/);
+    await page.press('#check-pick');
+    await page.until(`document.querySelector('#check-found') === null`);
+    rmSync(join(copies, name));
+    await page.type('#check-phrase', PHRASE);
+    await page.press('#check-form [type=submit]');
+    await failed('The file of the copy cannot be read');
+    assert.equal(await page.value('#check-phrase'), '');
+
+    for (const [opens, text] of [['former', 'The phrase was not changed: the former one opens the database file.'],
+      ['new', 'The new phrase opens the database file already, and the former one does not.'],
+      ['unknown', 'Remember both and try the new one first.']]) {
+      await answers('change_phrase', { code: 'write_failed', opens });
+      await change(PHRASE, NEXT);
+      await failed(text);
+      assert.equal(await page.run(`document.querySelector('#changed')`), null);
+      assert.equal(await page.run(`[...document.querySelectorAll('input')].map((one) => one.value).join('')`), '');
+    }
+  } finally {
+    await page.close();
+  }
+});
+
+test('a change of the phone under the former phrase is a question and is not lost', async () => {
+  const page = await open('en');
+  const { open: openScreen, change, unlock, failed, said } = safety(page);
+  const file = join(page.folder, 'base/demo.kdbx');
+  try {
+    await page.create();
+    await page.add('Example shop');
+    const former = readFileSync(file);
+    await openScreen();
+    await change(PHRASE, NEXT);
+    await said('#changed');
+    await page.press('#lock');
+    await page.at('locked');
+    // The phone has not heard of the new phrase.
+    writeFileSync(file, former);
+    assert.equal(await page.ask('/test/event', 'phone'), null);
+    await unlock(NEXT);
+    await page.at('blocked');
+    await said('#other-phrase');
+    const text = await page.text('#screen');
+    assert.match(text, /The file is sound, but it was saved with another phrase/);
+    assert.doesNotMatch(text, /damaged/i);
+    await page.type('#other-phrase #phrase', 'not the phrase');
+    await page.press('#other-phrase [type=submit]');
+    await failed('phrase');
+    assert.equal(await page.value('#other-phrase #phrase'), '');
+    await page.type('#other-phrase #phrase', PHRASE);
+    await page.press('#other-phrase [type=submit]');
+    await said('#accept-yes, [data-whole="0"]');
+    assert.match(await page.text('#phrases'), /different phrases/);
+    await page.press('[data-item] [data-show]');
+    await page.until(`document.querySelector('[data-item]').textContent.includes('phone-user')`);
+    await page.takeFile();
+    await page.at('open');
+    await page.until(`document.querySelector('#entries').textContent.includes('phone-user')`);
+    // The file opens with the former phrase again, and the program says so.
+    assert.match(await page.text('#returned'), /opens with another phrase now/);
+    await page.press('#returned-change');
+    await page.at('safety');
+    assert.equal(await page.run('document.activeElement.id'), 'phrase-now');
+    await change(PHRASE, NEXT);
+    await said('#changed');
+    await page.press('#back');
+    await page.at('open');
+    assert.equal(await page.run(`document.querySelector('#returned')`), null);
+    await page.press('#lock');
+    await unlock(NEXT);
+    await page.at('open');
+    await page.until(`document.querySelector('#entries').textContent.includes('phone-user')`);
+  } finally {
+    await page.close();
+  }
+});
+
 test('every text is there in both languages, and every failure has one', () => {
   // A second text of the same name would take the place of the first in silence.
   const names = [...read('../page/texts.js').matchAll(/^( {2,4}\w+): \[/gm)].map((match) => match[1]);
@@ -3537,7 +3788,7 @@ test('every text is there in both languages, and every failure has one', () => {
   for (const word of words('trouble')) assert.ok(`trouble_${word}` in texts, word);
   for (const word of [...words('link'), 'off', 'reached']) assert.ok(`link_${word}` in texts, word);
   for (const [, word] of read('../../core/access/src/wire.rs').split('impl State')[1].matchAll(/=> "(\w+)"/g)) assert.ok(`state_${word}` in texts, word);
-  for (const name of ['agents.js', 'app.js', 'choose.js', 'import.js', 'update.js']) {
+  for (const name of ['agents.js', 'app.js', 'backup.js', 'choose.js', 'import.js', 'update.js']) {
     const keys = [...read(`../page/${name}`).matchAll(/\bt\('(\w+)'/g)];
     assert.ok(keys.length > 20, name);
     for (const [, key] of keys) assert.ok(key in texts, key);
@@ -3549,8 +3800,8 @@ test('every text is there in both languages, and every failure has one', () => {
 });
 
 test('the page has no way to the network, to files or to markup', () => {
-  assert.deepEqual(readdirSync(join(here, '../page')).sort(), ['agents.js', 'app.js', 'choose.js', 'import.js', 'index.html', 'style.css', 'texts.js', 'update.js']);
-  for (const name of ['agents.js', 'app.js', 'choose.js', 'import.js', 'texts.js', 'update.js', 'index.html', 'style.css']) {
+  assert.deepEqual(readdirSync(join(here, '../page')).sort(), ['agents.js', 'app.js', 'backup.js', 'choose.js', 'import.js', 'index.html', 'style.css', 'texts.js', 'update.js']);
+  for (const name of ['agents.js', 'app.js', 'backup.js', 'choose.js', 'import.js', 'texts.js', 'update.js', 'index.html', 'style.css']) {
     const text = read(`../page/${name}`);
     assert.doesNotMatch(text, /https?:|fetch\(|XMLHttpRequest|WebSocket|EventSource|sendBeacon|url\(|import\(/, name);
     assert.doesNotMatch(text, /innerHTML|insertAdjacentHTML|document\.write|\beval\b|localStorage|sessionStorage|indexedDB|console\./, name);

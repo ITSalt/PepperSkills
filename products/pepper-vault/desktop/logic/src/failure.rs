@@ -59,6 +59,15 @@ codes! {
     // A save that did not simply fail.
     SavedNotFinished = "saved_not_finished",
     MaybeSaved = "maybe_saved",
+    // The backup and the change of the phrase.
+    BackupFolder = "backup_folder",
+    BackupPlace = "backup_place",
+    BackupFailed = "backup_failed",
+    BackupLeft = "backup_left",
+    BackupUnreadable = "backup_unreadable",
+    FormerPhrase = "former_phrase",
+    SamePhrase = "same_phrase",
+    PhraseUnfinished = "phrase_unfinished",
     // The import.
     ImportUnreadable = "import_unreadable",
     ImportTooLarge = "import_too_large",
@@ -100,6 +109,15 @@ codes! {
     Clipboard = "clipboard",
 }
 
+/// Which of two phrases opens the file after a change that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Opens {
+    Former,
+    New,
+    Unknown,
+}
+
 /// What the page gets instead of an answer. `detail` is for a report about a
 /// defect. It is made of texts of the program and the system, names of files
 /// and fingerprints, never of a value.
@@ -112,6 +130,11 @@ pub struct Failure {
     /// holds. Both are kept.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub holds: Option<usize>,
+    /// The file that a backup which failed may have left in the folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opens: Option<Opens>,
 }
 
 pub type Result<T> = std::result::Result<T, Failure>;
@@ -123,6 +146,8 @@ impl Failure {
             saved: Saved::No,
             detail: detail.to_string(),
             holds: None,
+            left: None,
+            opens: None,
         }
     }
 }
@@ -249,6 +274,8 @@ impl From<Error> for Failure {
             saved,
             detail: error.to_string(),
             holds: None,
+            left: None,
+            opens: None,
         }
     }
 }

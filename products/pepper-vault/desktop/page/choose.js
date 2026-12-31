@@ -328,6 +328,7 @@ export function choiceScreen() {
     h('p', { id: 'versions-about' }, explanation()),
     versions,
     commonLine() ? h('p', { class: 'muted', id: 'common' }, commonLine()) : null,
+    choice.phrases ? h('p', { class: 'note', id: 'phrases' }, t('choice_phrases')) : null,
   ];
   if (asking !== null) return [...about, askWhole(asking)];
   if (foreign) return [...about, h('div', { class: 'actions' }, wholeButtons([0, 1]))];

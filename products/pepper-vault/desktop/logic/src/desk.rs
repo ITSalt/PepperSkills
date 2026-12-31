@@ -13,7 +13,8 @@ use pepper_vault_codec::{
     ReadOnly, Reason, Secret, Uuid,
 };
 use pepper_vault_store::{
-    Accepted, Block, Choice, Decision, Digest, Disk, Error, Opened, Place, Side, Vault,
+    Accepted, Backup, Block, Choice, Comparison, Decision, Digest, Disk, Error, Opened, Place,
+    Side, Vault,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -74,6 +75,10 @@ pub enum Pick {
     Import,
     /// A program for an action of an agent.
     Program,
+    /// The folder for backups.
+    Backups,
+    /// A backup to check.
+    Backup,
 }
 
 /// What the application needs from the system.
@@ -219,6 +224,26 @@ enum Request {
     Restore {
         version: String,
     },
+    /// The phrase of the version that `Versions` asks for.
+    OtherPhrase {
+        phrase: Entered,
+    },
+    /// Choose the folder for backups. `null` if the owner cancelled.
+    BackupPick,
+    /// Write a backup into that folder.
+    BackUp,
+    /// Choose a backup to check. `null` if the owner cancelled.
+    CheckPick,
+    /// Open it with this phrase and compare it with the database.
+    CheckBackup {
+        phrase: Entered,
+    },
+    ChangePhrase {
+        former: Entered,
+        phrase: Entered,
+    },
+    /// The owner knows that the database has another phrase now, and wants it so.
+    PhraseRight,
     /// Choose a file with old passwords. `null` if the owner cancelled.
     ImportPick,
     ImportRead {
@@ -248,13 +273,27 @@ struct Open<E: Engine> {
     outline: Outline,
     /// The file that is being imported. It goes with the session.
     importing: Option<Importing>,
+    /// The other phrase of a change that did not simply succeed. The file can
+    /// still turn out to have it.
+    spare: Option<Key>,
+    /// The last backup. The outer `None` means that nobody can tell.
+    backup: Option<Option<Backup>>,
+    /// The backup that the owner has chosen to check.
+    checking: Option<PathBuf>,
+    /// A decision has put the database under another phrase, probably back
+    /// under the former one, and the owner has not said yet that this is right.
+    returned: bool,
 }
 
 /// The file is not the version that this computer accepted last. Nothing is
 /// shown or saved until the owner has chosen.
 struct Blocked<E: Engine> {
     vault: Vault<E>,
-    key: Key,
+    keys: Keys,
+    /// The version whose phrase the owner is asked for.
+    asked: Option<Choice>,
+    /// The first key is from a change of the phrase that was not finished here.
+    changing: bool,
     /// What the owner was shown. The decision counts for exactly this.
     seen: Option<Seen>,
     /// The two versions that are compared by their fields.
@@ -263,8 +302,23 @@ struct Blocked<E: Engine> {
     importing: Option<Importing>,
 }
 
+impl<E: Engine> Blocked<E> {
+    fn new(vault: Vault<E>, key: Key) -> Self {
+        Self {
+            vault,
+            keys: Keys::new(key),
+            asked: None,
+            changing: false,
+            seen: None,
+            choosing: None,
+            importing: None,
+        }
+    }
+}
+
 struct Seen {
     file: Disk,
+    accepted: Option<Digest>,
     conflicts: Vec<pepper_vault_store::Conflict>,
     new_registry: bool,
     choices: Vec<Digest>,
@@ -307,7 +361,7 @@ pub struct Desk<E: Engine, H> {
     /// Opening, saving or comparing takes seconds: every other request is
     /// refused meanwhile, and the window does not close.
     working: AtomicBool,
-    /// The dialog for an import is open. That is no work: the database locks
+    /// A dialog over an open database is there. That is no work: the database locks
     /// meanwhile as at any other time.
     choosing: AtomicBool,
     /// The system wants the database locked. If a request works, that comes
@@ -352,6 +406,21 @@ pub(crate) fn uuid(text: &str) -> Result<Uuid> {
         *byte = u8::from_str_radix(digits, 16).map_err(|_| Code::Internal)?;
     }
     Ok(Uuid(id))
+}
+
+/// A phrase alone: this program has no key files.
+fn phrased(phrase: Secret) -> Key {
+    Key {
+        passphrase: phrase,
+        key_file: None,
+    }
+}
+
+fn long_enough(phrase: &Secret) -> Result<()> {
+    match text(phrase)?.chars().count() < SHORTEST_PHRASE {
+        true => Err(Code::ShortPhrase.into()),
+        false => Ok(()),
+    }
 }
 
 fn text(secret: &Secret) -> Result<&str> {
@@ -430,14 +499,18 @@ fn write_new(file: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 impl<E: Engine> Open<E> {
-    fn new(engine: &E, vault: Vault<E>, key: Key, opened: Opened<E::Snapshot>) -> Result<Self> {
+    fn new(engine: &E, mut vault: Vault<E>, key: Key, opened: Opened<E::Snapshot>) -> Result<Self> {
         Ok(Self {
+            backup: vault.status().backup.ok(),
             outline: engine.outline(&opened.snapshot)?,
             vault,
             key,
             accepted: opened.accepted,
             snapshot: opened.snapshot,
             importing: None,
+            spare: None,
+            checking: None,
+            returned: false,
         })
     }
 
@@ -638,8 +711,11 @@ impl<E: Engine, H: Host> Desk<E, H> {
             }
             return Ok(self.state(&inner));
         }
-        if matches!(request, Request::ImportPick) {
-            return self.pick_import(now);
+        match request {
+            Request::ImportPick => return self.pick_import(now),
+            Request::BackupPick => return self.pick_backups(now),
+            Request::CheckPick => return self.pick_backup(now),
+            _ => (),
         }
         let long = matches!(
             request,
@@ -659,6 +735,10 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 | Request::History
                 | Request::Compare { .. }
                 | Request::Restore { .. }
+                | Request::OtherPhrase { .. }
+                | Request::BackUp
+                | Request::CheckBackup { .. }
+                | Request::ChangePhrase { .. }
                 | Request::ImportSave
         );
         let _work = match long {
@@ -705,7 +785,10 @@ impl<E: Engine, H: Host> Desk<E, H> {
         match request {
             Request::State | Request::Touch => (),
             // Answered before.
-            Request::Pick { .. } | Request::ImportPick => return Err(Code::Internal.into()),
+            Request::Pick { .. }
+            | Request::ImportPick
+            | Request::BackupPick
+            | Request::CheckPick => return Err(Code::Internal.into()),
             Request::Language { language } => {
                 inner.settings.language = Some(language);
                 self.keep_settings(inner);
@@ -852,6 +935,13 @@ impl<E: Engine, H: Host> Desk<E, H> {
             Request::History => return self.history(inner),
             Request::Compare { version } => return compare(opened(inner)?, &version),
             Request::Restore { version } => self.restore(inner, &version, now)?,
+            Request::OtherPhrase { phrase } => return self.other_phrase(inner, phrase.0, now),
+            Request::BackUp => return self.back_up(inner, now),
+            Request::CheckBackup { phrase } => return check_backup(opened(inner)?, phrase.0),
+            Request::ChangePhrase { former, phrase } => {
+                self.change_phrase(inner, former.0, phrase.0, now)?;
+            }
+            Request::PhraseRight => self.phrase_right(inner)?,
             Request::ImportRead { kind, letters } => {
                 imported(opened(inner)?)?.read(kind, letters)?;
                 return look(opened(inner)?);
@@ -922,6 +1012,10 @@ impl<E: Engine, H: Host> Desk<E, H> {
             let groups: Vec<_> = open.outline.groups.iter().map(group).collect();
             state["groups"] = json!(groups);
             state["importing"] = json!(open.importing.is_some());
+            state["returned"] = json!(open.returned);
+            // The time of the last request is near enough for days.
+            let folder = inner.settings.backups.as_deref();
+            state["backup"] = backup(open, folder, inner.idle_from.unix());
         }
         if let Session::Blocked { blocked, .. } = &inner.session {
             state["importing"] = json!(blocked.importing.is_some());
@@ -987,9 +1081,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
             return Err(Code::NotOpen.into());
         };
         let file = file.clone();
-        if text(&phrase)?.chars().count() < SHORTEST_PHRASE {
-            return Err(Code::ShortPhrase.into());
-        }
+        long_enough(&phrase)?;
         self.free(&file)?;
         let place = self.place(&file)?;
         // Left from a database that was here before and is gone. Its copies
@@ -1000,12 +1092,10 @@ impl<E: Engine, H: Host> Desk<E, H> {
                 .with_extension(format!("old-{}", hex(random()?)));
             fs::rename(&place.state, aside).map_err(|e| Failure::new(Code::Disk, e))?;
         }
+        let _ = self.note_returned(&file, false);
         let states = place.state.parent().unwrap_or(&self.directory);
         fs::create_dir_all(states).map_err(|e| Failure::new(Code::Disk, e))?;
-        let key = Key {
-            passphrase: phrase,
-            key_file: None,
-        };
+        let key = phrased(phrase);
         let bytes = self.engine.create(&key, &name(&file), now.unix())?;
         write_new(&file, &bytes)?;
         let (vault, opened) = match Vault::set_up(place, self.engine.clone(), &key) {
@@ -1023,8 +1113,9 @@ impl<E: Engine, H: Host> Desk<E, H> {
         Ok(())
     }
 
-    fn opened(&self, inner: &mut Inner<E>, file: PathBuf, open: Box<Open<E>>, now: Moment) {
+    fn opened(&self, inner: &mut Inner<E>, file: PathBuf, mut open: Box<Open<E>>, now: Moment) {
         self.note(&file, &open.accepted.id, now);
+        open.returned |= self.was_returned(&file);
         // Nothing waits any more, or it would not be open.
         if let Some(pending) = self.pending(&file) {
             let _ = pending.settle(&pending.read());
@@ -1066,10 +1157,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
         let place = self.place(&file)?;
         let states = place.state.parent().unwrap_or(&self.directory);
         fs::create_dir_all(states).map_err(|e| Failure::new(Code::Disk, e))?;
-        let key = Key {
-            passphrase: phrase,
-            key_file: None,
-        };
+        let key = phrased(phrase);
         let first = |blocks: &[Block]| matches!(blocks, [Block::NotSetUp]);
         let (vault, opened) = match Vault::open(place.clone(), self.engine.clone()) {
             Ok(mut vault) => {
@@ -1083,13 +1171,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
                     Err(error) => return Err(error.into()),
                 };
                 let Some(opened) = opened else {
-                    let blocked = Box::new(Blocked {
-                        vault,
-                        key,
-                        seen: None,
-                        choosing: None,
-                        importing: None,
-                    });
+                    let blocked = Box::new(Blocked::new(vault, key));
                     inner.session = Session::Blocked { file, blocked };
                     return Ok(());
                 };
@@ -1189,9 +1271,23 @@ impl<E: Engine, H: Host> Desk<E, H> {
         Err(self.after(inner, error, now))
     }
 
+    fn pick_import(&self, now: Moment) -> Result<Value> {
+        self.picked(Pick::Import, now, |inner, file| {
+            let open = opened(inner)?;
+            open.importing = Some(Importing::open(&file)?);
+            look(open)
+        })
+    }
+
     /// The dialog is open for as long as the owner likes, with an open database
     /// behind it. So this does not count as work, and nothing waits for it.
-    fn pick_import(&self, now: Moment) -> Result<Value> {
+    /// `null` if the owner cancelled.
+    fn picked(
+        &self,
+        what: Pick,
+        now: Moment,
+        take: impl FnOnce(&mut Inner<E>, PathBuf) -> Result<Value>,
+    ) -> Result<Value> {
         if self.choosing.swap(true, Ordering::SeqCst) {
             return Err(Code::Busy.into());
         }
@@ -1203,7 +1299,8 @@ impl<E: Engine, H: Host> Desk<E, H> {
             self.expire(&mut inner, now);
             inner.idle_from = now;
             let open = opened(&mut inner)?;
-            if self.engine.read_only(&open.snapshot).is_some() {
+            // Only a backup changes nothing.
+            if what == Pick::Import && self.engine.read_only(&open.snapshot).is_some() {
                 return Err(Code::ReadOnly.into());
             }
         }
@@ -1212,19 +1309,16 @@ impl<E: Engine, H: Host> Desk<E, H> {
         let started = Instant::now();
         let picked = self
             .host
-            .pick(Pick::Import, self.language().unwrap_or(Language::En));
+            .pick(what, self.language().unwrap_or(Language::En));
         let _work = self.work()?;
         let mut inner = self.inner();
-        let open = opened(&mut inner)?;
+        opened(&mut inner)?;
         if locks != self.locks.load(Ordering::SeqCst) {
             return Err(Code::NotOpen.into());
         }
         let answer = match picked {
             None => Ok(Value::Null),
-            Some(file) => Importing::open(&file).and_then(|importing| {
-                open.importing = Some(importing);
-                look(open)
-            }),
+            Some(file) => take(&mut inner, file),
         };
         let chosen = started.elapsed();
         inner.idle_from = Moment::new(now.running + chosen, now.wall + chosen);
@@ -1418,13 +1512,12 @@ fn lock<E: Engine>(session: &mut Session<E>) {
 fn block<E: Engine>(inner: &mut Inner<E>) {
     inner.session = match std::mem::replace(&mut inner.session, Session::Start) {
         Session::Open { file, open, .. } => {
-            let blocked = Box::new(Blocked {
-                vault: open.vault,
-                key: open.key,
-                seen: None,
-                choosing: None,
-                importing: open.importing,
-            });
+            let mut blocked = Box::new(Blocked::new(open.vault, open.key));
+            blocked.importing = open.importing;
+            if let Some(spare) = open.spare {
+                blocked.keys.add(spare);
+                blocked.changing = true;
+            }
             Session::Blocked { file, blocked }
         }
         other => other,
@@ -1465,9 +1558,16 @@ fn compare<E: Engine>(open: &mut Open<E>, version: &str) -> Result<Value> {
     };
     let version = Digest::parse(version).ok_or(Code::Internal)?;
     let compared = open.vault.compare(side(open.accepted.id), side(version))?;
+    differing(open, compared)
+}
+
+/// Whether the second version opens, and how it differs from the current one,
+/// which comes first.
+fn differing<E: Engine>(open: &Open<E>, compared: Comparison<E::Snapshot>) -> Result<Value> {
     let mut row = json!({ "opens": compared.second.refusal.is_none() });
     if let Some(refusal) = compared.second.refusal {
         row["damaged"] = json!(refusal.reason == Reason::Damaged);
+        row["phrase"] = json!(refusal.reason == Reason::Authentication);
         return Ok(row);
     }
     let differences = compared.differences?;
@@ -1559,7 +1659,11 @@ fn list<E: Engine>(open: &Open<E>, group: Option<String>, query: &str) -> Result
 }
 
 mod actions;
+mod safety;
 mod versions;
+
+use safety::{backup, check_backup};
+use versions::Keys;
 
 pub(crate) use actions::Known;
 

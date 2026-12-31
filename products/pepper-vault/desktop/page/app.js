@@ -5,6 +5,7 @@ import { choiceScreen, copiesNote, startChoice } from './choose.js';
 import { importScreen, openImport, startImport } from './import.js';
 import { drawUpdate, startUpdates } from './update.js';
 import { drawAgents, dropAgents, escapeAgents, startAgents } from './agents.js';
+import { closeSafety, elsewhere, openSafety, reminders, safetyScreen } from './backup.js';
 
 const FIELDS = ['Title', 'UserName', 'Password', 'URL', 'Notes'];
 const byId = (id) => document.getElementById(id);
@@ -24,7 +25,7 @@ let aim = null;
 
 /** What the owner looks at. Everything from a database is in here. */
 function fresh() {
-  return { group: null, query: '', selected: null, entry: null, editor: null, list: null, versions: null, choosing: null, history: null, importing: null };
+  return { group: null, query: '', selected: null, entry: null, editor: null, list: null, versions: null, choosing: null, history: null, importing: null, safety: null };
 }
 
 // ---------------------------------------------------------------- program
@@ -261,10 +262,12 @@ function clearFailure() {
   byId('failure').replaceChildren();
 }
 
-function showFailure({ code, saved, detail, edit, file }) {
-  const known = file ? `${file} ` : edit || saved !== 'no' ? t(`saved_${saved}`) + ' ' : '';
+function showFailure({ code, saved, detail, edit, file, left, opens }) {
+  // After a change of the phrase the first thing to know is which one opens the file.
+  const known = file ? `${file} ` : opens ? `${t(`opens_${opens}`)} `
+    : edit || saved !== 'no' ? t(`saved_${saved}`) + ' ' : '';
   byId('failure').replaceChildren(
-    h('p', {}, known + failureText(code, { detail })),
+    h('p', {}, known + failureText(code, { detail, name: left })),
     detail ? h('details', {}, h('summary', { tabindex: 0 }, t('details')), h('code', {}, detail)) : '',
     button(t('close'), clearFailure));
 }
@@ -313,9 +316,10 @@ function render() {
     adrift: adriftScreen,
   };
   drawn = state.session;
-  const over = drawn !== 'open' ? null : view.importing ? 'import' : view.history ? 'history' : null;
-  screen.className = over ?? drawn;
-  screen.replaceChildren(...(over === 'import' ? importScreen() : over ? historyScreen() : screens[drawn]()));
+  const over = drawn !== 'open' ? null : ['importing', 'history', 'safety'].find((name) => view[name]);
+  const overs = { importing: importScreen, history: historyScreen, safety: safetyScreen };
+  screen.className = over === 'importing' ? 'import' : over ?? drawn;
+  screen.replaceChildren(...(overs[over] ?? screens[drawn])());
   if (view.editor) drawCard();
   const first = screen.querySelector('[data-first]') ?? screen;
   first.focus();
@@ -355,6 +359,7 @@ function startScreen() {
     recent.length
       ? h('section', { 'aria-labelledby': 'recent' }, h('h2', { id: 'recent' }, t('recent')), h('ul', {}, recent))
       : h('p', { class: 'muted' }, t('start_empty')),
+    elsewhere(),
   ];
 }
 
@@ -424,9 +429,11 @@ function openScreen() {
       state.read_only ? null : button(t('add'), startAdding, { class: 'primary', id: 'add' }),
       state.read_only ? null : button(t('import'), startImport, { id: 'import' }),
       button(t('history'), () => long('looking', openHistory), { id: 'history' }),
+      button(t('safety'), () => openSafety(), { id: 'safety' }),
       button(t('lock'), lock, { id: 'lock' }),
       languageButton()),
     state.read_only ? h('p', { class: 'note' }, t('read_only', { cause: t(state.read_only) })) : null,
+    reminders(),
     h('div', { class: 'columns' },
       h('nav', { id: 'groups', 'aria-label': t('groups') }, groupPane()),
       h('section', { id: 'entries', 'aria-label': t('entries') }),
@@ -558,7 +565,7 @@ function drawCard() {
     for (const name of FIELDS) if (name !== 'Password') drawSecret(name);
   }
   // Locking stays possible at any time.
-  for (const part of [byId('groups'), byId('entries'), byId('add'), byId('import'), byId('history'), byId('language'), screen.querySelector('.search')]) {
+  for (const part of [byId('groups'), byId('entries'), byId('add'), byId('import'), byId('history'), byId('safety'), byId('reminders'), byId('language'), screen.querySelector('.search')]) {
     if (part) part.inert = editing;
   }
 }
@@ -1092,7 +1099,10 @@ function rebaseGroup(draft) {
 
 /** Ask what there is to choose from. If nothing is left, the database is open. */
 async function loadVersions() {
-  const answer = await call('versions');
+  return showVersions(await call('versions'));
+}
+
+function showVersions(answer) {
   if (answer.session) return settled(answer, 'choice_none_left');
   view.versions = answer;
   startChoice(answer.choice);
@@ -1128,6 +1138,7 @@ function versionsScreen() {
   // Without a usable file this is no choice between two: bring one back.
   const broken = rows.length > 0 && !onDisk?.opens;
   const what = !broken ? 'versions' : !onDisk ? 'missing' : onDisk.damaged ? 'damaged' : 'closed';
+  const asks = view.versions?.asks;
   return [
     h('header', {},
       h('h1', {}, t(`${what}_title`, { name: state.file.name })), button(t('lock'), lock, { id: 'lock' })),
@@ -1136,13 +1147,37 @@ function versionsScreen() {
     view.editor ? h('p', { class: 'note' }, t('versions_draft')) : null,
     state.importing ? h('p', { class: 'note' }, t('versions_import')) : null,
     ...(!view.versions ? [] : choice ? choiceScreen() : [
-      rows.length ? h('p', { id: 'versions-about' }, t(`${what}_about`)) : null,
+      rows.length ? h('p', { id: 'versions-about' }, t(asks?.kind === 'file' ? 'other_about' : `${what}_about`)) : null,
+      asks ? askPhrase(asks) : null,
+      asks && rows.length ? h('p', {}, t('other_phrase_without')) : null,
       h('ul', {}, versionRows(rows, broken))]),
     view.versions?.copies.length ? copiesNote() : null,
     // A comparison that has failed can be repeated.
     view.versions && !choice && !rows.length && !view.versions.copies.length
       ? h('div', { class: 'actions' }, button(t('compare_again'), () => compare(), { id: 'compare-again' })) : null,
   ].filter(Boolean);
+}
+
+/** A version is under another phrase. That is no damage: with its phrase it is
+ *  compared like any other. */
+function askPhrase({ kind, name }) {
+  const submit = (event) => {
+    event.preventDefault();
+    const phrase = byId('phrase').value;
+    long('comparing', async () => {
+      let answer;
+      try {
+        answer = await call('other_phrase', { phrase });
+      } finally {
+        for (const input of screen.querySelectorAll('input')) input.value = '';
+      }
+      await showVersions(answer);
+    });
+  };
+  return h('form', { id: 'other-phrase', class: 'question', onsubmit: submit },
+    h('p', {}, t(`other_phrase_${kind}`, { name })),
+    field('phrase', t('phrase_other'), { type: 'password', required: true, 'data-first': true }),
+    h('div', { class: 'actions' }, h('button', { type: 'submit', class: 'primary', tabindex: 0 }, t('compare_phrase'))));
 }
 
 /** Versions that cannot be compared with each other: only one of them opens. */
@@ -1212,7 +1247,7 @@ function historyScreen() {
   const details = () => {
     const count = (found.added ?? 0) + (found.removed ?? 0) + (found.changed ?? 0);
     return h('div', { class: 'found', id: 'found', tabindex: -1 },
-      h('p', {}, !found.opens ? t(found.damaged ? 'history_damaged' : 'version_closed')
+      h('p', {}, !found.opens ? t(found.damaged ? 'history_damaged' : found.phrase ? 'history_phrase' : 'version_closed')
         : count ? t('history_differs', { count, ...found }) : t('history_same')),
       found.groups ? h('p', {}, t('history_groups')) : null,
       !found.opens ? null : asking
@@ -1325,6 +1360,16 @@ function adriftScreen() {
   ];
 }
 
+/** After a change that leaves the screen as it is. False if the database was locked
+ *  meanwhile: then that is said. */
+async function goesOn(next) {
+  state = next;
+  if (state.session === 'open') return true;
+  await enter();
+  say(t(confirmed ?? 'locked_now'));
+  return false;
+}
+
 /** The computer goes to sleep, the screen is locked, another user takes over or
  *  the idle minutes are over. Drop everything before asking anything: the page may
  *  not run again until the computer wakes up. No answer to a question from before
@@ -1377,6 +1422,8 @@ window.addEventListener('keydown', (event) => {
     // Escape would drop every answer: only the button cancels an import.
   } else if (view.history) {
     if (event.key === 'Escape') closeHistory();
+  } else if (view.safety) {
+    if (event.key === 'Escape') closeSafety();
   } else if (view.editor) {
     if (event.key !== 'Escape') return;
     if (changed().length) say(t('unsaved'));
@@ -1396,8 +1443,8 @@ function become(next) {
 }
 
 export {
-  act, adrift, answerButton, become, button, byId, call, change, changed, clearFailure, compare, conceal, drawGroups, fieldName, focus, forget,
-  h, hold, loadList, lock, long, poll, render, saved, say, screen, settled, showFailure, state, strip, view, warn, FIELDS, PLAIN, Refused,
+  act, adrift, answerButton, become, button, byId, call, change, changed, clearFailure, compare, conceal, drawGroups, field, fieldName, focus, forget,
+  goesOn, h, hold, loadList, lock, long, poll, render, saved, say, screen, settled, showFailure, state, strip, view, warn, FIELDS, PLAIN, Refused,
 };
 
 async function start() {

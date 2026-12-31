@@ -2,6 +2,9 @@
 //! through the page with invented data in that folder, and the program ends
 //! with a report there. The data of the owner is not touched.
 //!
+//! `--probe-copy FOLDER` goes on with it on a clean folder: the only database there is
+//! the last backup of that walk, and `expected.json` is its report.
+//!
 //! `--probe-update FOLDER` tries the update in the same way: this version replaces
 //! itself with a newer one, which starts with the same words and writes the report.
 //!
@@ -12,6 +15,7 @@ mod another;
 
 use crate::system;
 use another::Another;
+pub use another::{copies, copy};
 use pepper_vault_desktop_logic::Kdbx;
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -26,6 +30,7 @@ pub struct Trial(pub Option<Asked>);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum What {
     Owner,
+    Copy,
     Update,
     Agents,
 }
@@ -36,8 +41,9 @@ pub struct Asked {
     what: What,
 }
 
-const WORDS: [(&str, What); 3] = [
+const WORDS: [(&str, What); 4] = [
     ("--probe", What::Owner),
+    ("--probe-copy", What::Copy),
     ("--probe-update", What::Update),
     ("--probe-agents", What::Agents),
 ];
@@ -77,10 +83,14 @@ pub fn requested() -> Option<Asked> {
     let first = arguments.next()?;
     let (_, what) = *WORDS.iter().find(|(word, _)| first == *word)?;
     let folder = PathBuf::from(arguments.next()?);
-    // Without it the walk says that it cannot read the file.
-    let old = old(&folder);
-    let _ = old.parent().map(std::fs::create_dir_all);
-    let _ = std::fs::write(old, OLD);
+    // A computer with nothing but the backup stays one.
+    if what != What::Copy {
+        // Without them the walk says what it cannot read.
+        let old = old(&folder);
+        let _ = old.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(old, OLD);
+        let _ = std::fs::create_dir_all(copies(&folder));
+    }
     let late = folder.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(300));
@@ -125,9 +135,17 @@ pub fn start(window: &WebviewWindow, trial: &Asked) {
         return;
     }
     let walk = include_str!("../../tests/walk.js");
+    // Without records the walk does not match and says so.
+    let expected = match trial.what {
+        What::Copy => std::fs::read(trial.folder.join("expected.json"))
+            .ok()
+            .and_then(|report| serde_json::from_slice::<Value>(&report).ok())
+            .map_or_else(|| json!([]), |report| report["records"].clone()),
+        _ => Value::Null,
+    };
     let _ = window.eval(format!(
         "{walk}\n{{ const {{ invoke }} = window.__TAURI__.core;
-        walk((name) => invoke('probe_event', {{ name }})).then((report) => invoke('probe', {{ report }})); }}"
+        walk((name) => invoke('probe_event', {{ name }}), {expected}).then((report) => invoke('probe', {{ report }})); }}"
     ));
 }
 
@@ -172,7 +190,7 @@ pub fn probe(
         report["system"] = json!(std::env::consts::OS);
         report["webview"] = json!(tauri::webview_version().unwrap_or_default());
         report["version"] = json!(app.package_info().version.to_string());
-        if *what == What::Agents {
+        if matches!(what, What::Agents | What::Copy) {
             finish(folder, &report);
         }
         if *what == What::Update {
@@ -194,7 +212,7 @@ pub fn probe(
                 "import",
                 untouched(folder).map_or_else(
                     |e| Err(e.into()),
-                    |()| good("the file is as it was, and no other has its values"),
+                    |()| good("the file is as it was, and no other has its values or a phrase"),
                 ),
             ),
             (
@@ -240,8 +258,8 @@ fn encrypted(file: &Path) -> Result<(), &'static str> {
     }
 }
 
-/// The import only reads its file and leaves no copy of a value anywhere in
-/// the folder of the trial.
+/// The import only reads its file. No copy of its values and no phrase is anywhere
+/// in the folder of the trial, with the state of the program and the backups.
 fn untouched(folder: &Path) -> Result<(), &'static str> {
     let old = old(folder);
     if std::fs::read(&old).ok().as_deref() != Some(OLD) {
@@ -259,9 +277,11 @@ fn untouched(folder: &Path) -> Result<(), &'static str> {
         }
         // Windows lets nobody read the file of the lock.
         let bytes = std::fs::read(&path).unwrap_or_default();
-        let value = b"invented-import";
-        if bytes.windows(value.len()).any(|part| part == value) {
-            return Err("a value of the import is in the open in a file");
+        for value in ["invented-import", "invented phrase", "changed phrase"] {
+            let value = value.as_bytes();
+            if bytes.windows(value.len()).any(|part| part == value) {
+                return Err("a value of the import or a phrase is in the open in a file");
+            }
         }
     }
     Ok(())

@@ -141,6 +141,35 @@ in [versions.rs](./logic/src/desk/versions.rs) and the screen in
   long as it is there. **Not covered:** a database that is opened here for the first time
   with a copy next to it. The copy has to be moved first and is not compared.
 
+## The backup and the phrase
+
+The way to the [store](../core/store/README.md) is in [safety.rs](./logic/src/desk/safety.rs), the
+screen in [backup.js](./page/backup.js).
+
+- The owner chooses the folder once, and it stays in the settings. A copy is shown as made only
+  after the store has written it, read it back, opened it and compared it. If the writing fails
+  and a file is left, the window names it and says that it is no copy.
+- The window reminds of a copy if there is none, if the last one is more than a week old or from
+  before a change of the phrase, and if the store cannot tell. Nothing is copied by itself.
+- A check opens a chosen file with a phrase and compares it with the database. It writes nothing.
+- A copy is an ordinary database file. On another computer Open database takes it, and that
+  computer begins a history of its own. The store refuses to put a copy next to the database.
+- A change of the phrase asks for the present one, although the database is open. A failure says
+  which phrase opens the file: the former one, the new one, or that nobody knows.
+- Earlier versions and copies keep the phrase that they had. A version in the file, or a copy
+  next to it, that another phrase opens is a question about that phrase and not a damaged file.
+  With the answer both are compared as usual. If the phrases of the two versions differ, the
+  window says which one the database gets.
+- If the owner takes a version with the former phrase, the database opens with it again. The
+  window says so until the phrase is changed or confirmed. The note about it is a file next to
+  the state directory and holds no phrase.
+- No phrase is written down or stays in its field after the answer. The program holds the phrase
+  of an open database, and a second one only until a choice between versions or a change that
+  did not simply succeed is over.
+- **Not covered:** going back to an earlier version with the former phrase from the list of earlier
+  versions. A copy of the settings, the journal and the actions of agents: a backup is the
+  database alone.
+
 ## The update
 
 The logic is in [update.rs](./logic/src/update.rs), the panel in [update.js](./page/update.js).
@@ -240,7 +269,13 @@ runs on a real file.
 CI builds the application on macOS and Windows and starts it with `--probe FOLDER`.
 The window then walks through its own page with invented data in that folder, and
 `probe-report.json` in the archive says what it saw and how long each step took. It
-fails unless the file is KDBX 4 without the texts of the walk in the open.
+fails unless the file is KDBX 4 without the texts of the walk in the open, or if a phrase is in
+any file of that folder.
+
+At its end the walk makes a copy, checks it, changes the phrase and makes another copy. Then
+`--probe-copy FOLDER` starts the application on a clean folder with nothing but that last copy:
+it has to open with the new phrase only and to hold the same records, field by field
+(`probe-copy-report.json`).
 
 In the middle of the walk [another program](./tests/another.rs) changes the file, then
 leaves a copy next to it, and the walk takes one version whole and the next one field by
