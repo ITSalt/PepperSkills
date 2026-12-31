@@ -2641,6 +2641,69 @@ test('nothing can be typed between the last look for changes and the end of the 
   }
 });
 
+test('after a refused replacement the page takes input only on the screen of the closed database (F-1)', async () => {
+  const { page, program, close } = await openUpdate('en');
+  const goOn = () => page.run(`{ window.stop = {}; window.held.splice(0).forEach((go) => go()); }`);
+  const waits = () => page.until('window.held.length > 0');
+  const failed = () => page.until(`document.getElementById('failure').textContent.includes('The update was not installed')`);
+  /** The program really cannot replace itself: what it has loaded is gone. */
+  const refused = async () => {
+    await page.until(`document.querySelector('#edit') || document.querySelector('#entries [data-id]')`);
+    if (!await page.run(`document.querySelector('#edit') !== null`)) await page.press('#entries [data-id]');
+    await page.until(`document.querySelector('#edit') !== null`);
+    await page.press('#edit');
+    await page.until(`document.querySelector('#Notes') !== null`);
+    await page.run(`window.stop = { before: 'update_install' }`);
+    await page.press('#update-start');
+    await waits();
+    const folder = readdirSync(join(page.folder, 'program')).find((name) => name.includes('.update-'));
+    rmSync(join(page.folder, 'program', folder, 'new'));
+    await goOn();
+  };
+  try {
+    await page.until(`document.querySelector('#update-start') !== null`);
+    await between(page);
+    // Only a question about the state that comes after the refusal waits.
+    await page.run(`{ const invoke = window.__TAURI__.core.invoke; window.catches = true;
+      window.__TAURI__.core.invoke = async (command, values) => {
+        const answer = await invoke(command, values);
+        if (window.catches && values.request.op === 'update_install') window.stop = { before: 'state' };
+        return answer;
+      }; }`);
+    await page.create();
+    await page.add('Mail');
+    await refused();
+    await waits();
+    // The database is closed, and the page does not know it yet.
+    assert.equal((await page.ask('/call', { op: 'state' })).ok.session, 'locked');
+    const notes = await page.value('#Notes');
+    await page.run(`document.querySelector('#Notes').focus()`);
+    await page.send('Input.insertText', { text: 'typed' });
+    assert.equal(await page.value('#Notes'), notes);
+    await goOn();
+    await page.at('locked');
+    await failed();
+    assert.equal(program(), 'the former version');
+    await page.run(`document.querySelector('#phrase').focus()`);
+    await page.send('Input.insertText', { text: PHRASE });
+    assert.equal(await page.value('#phrase'), PHRASE);
+    await page.press('form [type=submit]');
+    await page.at('open');
+
+    // Without an answer about the database the page is not stuck.
+    await page.run(`{ const invoke = window.__TAURI__.core.invoke; window.broken = true; window.catches = false;
+      window.__TAURI__.core.invoke = (command, values) => (window.broken && values.request.op === 'state'
+        ? Promise.reject(new Error('no answer')) : invoke(command, values)); }`);
+    await refused();
+    await failed();
+    assert.equal(await page.run(`document.getElementById('screen').inert || document.body.classList.contains('working')`), false);
+    await page.run('window.broken = false');
+    await page.at('locked');
+  } finally {
+    await close();
+  }
+});
+
 test('the switch of the checks cannot be changed while it would be ignored (F-4)', async () => {
   const { page, close } = await openUpdate('en', 2);
   try {

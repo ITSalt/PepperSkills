@@ -43,8 +43,6 @@ async function run(action) {
     if (!failure.code) throw failure;
     if (failure.code === 'update_unsaved') asking = true;
     else {
-      // The database can be closed by now, and that empties the place of a failure.
-      await poll();
       await request('update_state').catch(() => {});
       showFailure(failure);
     }
@@ -90,7 +88,9 @@ async function install(drops) {
     if (asking) return release();
     await request('update_install', { drops });
   } catch (failure) {
-    release();
+    // The database can be closed by now. Its screen comes before any input, and
+    // without an answer the page is let go all the same.
+    await poll(true).finally(release);
     throw failure;
   }
   forget();

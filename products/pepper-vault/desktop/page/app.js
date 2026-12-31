@@ -1232,11 +1232,12 @@ function lock() {
   });
 }
 
-/** The program has locked by itself, or something else has changed. */
-async function poll() {
-  if (working) return;
+/** The program has locked by itself, or something else has changed. `held`: who
+ *  asks holds the page, and lets it go only after the answer. */
+async function poll(held = false) {
+  if (working && !held) return;
   const next = await call('state').catch(() => null);
-  if (!next || working || next.session === 'working') return;
+  if (!next || (working && !held) || next.session === 'working') return;
   if (state.clipboard && !next.clipboard) say(t('cleared'));
   state.clipboard = next.clipboard;
   state.locks = next.locks;
