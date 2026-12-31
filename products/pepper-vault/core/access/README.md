@@ -69,6 +69,8 @@ let channel = Channel::start(host, controller.clone()); // until it is dropped
 `actions` are the profiles that the owner allows this server. For a change, start a
 new channel. `bash access/static.sh DIRECTORY` builds the `file` on Linux x86_64 and
 writes its SHA-256 next to it. `install` puts it into `~/.local/bin` and needs no root.
+It replaces only a regular file. If a directory, a link or anything else is there, it
+refuses with `Command` and leaves nothing behind.
 
 | `Channel::link` | Meaning |
 | --- | --- |

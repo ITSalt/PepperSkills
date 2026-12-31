@@ -102,7 +102,8 @@ pub enum Trouble {
     /// The command on the server speaks another version or knows no relay yet.
     /// Install it again.
     OtherVersion,
-    /// The command on the server has failed, or could not be installed.
+    /// The command on the server has failed, or could not be installed: something
+    /// that is not a regular file can be in its place.
     Command,
     /// The file for the server is not the expected one, or did not get there whole.
     Damaged,
@@ -424,17 +425,21 @@ fn serve(
 /// Put the command on a server, for its account only and without other rights:
 /// `file` is what `static.sh` has built, and `fingerprint` what the application
 /// knows about it. The file on the server is replaced only by a whole one that
-/// has this fingerprint and runs there.
+/// has this fingerprint and runs there. What is not a regular file is not replaced.
 pub fn install(host: &Host, file: &[u8], fingerprint: Fingerprint) -> Result<(), Trouble> {
     host.check()?;
-    // In one line and without a quote, since any shell may have to pass it on.
+    // In one line and without a quote or an exclamation mark, since any shell may
+    // have to pass it on. A directory can appear after the first look, and `mv`
+    // would put the file into it: only the last look at the path counts.
     let script = format!(
         "umask 077; cd \"$HOME\" && mkdir -p .local/bin || exit 1; \
-         f=.local/bin/.pepper-vault-$$; trap \"rm -f $f\" EXIT; cat > $f || exit 1; \
-         s=$(sha256sum $f 2>/dev/null || shasum -a 256 $f) || exit 1; \
-         [ \"${{s%% *}}\" = {} ] || exit 3; \
+         p=.local/bin/pepper-vault; n=.pepper-vault-$$; f=.local/bin/$n; \
+         [ -L $p ] && exit 1; [ -e $p ] && {{ [ -f $p ] || exit 1; }}; \
+         right() {{ s=$(sha256sum $1 2>/dev/null || shasum -a 256 $1) || exit 1; \
+         [ \"${{s%% *}}\" = {} ]; }}; \
+         trap \"rm -f $f $p/$n\" EXIT; cat > $f || exit 1; right $f || exit 3; \
          chmod 700 $f && ./$f mcp < /dev/null || exit 4; \
-         mv -f $f .local/bin/pepper-vault || exit 1",
+         mv -f $f $p && right $p || exit 1",
         String::from(fingerprint)
     );
     let mut ssh = host.ssh(&format!("exec sh -c '{script}'"));

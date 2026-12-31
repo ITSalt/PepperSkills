@@ -282,6 +282,48 @@ fn a_command_to_install_again_is_not_started_twice() {
 }
 
 #[test]
+fn what_is_no_file_is_not_replaced() {
+    let remote = Remote::new();
+    let file = std::path::Path::new(COMMAND);
+    let bytes = fs::read(file).unwrap();
+    let bin = remote.path("home/.local/bin");
+    let place = bin.join("pepper-vault");
+    let text = place.to_str().unwrap();
+    let count = |directory: &std::path::Path| fs::read_dir(directory).unwrap().count();
+    fs::create_dir_all(&place).unwrap();
+    let refused = || {
+        let result = install(&remote.host, &bytes, fingerprint(file));
+        assert_eq!(result, Err(Trouble::Command));
+        assert_eq!(count(&bin), 1);
+    };
+    refused();
+    assert_eq!(count(&place), 0);
+    fs::remove_dir(&place).unwrap();
+    for target in [remote.path("nothing"), remote.path("home")] {
+        std::os::unix::fs::symlink(&target, &place).unwrap();
+        refused();
+        assert_eq!(fs::read_link(&place).unwrap(), target);
+        fs::remove_file(&place).unwrap();
+    }
+    assert_eq!(count(&remote.path("home")), 1);
+    run("mkfifo", &[text]);
+    refused();
+    fs::remove_file(&place).unwrap();
+
+    // A directory that appears only after the first look, when the file is tried.
+    let late = remote.path("late");
+    fs::write(&late, "#!/bin/sh\nmkdir .local/bin/pepper-vault\n").unwrap();
+    let result = install(&remote.host, &fs::read(&late).unwrap(), fingerprint(&late));
+    assert_eq!(result, Err(Trouble::Command));
+    assert_eq!((count(&bin), count(&place)), (1, 0));
+    fs::remove_dir(&place).unwrap();
+
+    remote.install();
+    assert!(fs::read(&place).unwrap() == bytes);
+    assert_eq!(count(&bin), 1);
+}
+
+#[test]
 fn only_the_expected_file_is_installed() {
     let remote = Remote::new();
     remote.script("exit 7");
