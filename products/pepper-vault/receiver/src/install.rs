@@ -1,12 +1,13 @@
 //! What root does on the server: add a target, list the targets, remove one.
-//! Everything of a target carries its name, so removing needs no memory.
+//! Everything of a target carries its name, and `add` begins only if nothing of
+//! that name is there yet. So whatever has the name of a registered target is ours.
 use crate::managed::{look, remains, service};
 use crate::target::{Target, key, valid_account, valid_path};
 use crate::{Error, Receiver};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, chown};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, lchown};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -55,8 +56,19 @@ impl<'a> Place<'a> {
     fn rule(&self) -> PathBuf {
         PathBuf::from(format!("/etc/sudoers.d/pepper-vault-receiver-{}", self.0))
     }
+    /// Where a rule waits for its check. sudo skips names with a dot.
+    fn new_rule(&self) -> PathBuf {
+        self.rule().with_extension("new")
+    }
     fn unit(&self, kind: &str) -> String {
         format!("pepper-vault-receiver-{}.{kind}", self.0)
+    }
+    fn unit_file(&self, kind: &str) -> PathBuf {
+        Path::new(UNITS).join(self.unit(kind))
+    }
+    /// When the timer ran last, as systemd remembers it.
+    fn stamp(&self) -> PathBuf {
+        Path::new("/var/lib/systemd/timers").join(format!("stamp-{}", self.unit("timer")))
     }
 
     pub fn target(&self) -> crate::Result<Target> {
@@ -76,6 +88,40 @@ impl<'a> Place<'a> {
             return Err(Error::NotFound);
         }
         Ok((target, receiver))
+    }
+}
+
+/// Whether the name is taken, also by a link to nowhere.
+fn there(path: &Path) -> bool {
+    !matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
+/// What one run of `add` has created. Nothing else is taken back if it fails:
+/// between the question and the answer somebody may have come first.
+#[derive(Default)]
+struct Made(BTreeSet<PathBuf>);
+
+impl Made {
+    fn directory(&mut self, path: &Path, mode: u32) -> Done {
+        let made = fs::DirBuilder::new().mode(mode).create(path);
+        made.during(path.display())?;
+        self.0.insert(path.into());
+        // Whatever the umask of root is.
+        let rights = fs::Permissions::from_mode(mode);
+        fs::set_permissions(path, rights).during(path.display())
+    }
+
+    fn write(&mut self, path: &Path, mode: u32, text: &str) -> Done {
+        let file = fs::File::options()
+            .create_new(true)
+            .write(true)
+            .mode(mode)
+            .open(path);
+        let mut file = file.during(path.display())?;
+        self.0.insert(path.into());
+        file.write_all(text.as_bytes()).during(path.display())?;
+        let rights = fs::Permissions::from_mode(mode);
+        file.set_permissions(rights).during(path.display())
     }
 }
 
@@ -182,7 +228,7 @@ pub fn add(wanted: &Wanted) -> Done {
     if !Path::new("/run/systemd/system").is_dir() {
         return Err("this server does not run systemd".into());
     }
-    if place.description().exists() || place.directory().exists() {
+    if there(&place.description()) {
         return Err(format!(
             "{0} is there already: remove {0} first",
             wanted.name
@@ -191,9 +237,11 @@ pub fn add(wanted: &Wanted) -> Done {
     if account(&place.account()).is_some() {
         return Err(format!("the account {} is there already", place.account()));
     }
+    let targets = targets()?;
+    nothing_foreign(&place, !targets.is_empty())?;
     // Two states must not share a directory: each would clean up after the other.
     let folder = Path::new(wanted.file).parent();
-    if let Some(other) = targets()?
+    if let Some(other) = targets
         .iter()
         .find(|other| Path::new(&other.path).parent() == folder)
     {
@@ -239,9 +287,10 @@ pub fn add(wanted: &Wanted) -> Done {
     if !agreed()? {
         return Err("nothing was changed".into());
     }
-    if let Err(error) = build(&place, &target, &own, &key, &names) {
-        println!("It did not work. Taking everything back.");
-        return Err(match clean(&place, Some(&target)) {
+    let mut made = Made::default();
+    if let Err(error) = build(&place, &target, &own, &key, &names, &mut made) {
+        println!("It did not work. Taking back what was added.");
+        return Err(match clean(&place, Some(&target), Some(&made)) {
             Ok(()) => error,
             Err(more) => format!("{error}\n{more}"),
         });
@@ -251,30 +300,89 @@ pub fn add(wanted: &Wanted) -> Done {
     Ok(())
 }
 
+/// Refuse if anything that `add` would create is there and not from a receiver.
+fn nothing_foreign(place: &Place, others: bool) -> Done {
+    let mut taken: Vec<String> = [
+        place.directory(),
+        place.rule(),
+        place.new_rule(),
+        place.unit_file("service"),
+        place.unit_file("timer"),
+        place.stamp(),
+        format!("{PROGRAM}.new").into(),
+    ]
+    .iter()
+    .filter(|path| there(path))
+    .map(|path| path.display().to_string())
+    .collect();
+    // systemd also has units in other places, and ours would hide them.
+    for unit in [place.unit("service"), place.unit("timer")] {
+        if !there(&Path::new(UNITS).join(&unit)) && run("systemctl", &["cat", &unit]).is_ok() {
+            taken.push(format!("the unit {unit}"));
+        }
+    }
+    if foreign_program(others) {
+        taken.push(PROGRAM.into());
+    }
+    for path in [TARGETS, STATES] {
+        let directory = fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+        if there(Path::new(path)) && !directory {
+            taken.push(path.into());
+        }
+    }
+    if taken.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "nothing was changed: this is there already, and not from a target of the receiver:\n  {}\n\
+         Look what it is. Move it away, or choose another name",
+        taken.join("\n  ")
+    ))
+}
+
+/// The other targets use the program. Without any, it has to be this very one.
+fn foreign_program(others: bool) -> bool {
+    let program = Path::new(PROGRAM);
+    let regular = || fs::symlink_metadata(program).is_ok_and(|meta| meta.is_file());
+    let same = || {
+        let own = std::env::current_exe().and_then(fs::read);
+        own.is_ok_and(|own| fs::read(program).is_ok_and(|bytes| bytes == own))
+    };
+    there(program) && !(regular() && (others || same()))
+}
+
 fn build(
     place: &Place,
     target: &Target,
     service: &Account,
     key: &str,
     names: &BTreeSet<String>,
+    made: &mut Made,
 ) -> Done {
-    for path in [TARGETS, STATES] {
-        directory(Path::new(path), 0o755)?;
+    for path in [TARGETS, STATES].map(Path::new) {
+        if !there(path) {
+            made.directory(path, 0o755)?;
+        }
     }
     // First of all, so that `remove` finds whatever comes after it.
-    write(&place.description(), 0o644, &(target.line() + "\n"))?;
-    program()?;
+    made.write(&place.description(), 0o644, &(target.line() + "\n"))?;
+    program(made)?;
 
     let ssh = place.home().join(".ssh");
     for path in [&place.directory(), &place.home(), &ssh] {
-        directory(path, 0o755)?;
+        made.directory(path, 0o755)?;
     }
     // It belongs to root, so the account cannot change what its key may do.
     let line = format!("restrict,command=\"deliver {}\" {key}\n", place.0);
-    write(&ssh.join("authorized_keys"), 0o644, &line)?;
-    for path in [&place.directory().join("state"), &place.journal()] {
-        directory(path, 0o700)?;
-        chown(path, Some(service.uid), Some(service.gid)).during(path.display())?;
+    made.write(&ssh.join("authorized_keys"), 0o644, &line)?;
+    // The outer one is given away last: until then nobody else can put a link in
+    // the place of the inner one.
+    let (state, journal) = (place.directory().join("state"), place.journal());
+    for path in [&state, &journal] {
+        made.directory(path, 0o700)?;
+    }
+    for path in [&journal, &state] {
+        lchown(path, Some(service.uid), Some(service.gid)).during(path.display())?;
         crate::journal::checkpoint("state-given");
     }
     let home = place.home().display().to_string();
@@ -285,7 +393,7 @@ fn build(
     create.push(&target.account);
     run("useradd", &create)?;
     register(target, names)?;
-    allow(place, target)?;
+    allow(place, target, made)?;
 
     let unit = format!(
         "[Unit]\nDescription=Pepper Vault: delete the previous version of {name}\n\n\
@@ -300,7 +408,7 @@ fn build(
         place.0
     );
     for (kind, text) in [("service", unit), ("timer", timer)] {
-        write(&Path::new(UNITS).join(place.unit(kind)), 0o644, &text)?;
+        made.write(&place.unit_file(kind), 0o644, &text)?;
     }
     run("systemctl", &["daemon-reload"])?;
     run("systemctl", &["enable", "--now", &place.unit("timer")])?;
@@ -308,39 +416,27 @@ fn build(
     trial(target)
 }
 
-fn directory(path: &Path, mode: u32) -> Done {
-    if !path.is_dir() {
-        let made = fs::DirBuilder::new().mode(mode).create(path);
-        made.during(path.display())?;
-    }
-    // Whatever the umask of root is.
-    let rights = fs::Permissions::from_mode(mode);
-    fs::set_permissions(path, rights).during(path.display())
-}
-
-fn write(path: &Path, mode: u32, text: &str) -> Done {
-    let file = fs::File::options()
-        .create_new(true)
-        .write(true)
-        .mode(mode)
-        .open(path);
-    let mut file = file.during(path.display())?;
-    file.write_all(text.as_bytes()).during(path.display())?;
-    let rights = fs::Permissions::from_mode(mode);
-    file.set_permissions(rights).during(path.display())
-}
-
 /// Put this very program where sshd, sudo and systemd find it. It replaces an
 /// earlier one as a whole, also while that is running.
-fn program() -> Done {
+fn program(made: &mut Made) -> Done {
     let own = std::env::current_exe().during("this program")?;
     if own == Path::new(PROGRAM) {
         return Ok(());
     }
-    let new = format!("{PROGRAM}.new");
-    fs::copy(&own, &new).during(&new)?;
-    fs::set_permissions(&new, fs::Permissions::from_mode(0o755)).during(&new)?;
-    fs::rename(&new, PROGRAM).during(PROGRAM)
+    // The description of this target is there by now.
+    if foreign_program(targets()?.len() > 1) {
+        return Err(format!("{PROGRAM} has just come, and not from a receiver"));
+    }
+    let first = !there(Path::new(PROGRAM));
+    let new = PathBuf::from(format!("{PROGRAM}.new"));
+    made.write(&new, 0o755, "")?;
+    fs::copy(&own, &new).during(new.display())?;
+    fs::set_permissions(&new, fs::Permissions::from_mode(0o755)).during(new.display())?;
+    fs::rename(&new, PROGRAM).during(PROGRAM)?;
+    if first {
+        made.0.insert(PROGRAM.into());
+    }
+    Ok(())
 }
 
 fn register(target: &Target, names: &BTreeSet<String>) -> Done {
@@ -369,10 +465,9 @@ fn feed(mut command: Command, input: &[u8]) -> Done<String> {
 }
 
 /// The one rule: these four commands, word for word, as this one account. A
-/// broken file would shut sudo down, so it is checked before it counts: sudo
-/// skips names with a dot.
-fn allow(place: &Place, target: &Target) -> Done {
-    let new = place.rule().with_extension("new");
+/// broken file would shut sudo down, so it is checked before it counts.
+fn allow(place: &Place, target: &Target, made: &mut Made) -> Done {
+    let new = place.new_rule();
     let commands = crate::transport::OPERATIONS
         .map(|operation| format!("{PROGRAM} worker {} {operation}", place.0))
         .join(", ");
@@ -380,17 +475,22 @@ fn allow(place: &Place, target: &Target) -> Done {
     // Without the tags a server that logs the input of sudo would log values.
     // sudo-rs has no such log, and its check does not take the tags.
     for tags in ["NOLOG_INPUT: NOLOG_OUTPUT: ", ""] {
-        let _ = fs::remove_file(&new);
         let (account, user) = (&target.account, &target.service);
         let rule = format!("{account} ALL=({user}) NOPASSWD: {tags}{commands}\n");
-        write(&new, 0o440, &rule)?;
+        made.write(&new, 0o440, &rule)?;
         result = run("visudo", &["-c", "-f", &new.display().to_string()]).map(|_| ());
         if result.is_ok() {
+            // Not a rename: that would replace a rule of somebody else.
+            result = fs::hard_link(&new, place.rule()).during(place.rule().display());
+            if result.is_ok() {
+                made.0.insert(place.rule());
+            }
+        }
+        fs::remove_file(&new).during(new.display())?;
+        if there(&place.rule()) {
             break;
         }
     }
-    let result = result.and_then(|()| fs::rename(&new, place.rule()).during("sudoers"));
-    let _ = fs::remove_file(&new);
     result
 }
 
@@ -506,7 +606,9 @@ pub fn inside(name: &str, verb: &str) -> Done {
 pub fn remove(name: &str) -> Done {
     root()?;
     let place = Place::new(name).ok_or(format!("there is no target {name}"))?;
-    if !place.description().exists() && !place.directory().exists() {
+    // The description is the first to come and the last to go. Without it,
+    // nothing of this name is from the receiver.
+    if !there(&place.description()) {
         return Err(format!("there is no target {name}"));
     }
     let target = place.target().ok();
@@ -522,37 +624,51 @@ pub fn remove(name: &str) -> Done {
     if !agreed()? {
         return Err("nothing was removed".into());
     }
-    clean(&place, target.as_ref())?;
+    clean(&place, target.as_ref(), None)?;
     println!("Removed.");
     Ok(())
 }
 
 /// Take away whatever there is of a target. The description goes last: as long
-/// as something is left, `remove` can be repeated.
-fn clean(place: &Place, target: Option<&Target>) -> Done {
-    let gone = |path: &Path| match fs::remove_file(path) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => {
-            Err(format!("{}: {error}", path.display()))
+/// as something is left, `remove` can be repeated. After a failed `add` only what
+/// it has `made` goes.
+fn clean(place: &Place, target: Option<&Target>, made: Option<&Made>) -> Done {
+    let ours = |path: &Path| made.is_none_or(|made| made.0.contains(path));
+    let gone = |path: &Path| {
+        if !ours(path) {
+            return Ok(());
         }
-        _ => Ok(()),
+        match fs::remove_file(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                Err(format!("{}: {error}", path.display()))
+            }
+            _ => Ok(()),
+        }
     };
     // First the ways in.
     gone(&place.home().join(".ssh/authorized_keys"))?;
     gone(&place.rule())?;
+    gone(&place.new_rule())?;
 
-    let timer = place.unit("timer");
-    if Path::new(UNITS).join(&timer).exists() {
-        run("systemctl", &["disable", "--now", &timer])?;
+    let (service, timer) = (place.unit_file("service"), place.unit_file("timer"));
+    if ours(&timer) {
+        if there(&timer) {
+            run("systemctl", &["disable", "--now", &place.unit("timer")])?;
+        }
+        gone(&timer)?;
+        // Only our timer can have left it: `add` has found none.
+        let _ = fs::remove_file(place.stamp());
+    }
+    if ours(&service) {
         let _ = run("systemctl", &["stop", &place.unit("service")]);
+        gone(&service)?;
+        run("systemctl", &["daemon-reload"])?;
+        let _ = run("systemctl", &["reset-failed", &place.unit("service")]);
     }
-    for kind in ["timer", "service"] {
-        gone(&Path::new(UNITS).join(place.unit(kind)))?;
-    }
-    gone(&Path::new("/var/lib/systemd/timers").join(format!("stamp-{timer}")))?;
-    run("systemctl", &["daemon-reload"])?;
-    let _ = run("systemctl", &["reset-failed", &place.unit("service")]);
 
-    if let Some(target) = target
+    let directory = place.directory();
+    if ours(&directory)
+        && let Some(target) = target
         && place.journal().join("journal").exists()
         && let Err(error) = feed(as_service(target, "forget"), b"")
     {
@@ -564,7 +680,7 @@ fn clean(place: &Place, target: Option<&Target>) -> Done {
     }
     let name = place.account();
     // The home tells that it is the account from `add`.
-    if account(&name).is_some_and(|own| Path::new(&own.home) == place.home()) {
+    if ours(&directory) && account(&name).is_some_and(|own| Path::new(&own.home) == place.home()) {
         // systemd keeps something running for a while after the last call.
         let _ = run("loginctl", &["terminate-user", &name]);
         let mut result = Ok(String::new());
@@ -578,15 +694,16 @@ fn clean(place: &Place, target: Option<&Target>) -> Done {
         }
         result?;
     }
-    if place.directory().exists() {
-        fs::remove_dir_all(place.directory()).during(place.directory().display())?;
+    if ours(&directory) && there(&directory) {
+        fs::remove_dir_all(&directory).during(directory.display())?;
     }
     gone(&place.description())?;
+    gone(Path::new(&format!("{PROGRAM}.new")))?;
     if targets()?.is_empty() {
         gone(Path::new(PROGRAM))?;
-        for path in [TARGETS, STATES] {
-            if Path::new(path).exists() {
-                fs::remove_dir(path).during(path)?;
+        for path in [TARGETS, STATES].map(Path::new) {
+            if ours(path) && there(path) {
+                fs::remove_dir(path).during(path.display())?;
             }
         }
     }
