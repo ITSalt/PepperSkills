@@ -275,6 +275,7 @@ fn build(
     for path in [&place.directory().join("state"), &place.journal()] {
         directory(path, 0o700)?;
         chown(path, Some(service.uid), Some(service.gid)).during(path.display())?;
+        crate::journal::checkpoint("state-given");
     }
     let home = place.home().display().to_string();
     let mut create = vec!["--system", "--user-group", "--no-create-home"];

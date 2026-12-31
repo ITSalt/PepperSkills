@@ -5,7 +5,7 @@
 use pepper_vault_receiver::sender::{End, Planned, Reason, Report, Sender};
 use pepper_vault_receiver::{Values, target::Target};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
@@ -579,7 +579,12 @@ fn no_process_shows_a_value() {
 fn a_lost_connection_and_a_killed_worker_leave_a_whole_file() {
     let demo = Demo::new("cut");
     root(&["install", "-d", "-m", "777", FAULTS]);
-    let sender = demo.installed(&given("RECEIVER_FAULTS"));
+    // As soon as the service gets the directory of the state, root is done there.
+    let install = || demo.installed(&given("RECEIVER_FAULTS"));
+    let sender = paused("state-given", install, || {
+        let journal = "/var/lib/pepper-vault-receiver/cut/state/journal";
+        fails(&["-u", &demo.user, "ln", "-sT", "/etc", journal]);
+    });
     let mut before = BEFORE.to_owned();
     for step in [
         "frame-read",
@@ -702,4 +707,120 @@ fn a_full_or_closed_disk_leaves_the_file_as_it_was() {
     assert_eq!(deliver(&sender, MARKER), applied());
     demo.remove();
     assert_eq!(demo.read(), after(MARKER));
+}
+
+/// Something that somebody else has put on the machine.
+struct Foreign(String);
+
+impl Foreign {
+    fn new(path: &str) -> (Self, String) {
+        let folder = Path::new(path).parent().unwrap().to_str().unwrap();
+        root(&["mkdir", "-p", folder]);
+        let note = "# This is from somebody else.\n";
+        assert!(feed(&mut sudo(&["tee", path]), note).status.success());
+        root(&["chmod", "440", path]);
+        let foreign = Self(path.into());
+        let state = foreign.state();
+        assert!(state.contains(note));
+        (foreign, state)
+    }
+
+    fn state(&self) -> String {
+        root(&["stat", "-c", "%i %a %U %y", &self.0]) + &root(&["cat", &self.0])
+    }
+}
+
+/// Answer the question of `add` with yes, but do something before.
+fn late(demo: &Demo, program: &str, act: impl FnOnce()) -> (bool, String) {
+    let key = fs::read_to_string(demo.own.join("key.pub")).unwrap();
+    let mut add = sudo(&[program, "add", demo.name, "--user", &demo.user]);
+    let mut add = add
+        .args(["--file", &demo.file, "--key", key.trim()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (mut told, mut byte) = (Vec::new(), [0]);
+    while !told.ends_with(b"go on: ") {
+        let read = add.stdout.as_mut().unwrap().read(&mut byte).unwrap();
+        assert_eq!(read, 1, "no question: {}", text(&told));
+        told.push(byte[0]);
+    }
+    act();
+    let _ = add.stdin.take().unwrap().write_all(b"yes\n");
+    let output = add.wait_with_output().unwrap();
+    told.extend(output.stdout);
+    told.extend(output.stderr);
+    println!("$ add {}\n{}", demo.name, text(&told));
+    (output.status.success(), text(&told))
+}
+
+#[test]
+#[ignore = "changes the machine: ci/installed"]
+fn what_somebody_else_has_put_there_stays_as_it_is() {
+    let demo = Demo::new("taken");
+    let program = given("RECEIVER_PROGRAM");
+    let unit = |kind: &str| format!("/etc/systemd/system/pepper-vault-receiver-taken.{kind}");
+    let rule = "/etc/sudoers.d/pepper-vault-receiver-taken".to_owned();
+    let directory = "/var/lib/pepper-vault-receiver";
+    let clear = |path: &str| {
+        root(&["rm", path]);
+        root(&["systemctl", "daemon-reload"]);
+        assert_eq!(traces("taken"), [""; 0], "{path}");
+        assert_eq!((demo.read(), demo.slots()), (BEFORE.into(), vec![]));
+    };
+
+    // It was there before: no question, no change, and `remove` keeps off too.
+    let home = format!("{directory}/taken/home/note");
+    let packaged = "/usr/lib/systemd/system/pepper-vault-receiver-taken.service";
+    for path in [
+        &unit("service"),
+        &unit("timer"),
+        &rule,
+        PROGRAM,
+        packaged,
+        &home,
+    ] {
+        let (foreign, state) = Foreign::new(path);
+        root(&["systemctl", "daemon-reload"]);
+        let (done, told) = demo.add(&program, "yes\n");
+        assert_eq!(foreign.state(), state);
+        assert!(!done && !told.contains("Type yes"), "{told}");
+        assert!(told.contains("nothing was changed"), "{told}");
+        let (done, told) = console(&program, &["remove", "taken"], "yes\n");
+        assert!(!done && told.contains("there is no target"), "{told}");
+        assert_eq!(foreign.state(), state);
+        if path == home {
+            root(&["rm", "-r", &format!("{directory}/taken/home")]);
+            root(&["rmdir", &format!("{directory}/taken"), directory]);
+            assert_eq!(traces("taken"), [""; 0]);
+        } else {
+            clear(path);
+        }
+    }
+
+    // It comes while the owner reads the question. What was added by then goes.
+    for path in [&unit("service"), &unit("timer"), &rule, PROGRAM] {
+        let mut foreign = None;
+        let (done, told) = late(&demo, &program, || foreign = Some(Foreign::new(path)));
+        let (foreign, state) = foreign.unwrap();
+        assert_eq!(foreign.state(), state);
+        assert!(!done && told.contains("Taking back"), "{told}");
+        clear(path);
+    }
+
+    // The owner has put the program there, and there is a group of this name.
+    root(&["install", "-m", "755", &program, PROGRAM]);
+    root(&["install", "-d", "-m", "750", directory]);
+    root(&["groupadd", "pv-taken"]);
+    let state = || root(&["stat", "-c", "%i %a %U %s %y", PROGRAM]);
+    let before = state();
+    let (done, told) = demo.add(PROGRAM, "yes\n");
+    assert!(!done && told.contains("useradd"), "{told}");
+    assert_eq!(state(), before);
+    assert!(root(&["stat", "-c", "%a", directory]).starts_with("750"));
+    root(&["groupdel", "pv-taken"]);
+    root(&["rmdir", directory]);
+    clear(PROGRAM);
 }
