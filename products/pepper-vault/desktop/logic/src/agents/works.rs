@@ -700,7 +700,7 @@ impl Inside {
             "servers": all,
             "targets": self.deliveries.list(),
             "actions": actions,
-            "latest": latest.iter().filter(|one| one.request.is_some()).map(event).collect::<Vec<_>>(),
+            "latest": latest.iter().filter_map(|one| self.ended(one)).collect::<Vec<_>>(),
             "last": latest.first().map(|one| one.number),
             "broken": *lock(&self.broken),
         }))
@@ -815,6 +815,17 @@ impl Inside {
         let events = self.controller.journal(&filter, JOURNAL)?;
         let events: Vec<_> = events.iter().map(event).collect();
         Ok(json!({ "projects": projects, "events": events }))
+    }
+
+    /// How a request has ended, for the window that tells it. After a delivery the owner has
+    /// to know which file can be restored.
+    fn ended(&self, one: &Event) -> Option<Value> {
+        let request = one.request.as_deref()?;
+        let mut row = event(one);
+        if one.reason == deliveries::APPLIED {
+            row["target"] = self.deliveries.delivered(request);
+        }
+        Some(row)
     }
 
     fn notice(&self) {

@@ -28,6 +28,8 @@ use zeroize::Zeroize;
 /// The server keeps a plan for 300 seconds, and the delivery has to get there too.
 const FRESH: u64 = 240;
 const MAPPED: &str = "delivery-";
+/// The text for the journal when the file on the server was replaced.
+pub(super) const APPLIED: &str = "delivery applied";
 
 /// A target as it is written down. Its key and what the sender remembers are in a
 /// directory with the name `id`.
@@ -138,7 +140,7 @@ macro_rules! words {
 
         fn ended(end: End, reason: Option<&Reason>) -> &'static str {
             match (end, reason) {
-                (End::Applied, _) => "delivery applied",
+                (End::Applied, _) => APPLIED,
                 (_, None) => "delivery unknown lost",
                 $(
                     (End::NotSent, Some($reason)) => concat!("delivery not_sent ", $word),
@@ -303,6 +305,16 @@ impl Deliveries {
     /// The target of an action. `null` if it is not there any more.
     pub(super) fn shown(&self, id: &str) -> Value {
         self.place(id).map_or(Value::Null, |place| self.row(&place))
+    }
+
+    /// The target that this request has replaced the file of. `null` if a later delivery
+    /// there is known: the previous version is another one then.
+    pub(super) fn delivered(&self, request: &str) -> Value {
+        let places = lock(&self.places);
+        let file = format!("{MAPPED}{request}");
+        let mut all = places.all.iter();
+        let own = all.find(|place| self.own(&place.id).join(&file).exists());
+        own.map_or(Value::Null, |place| self.row(place))
     }
 
     pub(super) fn list(&self) -> Vec<Value> {

@@ -3890,6 +3890,7 @@ test('settings reach the file on the server as the card shows them, and no value
     await page.press('#asked-yes');
     await until(2, 'succeeded');
     assert.match(await ends('succeeded'), /Перезапустите сервис/);
+    assert.match(await page.text('[data-restore=app]'), /в течение суток. Команда на сервере «Test stand»: sudo pepper-vault-receiver restore app$/);
     assert.equal(readFileSync(file, 'utf8'), `KEEP=${MARKER}-keep\nTOKEN=${MARKER}-token\n`);
     assert.equal(await ask(2, 'deploy.env'), 'succeeded');
     assert.equal(all.calls('apply'), 1);
@@ -3915,6 +3916,25 @@ test('settings reach the file on the server as the card shows them, and no value
     for (const url of page.requests) assert.ok(url.startsWith(`${page.address}/`), url);
   } finally {
     await close();
+  }
+});
+
+test('a setting that another program had in the open is hidden once it is replaced here (F-1)', async () => {
+  const page = await open('en', []);
+  try {
+    await page.foreign([['Title', 'App settings', false], ['TOKEN', 'in-the-open', false]]);
+    assert.match(await page.text('#card'), /in-the-open/);
+    await page.press('#setting');
+    await page.type('#setting-name', 'TOKEN');
+    await page.type('#setting-value', `${MARKER}-token`);
+    await page.press('#setting-yes');
+    await page.until(`document.getElementById('status').textContent === 'Saved'`);
+    const html = await page.run('document.documentElement.outerHTML');
+    assert.ok(!html.includes(`${MARKER}-token`));
+    assert.ok(!html.includes('in-the-open'));
+    assert.deepEqual(page.messages, []);
+  } finally {
+    await page.close();
   }
 });
 
@@ -3954,6 +3974,7 @@ test('without a plan nothing can be allowed, and an unknown delivery is found ou
     assert.equal(await ask(2, 'deploy.env', 'prod'), 'BUSY');
     await page.press('[data-find-out]');
     assert.match(await ends('succeeded'), /Restart the service/);
+    assert.match(await page.text('[data-restore=app]'), /within a day. The command on the server “Test stand”: sudo pepper-vault-receiver restore app$/);
     await until(1, 'succeeded');
     assert.equal(readFileSync(file, 'utf8'), `KEEP=${MARKER}-keep\nTOKEN=${MARKER}-token\n`);
     assert.equal(all.calls('apply'), 1);
@@ -3992,6 +4013,28 @@ test('without a plan nothing can be allowed, and an unknown delivery is found ou
     const failure = await page.text('#failure');
     assert.match(failure, /value of the field KEEP cannot be used/);
     assert.ok(!failure.includes('two words'));
+
+    // The address of the entry goes out as URL, so the form and a refusal say which field that is.
+    const noted = () => page.run(`!document.querySelector('#deploy-url').hidden`);
+    assert.equal(await noted(), false);
+    await page.press('#action-cancel');
+    await page.press('#agents-back');
+    await page.press('#setting');
+    await page.type('#setting-name', 'KEEP');
+    await page.type('#setting-value', 'fine');
+    await page.press('#setting-yes');
+    await page.until(`document.querySelector('#setting-yes') === null && !document.body.classList.contains('working')`);
+    await page.press('#edit');
+    await page.type('#URL', 'https://example.com/?a b');
+    await page.press('#save');
+    await page.until(`document.querySelector('#edit') !== null && !document.body.classList.contains('working')`);
+    await page.press('#agents-open');
+    await page.press('[data-edit]');
+    await page.until(`document.querySelector('#deploy-settings').textContent.endsWith(': KEEP, URL')`);
+    assert.equal(await noted(), true);
+    assert.match(await page.text('#deploy-url'), /field “Address” of this entry/);
+    await page.press('#action-save');
+    await page.until(`document.querySelector('#failure p')?.textContent.includes('the field URL (“Address”) cannot be used') === true`);
     assert.deepEqual(page.messages, []);
   } finally {
     await close();

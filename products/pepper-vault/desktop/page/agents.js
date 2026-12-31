@@ -2,7 +2,7 @@
 // program decides, and this shows. What is asked lies over every screen.
 import { reasonText, t } from './texts.js';
 import {
-  answerButton, button, byId, call, clearFailure, fieldName, h, isSetting, FIELDS, PLAIN, say, screen, showFailure, state, strip,
+  answerButton, button, byId, call, clearFailure, fieldName, h, isSetting, settingName, FIELDS, PLAIN, say, screen, showFailure, state, strip,
 } from './app.js';
 
 /** What the program said last. Null if it was dropped since. */
@@ -83,7 +83,7 @@ function follow() {
     // It has begun after the first of these lists was made.
     if (now.has(id) || ['approved', 'executing'].includes(last?.state)) continue;
     followed.delete(id);
-    if (last?.state !== 'denied') ended.push({ id, address, state: last?.state ?? 'unknown', reason: last?.reason ?? '' });
+    if (last?.state !== 'denied') ended.push({ id, address, state: last?.state ?? 'unknown', reason: last?.reason ?? '', target: last?.target });
   }
 }
 
@@ -324,7 +324,7 @@ function serverForm() {
 
 // ---------------------------------------------------------------- targets
 
-const whyText = (word, name = null) => (name ? t(`why_${word}_named`, { name }) : t(`why_${word}`));
+const whyText = (word, name = null) => (name ? t(`why_${word}_named`, { name: settingName(name) }) : t(`why_${word}`));
 
 function targets() {
   if (form?.of === 'target') return targetForm();
@@ -570,6 +570,7 @@ function drawFields() {
   byId('action-save').disabled = !form.fields;
   const key = (same && form.action.call?.field) || 'Password';
   byId('deploy-settings').textContent = !form.settings ? '' : form.settings.length ? t('deploy_settings', { names: form.settings.join(', ') }) : t('deploy_no_settings');
+  byId('deploy-url').hidden = !form.settings?.includes('URL');
   byId('call-no-field').hidden = !form.keys || form.keys.length > 0;
   byId('call-field').replaceChildren(...(form.keys ?? []).map((name) => h('option', { value: name, selected: name === key }, fieldName(name))));
   byId('action-chosen').replaceChildren(...(form.fields ?? []).map((name, index) => {
@@ -647,6 +648,7 @@ function deployPart(deploy) {
       h('select', { id: 'deploy-target' }, ready.map(({ id, name, server, file }) => h('option', { value: id, selected: id === deploy?.id }, `${name}: ${server}, ${file}`)))),
     ready.length ? null : h('p', { id: 'deploy-no-target' }, t('deploy_no_target')),
     h('p', { id: 'deploy-settings' }),
+    h('p', { id: 'deploy-url', hidden: true }, t('deploy_url')),
     h('p', { class: 'muted' }, t('deploy_about')));
 }
 
@@ -763,7 +765,8 @@ function drawAsked() {
     }
     if (!ended.length) return [];
     return [h('h2', {}, t('ended')),
-      ended.map((one) => h('p', { 'data-ended': one.state }, h('code', {}, one.address), ' ', h('strong', {}, t(`state_${one.state}`)), ` ${reasonText(one.reason)}`)),
+      ended.map((one) => h('p', { 'data-ended': one.state }, h('code', {}, one.address), ' ', h('strong', {}, t(`state_${one.state}`)), ` ${reasonText(one.reason)}`,
+        one.target ? h('span', { 'data-restore': one.target.name }, ` ${t('delivery_restore', one.target)}`) : null)),
       h('div', { class: 'actions' }, button(t('close'), () => {
         ended = [];
         draw();

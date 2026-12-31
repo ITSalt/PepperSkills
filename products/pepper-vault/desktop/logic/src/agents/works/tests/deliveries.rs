@@ -402,6 +402,33 @@ fn an_allowed_delivery_replaces_the_file_as_it_was_shown_and_leaves_no_value() {
     }
 }
 
+/// F-4. The window can name the target whose former file can be restored, after a restart too.
+#[test]
+fn the_end_of_a_delivery_names_the_target_until_the_next_one() {
+    let mut own = Delivering::ready();
+    let named = |own: &Delivering, number: u32| {
+        let state = own.trial.state();
+        let mut latest = state["latest"].as_array().unwrap().iter();
+        let last = latest.find(|one| one["request"] == id(number)).unwrap();
+        last["target"].clone()
+    };
+    assert_eq!(own.deliver(1).0, "succeeded");
+    let target = named(&own, 1);
+    assert_eq!(
+        (&target["name"], &target["server"]),
+        (&json!("app"), &json!("Stand"))
+    );
+    own.trial.restart();
+    own.trial.ok(json!({ "op": "agents_start" }));
+    assert_eq!(named(&own, 1), target);
+    // A restore would undo the second one now.
+    assert_eq!(own.deliver(2).0, "succeeded");
+    assert_eq!((named(&own, 1), named(&own, 2)), (Value::Null, target));
+    own.remote.next("rejected");
+    assert_eq!(own.deliver(3).0, "failed");
+    assert_eq!(named(&own, 3), Value::Null);
+}
+
 /// AC-4. Each end, no second sending, and what the receiver tells later.
 #[test]
 fn each_end_is_told_and_nothing_is_sent_twice() {

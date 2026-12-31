@@ -267,7 +267,7 @@ function showFailure({ code, saved, detail, edit, file, left, opens }) {
   const known = file ? `${file} ` : opens ? `${t(`opens_${opens}`)} `
     : edit || saved !== 'no' ? t(`saved_${saved}`) + ' ' : '';
   byId('failure').replaceChildren(
-    h('p', {}, known + failureText(code, { detail, name: left })),
+    h('p', {}, known + failureText(code, { detail: code === 'agents_value' ? settingName(detail) : detail, name: left })),
     detail ? h('details', {}, h('summary', { tabindex: 0 }, t('details')), h('code', {}, detail)) : '',
     button(t('close'), clearFailure));
 }
@@ -569,6 +569,9 @@ function drawCard() {
     if (part) part.inert = editing;
   }
 }
+
+/** A setting as the file on the server has it. One of them has another name in the entry. */
+const settingName = (name) => (name === 'URL' ? t('setting_url') : name);
 
 function fieldName(name) {
   if (FIELDS.includes(name)) return t(name);
@@ -1486,7 +1489,7 @@ function become(next) {
 
 export {
   act, adrift, answerButton, become, button, byId, call, change, changed, clearFailure, compare, conceal, drawGroups, field, fieldName, focus, forget,
-  goesOn, h, hold, isSetting, loadList, lock, long, poll, render, saved, say, screen, settled, showFailure, state, strip, view, warn, FIELDS, PLAIN, Refused,
+  goesOn, h, hold, isSetting, settingName, loadList, lock, long, poll, render, saved, say, screen, settled, showFailure, state, strip, view, warn, FIELDS, PLAIN, Refused,
 };
 
 async function start() {

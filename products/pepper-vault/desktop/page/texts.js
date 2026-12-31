@@ -207,6 +207,7 @@ const texts = {
     'The former group of the entry is not known or no longer there. Choose where the entry goes.'],
   returned: ['Запись возвращена. Группа: {group}', 'The entry was restored. Group: {group}'],
   purge: ['Удалить навсегда', 'Delete for good'],
+  setting_url: ['URL («Адрес»)', 'URL (“Address”)'],
   setting: ['Добавить настройку', 'Add a setting'],
   setting_name: ['Имя, например API_TOKEN. Если такое уже есть, значение заменится', 'Name, like API_TOKEN. If it is there already, its value is replaced'],
   setting_value: ['Значение', 'Value'],
@@ -636,6 +637,7 @@ const texts = {
   deploy_no_target: ['Нет подключённой доставки. Нажмите «Отмена» и подключите её в разделе «Доставка настроек».', 'No delivery is connected. Choose “Cancel” and connect one under “Delivery of settings”.'],
   deploy_about: ['Файл на сервере заменится целиком: в нём останутся только настройки этой записи. Комментариев, кавычек и пробелов в файле не будет.', 'The file on the server is replaced as a whole: only the settings of this entry are in it then. It has no comments, quotes or spaces.'],
   deploy_settings: ['Уйдут настройки: {names}', 'These settings are sent: {names}'],
+  deploy_url: ['URL здесь поле «Адрес» этой записи. Оно заполнено, поэтому тоже уйдёт.', 'URL is the field “Address” of this entry. It is filled in, so it is sent too.'],
   deploy_no_settings: ['В этой записи нет настроек. Нажмите «Отмена», вернитесь к базе, выберите запись и нажмите «Добавить настройку».', 'This entry has no settings. Choose “Cancel”, go back to the database, select the entry and choose “Add a setting”.'],
   settings: ['Настройки', 'Settings'],
   settings_none: ['нет', 'none'],
@@ -752,6 +754,7 @@ const texts = {
 
   // How a delivery has ended, and why. The journal has both as words.
   delivery_applied: ['Файл на сервере заменён. Перезапустите сервис, чтобы он прочитал новые настройки.', 'The file on the server is replaced. Restart the service, so that it reads the new settings.'],
+  delivery_restore: ['Если с ними что-то не так, прежний файл можно вернуть в течение суток. Команда на сервере «{server}»: sudo pepper-vault-receiver restore {name}', 'If something is wrong with them, the former file can be restored within a day. The command on the server “{server}”: sudo pepper-vault-receiver restore {name}'],
   delivery_rejected: ['Сервер отказал, файл прежний.', 'The server has refused, and the file is as it was.'],
   delivery_not_sent: ['Настройки не отправлены.', 'The settings were not sent.'],
   delivery_unknown: ['Настройки ушли, итог неизвестен.', 'The settings were sent, and the result is not known.'],
