@@ -37,7 +37,7 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
         with:
           python-version: '3.12'
-      - run: python -m pip install jsonschema==4.25.1
+      - run: python -m pip install jsonschema==4.25.1 PyYAML==6.0.3
       - run: python docs/pepper-vault/examples/check_contracts.py
       - id: plan
         run: python products/pepper-vault/scripts/ci.py plan
@@ -49,7 +49,9 @@ jobs:
           echo "others=$(jq -c 'map(select(.platform != "macos"))' <<< "$CORE")" >> "$GITHUB_OUTPUT"
           echo "macos=$(jq 'any(.[]; .platform == "macos")' <<< "$CORE")" >> "$GITHUB_OUTPUT"
       - if: steps.plan.outputs.jobs != '[]' || steps.plan.outputs.core != '[]' || steps.plan.outputs.desktop != '[]' || steps.plan.outputs.launcher != '[]'
-        run: python -m unittest discover -s products/pepper-vault/scripts -p 'test_*.py'
+        run: |
+          python -m unittest discover -s products/pepper-vault/scripts -p 'test_*.py'
+          python -m unittest discover -s products/pepper-vault/core/ci -p 'test_*.py'
 
   prototype:
     needs: contracts
@@ -125,12 +127,12 @@ jobs:
       - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c
         with:
           python-version: '3.12'
+      # In each of the jobs: nothing is compiled before the audit has passed.
+      - run: bash ci/macos dependencies
       - if: matrix.part != 'rest'
         run: bash ci/macos ${{ matrix.part }} build
       - if: matrix.part != 'rest'
         run: bash ci/macos ${{ matrix.part }}
-      - if: matrix.part == 'rest'
-        run: bash ci/macos dependencies
       - if: matrix.part == 'rest'
         run: bash ci/macos fmt
       - if: matrix.part == 'rest'
