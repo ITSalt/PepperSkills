@@ -1,7 +1,8 @@
 """Run a check and end it if it takes far too long.
 
 A lost runner keeps no log, and nobody learns where it was. So this ends first,
-prints which tests are running and where they are, and fails.
+prints which tests are running and where they are, and fails. It cannot help if
+the whole machine stops: then only a limit in the workflow ends the job.
 
     watch.py SECONDS COMMAND...
 """
@@ -13,6 +14,8 @@ import sys
 import time
 
 EVERY = 60
+# The report may take this long, whatever hangs. Then everything is ended.
+REPORT = 90
 TARGET = str(Path(__file__).resolve().parents[1] / "target") + "/"
 
 
@@ -58,10 +61,14 @@ def describe(begin, mine, found):
 
 
 def explain(mine):
+    until = time.monotonic() + REPORT
     print("[watch] What is running:")
     for pid, (parent, memory, age, state, command) in mine.items():
         print(f"[watch]   {pid} of {parent}, {memory} KiB, {age}, {state}: {command[:300]}")
     for pid in tests(mine):
+        if time.monotonic() > until:
+            print("[watch] No time for the others")
+            break
         # Libtest names the thread of a test after the test.
         lines = output("sample", str(pid), "1", "-mayDie").splitlines()
         named = [line.split(": ", 1)[1].strip() for line in lines if "Thread_" in line and ": " in line]
@@ -70,13 +77,16 @@ def explain(mine):
 
 
 def end(mine):
+    others = []
     for pid in mine:
         try:
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         except PermissionError:
-            output("sudo", "-n", "kill", "-KILL", str(pid))
+            others.append(str(pid))
+    if others:  # The tests start sshd as root.
+        output("sudo", "-n", "kill", "-KILL", *others)
 
 
 def watch(limit, command):
@@ -97,6 +107,7 @@ def watch(limit, command):
             sys.stdout.flush()
             # Something new can have started meanwhile.
             end(ours(check.pid, processes()) or mine)
+            check.kill()  # Also if nobody could list the processes.
             return 1
 
 

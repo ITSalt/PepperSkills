@@ -37,6 +37,8 @@ class Watch(unittest.TestCase):
                            input=HANG.encode(), check=True)
             # The pipe is held open as by the filter of the real check.
             code, text, seconds = self.run_watch(4, "bash", "-c", f"'{program}' | cat")
+            # The log of a job shows what such a report looks like.
+            print(text.replace("::error::", "error: "))
             self.assertEqual(code, 1, text)
             self.assertLess(seconds, 60)
             self.assertIn("::error::", text)

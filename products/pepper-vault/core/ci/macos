@@ -1,14 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export PYTHONUNBUFFERED=1
 python=${PYTHON:-python3}
-# An experiment: the code of another pull request, as the ordinary job runs it.
-git fetch --quiet --depth=1 origin 744fce496ec69aa546af093f2a1a9c4305aaeb50
-git checkout --quiet FETCH_HEAD -- access
-echo "[x] the ordinary check"
+# The names of the tests come at once, not in large pieces.
+export PYTHONUNBUFFERED=1
+# It takes 11 to 15 minutes. With the report, a hang ends within 25.
 "$python" -B ci/watch.py 1200 bash ../scripts/check.sh core
-for number in 1 2 3 4; do
-    echo "[x] access $number"
-    "$python" -B ci/watch.py 180 cargo test --locked --all-features -p pepper-vault-access
-done
-"$python" -B ci/test_watch.py -v
+"$python" -B ci/test_watch.py
