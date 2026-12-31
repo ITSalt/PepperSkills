@@ -81,6 +81,7 @@ codes! {
     UpdateUnsaved = "update_unsaved",
     UpdateFailed = "update_failed",
     UpdateRestart = "update_restart",
+    UpdateStranded = "update_stranded",
     // The rest.
     VersionGone = "version_gone",
     TooManyVersions = "too_many_versions",

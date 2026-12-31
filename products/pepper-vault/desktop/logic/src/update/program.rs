@@ -8,6 +8,9 @@ use std::process::Command;
 use std::time::Duration;
 use std::{fs, thread};
 
+/// Between the name of the program and a random number.
+const MARK: &str = ".update-";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
     target: PathBuf,
@@ -15,6 +18,11 @@ pub struct Program {
 
 fn place(error: impl std::fmt::Display) -> Failure {
     Failure::new(Code::UpdatePlace, error)
+}
+
+/// An application of a Mac.
+fn is_folder(path: &Path) -> bool {
+    path.extension() == Some(OsStr::new("app"))
 }
 
 fn remove(path: &Path) -> io::Result<()> {
@@ -60,93 +68,25 @@ impl Program {
     }
 
     fn is_folder(&self) -> bool {
-        self.target.extension() == Some(OsStr::new("app"))
+        is_folder(&self.target)
     }
 
-    /// A name of this program alone, next to the target.
-    fn beside(&self, ending: &str) -> PathBuf {
+    /// Start an update. Without the right to write here the owner hears it before
+    /// the download.
+    pub(super) fn begin(&self) -> Result<Attempt> {
+        let number = getrandom::u64().map_err(place)?;
+        self.begin_as(&format!("{MARK}{number:016x}"))
+    }
+
+    pub(super) fn begin_as(&self, ending: &str) -> Result<Attempt> {
         let mut name = self.target.file_name().unwrap_or_default().to_owned();
         name.push(ending);
-        self.target.with_file_name(name)
-    }
-
-    /// For an application folder, everything that belongs to one update.
-    fn staging(&self) -> PathBuf {
-        self.beside(".update")
-    }
-
-    fn unpacked(&self) -> PathBuf {
-        self.staging().join("new.app")
-    }
-
-    /// Where the new version is loaded to.
-    pub(super) fn download(&self) -> PathBuf {
-        match self.is_folder() {
-            true => self.staging().join("new.zip"),
-            false => self.beside(".new"),
-        }
-    }
-
-    /// The former version, until the next start.
-    fn former(&self) -> PathBuf {
-        self.beside(".old")
-    }
-
-    /// Without the right to write here the owner hears it before the download.
-    pub(super) fn prepare(&self) -> Result<()> {
-        remove(&self.download()).map_err(place)?;
-        if self.is_folder() {
-            remove(&self.staging()).map_err(place)?;
-            fs::create_dir(self.staging()).map_err(place)?;
-        }
-        fs::File::create(self.download()).map_err(place)?;
-        Ok(())
-    }
-
-    /// After the check: make of the download what takes the place of the target.
-    pub(super) fn unpack(&self) -> Result<()> {
-        let failed = |error: &dyn std::fmt::Display| Failure::new(Code::UpdateFailed, error);
-        if !self.is_folder() {
-            #[cfg(unix)]
-            {
-                let right = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-                fs::set_permissions(self.download(), right).map_err(|error| failed(&error))?;
-            }
-            return Ok(());
-        }
-        // The archive holds the application under its own name.
-        let inside = self.staging().join("inside");
-        let mut ditto = Command::new("/usr/bin/ditto");
-        let done = ditto.args(["-x", "-k"]).arg(self.download()).arg(&inside);
-        let done = done.output().map_err(|error| failed(&error))?;
-        if !done.status.success() {
-            return Err(failed(&String::from_utf8_lossy(&done.stderr)));
-        }
-        let entries = fs::read_dir(&inside).map_err(|error| failed(&error))?;
-        let mut found = entries.flatten().map(|entry| entry.path());
-        let new = found.find(|path| path.extension() == Some(OsStr::new("app")));
-        let new = new.ok_or_else(|| failed(&"no application in the archive"))?;
-        fs::rename(new, self.unpacked()).map_err(|error| failed(&error))
-    }
-
-    /// The new version takes the place, and the former one stays aside.
-    pub(super) fn replace(&self) -> Result<()> {
-        let failed = |error| Failure::new(Code::UpdateFailed, error);
-        if self.is_folder() {
-            return exchange(&self.unpacked(), &self.target).map_err(failed);
-        }
-        let _ = remove(&self.former());
-        // A file that runs can get another name, also on Windows.
-        fs::rename(&self.target, self.former()).map_err(failed)?;
-        fs::rename(self.download(), &self.target).map_err(|error| {
-            // It was there a moment ago, so its name is free.
-            match fs::rename(self.former(), &self.target) {
-                Ok(()) => failed(error),
-                Err(second) => Failure::new(
-                    Code::UpdateFailed,
-                    format!("{error}; {second}: {}", self.former().display()),
-                ),
-            }
+        let folder = self.target.with_file_name(name);
+        // This fails if anything has the name already.
+        fs::create_dir(&folder).map_err(place)?;
+        Ok(Attempt {
+            target: self.target.clone(),
+            folder,
         })
     }
 
@@ -166,19 +106,140 @@ impl Program {
             done => Err(io::Error::other(String::from_utf8_lossy(&done.stderr))),
         }
     }
+}
 
-    /// Windows keeps the file of a program until that has ended.
-    pub(super) fn clean(&self) {
-        let left = match self.is_folder() {
-            true => vec![self.staging()],
-            false => vec![self.download(), self.former()],
-        };
-        for _ in 0..40 {
-            if left.iter().all(|path| remove(path).is_ok()) {
-                return;
+/// One update on the disk: a folder next to the program that was made for it.
+/// Only what an update itself has put there is ever removed.
+#[derive(Clone, Debug)]
+pub(super) struct Attempt {
+    target: PathBuf,
+    folder: PathBuf,
+}
+
+impl Attempt {
+    /// That of an earlier start, from the note about it.
+    pub(super) fn noted(folder: &Path) -> Option<Self> {
+        let (name, _) = folder.file_name()?.to_str()?.rsplit_once(MARK)?;
+        Some(Self {
+            target: folder.with_file_name(name),
+            folder: folder.to_owned(),
+        })
+    }
+
+    pub(super) fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// Where the new version is loaded to.
+    pub(super) fn download(&self) -> PathBuf {
+        self.folder.join("new")
+    }
+
+    fn inside(&self) -> PathBuf {
+        self.folder.join("inside")
+    }
+
+    /// What changes places with the program, under the name of the program. After
+    /// the replacement this is the former version, until the next start.
+    fn aside(&self) -> PathBuf {
+        self.folder
+            .join(self.target.file_name().unwrap_or_default())
+    }
+
+    fn is_folder(&self) -> bool {
+        is_folder(&self.target)
+    }
+
+    /// After the check: make of the download what takes the place of the target.
+    pub(super) fn unpack(&self) -> Result<()> {
+        let failed = |error: &dyn std::fmt::Display| Failure::new(Code::UpdateFailed, error);
+        if !self.is_folder() {
+            #[cfg(unix)]
+            {
+                let right = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+                fs::set_permissions(self.download(), right).map_err(|error| failed(&error))?;
             }
-            thread::sleep(Duration::from_millis(250));
+            return Ok(());
         }
+        // The archive holds the application under its own name.
+        let mut ditto = Command::new("/usr/bin/ditto");
+        let done = ditto.args(["-x", "-k"]).arg(self.download());
+        let done = done.arg(self.inside()).output();
+        let done = done.map_err(|error| failed(&error))?;
+        if !done.status.success() {
+            return Err(failed(&String::from_utf8_lossy(&done.stderr)));
+        }
+        let entries = fs::read_dir(self.inside()).map_err(|error| failed(&error))?;
+        let mut found = entries.flatten().map(|entry| entry.path());
+        let new = found.find(|path| is_folder(path));
+        let new = new.ok_or_else(|| failed(&"no application in the archive"))?;
+        flush(&new)
+            .and_then(|()| fs::rename(new, self.aside()))
+            .and_then(|()| remove(&self.inside()))
+            .and_then(|()| remove(&self.download()))
+            .map_err(|error| failed(&error))
+    }
+
+    /// The new version takes the place, and the former one stays aside.
+    pub(super) fn replace(&self) -> Result<()> {
+        let failed = |error| Failure::new(Code::UpdateFailed, error);
+        if self.is_folder() {
+            return exchange(&self.aside(), &self.target).map_err(failed);
+        }
+        // A file that runs can get another name, also on Windows.
+        fs::rename(&self.target, self.aside()).map_err(failed)?;
+        fs::rename(self.download(), &self.target)
+            .map_err(|error| self.back(Code::UpdateFailed, error))
+    }
+
+    /// The former version gets its place again. If it cannot, the failure says
+    /// where it is.
+    pub(super) fn back(&self, code: Code, error: io::Error) -> Failure {
+        let returned = (0..10).any(|tried| {
+            if tried > 0 {
+                // Whoever looks at a new file on Windows can hold it for a moment.
+                thread::sleep(Duration::from_millis(200));
+            }
+            if self.is_folder() && exchange(&self.aside(), &self.target).is_ok() {
+                return true;
+            }
+            // The new version can be gone already, and then the place is free.
+            let _ = fs::rename(&self.target, self.download());
+            fs::rename(self.aside(), &self.target).is_ok()
+        });
+        match returned {
+            true => Failure::new(code, error),
+            false => Failure::new(Code::UpdateStranded, self.aside().display()),
+        }
+    }
+
+    /// Whether nothing of the update is left. Windows keeps the file of a program
+    /// until that has ended.
+    pub(super) fn clean(&self) -> bool {
+        let own = [self.download(), self.inside(), self.aside()];
+        if !own.iter().all(|path| remove(path).is_ok()) {
+            return false;
+        }
+        match fs::remove_dir(&self.folder) {
+            Ok(()) => true,
+            // Something that is not of the update keeps the folder.
+            Err(error) => matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+            ),
+        }
+    }
+}
+
+/// A power cut leaves no empty file of what is flushed.
+fn flush(path: &Path) -> io::Result<()> {
+    let found = fs::symlink_metadata(path)?;
+    if found.is_dir() {
+        return fs::read_dir(path)?.try_for_each(|entry| flush(&entry?.path()));
+    }
+    match found.is_file() {
+        true => fs::File::open(path)?.sync_all(),
+        false => Ok(()),
     }
 }
 

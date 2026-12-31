@@ -10,6 +10,7 @@ mod program;
 #[cfg(any(test, feature = "signing"))]
 pub use manifest::signing;
 pub use manifest::{File, Manifest, Notes, Rejected, SYSTEM, Version, bytes};
+use program::Attempt;
 pub use program::Program;
 
 use crate::desk::{Desk, Host, Moment};
@@ -22,6 +23,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::thread;
+use std::time::Duration;
 
 const DAY: i64 = 24 * 60 * 60;
 /// The answers about versions are short.
@@ -136,7 +139,10 @@ impl Source {
         let file = new.file().ok_or(Code::UpdateRejected)?;
         let url = format!("{}{TAG}{}/{}", self.files, new.version, file.name);
         let mut command = self.ask(&url, file.size);
-        let answer = command.arg("--output").arg(to).output();
+        let disk = |error| Failure::new(Code::UpdatePlace, error);
+        // No path is among the arguments: Windows would change some letters.
+        let open = fs::File::create_new(to).map_err(disk)?;
+        let answer = command.stdout(open.try_clone().map_err(disk)?).output();
         let answer = answer.map_err(|error| Failure::new(Code::UpdateUnreachable, error))?;
         if !answer.status.success() {
             // 63 and not the network: it is larger than the signed size.
@@ -145,7 +151,7 @@ impl Source {
                 _ => unreachable(&answer.stderr),
             });
         }
-        let disk = |error| Failure::new(Code::UpdatePlace, error);
+        open.sync_all().map_err(disk)?;
         let bytes = fs::read(to).map_err(disk)?;
         file.is(&bytes)
             .then_some(())
@@ -166,6 +172,10 @@ struct Habit {
     automatic: bool,
     /// When this program has asked last, in Unix seconds.
     asked: Option<i64>,
+    /// The folder of an update that is not over. This program has made it, and
+    /// nothing else is ever removed.
+    #[serde(default)]
+    attempt: Option<PathBuf>,
 }
 
 impl Habit {
@@ -175,6 +185,7 @@ impl Habit {
         kept.unwrap_or(Self {
             automatic: true,
             asked: None,
+            attempt: None,
         })
     }
 
@@ -200,9 +211,9 @@ impl Habit {
 enum Stage {
     Nothing,
     Found(Manifest),
-    Loading(Manifest),
+    Loading(Manifest, Attempt),
     /// Loaded and checked.
-    Ready(Manifest),
+    Ready(Manifest, Attempt),
     /// The next start is the new version.
     Installed(Manifest),
 }
@@ -275,10 +286,38 @@ impl Updates {
     /// Remove what the last update has left. The former version can still be
     /// about to end, so this can take seconds.
     pub fn clean(&self) {
-        if let Ok(program) = &self.program {
+        if self.source.is_some() {
             let _works = held(&self.works);
-            program.clean();
+            self.tidy(40);
         }
+    }
+
+    /// Only what is noted. What cannot be removed now stays noted.
+    fn tidy(&self, tries: usize) {
+        let noted = held(&self.habit).attempt.clone();
+        let (Some(folder), Ok(program)) = (noted, &self.program) else {
+            return;
+        };
+        // The owner has opened the former version where the update has left it.
+        if program.path().starts_with(&folder) {
+            return;
+        }
+        for left in (0..tries).rev() {
+            if Attempt::noted(&folder).is_none_or(|attempt| attempt.clean()) {
+                let _ = self.note(None);
+                return;
+            }
+            if left > 0 {
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+
+    fn note(&self, attempt: Option<&Attempt>) -> Result<()> {
+        let mut habit = held(&self.habit);
+        habit.attempt = attempt.map(|attempt| attempt.folder().to_owned());
+        let kept = habit.save(&self.file);
+        kept.map_err(|error| Failure::new(Code::Disk, error))
     }
 
     /// Answer a request of the page as the desk does.
@@ -324,8 +363,8 @@ impl Updates {
         let (name, new) = match &stage {
             Stage::Nothing => ("nothing", None),
             Stage::Found(new) => ("found", Some(new)),
-            Stage::Loading(new) => ("loading", Some(new)),
-            Stage::Ready(new) => ("ready", Some(new)),
+            Stage::Loading(new, _) => ("loading", Some(new)),
+            Stage::Ready(new, _) => ("ready", Some(new)),
             Stage::Installed(new) => ("installed", Some(new)),
         };
         let mut state = json!({
@@ -337,10 +376,10 @@ impl Updates {
         if let Some(new) = new {
             state["new"] = json!({ "version": new.version.to_string(), "notes": new.notes });
         }
-        if let (Stage::Loading(new), Ok(program)) = (&stage, &self.program)
+        if let Stage::Loading(new, attempt) = &stage
             && let Some(file) = new.file()
         {
-            let loaded = fs::metadata(program.download()).map_or(0, |file| file.len());
+            let loaded = fs::metadata(attempt.download()).map_or(0, |file| file.len());
             state["percent"] = json!((loaded.min(file.size) * 100) / file.size.max(1));
         }
         state
@@ -397,42 +436,53 @@ impl Updates {
         let _works = self.work()?;
         let new = match &*held(&self.stage) {
             Stage::Found(new) => new.clone(),
-            Stage::Ready(_) => return Ok(()),
+            Stage::Ready(..) => return Ok(()),
             _ => return Err(Code::Internal.into()),
         };
         let program = self.program.clone()?;
-        program.prepare()?;
-        *held(&self.stage) = Stage::Loading(new.clone());
+        self.tidy(1);
+        let attempt = program.begin()?;
+        if let Err(failure) = self.note(Some(&attempt)) {
+            attempt.clean();
+            return Err(failure);
+        }
+        *held(&self.stage) = Stage::Loading(new.clone(), attempt.clone());
         let loaded = source
-            .load(&new, &program.download())
-            .and_then(|()| program.unpack());
+            .load(&new, &attempt.download())
+            .and_then(|()| attempt.unpack());
         *held(&self.stage) = match &loaded {
-            Ok(()) => Stage::Ready(new),
+            Ok(()) => Stage::Ready(new, attempt),
             Err(_) => {
-                program.clean();
+                self.tidy(1);
                 Stage::Found(new)
             }
         };
         loaded
     }
 
-    /// The database is closed first and stays closed. If the replacement fails,
-    /// this version goes on.
+    /// The database is closed first and stays closed. If the replacement fails or
+    /// the new version does not open, this version goes on in its place.
     fn install<E: Engine, H: Host>(&self, desk: &Desk<E, H>, drops: bool) -> Result<()> {
         let _works = self.work()?;
-        let new = match &*held(&self.stage) {
-            Stage::Ready(new) => new.clone(),
+        let (new, attempt) = match &*held(&self.stage) {
+            Stage::Ready(new, attempt) => (new.clone(), attempt.clone()),
             _ => return Err(Code::Internal.into()),
         };
         let program = self.program.clone()?;
         let retired = desk.retire(drops)?;
-        if let Err(failure) = program.replace() {
-            program.clean();
+        let done = attempt.replace().and_then(|()| {
+            (self.restart)(&program).map_err(|error| attempt.back(Code::UpdateRestart, error))
+        });
+        if let Err(failure) = done {
+            match failure.code {
+                // The only former version is in there: nothing may remove it.
+                Code::UpdateStranded => drop(self.note(None)),
+                _ => self.tidy(1),
+            }
             *held(&self.stage) = Stage::Found(new);
             return Err(failure);
         }
         *held(&self.stage) = Stage::Installed(new);
-        (self.restart)(&program).map_err(|error| Failure::new(Code::UpdateRestart, error))?;
         retired.for_good();
         Ok(())
     }

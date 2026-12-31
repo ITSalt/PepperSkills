@@ -151,13 +151,19 @@ The logic is in [update.rs](./logic/src/update.rs), the panel in [update.js](./p
 - `update.json` holds the number of the version, what is new, and the size and SHA-256 of
   each file, under one Ed25519 signature. The open key is part of the build. The number is
   read from under the signature, so an old release under a new name is refused.
-- The new version is loaded next to the program and checked before anything is closed. On
-  macOS the two folders change places in one step. On Windows the running file gets another
-  name, and gets its own back if the new one cannot take its place. The next start removes
-  the former version.
+- The new version is loaded next to the program, into a folder that is made for this update
+  under a random name, flushed and checked before anything is closed. On macOS the two
+  versions change places in one step. On Windows the running file moves into that folder and
+  the new one takes its place.
+- If the new version cannot take the place, or the system refuses to open it, the former one
+  goes back, and the update can be tried again. If even that fails, the program says where
+  the former version is.
+- The folder is noted in `updates.json`. The next start removes what the update has put in
+  there and nothing else. Without a note nothing is removed, even if something is left over.
 - The database is locked right before the replacement, and nothing opens one until the
   program ends. A save that is under way refuses the update. The page asks about a change in
   the form, an import and a choice between versions, and the program itself about an import.
+  From this last look on the page takes no input until the program ends or has refused.
 - A check at the start comes at most once a day, also if it fails, and can be turned off. It
   fails in silence only if the network does.
 - A build gets the key from `PEPPER_VAULT_UPDATE_PUBLIC` when it is compiled. Without it, as
@@ -165,7 +171,7 @@ The logic is in [update.rs](./logic/src/update.rs), the panel in [update.js](./p
   or the address.
 - **Not covered:** somebody who holds back new releases, since a version does not expire. A
   stolen key: there is one, without a second one to revoke it. A crash of the system on
-  Windows between the two renames, which leaves the program under the name with `.old`. A
+  Windows between the two renames, which leaves the program in the folder of the update. A
   new version that starts and does not work: the former one is removed by then.
 
 ## After a crash

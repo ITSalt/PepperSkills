@@ -12,6 +12,8 @@ const SECRET: [u8; 32] = [7; 32];
 const OLD: &[u8] = b"#!/bin/sh\necho old\n";
 const NEW: &[u8] = b"#!/bin/sh\necho new\n";
 const DAY_ONE: i64 = 1_800_000_000;
+/// With letters that are in no code page of Windows together.
+const HOME: &str = "программа ☂ é";
 
 struct Fake(PathBuf);
 
@@ -148,7 +150,7 @@ impl Trial {
         let folder = format!("pepper-vault-update-{}-{number}", std::process::id());
         let folder = std::env::temp_dir().join(folder);
         let _ = fs::remove_dir_all(&folder);
-        for name in ["base", "program"] {
+        for name in ["base", HOME] {
             fs::create_dir_all(folder.join(name)).unwrap();
         }
         let desk = Desk::new(
@@ -158,7 +160,7 @@ impl Trial {
             at(DAY_ONE),
         );
         let (site, port) = Site::open();
-        let program = place(&folder.join("program"), OLD);
+        let program = place(&folder.join(HOME), OLD);
         let started = Arc::new(AtomicUsize::new(0));
         let source = Source::local(&signing::public(&SECRET), port);
         Self {
@@ -209,6 +211,23 @@ impl Trial {
         self.publish(version, signed, &file);
     }
 
+    /// The program is started once more, and this happens to its next version.
+    fn restarts(
+        &mut self,
+        restart: impl Fn(&Program) -> std::io::Result<()> + Send + Sync + 'static,
+    ) {
+        let source = Source::local(&signing::public(&SECRET), self.port);
+        let (program, data) = (Ok(self.program.clone()), self.folder.join("data"));
+        self.updates = Updates::new("0.0.1", source, program, &data, restart);
+    }
+
+    /// What lies next to the program.
+    fn beside(&self) -> Vec<PathBuf> {
+        let entries = fs::read_dir(self.folder.join(HOME)).unwrap();
+        let paths = entries.map(|entry| entry.unwrap().path());
+        paths.filter(|path| path != self.program.path()).collect()
+    }
+
     fn call(&self, request: Value) -> Value {
         self.updates.call(request, &self.desk, at(DAY_ONE))
     }
@@ -251,8 +270,7 @@ impl Trial {
     #[track_caller]
     fn untouched(&self) {
         assert_eq!(content(&self.program), OLD);
-        let names = fs::read_dir(self.folder.join("program")).unwrap();
-        assert_eq!(names.count(), 1);
+        assert_eq!(self.beside(), [""; 0].map(PathBuf::from));
         assert_eq!(self.started.load(Ordering::SeqCst), 0);
         assert_eq!(self.session(), "open");
     }
@@ -311,9 +329,136 @@ fn a_newer_version_is_found_loaded_and_put_in_the_place_of_this_one() {
         &trial.desk(json!({ "op": "unlock", "phrase": "invented phrase" })),
         "busy",
     );
+    // Until the next start the former version is there, under its own name.
+    let former = trial.beside()[0].join(trial.program.path().file_name().unwrap());
+    assert_eq!(content(&Program::at(former)), OLD);
+    let mut trial = trial;
+    trial.again("0.0.10");
     trial.updates.clean();
-    let names = fs::read_dir(trial.folder.join("program")).unwrap();
-    assert_eq!(names.count(), 1, "the former version is gone");
+    assert_eq!(trial.beside().len(), 0, "the former version is gone");
+}
+
+/// Only what an update has made is removed, whatever the names next to it are.
+#[test]
+fn files_of_others_next_to_the_program_stay() {
+    let mut trial = Trial::new("0.0.1");
+    trial.database();
+    trial.release("0.0.2");
+    let name = trial.program.path().file_name().unwrap().to_str().unwrap();
+    let others: Vec<_> = [".old", ".new", ".update", ".update-0123456789abcdef"]
+        .iter()
+        .map(|ending| trial.folder.join(HOME).join(format!("{name}{ending}")))
+        .collect();
+    fs::write(&others[0], "a backup").unwrap();
+    for folder in &others[1..] {
+        fs::create_dir(folder).unwrap();
+        fs::write(folder.join("new"), "a letter").unwrap();
+    }
+    let stay = |trial: &Trial, count: usize| {
+        assert_eq!(fs::read(&others[0]).unwrap(), b"a backup");
+        for folder in &others[1..] {
+            assert_eq!(fs::read(folder.join("new")).unwrap(), b"a letter");
+        }
+        assert_eq!(trial.beside().len(), others.len() + count);
+    };
+    // A start without an update before it.
+    trial.updates.clean();
+    stay(&trial, 0);
+    // A name that is taken is refused, and what has it stays.
+    let taken = trial.program.begin_as(".update-0123456789abcdef");
+    assert_eq!(taken.unwrap_err().code, Code::UpdatePlace);
+    stay(&trial, 0);
+    trial.check();
+    assert_eq!(trial.load()["ok"]["stage"], "ready");
+    stay(&trial, 1);
+    assert_eq!(trial.install(false)["ok"]["stage"], "installed");
+    // Something that the owner has put into the folder of the update.
+    let own = trial.beside();
+    let own = own.iter().find(|path| !others.contains(path)).unwrap();
+    fs::write(own.join("notes"), "mine").unwrap();
+    // A build without a key removes nothing at all.
+    let former = own.join(name);
+    trial.updates = updates("0.0.2", None, &trial.program, &trial.folder, &trial.started);
+    trial.updates.clean();
+    assert!(former.exists());
+    // Nor does the former version, if the owner has opened it there.
+    trial.updates = {
+        let source = Source::local(&signing::public(&SECRET), trial.port);
+        let program = Program::at(&former);
+        updates("0.0.1", source, &program, &trial.folder, &trial.started)
+    };
+    trial.updates.clean();
+    assert!(former.exists());
+    trial.again("0.0.2");
+    trial.updates.clean();
+    assert!(!former.exists());
+    assert_eq!(fs::read(own.join("notes")).unwrap(), b"mine");
+    stay(&trial, 1);
+}
+
+/// The system does not open the new version: the former one is back in its place,
+/// also if the new one is gone by then, and the update can be tried again.
+#[test]
+fn a_new_version_that_does_not_open_gives_the_place_back() {
+    let mut trial = Trial::new("0.0.1");
+    trial.database();
+    trial.release("0.0.2");
+    let tried = AtomicUsize::new(0);
+    trial.restarts(move |program| {
+        assert_eq!(content(program), NEW);
+        match tried.fetch_add(1, Ordering::SeqCst) {
+            0 => Err(std::io::ErrorKind::PermissionDenied.into()),
+            1 => {
+                let path = program.path();
+                fs::remove_file(path).or_else(|_| fs::remove_dir_all(path))?;
+                Err(std::io::ErrorKind::NotFound.into())
+            }
+            _ => Ok(()),
+        }
+    });
+    trial.check();
+    for _ in 0..2 {
+        assert_eq!(trial.load()["ok"]["stage"], "ready");
+        failed(&trial.install(false), "update_restart");
+        assert_eq!(content(&trial.program), OLD);
+        assert_eq!(trial.beside().len(), 0);
+        let state = trial.call(json!({ "op": "update_state" }));
+        assert_eq!(state["ok"]["stage"], "found");
+        let state = trial.desk(json!({ "op": "unlock", "phrase": "invented phrase" }));
+        assert_eq!(state["ok"]["session"], "open");
+    }
+    trial.load();
+    assert_eq!(trial.install(false)["ok"]["stage"], "installed");
+    assert_eq!(content(&trial.program), NEW);
+}
+
+/// If even that fails, the failure says where the former version is, and no
+/// later start removes it.
+#[cfg(unix)]
+#[test]
+fn a_former_version_that_cannot_return_is_named_and_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut trial = Trial::new("0.0.1");
+    trial.release("0.0.2");
+    let home = trial.folder.join(HOME);
+    let allow = |home: &Path, mode| {
+        fs::set_permissions(home, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let shut = home.clone();
+    trial.restarts(move |_| {
+        allow(&shut, 0o555);
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    });
+    trial.check();
+    trial.load();
+    let answer = trial.install(false);
+    allow(&home, 0o755);
+    failed(&answer, "update_stranded");
+    let former = Program::at(answer["failure"]["detail"].as_str().unwrap());
+    assert_eq!(content(&former), OLD);
+    trial.again("0.0.2");
+    trial.updates.clean();
+    assert_eq!(content(&former), OLD);
 }
 
 /// AC-2. The former version stays and goes on.
@@ -381,7 +526,7 @@ fn a_replacement_that_fails_leaves_the_former_version() {
     trial.check();
     assert_eq!(trial.load()["ok"]["stage"], "ready");
     // Something has removed what was loaded.
-    trial.program.clean();
+    fs::remove_dir_all(&trial.beside()[0]).unwrap();
     failed(&trial.install(false), "update_failed");
     assert_eq!(content(&trial.program), OLD);
     assert_eq!(trial.started.load(Ordering::SeqCst), 0);
