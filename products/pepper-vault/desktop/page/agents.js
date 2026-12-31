@@ -2,7 +2,7 @@
 // program decides, and this shows. What is asked lies over every screen.
 import { reasonText, t } from './texts.js';
 import {
-  answerButton, button, byId, call, clearFailure, fieldName, h, isSetting, settingName, FIELDS, PLAIN, say, screen, showFailure, state, strip,
+  answerButton, button, byId, call, clearFailure, fieldName, h, settingName, FIELDS, PLAIN, say, screen, showFailure, state, strip,
 } from './app.js';
 
 /** What the program said last. Null if it was dropped since. */
@@ -56,6 +56,7 @@ async function take(next) {
     next.actions = known?.actions ?? [];
   }
   known = next;
+  recall();
   if (complete) follow();
   if (open && next.servers && journal?.last !== next.last) {
     const events = await request('agents_journal', { project }).catch(() => null);
@@ -63,6 +64,14 @@ async function take(next) {
     if (events) journal = { ...events, last: next.last };
   }
   draw();
+}
+
+/** A later delivery there takes the way back from an earlier one, also from one whose end
+ *  is still on the screen. */
+function recall() {
+  for (const one of ended) {
+    if (one.target && known.latest?.find(({ request: id }) => id === one.id)?.target === null) one.target = null;
+  }
 }
 
 /** What has waited or run and does neither now has ended, and the owner is told how. */
@@ -557,7 +566,7 @@ async function chooseEntry(id) {
   own.fields = entry.fields.map(({ name }) => name);
   // The program refuses any other field: it would show the key in the open.
   own.keys = entry.fields.filter(({ name, secret }) => secret && !['Title', 'UserName', 'URL'].includes(name)).map(({ name }) => name);
-  own.settings = entry.fields.filter(({ name, value, secret }) => isSetting(name) || (name === 'URL' && (secret || value))).map(({ name }) => name).sort();
+  own.settings = entry.settings;
   drawFields();
 }
 

@@ -1290,6 +1290,7 @@ impl<E: Engine, H: Host> Desk<E, H> {
             "modified": entry.modified,
             "attachments": entry.attachments,
             "fields": fields,
+            "settings": actions::settings(entry),
         }))
     }
 
