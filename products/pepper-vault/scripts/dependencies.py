@@ -128,8 +128,8 @@ def check(metadata):
             continue
         if (desktop and package["source"] is None and license_id == "GPL-3.0-only"
                 and any(Path(package["manifest_path"]).resolve().is_relative_to(PRODUCT / own)
-                        for own in ("core", "launcher"))):
-            continue  # The window runs on the core and the launcher of this product.
+                        for own in ("core", "launcher", "receiver"))):
+            continue  # The window runs on these parts of this product.
         if not approved(license_id, licenses):
             raise ValueError(f"{name}: unapproved license {license_id}")
         if package["source"] != "registry+https://github.com/rust-lang/crates.io-index":
