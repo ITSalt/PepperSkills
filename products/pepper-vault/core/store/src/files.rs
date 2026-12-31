@@ -71,6 +71,9 @@ pub enum Error {
     /// The state directory lies in the directory of the file, which is the
     /// synchronized one.
     StateNotApart,
+    /// The directory for the backup is that of the file, where the backup would
+    /// look like a conflict copy, or lies in the state directory.
+    BackupNotApart,
     /// Another account of this computer can change the file, for this reason.
     /// Its lock would not be seen here.
     OthersCanChange(String),
@@ -120,6 +123,9 @@ impl fmt::Display for Error {
             Self::OtherFile => f.write_str("the state directory belongs to another file"),
             Self::StateNotApart => {
                 f.write_str("the state directory lies in the directory of the file")
+            }
+            Self::BackupNotApart => {
+                f.write_str("the backup needs another directory than the file and the state")
             }
             Self::OthersCanChange(reason) => write!(f, "another account can change it: {reason}"),
             Self::Rejected(refusal) => write!(f, "reread: {refusal}"),
@@ -239,7 +245,10 @@ fn is_draft(path: &Path) -> bool {
 
 /// Write a closed draft, flush it and reread it.
 fn write_draft(draft: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = os::create(draft)?;
+    fill(os::create(draft)?, draft, bytes)
+}
+
+fn fill(mut file: File, draft: &Path, bytes: &[u8]) -> Result<()> {
     // In two parts, so that the tests see a half written file too.
     let (first, second) = bytes.split_at(bytes.len() / 2);
     os::write(&mut file, draft, first)?;
@@ -281,6 +290,40 @@ fn remove_drafts(directory: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Write a file with a new name into a directory of the owner, flush it and
+/// reread it. `check` looks at what was reread. Nothing that was there is
+/// changed, and after a failure what was made here is removed again.
+///
+/// Not every removable volume can rename without replacing. So an empty file
+/// takes the name first, and the complete one then replaces it. A killed
+/// process leaves a draft, an empty file or a complete one.
+pub fn write_backup(directory: &Path, name: &str, bytes: &[u8], check: Check) -> Result<()> {
+    let (path, draft) = (directory.join(name), directory.join(format!("{name}.tmp")));
+    let file = os::create_portable(&draft)?;
+    let mut reserved = false;
+    let written = || {
+        fill(file, &draft, bytes)?;
+        drop(os::create_portable(&path)?);
+        reserved = true;
+        os::patient(|| os::rename(&draft, &path))?;
+        os::flush_entry(&path)?;
+        let (version, _) = listed(&path)?;
+        if version.bytes != bytes {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        check(&version.bytes).map_err(Error::Rejected)
+    };
+    let result = written();
+    if result.is_err() {
+        // Report the first failure. The volume may be gone.
+        let _ = os::remove(&draft);
+        if reserved {
+            let _ = os::remove(&path);
+        }
+    }
+    result
 }
 
 /// Encrypted versions in a private directory, each under its fingerprint.

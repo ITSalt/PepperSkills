@@ -7,11 +7,19 @@ use std::path::{Path, PathBuf};
 
 const APPLICATION: i32 = 0x5056_5231;
 const SCHEMA: i32 = 1;
+/// The same with the table of the backup, which the first one adds.
+const WITH_BACKUP: i32 = 2;
 const TABLE: &str = "CREATE TABLE accepted (store TEXT PRIMARY KEY NOT NULL, \
     revision INTEGER NOT NULL, digest BLOB NOT NULL, seal BLOB NOT NULL) STRICT, WITHOUT ROWID";
 
+const BACKUP: &str = "CREATE TABLE backup (store TEXT PRIMARY KEY NOT NULL, \
+    time INTEGER NOT NULL, digest BLOB NOT NULL, seal BLOB NOT NULL) STRICT, WITHOUT ROWID";
+
 /// The row of the current revision. Replaced revisions are `vault@N`.
 const NAME: &str = "vault";
+
+/// The only row of the other table.
+const BACKUP_NAME: &str = "backup";
 
 /// EXTRA also flushes the directory after the rollback journal is removed.
 /// Only macOS uses the two fullfsync settings.
@@ -79,13 +87,22 @@ pub struct Accepted {
     pub id: Digest,
 }
 
+/// The last backup that was written and then opened again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Backup {
+    /// Unix seconds, as the caller gave them.
+    pub time: i64,
+    /// The version in it. If another one is accepted now, the backup is older.
+    pub id: Digest,
+}
+
 #[derive(Debug)]
 pub struct Registry(Connection);
 
 /// SQLite pages have no checksum. Detect a changed value in a valid row.
-fn seal(name: &str, accepted: &Accepted) -> Digest {
-    let mut bytes = accepted.revision.to_le_bytes().to_vec();
-    bytes.extend(accepted.id.0);
+fn seal(name: &str, number: i64, id: &Digest) -> Digest {
+    let mut bytes = number.to_le_bytes().to_vec();
+    bytes.extend(id.0);
     bytes.extend(name.as_bytes());
     Digest::of(&bytes)
 }
@@ -131,10 +148,11 @@ impl Registry {
         if pragma("application_id")? != APPLICATION {
             return Err(Error::Damaged);
         }
-        match pragma("user_version")? {
-            SCHEMA => (),
+        let tables: &[&str] = match pragma("user_version")? {
+            SCHEMA => &[TABLE],
+            WITH_BACKUP => &[TABLE, BACKUP],
             other => return Err(Error::UnknownSchema(other)),
-        }
+        };
         configure(&connection)?;
         let texts = |query: &str| -> rusqlite::Result<Vec<String>> {
             connection
@@ -143,7 +161,7 @@ impl Registry {
                 .collect()
         };
         if texts("PRAGMA integrity_check")? != ["ok"]
-            || texts("SELECT sql FROM sqlite_schema")? != [TABLE]
+            || texts("SELECT sql FROM sqlite_schema ORDER BY name")? != tables
         {
             return Err(Error::Damaged);
         }
@@ -151,7 +169,50 @@ impl Registry {
         if !complete(&registry.rows()?) {
             return Err(Error::Damaged);
         }
+        registry.backup()?;
         Ok(registry)
+    }
+
+    /// The last verified backup, or `None` if there was none yet.
+    pub fn backup(&self) -> Result<Option<Backup>> {
+        let schema: i32 = self
+            .0
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if schema == SCHEMA {
+            return Ok(None);
+        }
+        // The table comes with its row.
+        let (backup, stored) =
+            self.0
+                .query_row("SELECT time, digest, seal FROM backup", [], |row| {
+                    let backup = Backup {
+                        time: row.get(0)?,
+                        id: Digest(row.get(1)?),
+                    };
+                    Ok((backup, Digest(row.get(2)?)))
+                })?;
+        match seal(BACKUP_NAME, backup.time, &backup.id) == stored {
+            true => Ok(Some(backup)),
+            false => Err(Error::Damaged),
+        }
+    }
+
+    /// Remember a verified backup instead of the one before. An older program
+    /// does not know the table and refuses the registry from then on.
+    pub fn backed_up(&mut self, backup: &Backup) -> Result<()> {
+        let known = self.backup()?.is_some();
+        let transaction = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !known {
+            transaction.execute_batch(&format!("{BACKUP}; PRAGMA user_version = {WITH_BACKUP}"))?;
+        }
+        let seal = seal(BACKUP_NAME, backup.time, &backup.id);
+        transaction.execute(
+            "INSERT OR REPLACE INTO backup VALUES (?1, ?2, ?3, ?4)",
+            params![BACKUP_NAME, backup.time, backup.id.0, seal.0],
+        )?;
+        Ok(transaction.commit()?)
     }
 
     /// Every row under its name, each with its seal checked.
@@ -219,7 +280,12 @@ impl Registry {
         };
         transaction.execute(
             "INSERT OR REPLACE INTO accepted VALUES (?1, ?2, ?3, ?4)",
-            params![name, next.revision, next.id.0, seal(name, &next).0],
+            params![
+                name,
+                next.revision,
+                next.id.0,
+                seal(name, next.revision, &next.id).0
+            ],
         )?;
         transaction.commit()?;
         Ok(next)
@@ -275,7 +341,9 @@ fn load(connection: &Connection, name: &str) -> Result<Option<Accepted>> {
         )
         .optional()?;
     match row {
-        Some((accepted, stored)) if seal(name, &accepted) != stored => Err(Error::Damaged),
+        Some((accepted, stored)) if seal(name, accepted.revision, &accepted.id) != stored => {
+            Err(Error::Damaged)
+        }
         row => Ok(row.map(|(accepted, _)| accepted)),
     }
 }

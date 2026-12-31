@@ -34,6 +34,8 @@ const ROUNDS: [(Style, bool); 6] = [
 test_each! { refused_anywhere:
     set_up "set up",
     save "save",
+    change_key "change key",
+    back_up "back up",
     take_theirs "take theirs",
     take_theirs_of_a_conflict "take theirs of a conflict",
     put_ours_of_a_conflict "put ours of a conflict",
@@ -78,6 +80,9 @@ fn refused_anywhere(mode: &str) {
             }
         };
         let (vault, result) = hooked(hook, || attempt(mode, &scratch));
+        if mode == "back up" && result.is_ok() {
+            backups::assert_there(&scratch);
+        }
         let request = &requests[index];
         let at = format!("{mode}, {style:?} {kind} at {index} {request}: {result:?}");
         // The same writer goes on as soon as the system works again.
@@ -98,6 +103,9 @@ fn refused_anywhere(mode: &str) {
             passed.lock().unwrap().insert(request.to_string());
         }
         before.assert_kept(mode, &scratch, &at);
+        if mode == "back up" {
+            backups::assert_whole_or_nothing(&scratch, &at);
+        }
         scratch.settle(&at);
     });
     let passed = passed.into_inner().unwrap();

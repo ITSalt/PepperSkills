@@ -68,12 +68,39 @@ pub fn prepare<C: Codec>(
     edits: &[Edit],
     now: i64,
 ) -> Result<Prepared<C::Snapshot>, Failure> {
-    let at = |step| move |refusal| Failure { step, refusal };
-    let opened = codec.open(base, key).map_err(at(Step::Open))?;
-    if let Some(cause) = codec.read_only(&opened) {
-        return Err(at(Step::Open)(cause.into()));
-    }
+    let opened = writable(codec, key, base)?;
     let snapshot = codec.edit(&opened, edits, now).map_err(at(Step::Edit))?;
+    encrypted(codec, key, snapshot)
+}
+
+/// Open `base` with `former` and return the checked bytes of the same content
+/// that `new` opens.
+pub(crate) fn rekey<C: Codec>(
+    codec: &C,
+    former: &Key,
+    new: &Key,
+    base: &[u8],
+) -> Result<Prepared<C::Snapshot>, Failure> {
+    encrypted(codec, new, writable(codec, former, base)?)
+}
+
+fn at(step: Step) -> impl Fn(Refusal) -> Failure {
+    move |refusal| Failure { step, refusal }
+}
+
+fn writable<C: Codec>(codec: &C, key: &Key, base: &[u8]) -> Result<C::Snapshot, Failure> {
+    let opened = codec.open(base, key).map_err(at(Step::Open))?;
+    match codec.read_only(&opened) {
+        Some(cause) => Err(at(Step::Open)(cause.into())),
+        None => Ok(opened),
+    }
+}
+
+fn encrypted<C: Codec>(
+    codec: &C,
+    key: &Key,
+    snapshot: C::Snapshot,
+) -> Result<Prepared<C::Snapshot>, Failure> {
     let file = codec.encode(&snapshot, key).map_err(at(Step::Encode))?;
     codec
         .check(&file, key, &snapshot)

@@ -2,8 +2,9 @@
 
 Keeps one encrypted database file and knows which version of it the owner has
 accepted. It is a library without a command line. It sees a database only
-through the [codec contract](../codec/src/lib.rs). **There is no KDBX codec
-yet**: the tests use a [stand-in](./tests/standin/mod.rs) and invented data.
+through the [codec contract](../codec/src/lib.rs). Most tests use a
+[stand-in](./tests/standin/mod.rs) and invented data. The change of the phrase and
+the backup are also tested with the [KDBX codec](./tests/kdbx.rs).
 
 | Module | Content |
 | --- | --- |
@@ -27,11 +28,14 @@ then looks at the disk anew.
 | `status` | The blocks, the accepted revision, the file, the copies, the displaced files that are left. Needs no key |
 | `read` | The accepted database, decrypted |
 | `save` | Edits of the accepted revision, accepted as the next one |
+| `change_key` | The accepted content under another phrase or key file, accepted as the next revision |
+| `back_up` | The accepted revision as a new, verified file in a directory of the owner |
+| `check_backup` | Whether a key opens a given file, and its differences from the accepted revision. Works while blocked |
 | `compare` | The differences between two versions, and both decrypted. Works while blocked |
 | `decide` | The owner's decision. It also restores the accepted revision |
 | `forget` | Drops a foreign version that waits. A file that cannot be read as this version is only moved aside |
 | `discard` | Drops a displaced file that is left, by its whole fingerprint |
-| `verify` | Reads every copy and names the damaged and the missing ones |
+| `verify` | Reads and opens every copy and names the damaged, the missing and those that the key does not open |
 
 **`Ok` of a save or a decision means:** the new version is flushed, what it
 displaced was read and is kept, no conflict was found, the registry holds the revision, and the last look
@@ -84,7 +88,7 @@ accepted with it.
 
 | Name | Content |
 | --- | --- |
-| `registry.sqlite` | The accepted revision, the earlier ones, their fingerprints |
+| `registry.sqlite` | The accepted revision, the earlier ones, their fingerprints, and the last verified backup |
 | `store/` | A lock, the name of the file, markers of unfinished replacements, records of cleanups and of conflicts |
 | `copies/` | Accepted and displaced versions. Nothing removes one yet |
 | `waiting/` | Up to four foreign versions that wait for a decision |
@@ -101,6 +105,10 @@ Only the owner can open what is made here: mode 0600 and 0700 on Linux and
 macOS, there without an inherited access list, and one entry for the owner on
 Windows. A state directory that admits others is refused on Linux and macOS and
 closed on Windows.
+
+The first backup adds its table to the registry and raises the schema from 1 to 2. A
+registry without one stays as it was. A program from before that refuses schema 2 with
+`UnknownSchema`.
 
 ## Steps of a save
 
@@ -126,6 +134,50 @@ The exchange is `renameat2` on Linux, `renameatx_np` on macOS and `ReplaceFile`
 on Windows. The last one is not atomic for readers: for a moment the file has
 no name. A file system without the exchange gets an error and an unchanged
 file.
+
+## Change of the phrase
+
+`change_key` opens the accepted revision with the former key, encrypts the same
+content with the new one and then takes the steps of a save from 4 on. A wrong former
+phrase changes nothing. A failure is a `KeyError`: its `cause` is that of a save, and
+`opens` says which of the two phrases opens the file now. It tries both on what the
+file holds. If the file cannot be read, the cause decides, or `opens` is `None`. After a
+killed process, `compare` the file with each phrase: the one without a refusal opens
+it. If the new version was written and not accepted, the block is `ExternalChange`, and
+`decide` with the new phrase finishes the change.
+
+**Nothing encrypts older files again.** Copies from before the change, backups and the
+file on another device still open with the former phrase, and only with it. They are not
+damaged: `verify` lists such a copy under `refused` and not under `damaged`, and
+`compare` and `check_backup` refuse such a version. The reason is `Authentication`, while
+a file damaged behind its header is `Damaged` for the right phrase. The format cannot tell
+a wrong phrase from an altered header check. Every side of a comparison has its own key,
+so the owner can enter the former phrase for it.
+
+## Backups
+
+`back_up` writes a new file such as `vault 2026-12-31 14-05-09 UTC.kdbx` into a
+directory that is there already:
+
+1. Assess: any block ends it. Open the accepted revision with the key.
+2. Write a draft with the ending `.tmp`, flush it and reread it.
+3. Take the name with an empty new file and replace that by the draft. Not every
+   removable volume can rename without replacing.
+4. Flush the name, reread the file, compare every byte and `Codec::check` it.
+5. Record the time and the fingerprint in the registry. `status` returns them as
+   `backup`. If this fails, the backup is good all the same, and `unrecorded` says why.
+
+A file that has the name or the name of the draft is never changed: the backup fails.
+After a failure the files made here are removed, if the volume still allows it. **A killed
+process can leave the draft or an empty file. Nothing removes them later.** The directory
+of the database and the state directory are refused: there the backup would be a conflict
+copy, or a part of the state.
+
+On Linux and macOS the file has the mode 0600. On Windows it takes the rights of its
+directory, so that another computer can open it. There, `set_up` with an empty state
+directory adopts it.
+
+`check_backup` does not change the recorded time and keeps nothing of the file.
 
 ## Displaced files
 
@@ -262,6 +314,9 @@ median of a save without a disk was 4 ms after 10 saves, 8 ms after 100, 26 ms a
 and hid the growth: 227 ms after 10 saves and 243 ms after 1000. `status` alone went from
 1 ms to about 50 ms.
 
+`verify` opens every copy, and each takes one derivation of the key: with KDBX at
+least 64 MiB and a noticeable part of a second.
+
 ## How it is tested
 
 The test build sees every request to the system. Of SQLite it sees opening,
@@ -307,4 +362,6 @@ a directory after a removal.
 - An older valid copy of the whole state directory looks valid.
 - A displaced file that somebody removes or renames: the store says that nobody has
   seen it, and looks for it until the conflict is decided.
-- Removing old copies, moving a database to another place, changing its key.
+- Backups on real removable and network volumes. What is reread may come from the
+  cache of the system and not from the medium.
+- Removing old copies, moving a database to another place.

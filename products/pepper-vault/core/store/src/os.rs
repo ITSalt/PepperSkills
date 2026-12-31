@@ -180,6 +180,19 @@ pub fn create(path: &Path) -> io::Result<File> {
     call("create", path, || create_closed(path))
 }
 
+/// Make a new file that has to open on another computer too. On Windows it
+/// takes the rights of its directory: the account of the owner means nothing
+/// elsewhere. On macOS the access list is left alone, since not every
+/// removable volume has one.
+pub fn create_portable(path: &Path) -> io::Result<File> {
+    call("create", path, || {
+        let mut options = File::options();
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.read(true).write(true).create_new(true).open(path)
+    })
+}
+
 pub fn write(file: &mut File, path: &Path, bytes: &[u8]) -> io::Result<()> {
     call("write", path, || file.write_all(bytes))
 }
@@ -206,8 +219,8 @@ pub fn flush_removal(directory: &Path) -> io::Result<()> {
     call("flush-removal", directory, || sync_removal(directory))
 }
 
-/// Rename within a private directory. Replaces what has the name: only a record,
-/// by one that says more.
+/// Rename and replace what has the name: only a record, by one that says more,
+/// or the empty file that holds the name of a backup.
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     call("rename", to, || fs::rename(from, to))
 }
@@ -332,8 +345,9 @@ pub fn others_can_change(file: &Path) -> io::Result<Option<String>> {
     call("rights", file, || exposed(file))
 }
 
-/// Remove a file of the state directory if it is there. Files next to the
-/// database go through `Claim::remove` alone.
+/// Remove a file of the state directory, or one that a failed backup has just
+/// made, if it is there. Files next to the database go through `Claim::remove`
+/// alone.
 pub fn remove(path: &Path) -> io::Result<()> {
     call("remove", path, || match fs::remove_file(path) {
         Err(error) if error.kind() != ErrorKind::NotFound => Err(error),

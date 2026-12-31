@@ -12,6 +12,10 @@ pepper-vault-codec = { path = "../codec", default-features = false }
 rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled"] }
 sha2 = "=0.10.9"
 
+[dev-dependencies]
+# tests/kdbx.rs runs the store on real files. Nothing but the tests gets this.
+pepper-vault-codec = { path = "../codec", features = ["kdbx"] }
+
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 

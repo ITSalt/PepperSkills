@@ -48,8 +48,10 @@ fn a_revision_is_accepted_once() {
 #[test]
 fn an_unknown_schema_blocks_without_changes() {
     for (change, expected) in [
-        ("PRAGMA user_version = 2", Error::UnknownSchema(2)),
+        ("PRAGMA user_version = 3", Error::UnknownSchema(3)),
         ("PRAGMA user_version = 0", Error::UnknownSchema(0)),
+        // The table of the backup is not there.
+        ("PRAGMA user_version = 2", Error::Damaged),
         ("PRAGMA application_id = 1", Error::Damaged),
         ("CREATE TABLE extra (x TEXT)", Error::Damaged),
     ] {
@@ -68,8 +70,15 @@ fn an_unknown_schema_blocks_without_changes() {
 #[test]
 fn damage_blocks_or_changes_nothing() {
     let scratch = filled();
-    let rows = Registry::open(&scratch.registry()).unwrap().rows();
-    let rows = rows.unwrap();
+    let mut registry = Registry::open(&scratch.registry()).unwrap();
+    let backup = Backup {
+        time: NOW,
+        id: id(&second()),
+    };
+    registry.backed_up(&backup).unwrap();
+    let all = |registry: Registry| Ok((registry.rows()?, registry.backup()?));
+    let rows = all(registry).unwrap();
+    assert_eq!(rows.1, Some(backup));
     let original = fs::read(scratch.registry()).unwrap();
     let blocked = AtomicUsize::new(0);
     in_lanes(16, |lane| {
@@ -79,7 +88,7 @@ fn damage_blocks_or_changes_nothing() {
             bytes[index] ^= 0xff;
             fs::write(&path, &bytes).unwrap();
             bytes[index] = original[index];
-            match Registry::open(&path).and_then(|registry| registry.rows()) {
+            match Registry::open(&path).and_then(all) {
                 Ok(found) => assert_eq!(found, rows, "byte {index}"),
                 Err(_) => {
                     blocked.fetch_add(1, Ordering::Relaxed);
@@ -92,7 +101,7 @@ fn damage_blocks_or_changes_nothing() {
     let path = scratch.root.join("registry-cut");
     for length in [0, 1, 100, 4096, original.len() - 1] {
         fs::write(&path, &original[..length]).unwrap();
-        match Registry::open(&path).and_then(|registry| registry.rows()) {
+        match Registry::open(&path).and_then(all) {
             Err(error) => assert_eq!(error, Error::Damaged, "length {length}"),
             // The last byte alone may lie in unused space.
             Ok(found) => assert_eq!((found, length), (rows.clone(), original.len() - 1)),
