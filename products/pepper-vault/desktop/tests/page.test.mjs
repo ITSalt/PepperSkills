@@ -3232,6 +3232,102 @@ test('after a release that never came the next click or key answers at once (WP-
   }
 });
 
+test('Enter during a held early press does not let it answer anything (RB-246)', async () => {
+  const { page, status, until, appears, ran, close } = await prepared();
+  const mouse = (type, { x, y }) => page.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
+  /** Enter comes while a press of the first moment is still held. How often the
+      browser has clicked for that, so that a test without a click is seen. */
+  const clicks = async (yes, ask) => {
+    const waits = () => page.run(`document.querySelector('${yes}').matches('[data-waiting]')`);
+    const later = () => page.until(`!document.querySelector('${yes}').matches('[data-waiting]')`);
+    const counts = [];
+    for (const held of ['space', 'mouse']) {
+      await ask();
+      await page.run(`window.clicks = 0; document.querySelector('${yes}').addEventListener('click', () => { window.clicks += 1; }); document.querySelector('${yes}').focus()`);
+      const place = await middle(page, yes);
+      await (held === 'space' ? space(page, 'keyDown') : mouse('mousePressed', place));
+      assert.equal(await waits(), true);
+      await later();
+      await page.run(`document.querySelector('${yes}').focus()`);
+      await page.key('Enter', 'Enter');
+      await (held === 'space' ? space(page, 'keyUp') : mouse('mouseReleased', place));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      counts.push(await page.run('window.clicks'));
+    }
+    return counts;
+  };
+  try {
+    // A question of the owner: Enter clicks at once, and so does the end of the mouse press.
+    await page.press('#agents-back');
+    await page.press('#entries [data-id]');
+    await page.until(`document.querySelector('#remove') !== null`);
+    assert.deepEqual(await clicks('#remove-yes', async () => {
+      if (await page.run(`document.querySelector('#ask-cancel') !== null`)) await page.press('#ask-cancel');
+      await page.press('#remove');
+    }), [1, 2]);
+    assert.equal(await page.run(`document.querySelectorAll('#entries [data-id]').length`), 1);
+    assert.equal(await page.run(`document.querySelector('#remove-yes') !== null`), true);
+    // Of an agent: Enter alone never allows there.
+    await appears(1);
+    assert.deepEqual(await clicks('#asked-yes', () => anew(page)), [1, 1]);
+    assert.equal(await status(1), 'pending');
+    assert.deepEqual(await ran(), []);
+    // Nothing is held any more, and a press of its own answers.
+    await space(page, 'keyDown');
+    await space(page, 'keyUp');
+    await until(1, 'succeeded');
+    await page.until(`document.querySelector('#ended-close') !== null`);
+    await page.press('#ended-close');
+    await page.run(`document.querySelector('#remove-yes').focus()`);
+    await page.key('Enter', 'Enter');
+    await page.until(`document.querySelector('#entries [data-id]') === null`);
+  } finally {
+    await close();
+  }
+});
+
+test('after a refused early press the next click without a press answers at once (RB-245)', async () => {
+  const { page, status, until, appears, ran, close } = await prepared();
+  const mouse = (type, { x, y }) => page.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
+  const early = async (press) => {
+    await anew(page);
+    await page.run(`document.querySelector('#asked-yes').focus()`);
+    await press();
+    assert.equal(await page.run(`document.querySelector('#asked-yes').matches('[data-waiting]')`), true);
+    await page.until(`!document.querySelector('#asked-yes').matches('[data-waiting]')`);
+  };
+  /** As a screen reader does it: a click, and no press before it. */
+  const plain = async (number) => {
+    assert.equal(await status(number), 'pending');
+    await page.run(`document.querySelector('#asked-yes').click()`);
+    await until(number, 'succeeded');
+    assert.equal((await ran()).length, number);
+    await page.until(`document.querySelector('#ended-close') !== null`);
+    await page.press('#ended-close');
+  };
+  try {
+    await page.press('#agents-back');
+    await appears(1);
+    await early(async () => page.click(await middle(page, '#asked-yes'), 1));
+    await plain(1);
+    await appears(2);
+    await early(async () => {
+      await space(page, 'keyDown');
+      await space(page, 'keyUp');
+    });
+    await plain(2);
+    // The press ends elsewhere, and there is no click at all.
+    await appears(3);
+    await early(async () => {
+      await mouse('mousePressed', await middle(page, '#asked-yes'));
+      await mouse('mouseReleased', { x: 2, y: 2 });
+    });
+    await plain(3);
+  } finally {
+    await close();
+  }
+});
+
 test('the card and the list show every character that the program gets (WP-APP-19 F-2)', async () => {
   const { page, until, appears, ran, connected, close } = await prepared();
   const given = ['  two  words  ', 'two words', '', ' ', 'tab\there', 'zero\u200bwidth', 'no\u00a0break', '\u202eback'];

@@ -180,20 +180,53 @@ const pauses = new Set();
  *  moment of the question was over. It can have the focus meanwhile. */
 function answerButton(text, action, attributes) {
   const from = performance.now() + PAUSE;
-  /** When the last press on this button began. A click without one, as a screen
-   *  reader makes it, counts by its own moment. */
-  let began = null;
+  /** The presses on this button, by the key or the pointer: when each began, and
+   *  whether it has ended, so that its click is the next one. A click without any,
+   *  as a screen reader makes it, counts by its own moment. */
+  const presses = new Map();
   const answer = button(text, (event) => {
-    if (event.detail <= 1 && Math.min(began ?? Infinity, event.timeStamp) >= from) action();
+    // The Enter key clicks while it is down, the others when they are let go. It does
+    // not count while another press is held, which could be an early one.
+    const causes = [...presses.values()].filter((press) => press.over || presses.has('Enter'));
+    const began = Math.min(event.timeStamp, ...causes.map((press) => press.began));
+    for (const [name, press] of presses) if (press.over) presses.delete(name);
+    if (event.detail <= 1 && began >= from) action();
   }, { class: 'primary', 'data-waiting': 'yes', ...attributes });
   // Next to a handler of the caller, and a lock ends these too.
   const { signal } = actions;
-  answer.addEventListener('pointerdown', (event) => { began = event.timeStamp; }, { signal });
+  /** The click comes right after the end of a press, or never. */
+  const end = (name) => {
+    const press = presses.get(name);
+    if (!press) return;
+    press.over = true;
+    setTimeout(() => { if (presses.get(name) === press) presses.delete(name); }, 0);
+  };
+  answer.addEventListener('pointerdown', (event) => {
+    const press = { began: event.timeStamp, over: false };
+    presses.set('pointer', press);
+    const ended = new AbortController();
+    const over = (last) => {
+      if (last.pointerId !== event.pointerId) return;
+      ended.abort();
+      if (presses.get('pointer') !== press) return;
+      // A finger is up some time before its click. Elsewhere there is no click.
+      if (last.type === 'pointerup' && answer.contains(last.target)) press.over = true;
+      else presses.delete('pointer');
+    };
+    for (const name of ['pointerup', 'pointercancel']) {
+      window.addEventListener(name, over, { signal: AbortSignal.any([signal, ended.signal]), capture: true });
+    }
+  }, { signal });
   answer.addEventListener('keydown', (event) => {
     if (![' ', 'Enter'].includes(event.key)) return;
     // A key that was down before it came here is older than anybody knows.
-    if (!event.repeat) began = event.timeStamp;
-    else began ??= 0;
+    if (!event.repeat) presses.set(event.key, { began: event.timeStamp, over: false });
+    else if (!presses.has(event.key)) presses.set(event.key, { began: 0, over: false });
+  }, { signal });
+  answer.addEventListener('keyup', (event) => end(event.key), { signal });
+  // Its keys do nothing here any more, and nobody hears of their end.
+  answer.addEventListener('blur', () => {
+    for (const key of [' ', 'Enter']) presses.delete(key);
   }, { signal });
   const pause = setTimeout(() => {
     pauses.delete(pause);

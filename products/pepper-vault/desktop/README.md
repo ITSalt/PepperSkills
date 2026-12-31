@@ -66,7 +66,8 @@ only, not signed.** Instructions for trying a build are in
   group is made in it. The window renames neither the bin nor the root group.
 - The answer to a question needs a gesture of its own: the button ignores the rest of a
   multiple click and every press that began in the first 0.7 seconds, and a held key presses a
-  button only once. This holds for deleting, moving, returning and going back to an
+  button only once. Enter during such an early press does not count either. A press is
+  forgotten when it ends, so the next click counts by its own moment. This holds for deleting, moving, returning and going back to an
   earlier version, wherever the button comes to lie.
 - An import only reads its file, up to 1 MB, and leaves it where it is. The bytes and
   everything read from them belong to the session: every way to lock drops them, also
