@@ -3,6 +3,7 @@
 use super::*;
 use crate::desk::{Moment, Pick};
 use crate::{Clipboard, Language, Standin};
+use pepper_vault_access::Operation;
 use pepper_vault_access::wire::{Call, Request as Ask};
 
 const PHRASE: &str = "invented phrase 7319";
@@ -52,7 +53,7 @@ type Run = (Program, Vec<(Delivery, String)>);
 
 /// Writes down what it was given.
 #[derive(Default)]
-struct Recorder(Mutex<Vec<Run>>);
+struct Recorder(Mutex<Vec<Run>>, Mutex<Vec<(ApiCall, String)>>);
 
 impl Executor for Recorder {
     fn run(&self, program: &Program, inputs: Vec<Input>) -> Outcome {
@@ -60,6 +61,12 @@ impl Executor for Recorder {
         let inputs = inputs.iter().map(|one| (one.to.clone(), text(&one.value)));
         lock(&self.0).push((program.clone(), inputs.collect()));
         Outcome::Succeeded
+    }
+
+    fn call(&self, call: &ApiCall, key: Secret) -> Reply {
+        let key = String::from_utf8(key.expose().to_vec()).unwrap();
+        lock(&self.1).push((call.clone(), key));
+        Reply::Accepted
     }
 }
 
@@ -195,6 +202,10 @@ impl Trial {
 
     /// An agent asks. The state, or why it was refused.
     fn ask(&self, number: u32) -> String {
+        self.ask_for(number, Operation::Run)
+    }
+
+    fn ask_for(&self, number: u32, operation: Operation) -> String {
         let address: Address = ADDRESS.parse().unwrap();
         let caller = Caller {
             source: Source::Session,
@@ -207,6 +218,7 @@ impl Trial {
             id: id(number),
             task: "WP-DEMO-01".into(),
             attempt: ATTEMPT.into(),
+            operation,
             address,
         });
         let controller = &self.agents.0.as_ref().unwrap().controller;
@@ -507,4 +519,145 @@ fn only_the_chosen_program_is_started() {
     program.path = "/usr/bin/there-is-no-such-program".into();
     assert_eq!(pinned(&program).unwrap_err().code, Code::AgentsProgram);
     assert_eq!(Launcher.run(&program, Vec::new()), Outcome::Failed);
+}
+
+fn api(call: Value) -> Value {
+    let mut whole = json!({
+        "url": "https://api.example.com/health", "authorization": "bearer", "accepted": [],
+        "private": false, "field": "Password",
+    });
+    for (name, value) in call.as_object().unwrap() {
+        whole[name] = value.clone();
+    }
+    whole
+}
+
+/// AC-3, AC-4. What the card shows is what the executor gets, with the key of one field.
+#[test]
+fn a_call_goes_out_as_it_was_shown_and_only_for_its_own_operation() {
+    let trial = Trial::new();
+    // The program of the former action goes with it.
+    let call = api(json!({ "authorization": { "header": "X-Key" }, "accepted": [200, 404] }));
+    trial.save(json!({ "former": ADDRESS, "program": null, "call": call }));
+    assert_eq!(trial.ask(1), "NOT_FOUND");
+    assert_eq!(trial.ask_for(2, Operation::Call), "pending");
+    let shown = trial.state()["waiting"][0].clone();
+    assert_eq!(shown["call"], call);
+    assert_eq!(shown["entry"]["title"], "Stage server");
+    assert_eq!(shown["program"], Value::Null);
+    // A change after the request is another action.
+    let other = api(json!({ "url": "https://other.example.com/" }));
+    trial.save(json!({ "former": ADDRESS, "call": other }));
+    trial.ended(2, "revoked", "the profile was changed");
+
+    assert_eq!(trial.ask_for(3, Operation::Call), "pending");
+    let shown = trial.state()["waiting"][0]["call"].clone();
+    trial.ok(json!({ "op": "agents_approve", "request": id(3) }));
+    let start = Instant::now();
+    while trial.ask_for(3, Operation::Call) != "succeeded" {
+        assert!(start.elapsed().as_secs() < 20);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let called = lock(&trial.recorder.1).clone();
+    let [(call, key)] = &called[..] else {
+        panic!("not one call")
+    };
+    assert_eq!((json!(call), &**key), (shown, MARKER));
+    let latest = trial.state()["latest"][0].clone();
+    assert_eq!(latest["reason"], "the server accepted the request");
+    assert_eq!(trial.runs(), 0);
+    assert!(!lock(&trial.answers).contains(MARKER));
+
+    // Back to a program, which has to be chosen again.
+    let program = |program: Value| trial.wanted(json!({ "former": ADDRESS, "program": program }));
+    trial.refused(program(Value::Null), "agents_program");
+    trial.save(json!({ "former": ADDRESS }));
+    assert_eq!(trial.ask(4), "pending");
+}
+
+#[test]
+fn a_call_that_the_launcher_would_not_take_is_refused_when_it_is_saved() {
+    let trial = Trial::new();
+    let refused = |call: Value, code: &str| {
+        let wanted = json!({ "name": "new", "call": api(call) });
+        trial.refused(trial.wanted(wanted), code);
+    };
+    for url in [
+        "http://api.example.com/",
+        "https://api.example.com/?key=1",
+        "https://me@api.example.com/",
+        "",
+    ] {
+        refused(json!({ "url": url }), "agents_url");
+    }
+    for name in ["", "Host", "X Key"] {
+        refused(
+            json!({ "authorization": { "header": name } }),
+            "agents_header",
+        );
+    }
+    refused(
+        json!({ "authorization": { "basic": "a:b" } }),
+        "agents_header",
+    );
+    refused(json!({ "accepted": [302] }), "agents_statuses");
+    refused(json!({ "field": "Missing" }), "agents_fields");
+    let dev = json!({ "name": "new", "environment": "dev", "call": api(json!({})) });
+    trial.refused(trial.wanted(dev), "agents_fields");
+    assert_eq!(trial.state()["actions"].as_array().unwrap().len(), 1);
+}
+
+/// AC-5. What the launcher knows, in the words of the journal.
+#[test]
+fn only_what_is_proven_counts_as_a_refusal() {
+    use launcher::{Answer, Declined};
+    for (ended, expected) in [
+        (Ok(Answer::Accepted(200)), Reply::Accepted),
+        (Ok(Answer::Rejected(401)), Reply::Rejected),
+        (Ok(Answer::NotSent), Reply::NotSent),
+        (Err(Declined::Key), Reply::NotSent),
+        (Ok(Answer::Broken), Reply::NoAnswer),
+        (Ok(Answer::TimedOut), Reply::NoAnswer),
+    ] {
+        assert_eq!(reply(&ended), expected, "{ended:?}");
+    }
+    // The real launcher, with a name that no server has.
+    let call: ApiCall = serde_json::from_value(api(json!({
+        "url": "https://nobody.invalid/",
+    })))
+    .unwrap();
+    let key = || Secret::from(String::from(MARKER));
+    assert_eq!(Launcher.call(&call, key()), Reply::NotSent);
+}
+
+/// AC-2. The files of the version before there were calls.
+#[test]
+fn an_action_of_the_former_version_is_there_after_the_update() {
+    let trial = Trial::new();
+    let folder = trial.folder.join("other");
+    let access = folder.join("data/access");
+    fs::create_dir_all(&access).unwrap();
+    let rights = |path: &Path, mode| {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        fs::set_permissions(path, mode).unwrap();
+    };
+    rights(&access, 0o700);
+    let file = access.join("access.sqlite");
+    let former = include_bytes!("../../../../../core/access/tests/former.sqlite");
+    fs::write(&file, former).unwrap();
+    rights(&file, 0o600);
+    let list = json!([{ "name": "Build", "address": "127.0.0.1", "port": 1, "account": "agent",
+        "actions": [ADDRESS] }]);
+    fs::write(folder.join("data/servers.json"), list.to_string()).unwrap();
+    let agents = agents(&trial.desk, &folder, &trial.recorder, &trial.later);
+    let state = agents.call(json!({ "op": "agents_state" }));
+    let state = &state["ok"];
+    assert_eq!(state["broken"], Value::Null, "{state}");
+    let action = &state["actions"][1];
+    assert_eq!(action["address"], ADDRESS);
+    assert_eq!(action["program"], "/opt/example/check");
+    assert_eq!(action["arguments"], json!(["--quick"]));
+    let field = json!({ "name": "Password", "variable": "DEMO_PASSWORD" });
+    assert_eq!(action["fields"], json!([field]));
+    assert_eq!(state["servers"][0]["actions"], json!([ADDRESS]));
 }

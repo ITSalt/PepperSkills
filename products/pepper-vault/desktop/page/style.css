@@ -169,6 +169,7 @@ textarea#Password { overflow-wrap: anywhere; }
 #agents > section:empty { display: none; }
 #agents > section > ul > li { display: grid; gap: .4rem; padding: .7rem 0; border-top: 1px solid var(--line); }
 #agents form { max-width: 34rem; }
+#for-program { display: grid; gap: 1rem; }
 #agents fieldset { display: grid; gap: .5rem; min-width: 0; margin: 0; border: 1px solid var(--line); border-radius: 7px; }
 #agents .actions p { flex-basis: 100%; }
 #action-chosen li { display: grid; grid-template-columns: 1fr auto 1fr; gap: .5rem; align-items: center; padding: .2rem 0; }

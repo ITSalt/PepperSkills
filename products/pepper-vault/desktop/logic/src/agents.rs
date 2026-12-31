@@ -20,7 +20,7 @@ mod works;
 #[cfg(not(unix))]
 pub use none::Agents;
 #[cfg(unix)]
-pub use works::Agents;
+pub use works::{Agents, asks, reply};
 
 /// What differs between the application and a trial.
 #[derive(Default)]

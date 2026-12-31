@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
-# ci/agents APPLICATION: the action of an agent in the finished application, through a
+# ci/agents APPLICATION: two actions of an agent in the finished application, through a
 # real sshd on this computer. The agent asks with its own command, the window is
-# answered by tests/agents-walk.js, and the launcher starts the program. Invented data.
+# answered by tests/agents-walk.js, and the launcher starts the program, then calls an API
+# on this computer. Invented data.
+#
+# The application trusts the certificates of the system only, so for this run the one of the
+# test server is among them. Only CI does that: the call is left out elsewhere.
 set -euo pipefail
 app=$1
 export PATH="$PATH:$HOME/.cargo/bin"
@@ -19,6 +23,33 @@ cargo build --quiet --locked --release --manifest-path ../launcher/Cargo.toml --
 cp target/agent/release/pepper-vault "$home/.local/bin/"
 cp target/stand/release/examples/stand "$trial/stand"
 secret=$("$trial/stand" secret)
+
+# It notes the key, so it is not in the folder that is searched for the key.
+api=$(mktemp -d "$HOME/pv-api.XXXXXX")
+serving='' trusted=''
+authorities=/etc/ssl/cert.pem
+if [[ -n ${CI:-} && $(uname) == Darwin ]]; then
+    cat > "$api/settings" <<END
+[req]
+prompt = no
+distinguished_name = name
+x509_extensions = use
+[name]
+CN = localhost
+[use]
+subjectAltName = DNS:localhost
+basicConstraints = critical, CA:TRUE
+extendedKeyUsage = serverAuth
+END
+    openssl req -x509 -newkey rsa:2048 -nodes -days 2 -config "$api/settings" \
+        -keyout "$api/key" -out "$api/certificate" 2> /dev/null
+    "${PYTHON:-python3}" ../launcher/ci/server.py "$api/certificate" "$api/key" "$api/log" > "$api/port" &
+    serving=$!
+    for ((i = 0; i < 100; i++)); do [[ ! -s $api/port ]] || break; sleep 0.1; done
+    url="https://localhost:$(cat "$api/port")/slow"
+    # The window walks through the call only if it finds this.
+    echo "$url" > "$trial/api"
+fi
 
 account=$(id -un) port=47319
 export USER=$account
@@ -57,53 +88,87 @@ counting=''
 finish() {
     local code=$?
     [[ -z $counting ]] || kill "$counting" 2>/dev/null || true
+    [[ -z $serving ]] || kill "$serving" 2>/dev/null || true
+    [[ -z $trusted ]] || sudo -n cp "$api/authorities" "$authorities" || true
     [[ ! -s $trial/sshd.pid ]] || ${rights[@]+"${rights[@]}"} kill "$(cat "$trial/sshd.pid")" || true
     if ((code)); then
         cat "$trial/report.json" 2>/dev/null || true
         tail -n 40 "$trial/sshd.log"
     fi
     ${rights[@]+"${rights[@]}"} rm -rf "$trial"
+    rm -rf "$api"
 }
 trap finish EXIT
+if [[ -n $serving ]]; then
+    cp "$authorities" "$api/authorities"
+    trusted=yes
+    sudo -n tee -a "$authorities" < "$api/certificate" > /dev/null
+    curl -q --silent --fail --output /dev/null "${url%/slow}/200" || fail 'the system does not trust the test server'
+    : > "$api/log"
+fi
 
 # What the agent on the server gets.
 agent() {
     env -i HOME="$home" PATH=/usr/bin:/bin "$home/.local/bin/pepper-vault" "$1" --json <<< "$2" || true
 }
-number=3fbd1c08-ab20-4191-9694-a2c7d7a11ede
-request='{"version":"1","task_id":"WP-CLAIMED","attempt_id":"f83e37d8-66d4-4fd7-8cb4-aab4dac13b98",
-    "request_id":"'$number'","project":"demo","environment":"stage","operation":"run.profile","profile":"smoke"}'
+request() {
+    echo '{"version":"1","task_id":"WP-CLAIMED","attempt_id":"f83e37d8-66d4-4fd7-8cb4-aab4dac13b98",
+    "request_id":"'"$1"'","project":"demo","environment":"stage","operation":"'"$2"'","profile":"'"$3"'"}'
+}
 state() { sed -n 's/.*"state":"\([a-z]*\)".*/\1/p' <<< "$1"; }
 
-# Every process that the program ever has. It runs for three seconds.
-while :; do pgrep -f "^$trial/stand check" || true; sleep 0.2; done > "$trial/processes" &
+# Every process that the program ever has: it runs for three seconds. And the command line
+# of every process, for the search below.
+while :; do
+    pgrep -f "^$trial/stand check" || true
+    ps -axww -o args= >> "$trial/arguments"
+    sleep 0.2
+done > "$trial/processes" &
 counting=$!
 "$app" --probe-agents "$trial" &
 window=$!
-answer='' last=''
-# Until the window accepts requests nobody answers.
-for ((i = 0; i < 1200; i++)); do
-    kill -0 $window 2>/dev/null || break
-    answer=$(agent request "$request")
-    [[ $answer == "$last" ]] || echo "The agent gets: $answer"
-    last=$answer
-    case $(state "$answer") in succeeded | failed | denied | expired | revoked | unknown) break ;; esac
-    sleep 0.2
-done
-[[ $(state "$answer") == succeeded ]] || fail "the agent did not see a success"
-# To ask again starts nothing.
-[[ $(state "$(agent request "$request")") == succeeded ]] || fail "the second question has another answer"
-[[ $(state "$(agent status '{"version":"1","request_id":"'$number'"}')") == succeeded ]] || fail "the status is another one"
+# Ask until this request has ended. Until the window accepts requests nobody answers.
+asks() {
+    local number=$1 question answer='' last='' i
+    question=$(request "$@")
+    for ((i = 0; i < 1200; i++)); do
+        kill -0 $window 2>/dev/null || break
+        answer=$(agent request "$question")
+        [[ $answer == "$last" ]] || echo "The agent gets: $answer"
+        last=$answer
+        case $(state "$answer") in succeeded | failed | denied | expired | revoked | unknown) break ;; esac
+        sleep 0.2
+    done
+    [[ $(state "$answer") == succeeded ]] || fail "the agent did not see a success"
+    # To ask again starts nothing.
+    [[ $(state "$(agent request "$question")") == succeeded ]] || fail "the second question has another answer"
+    [[ $(state "$(agent status '{"version":"1","request_id":"'"$number"'"}')") == succeeded ]] || fail "the status is another one"
+}
+asks 3fbd1c08-ab20-4191-9694-a2c7d7a11ede run.profile smoke
+[[ -z $serving ]] || asks 4fbd1c08-ab20-4191-9694-a2c7d7a11ede api.call health
 sleep 1
 touch "$trial/seen"
 code=0
 wait $window || code=$?
+# The searches below have the key among their own arguments.
+kill "$counting" 2>/dev/null || true
+wait "$counting" 2>/dev/null || true
+counting=''
 cat "$trial/report.json"
 [[ $code == 0 ]] || fail "the window ended with $code"
 started=$(sort -u "$trial/processes" | wc -l | tr -d ' ')
 echo "The program was started $started time(s)"
 [[ $started == 1 ]] || fail "not exactly one start"
-# Both sides of the connection, the journal and the report.
+if [[ -n $serving ]]; then
+    # One request, with the key and with what the card has shown.
+    [[ $(grep -c '^CONNECTION' "$api/log") == 1 ]] || fail "not exactly one connection"
+    [[ $(grep -c '^GET /slow HTTP/1.1' "$api/log") == 1 ]] || fail "not exactly one request"
+    [[ $(grep -cF -- "Authorization: Bearer $secret" "$api/log") == 1 ]] || fail "the key did not arrive once"
+    grep -qF -- "GET $url" "$trial/report.json" || fail "the card has another address"
+    grep -qF -- 'curl -q --config -' "$trial/arguments" || fail "nobody has looked during the call"
+    echo 'The API was called once'
+fi
+# Both sides of the connection, the journal, the report and the command lines.
 if grep -rqF -- "$secret" "$trial"; then fail "a value is in a file: $(grep -rlF -- "$secret" "$trial")"; fi
 [[ ! -d target/bundle ]] || cp "$trial/report.json" target/bundle/agents-report.json
-echo 'The action of an agent works'
+echo 'The actions of an agent work'

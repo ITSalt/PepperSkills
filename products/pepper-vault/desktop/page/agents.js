@@ -318,9 +318,30 @@ const exact = (text) => h('code', { class: 'exact' }, marked(text));
 /** A text of the page with elements in its places. */
 const filled = (key, places) => t(key, Object.fromEntries(Object.keys(places).map((name) => [name, `{${name}}`]))).split(/\{(\w+)\}/).map((piece, at) => (at % 2 ? places[piece] : piece));
 
+const row = (label, ...content) => h('div', { class: 'row' }, h('dt', {}, label), h('dd', {}, ...content));
+const shownField = (name) => (FIELDS.includes(name) ? fieldName(name) : exact(fieldName(name)));
+
+/** The one request that a call sends. Only the key is not shown. */
+function aboutCall({ call: { url, authorization, accepted, private: inside, field: name }, ...action }) {
+  const [way, own] = authorization === 'bearer' ? ['bearer', null] : Object.entries(authorization)[0];
+  const field = shownField(name);
+  const key = {
+    bearer: () => filled('key_header', { field, header: exact('Authorization: Bearer') }),
+    header: () => filled('key_header', { field, header: exact(`${own}:`) }),
+    basic: () => filled('key_basic', { field, header: exact('Authorization: Basic'), user: own ? exact(own) : h('span', {}, exact(own), ` ${t('argument_empty')}`) }),
+  }[way]();
+  return [
+    row(t('call_request'), exact(`GET ${url}`)),
+    row(t('call_key'), h('span', { 'data-key': way }, key)),
+    row(t('call_accepted'), accepted.length ? accepted.join(', ') : t('accepted_all')),
+    row(t('call_place'), t(inside ? 'place_private' : 'place_public')),
+    row(t('action_entry'), h('span', { class: 'spaces' }, marked(entryText(action)))),
+  ];
+}
+
 /** Everything that an action does, in the list and in a request alike. */
 function about(action) {
-  const row = (label, ...content) => h('div', { class: 'row' }, h('dt', {}, label), h('dd', {}, ...content));
+  if (action.call) return aboutCall(action);
   const { program, arguments: words, fields } = action;
   return [
     row(t('action_program'), exact(program)),
@@ -328,7 +349,7 @@ function about(action) {
       word ? null : h('span', { class: 'muted' }, ` ${t('argument_empty')}`))))) : null,
     row(t('action_entry'), h('span', { class: 'spaces' }, marked(entryText(action)))),
     row(t('action_fields'), h('ul', {}, fields.map(({ name, variable }) => {
-      const field = FIELDS.includes(name) ? fieldName(name) : exact(fieldName(name));
+      const field = shownField(name);
       return h('li', {}, variable === null ? filled('field_input', { field }) : filled('field_variable', { field, variable: exact(variable) }));
     }))),
   ].filter(Boolean);
@@ -407,8 +428,11 @@ async function chooseEntry(id) {
 const variableOf = (name) => name.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^[^A-Z]+|_+$/g, '') || 'VALUE';
 
 function drawFields() {
-  const chosen = form.action?.id === form.entry ? form.action.fields : [];
+  const same = form.action?.id === form.entry;
+  const chosen = (same && form.action.fields) || [];
   byId('action-save').disabled = !form.fields;
+  const key = (same && form.action.call?.field) || 'Password';
+  byId('call-field').replaceChildren(...(form.fields ?? []).map((name) => h('option', { value: name, selected: name === key }, fieldName(name))));
   byId('action-chosen').replaceChildren(...(form.fields ?? []).map((name, index) => {
     const former = chosen.find((one) => one.name === name);
     const variable = former?.variable ?? variableOf(name);
@@ -432,6 +456,45 @@ function drawProgram() {
 const words = (text) => text.replace(/\n$/, '').split('\n').slice(text ? 0 : 1);
 const lines = (all) => all.join('\n') + (all.at(-1) === '' ? '\n' : '');
 
+/** Show the parts of the form for a program or for a call. A call is for stage only. */
+function drawKind() {
+  const call = byId('action-kind').value === 'call';
+  byId('for-call').hidden = !call;
+  byId('for-program').hidden = call;
+  const environment = byId('action-environment');
+  if (call) environment.value = 'stage';
+  environment.disabled = call;
+  const way = byId('call-way').value;
+  byId('call-name').parentElement.hidden = way === 'bearer';
+  byId('call-name').previousElementSibling.textContent = t(way === 'basic' ? 'call_user' : 'call_header');
+}
+
+function typedCall(value) {
+  const accepted = value('call-accepted').split(/[\s,;]+/).filter(Boolean).map(Number);
+  // The program tells which statuses there are, but it takes only whole numbers.
+  if (!accepted.every((status) => Number.isInteger(status) && status >= 0 && status < 1000)) throw { code: 'agents_statuses', saved: 'no', detail: '' };
+  const way = value('call-way');
+  return {
+    url: value('call-url').trim(), authorization: way === 'bearer' ? way : { [way]: value('call-name').trim() },
+    accepted, private: byId('call-private').checked, field: value('call-field'),
+  };
+}
+
+function callPart(call) {
+  const way = !call || call.authorization === 'bearer' ? 'bearer' : Object.keys(call.authorization)[0];
+  const choice = (name) => h('option', { value: name, selected: name === way }, t(`way_${name}`));
+  return h('fieldset', { id: 'for-call' }, h('legend', {}, t('kind_call')),
+    input('call-url', t('call_url'), { value: call?.url ?? '' }),
+    h('p', { class: 'muted' }, t('call_url_about')),
+    h('div', { class: 'field' }, h('label', { for: 'call-field' }, t('call_field')), h('select', { id: 'call-field' })),
+    h('div', { class: 'field' }, h('label', { for: 'call-way' }, t('call_way')),
+      h('select', { id: 'call-way', onchange: drawKind }, ['bearer', 'header', 'basic'].map(choice))),
+    input('call-name', t('call_header'), { value: call?.authorization?.[way] ?? '' }),
+    input('call-accepted', t('call_accepted_form'), { value: call?.accepted.join(', ') ?? '' }),
+    h('label', { class: 'check' }, h('input', { type: 'checkbox', id: 'call-private', checked: Boolean(call?.private) }), t('call_private')),
+    h('p', { class: 'muted' }, t('call_private_about')));
+}
+
 function actionForm() {
   const own = form;
   const { action } = own;
@@ -445,15 +508,16 @@ function actionForm() {
   const submit = (event) => {
     event.preventDefault();
     const value = (id) => byId(id).value;
-    const fields = form.fields.map((name, index) => ({ name, index })).filter(({ index }) => byId(`field-${index}`).checked)
+    const calls = value('action-kind') === 'call';
+    const fields = calls ? [] : form.fields.map((name, index) => ({ name, index })).filter(({ index }) => byId(`field-${index}`).checked)
       .map(({ name, index }) => ({ name, variable: value(`how-${index}`) === 'variable' ? value(`variable-${index}`).trim() : null }));
     run(async () => {
       const before = era;
       const next = await request('agents_action_save', {
         former: action?.address ?? null,
         project: value('action-project').trim(), environment: value('action-environment'), name: value('action-name').trim(),
-        entry: form.entry ?? '', fields, program: form.program?.number ?? null,
-        arguments: words(value('action-arguments')),
+        entry: form.entry ?? '', call: calls ? typedCall(value) : null,
+        fields, program: form.program?.number ?? null, arguments: words(value('action-arguments')),
         servers: known.servers.map(({ name }) => name).filter((name) => form.servers.has(name)),
       });
       if (form === own) form = null;
@@ -463,6 +527,8 @@ function actionForm() {
   };
   const section = [h('form', { onsubmit: submit },
     h('h2', {}, t(action ? 'action_edit' : 'action_add')),
+    h('div', { class: 'field' }, h('label', { for: 'action-kind' }, t('action_kind')),
+      h('select', { id: 'action-kind', onchange: drawKind }, ['program', 'call'].map((name) => h('option', { value: name, selected: name === (action?.call ? 'call' : 'program') }, t(`kind_${name}`))))),
     h('p', { class: 'muted' }, t('action_address')),
     input('action-project', t('action_project'), { required: true, value: action?.project ?? '' }),
     h('div', { class: 'field' }, h('label', { for: 'action-environment' }, t('action_environment')),
@@ -471,12 +537,14 @@ function actionForm() {
     input('action-search', t('action_search'), { type: 'search', oninput: (event) => attempt(find(event.target.value)) }),
     h('div', { class: 'field' }, h('label', { for: 'action-entry' }, t('action_entry')),
       h('select', { id: 'action-entry', size: 6, onchange: (event) => attempt(chooseEntry(event.target.value)) })),
-    h('fieldset', {}, h('legend', {}, t('action_fields')), h('p', { class: 'muted' }, t('fields_about')), h('ul', { id: 'action-chosen' })),
-    h('div', { class: 'field' }, h('strong', {}, t('action_program')), h('div', { id: 'action-program' }),
-      h('div', { class: 'actions' }, button(t('program_choose'), choose, { id: 'action-choose' })),
-      h('p', { class: 'muted' }, t('program_about'))),
-    input('action-arguments', t('action_arguments_form'), { rows: 3, value: lines(action?.arguments ?? []) }, 'textarea'),
-    h('p', { class: 'muted' }, t('arguments_about')),
+    callPart(action?.call),
+    h('div', { id: 'for-program' },
+      h('fieldset', {}, h('legend', {}, t('action_fields')), h('p', { class: 'muted' }, t('fields_about')), h('ul', { id: 'action-chosen' })),
+      h('div', { class: 'field' }, h('strong', {}, t('action_program')), h('div', { id: 'action-program' }),
+        h('div', { class: 'actions' }, button(t('program_choose'), choose, { id: 'action-choose' })),
+        h('p', { class: 'muted' }, t('program_about'))),
+      input('action-arguments', t('action_arguments_form'), { rows: 3, value: lines(action?.arguments ?? []) }, 'textarea'),
+      h('p', { class: 'muted' }, t('arguments_about'))),
     h('fieldset', {}, h('legend', {}, t('action_servers')),
       known.servers.length ? known.servers.map(({ name }) => h('label', { class: 'check' },
         h('input', {
@@ -487,7 +555,11 @@ function actionForm() {
     h('div', { class: 'actions' },
       h('button', { type: 'submit', class: 'primary', id: 'action-save', tabindex: 0 }, t('save')),
       button(t('cancel'), () => closeForm('action-add'), { id: 'action-cancel' })))];
-  queueMicrotask(() => { if (form?.of === 'action') drawProgram(); });
+  queueMicrotask(() => {
+    if (form?.of !== 'action') return;
+    drawProgram();
+    drawKind();
+  });
   return section;
 }
 
@@ -564,7 +636,7 @@ function askedCard(one) {
     h('dl', {}, about(one),
       h('div', { class: 'row' }, h('dt', {}, t('asked_from')), h('dd', {}, from(one),
         one.verified ? null : h('p', { id: 'asked-unverified', class: 'note' }, t('asked_unverified', { task: one.task, attempt: one.attempt }))))),
-    h('p', { id: 'asked-note', class: 'muted' }, t(one.entry ? 'asked_note' : 'asked_no_entry')),
+    h('p', { id: 'asked-note', class: 'muted' }, t(!one.entry ? 'asked_no_entry' : one.call ? 'asked_note_call' : 'asked_note')),
     h('p', { id: 'asked-time', 'aria-live': 'off' }),
     h('div', { class: 'actions' }, button(t('asked_deny'), deny, { id: 'asked-no' }), one.entry ? allow : null),
   ];

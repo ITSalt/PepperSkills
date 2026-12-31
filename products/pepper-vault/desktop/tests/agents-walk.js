@@ -1,7 +1,8 @@
 // The way of an action through the finished application, by its own buttons. Invented
 // data. ci/agents is the agent on the other side of a real sshd.
-// `seen` fails until the agent has got the result.
-async function walkAgents(account, seen) {
+// `api` is the address of a test server, or null. `seen` fails until the agent has got
+// the result.
+async function walkAgents(account, api, seen) {
   const PHRASE = 'invented phrase 7319';
   // What the program of ci/agents expects.
   const SECRET = 'pv-synthetic-секрет-7f3a';
@@ -24,6 +25,34 @@ async function walkAgents(account, seen) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     report.steps.push(what);
+  };
+  const choose = (selector, value) => {
+    get(selector).value = value;
+    get(selector).dispatchEvent(new Event('change'));
+  };
+  /** The form of a new action with the entry that there is. */
+  const start = async (name) => {
+    press('#action-add');
+    await until('the entries', () => get('#action-entry option'));
+    type('#action-project', 'demo');
+    choose('#action-environment', 'stage');
+    type('#action-name', name);
+    get('#action-entry').selectedIndex = 0;
+    get('#action-entry').dispatchEvent(new Event('change'));
+    await until('the fields', () => get('[data-field=Notes]'));
+  };
+  /** The next request: what its card says, and how it ends after a yes. */
+  const allow = async () => {
+    await until('the request of the agent', () => get('#asked-yes'), 90);
+    const asked = get('#asked').textContent;
+    await until('the pause before an answer', () => !get('#asked-yes').matches('[data-waiting]'));
+    press('#asked-yes');
+    await until('the running action', () => get('#asked').textContent !== '' && !get('#asked-no') && !get('#asked [data-ended]'));
+    await until('its end', () => get('#asked [data-ended]'));
+    const { ended } = get('#asked [data-ended]').dataset;
+    if (ended !== 'succeeded') throw new Error(`the action has ended as ${ended}: ${get('#asked').textContent}`);
+    press('#ended-close');
+    return asked;
   };
   const at = (session) => screen.className === session && !document.body.classList.contains('working');
   try {
@@ -49,14 +78,7 @@ async function walkAgents(account, seen) {
     press('#server-save');
     await until('the connection to the server', () => get('[data-link=reached]'));
 
-    press('#action-add');
-    await until('the entries', () => get('#action-entry option'));
-    type('#action-project', 'demo');
-    get('#action-environment').value = 'stage';
-    type('#action-name', 'smoke');
-    get('#action-entry').selectedIndex = 0;
-    get('#action-entry').dispatchEvent(new Event('change'));
-    await until('the fields', () => get('[data-field=Notes]'));
+    await start('smoke');
     press('[data-field=Password] input[type=checkbox]');
     get('[data-field=Password] input:not([type])').value = 'TOKEN';
     press('[data-field=Notes] input[type=checkbox]');
@@ -66,24 +88,26 @@ async function walkAgents(account, seen) {
     type('#action-arguments', 'check');
     press('#action-save');
     await until('the action', () => get('[data-action]'));
+    if (api) {
+      await start('health');
+      choose('#action-kind', 'call');
+      type('#call-url', api);
+      press('#call-private');
+      press('#action-save');
+      await until('the call', () => document.querySelectorAll('[data-action]').length === 2);
+    }
     press('#agents-switch');
     await until('requests over the connection', () => get('[data-link=connected]'));
 
     // The request comes over another screen.
     press('#agents-back');
-    await until('the request of the agent', () => get('#asked-yes'), 90);
-    report.asked = get('#asked').textContent;
-    await until('the pause before an answer', () => !get('#asked-yes').matches('[data-waiting]'));
-    press('#asked-yes');
-    await until('the running program', () => get('#asked').textContent !== '' && !get('#asked-no') && !get('#asked [data-ended]'));
-    await until('its end', () => get('#asked [data-ended]'));
-    report.ended = get('#asked [data-ended]').dataset.ended;
+    report.asked = [await allow()];
+    if (api) report.asked.push(await allow());
     press('#agents-open');
     await until('the journal', () => get('#journal li'));
     report.journal = [...document.querySelectorAll('#journal li')].map((line) => line.textContent);
     // The card of the entry behind this shows its note, as it should.
     if (`${get('#agents').outerHTML}${report.asked}`.includes(SECRET)) throw new Error('a value is in the section');
-    if (report.ended !== 'succeeded') throw new Error(`the action has ended as ${report.ended}`);
     await until('the agent with the result', () => seen().then(() => true, () => false));
     report.failed = null;
   } catch (error) {

@@ -2375,6 +2375,7 @@ dependencies = [
  "pepper-vault-access",
  "pepper-vault-codec",
  "pepper-vault-desktop-logic",
+ "pepper-vault-launcher",
  "serde_json",
 ]
 

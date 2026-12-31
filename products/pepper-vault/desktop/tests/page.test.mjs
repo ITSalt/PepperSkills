@@ -2835,7 +2835,7 @@ const id = (number) => `${String(number).padStart(8, '0')}-ab20-4191-9694-a2c7d7
 
 /** The page with a server that is only a folder: in place of `ssh` a script runs the
     command there. The relay, the channel and the command of the agent are real. */
-async function openAgents(language, chromium) {
+async function openAgents(language, chromium, more = {}) {
   const room = mkdtempSync(join(tmpdir(), 'pepper-vault-server-'));
   const home = join(room, 'home');
   mkdirSync(home);
@@ -2844,16 +2844,16 @@ async function openAgents(language, chromium) {
   const command = join(room, 'pepper-vault');
   copyFileSync(process.env.AGENT_COMMAND ?? join(here, '../target/agent/debug/pepper-vault'), command);
   writeFileSync(`${command}.sha256`, `${createHash('sha256').update(readFileSync(command)).digest('hex')}  pepper-vault\n`);
-  const page = await open(language, ['standin'], { PATH: `${join(room, 'bin')}:${process.env.PATH}`, AGENT_COMMAND: command }, chromium);
+  const page = await open(language, ['standin'], { PATH: `${join(room, 'bin')}:${process.env.PATH}`, AGENT_COMMAND: command, ...more }, chromium);
   /** What the agent on the server gets. */
   const agent = (method, input) => new Promise((resolve, reject) => {
     const child = execFile(join(home, '.local/bin/pepper-vault'), [method, '--json'], { env: { HOME: home, PATH: '/usr/bin:/bin' } },
       (error, stdout) => (stdout ? resolve(JSON.parse(stdout)) : reject(error)));
     child.stdin.end(JSON.stringify(input));
   });
-  const ask = (number) => agent('request', {
+  const ask = (number, operation = 'run.profile') => agent('request', {
     version: '1', task_id: 'WP-CLAIMED', attempt_id: 'f83e37d8-66d4-4fd7-8cb4-aab4dac13b98', request_id: id(number),
-    project: 'demo', environment: 'stage', operation: 'run.profile', profile: 'smoke',
+    project: 'demo', environment: 'stage', operation, profile: 'smoke',
   }).then((answer) => answer.state ?? answer.error);
   const status = (number) => agent('status', { version: '1', request_id: id(number) }).then((answer) => answer.state ?? answer.error);
   const cancel = (number) => agent('cancel', { version: '1', request_id: id(number) });
@@ -2867,8 +2867,8 @@ async function openAgents(language, chromium) {
     assert.fail(`${number} is ${last}, not ${state}`);
   };
   /** A request, and its window. */
-  const appears = async (number) => {
-    assert.equal(await ask(number), 'pending');
+  const appears = async (number, operation) => {
+    assert.equal(await ask(number, operation), 'pending');
     await page.until(`document.querySelector('#asked-no') !== null`);
   };
   const ran = () => page.ask('/test/ran');
@@ -2886,8 +2886,8 @@ async function openAgents(language, chromium) {
 }
 
 /** By its own buttons: a server with the command on it, an action, and requests are taken. */
-async function prepared(language = 'en', chromium = browser) {
-  const all = await openAgents(language, chromium);
+async function prepared(language = 'en', chromium = browser, more = {}) {
+  const all = await openAgents(language, chromium, more);
   const { page, connected } = all;
   try {
     await page.create();
@@ -3537,6 +3537,169 @@ test('a lock over the section leads to the phrase and says why the request ended
     assert.deepEqual(await ran(), []);
   } finally {
     await close();
+  }
+});
+
+/** An HTTPS server that notes every request, with a certificate of its own. */
+async function api() {
+  const folder = mkdtempSync(join(tmpdir(), 'pepper-vault-api-'));
+  const [certificate, key, log] = ['certificate', 'key', 'log'].map((name) => join(folder, name));
+  writeFileSync(join(folder, 'settings'), '[req]\nprompt = no\ndistinguished_name = name\nx509_extensions = use\n[name]\nCN = localhost\n'
+    + '[use]\nsubjectAltName = DNS:localhost\nbasicConstraints = critical, CA:TRUE\nextendedKeyUsage = serverAuth\n');
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-config', join(folder, 'settings'),
+    '-keyout', key, '-out', certificate], { stdio: 'ignore' });
+  const child = spawn(process.env.PYTHON ?? 'python3', [join(here, '../../launcher/ci/server.py'), certificate, key, log], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const port = await new Promise((resolve, reject) => {
+    child.stdout.setEncoding('utf8').once('data', (text) => resolve(Number(text)));
+    child.once('error', reject);
+  });
+  /** What has come since the last look. */
+  const came = () => {
+    const text = existsSync(log) ? readFileSync(log, 'latin1') : '';
+    writeFileSync(log, '');
+    return text;
+  };
+  const close = () => {
+    child.kill();
+    rmSync(folder, { recursive: true, force: true });
+  };
+  return { port, certificate, came, close };
+}
+
+const setCall = (page, { url, way = 'bearer', name = '', accepted = '', inside = true }) => page.run(`{
+  const set = (id, value) => { const one = document.querySelector(id); one.value = value; one.dispatchEvent(new Event('change')); };
+  set('#action-kind', 'call'); set('#call-url', ${JSON.stringify(url)}); set('#call-way', '${way}');
+  set('#call-name', ${JSON.stringify(name)}); set('#call-accepted', '${accepted}'); set('#call-field', 'Password');
+  document.querySelector('#call-private').checked = ${inside}; }`);
+
+/** Change the only action, and wait until the server can ask again. */
+async function changeCall({ page, connected }, call) {
+  await page.press('[data-edit]');
+  await page.until(`document.querySelector('#call-field option') !== null`);
+  await setCall(page, call);
+  await page.press('#action-save');
+  await page.until(`document.querySelector('[data-action]') !== null`);
+  await connected();
+}
+
+const shownCall = (page) => page.run(`({ exact: [...document.querySelectorAll('#asked dl .exact')].map((one) => one.innerText),
+  way: document.querySelector('#asked [data-key]').dataset.key })`);
+
+test('an API gets exactly the request of the card, once, and the key is nowhere else (WP-APP-21)', async () => {
+  const server = await api();
+  let all;
+  try {
+    all = await prepared('ru', browser, { API_CERTIFICATE: server.certificate });
+    const { page, home, ask, until, appears, ran, close } = all;
+    const secret = `${MARKER}-password`;
+    const place = `localhost:${server.port}`;
+    await changeCall(all, { url: `https://${place}/slow` });
+    assert.equal(await ask(1), 'NOT_FOUND', 'the operation of the former action');
+    await appears(2, 'api.call');
+    const text = await page.text('#asked');
+    for (const part of [`GET https://${place}/slow`, 'Пароль → заголовок Authorization: Bearer', 'любой от 200 до 299', 'Может быть частным',
+      'Stage server', 'запрос с ключом сразу уйдёт']) assert.ok(text.includes(part), `${part}: ${text}`);
+    assert.equal(server.came(), '', 'nothing before the answer');
+    await page.press('#asked-yes');
+    await page.until(`document.querySelector('#asked').textContent.includes('Выполняется')`);
+    // The window answers while the server takes its time.
+    assert.equal(await ask(2, 'api.call'), 'executing');
+    const list = execFileSync('ps', ['-axww', '-o', 'args='], { encoding: 'utf8', maxBuffer: 1 << 26 });
+    assert.match(list, /curl -q --config -/);
+    assert.ok(!list.includes(secret));
+    await until(2, 'succeeded');
+    await page.until(`document.querySelector('#asked [data-ended=succeeded]') !== null`);
+    assert.match(await page.text('#asked'), /Принято/);
+    assert.equal(await ask(2, 'api.call'), 'succeeded');
+    // Every line that went out. The key is the only thing that the card does not show.
+    const [first, ...lines] = server.came().trim().split('\r\n');
+    assert.equal(first, 'CONNECTION\nGET /slow HTTP/1.1');
+    assert.deepEqual(lines.sort(), ['Accept: */*', `Authorization: Bearer ${secret}`, `Host: ${place}`, 'User-Agent: pepper-vault']);
+    assert.deepEqual(await ran(), []);
+
+    await page.press('#ended-close');
+    await page.until(`document.querySelector('#journal li') !== null`);
+    assert.match(await page.text('#journal'), /Принято/);
+    const own = files(join(page.folder, 'data')).filter((file) => /access|servers|settings/.test(file.slice(page.folder.length)));
+    assert.ok(own.length > 1, String(own));
+    for (const file of [...own, ...files(home)]) assert.ok(!readFileSync(file).includes(secret), file);
+    assert.ok(!(await page.run('document.documentElement.outerHTML')).includes(secret));
+    assert.deepEqual(page.messages, []);
+    await close();
+    all = null;
+  } finally {
+    await all?.close();
+    server.close();
+  }
+});
+
+test('each way to pass a key is shown as it goes out, and each end has its words (WP-APP-21)', async () => {
+  const server = await api();
+  let all;
+  try {
+    all = await prepared('en', browser, { API_CERTIFICATE: server.certificate });
+    const { page, status, appears, ends, close } = all;
+    const secret = `${MARKER}-password`;
+    const url = (path) => `https://localhost:${server.port}${path}`;
+    let number = 0;
+    /** The card, how it ended and what came to the server. */
+    const go = async (call, state) => {
+      await changeCall(all, call);
+      number += 1;
+      await appears(number, 'api.call');
+      const card = await shownCall(page);
+      const text = await page.text('#asked');
+      await page.press('#asked-yes');
+      const words = await ends(state);
+      assert.equal(await status(number), state);
+      await page.press('#ended-close');
+      return { card, text, words, came: server.came() };
+    };
+    const header = await go({ url: url('/404'), way: 'header', name: 'X-Key', accepted: '200, 404' }, 'succeeded');
+    assert.deepEqual(header.card, { exact: [`GET ${url('/404')}`, 'X-Key:'], way: 'header' });
+    assert.match(header.text, /200, 404/);
+    assert.ok(header.came.includes(`\r\nX-Key: ${secret}\r\n`), header.came);
+    // The form shows the action as it is.
+    await page.press('[data-edit]');
+    await page.until(`document.querySelector('#call-field option') !== null`);
+    const typed = await page.run(`['#action-kind', '#call-url', '#call-way', '#call-name', '#call-accepted', '#call-field'].map((id) => document.querySelector(id).value)`);
+    assert.deepEqual(typed, ['call', url('/404'), 'header', 'X-Key', '200, 404', 'Password']);
+    assert.deepEqual(await page.run(`['#for-call', '#for-program'].map((id) => document.querySelector(id).hidden)`), [false, true]);
+    // What the launcher would refuse is refused here, in words, and the form stays.
+    for (const [wrong, words] of [[{ url: 'http://localhost/' }, /full HTTPS address/], [{ url: url('/'), way: 'header', name: 'Host' }, /like Host/],
+      [{ url: url('/'), accepted: '200, ok' }, /Check the statuses/], [{ url: url('/'), accepted: '302' }, /Check the statuses/]]) {
+      await setCall(page, wrong);
+      await page.press('#action-save');
+      await page.until(`${words}.test(document.querySelector('#failure').textContent)`);
+    }
+    await page.press('#action-cancel');
+
+    const basic = await go({ url: url('/cut/401'), way: 'basic', name: 'me' }, 'failed');
+    assert.deepEqual(basic.card, { exact: [`GET ${url('/cut/401')}`, 'me', 'Authorization: Basic'], way: 'basic' });
+    assert.ok(basic.came.includes(`Authorization: Basic ${Buffer.from(`me:${secret}`).toString('base64')}\r\n`), basic.came);
+    assert.match(basic.words, /Rejected: the server answered/);
+
+    const kept = await go({ url: url('/200'), inside: false }, 'failed');
+    assert.match(kept.text, /On the public Internet only/);
+    assert.match(kept.words, /The key was not sent/);
+    assert.equal(kept.came, '');
+
+    const broken = await go({ url: url('/broken') }, 'unknown');
+    assert.match(broken.words, /No answer/);
+    assert.equal(broken.came.match(/GET /g).length, 1);
+    // Nobody asks again before the owner knows more.
+    assert.equal(await all.ask(99, 'api.call'), 'BUSY');
+    await page.until(`!document.querySelector('[data-settle=not]').matches('[data-waiting]')`);
+    await page.press('[data-settle=not]');
+    await page.until(`document.querySelector('#unsettled') === null`);
+    assert.equal(await status(number), 'failed');
+    assert.equal(server.came(), '');
+    assert.deepEqual(page.messages, []);
+    await close();
+    all = null;
+  } finally {
+    await all?.close();
+    server.close();
   }
 });
 
