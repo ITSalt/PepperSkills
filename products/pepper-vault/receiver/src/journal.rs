@@ -33,6 +33,7 @@ impl<'a> Journal<'a> {
         serde_json::from_reader(BufReader::new(file)).map_err(|_| Error::Unavailable)
     }
 
+    #[cfg(any(test, target_os = "linux"))]
     pub fn initialize(&self, value: &impl Serialize, step: &str) -> Result<()> {
         if self.dir.join("journal").try_exists()? {
             return Err(Error::Conflict);

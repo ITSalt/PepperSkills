@@ -110,6 +110,7 @@ fn valid_generation(generation: &str) -> bool {
 }
 
 /// A new UUID, version 4.
+#[cfg(unix)]
 pub(crate) fn new_request() -> Result<String> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|_| Error::Unavailable)?;
